@@ -1,4 +1,6 @@
 <script lang="ts">
+  import Icon from "./Icon.svelte";
+
   let { text, label = "Copy path" }: { text: string; label?: string } = $props();
   let said = $state("");
   let spare = $state<HTMLTextAreaElement>();
@@ -27,5 +29,7 @@
   }
 </script>
 
-<button class="quiet small" type="button" onclick={copy} aria-live="polite">{said || label}</button>
+<button class="quiet small" type="button" onclick={copy} aria-live="polite">
+  <Icon name={said === "Copied" ? "check" : "copies"} />{said || label}
+</button>
 <textarea bind:this={spare} hidden aria-hidden="true" tabindex="-1" class="offscreen"></textarea>

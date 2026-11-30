@@ -1,6 +1,7 @@
 <script lang="ts">
   import { get, problemText, type Copy, type Run, type Skipped } from "../api";
   import { count, plural, REASONS, size, when } from "../words";
+  import Notice from "./Notice.svelte";
 
   let runs = $state<Run[]>([]);
   let skipped = $state<Skipped | null>(null);
@@ -38,7 +39,7 @@
 </script>
 
 <h1>Advanced</h1>
-{#if problem}<p class="warn" role="alert">{problem}</p>{/if}
+{#if problem}<Notice text={problem} />{/if}
 
 <section class="card">
   <h2>Scans</h2>

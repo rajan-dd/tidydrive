@@ -2,6 +2,9 @@
   import { get, problemText, send, type SpotCheck } from "../api";
   import { plural, size } from "../words";
   import CopyButton from "./CopyButton.svelte";
+  import Empty from "./Empty.svelte";
+  import Loading from "./Loading.svelte";
+  import Notice from "./Notice.svelte";
 
   let rows = $state<SpotCheck[] | null>(null);
   let problem = $state("");
@@ -12,6 +15,7 @@
   async function load() {
     try {
       rows = (await get<{ rows: SpotCheck[] }>("/api/spotcheck")).rows;
+      problem = "";
     } catch (e) {
       problem = problemText(e);
     }
@@ -20,13 +24,14 @@
 
   async function pick() {
     if (marked > 0 && !confirm("Pick a new random set? The marks on this set are lost.")) return;
+    let failed = "";
     try {
       await send("/api/spotcheck/new");
-      problem = "";
     } catch (e) {
-      problem = problemText(e);
+      failed = problemText(e);
     }
     await load();
+    if (failed) problem = failed;
   }
 
   async function mark(row: SpotCheck, to: "ok" | "wrong") {
@@ -41,16 +46,17 @@
 </script>
 
 <h1>Spot-check</h1>
-<p>
+<p class="lead">
   50 random file findings and 10 random folder findings. Check each on the server with the command
   shown, then mark it OK or Wrong.
 </p>
 <div class="buttons">
   <button onclick={pick}>{rows?.length ? "Pick a new random set" : "Pick a random set"}</button>
 </div>
-{#if problem}<p class="warn" role="alert">{problem}</p>{/if}
+{#if problem}<Notice text={problem} again={load} />{/if}
 {#if rows?.length}
   <p role="status"><b>{marked} of {rows.length} marked, {wrong} wrong.</b></p>
+  <progress max={rows.length} value={marked} aria-label="Checks marked"></progress>
   <ul class="plain">
     {#each rows as row, i (row.id)}
       <li class="card">
@@ -74,7 +80,7 @@
           {#if row.command}
             <p class="hash">{row.command}</p>
           {:else}
-            <p class="warn">A name here has unusual characters, so there is no command: check by hand.</p>
+            <p class="notice">A name here has unusual characters, so there is no command: check by hand.</p>
           {/if}
           <div class="buttons">
             {#if row.command}<CopyButton text={row.command} label="Copy command" />{/if}
@@ -87,4 +93,8 @@
       </li>
     {/each}
   </ul>
+{:else if rows}
+  <Empty icon="checks" title="No set is picked yet">Pick a random set to start.</Empty>
+{:else if !problem}
+  <Loading rows={3} />
 {/if}

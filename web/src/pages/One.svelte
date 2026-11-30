@@ -1,47 +1,122 @@
 <script lang="ts">
   import { get, problemText, type Copy, type Finding } from "../api";
-  import { plural, ROLES, sentence, size, STATUS, when } from "../words";
+  import { amount, isCopyOf, leaveWords, markWords, plural, ROLES, size, STATUS, when } from "../words";
+  import Chip from "./Chip.svelte";
   import CopyButton from "./CopyButton.svelte";
+  import Icon, { type IconName } from "./Icon.svelte";
+  import Loading from "./Loading.svelte";
+  import Notice from "./Notice.svelte";
+  import PathText from "./PathText.svelte";
+  import ProtectDialog from "./ProtectDialog.svelte";
 
   let { id }: { id: number } = $props();
 
   let finding = $state<(Finding & { list: Copy[] }) | null>(null);
   let problem = $state("");
+  let said = $state("");
+  let chosen = $state<Copy | null>(null);
 
-  $effect(() => {
-    get<Finding & { list: Copy[] }>(`/api/finding/${id}`).then(
-      (f) => (finding = f),
-      (e) => (problem = problemText(e)),
-    );
-  });
+  const ICONS: Record<Copy["role"], IconName> = {
+    keep: "check",
+    extra: "copies",
+    link: "link",
+    in_extra: "copies",
+    in_kept: "check",
+    protected: "lock",
+    leave: "leave",
+  };
+
+  async function load() {
+    try {
+      finding = await get<Finding & { list: Copy[] }>(`/api/finding/${id}`);
+      problem = "";
+    } catch (e) {
+      problem = problemText(e);
+    }
+  }
+  void load();
+
+  async function marked(settled: boolean) {
+    await load();
+    said = settled
+      ? "Protected. The suggestions are worked out again."
+      : "Protected. The other suggestions and the sizes follow when the scan ends.";
+  }
+
+  /** The colour of a copy: what stays by rule or mark first, then what is suggested. */
+  function tone(c: Copy): string {
+    if (c.leave) return "leave";
+    if (c.mark) return "protect";
+    return c.role === "keep" ? "keep" : "";
+  }
 </script>
 
-<p><button class="quiet small" onclick={() => history.back()}>Back to the list</button></p>
-{#if problem}<p class="warn" role="alert">{problem}</p>{/if}
+<p class="top"><button class="quiet small" onclick={() => history.back()}><Icon name="back" />Back</button></p>
+{#if problem}<Notice text={problem} again={load} />{/if}
 {#if finding}
-  <h1 class="path">{sentence(finding)}</h1>
-  <p>
-    Could free {size(finding.reclaimable)}. Suggested to keep: <b class="path">{finding.keep}</b>.
-    {finding.reason}
-  </p>
+  <section class="card summary">
+    <span class={["badge", "large", finding.kind]}><Icon name={finding.kind} /></span>
+    <div>
+      <h1>
+        <PathText path={finding.other ?? "Another place"} />
+        <span class="muted">{isCopyOf(finding)}</span>
+        <PathText path={finding.keep ?? "a kept place"} />
+      </h1>
+      <p class="muted">
+        {finding.kind === "folder" ? "Folder" : "File"}, {amount(finding)} each,
+        {plural(finding.members, "copy", "copies")} in all
+      </p>
+    </div>
+    {#if finding.reclaimable > 0}
+      <p class="frees"><strong>{size(finding.reclaimable)}</strong><span class="muted">could be freed</span></p>
+    {/if}
+    <p class="why">
+      {#if finding.guard === "protected"}
+        <Icon name="lock" /><span><b>All protected.</b> Every copy has a Protect mark, so nothing here is suggested for removal.</span>
+      {:else if finding.guard === "leave"}
+        <Icon name="leave" /><span><b>Nothing to remove here.</b> The other copies are left alone or protected.</span>
+      {:else}
+        <Icon name="check" /><span>Suggested to keep: <b class="path">{finding.keep}</b>. {finding.reason}</span>
+      {/if}
+    </p>
+  </section>
+  <p class="said" role="status">{said}</p>
   {#if finding.members > finding.list.length}
     <p class="muted">Showing the first {finding.list.length} of {finding.members} places.</p>
   {/if}
-  <ul class="plain">
-    {#each finding.list as copy, n (n)}
-      <li class="card copy" class:keep={copy.role === "keep"}>
-        <p class="path"><b>{copy.path}</b></p>
-        <p class="muted">
-          {size(copy.size)}{copy.files > 1 ? `, ${plural(copy.files, "file", "files")}` : ""}, modified
-          {when(copy.modified)}
-        </p>
-        <p>
-          <span class="tag">{ROLES[copy.role]}</span>
-          {#if STATUS[copy.status]}<span class="tag bad">{STATUS[copy.status]}</span>{/if}
-          {#if copy.oddName}<span class="tag bad">The name has characters that cannot be shown</span>{/if}
-        </p>
-        <CopyButton text={copy.fullPath} />
+  <ul class="plain copies">
+    {#each finding.list as copy (copy.item)}
+      <li class={["card", "copy", tone(copy)]}>
+        <div class="what">
+          <PathText path={copy.path} />
+          <p class="muted">
+            {size(copy.size)}{copy.files > 1 ? `, ${plural(copy.files, "file", "files")}` : ""}, modified
+            {when(copy.modified)}
+          </p>
+          <p class="chips">
+            {#if copy.role === "keep" && finding.guard !== "protected"}
+              <Chip icon="check" tone="keep" text={ROLES.keep} />
+            {:else if !copy.mark && !copy.leave}
+              <Chip icon={ICONS[copy.role]} tone={copy.role} text={ROLES[copy.role]} />
+            {/if}
+            {#if copy.mark}<Chip icon="lock" tone="protect" text={markWords(copy.mark)} />{/if}
+            {#if copy.leave}<Chip icon="leave" tone="leave" text={leaveWords(copy.leave)} />{/if}
+            {#if STATUS[copy.status]}<Chip icon="warn" tone="bad" text={STATUS[copy.status]!} />{/if}
+            {#if copy.oddName}<Chip icon="warn" tone="bad" text="The name has characters that cannot be shown" />{/if}
+          </p>
+        </div>
+        <div class="buttons">
+          <button class="quiet small protect" onclick={() => (chosen = copy)}><Icon name="lock" />Protect</button>
+          <CopyButton text={copy.fullPath} />
+        </div>
       </li>
     {/each}
   </ul>
+  {#if chosen}
+    {#key chosen.item}
+      <ProtectDialog group={finding.id} copy={chosen} kind={finding.kind} done={marked} close={() => (chosen = null)} />
+    {/key}
+  {/if}
+{:else if !problem}
+  <Loading rows={3} />
 {/if}

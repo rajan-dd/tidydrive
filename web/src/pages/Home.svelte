@@ -1,7 +1,12 @@
 <script lang="ts">
   import { get, problemText, send, type ExportJob, type Home, type Progress } from "../api";
   import { count, plural, scanWords, size, when } from "../words";
+  import Chip from "./Chip.svelte";
+  import Empty from "./Empty.svelte";
   import FindingRow from "./FindingRow.svelte";
+  import Icon from "./Icon.svelte";
+  import Loading from "./Loading.svelte";
+  import Notice from "./Notice.svelte";
 
   let { progress, changed }: { progress: Progress | null; changed: () => Promise<void> } = $props();
 
@@ -12,11 +17,18 @@
   const running = $derived(progress?.state === "running");
   const exporting = $derived(jobs.some((j) => j.state === "waiting" || j.state === "running"));
   const total = $derived(progress?.bytesTotal ?? 0);
+  const share = $derived(home && home.seenBytes > 0 ? home.space / home.seenBytes : 0);
+
+  function percent(part: number): string {
+    if (part > 0 && part < 0.01) return "less than 1%";
+    return `${Math.round(part * 100)}%`;
+  }
 
   async function load() {
     try {
       home = await get<Home>("/api/home");
       jobs = await get<ExportJob[]>("/api/exports");
+      problem = "";
     } catch (e) {
       problem = problemText(e);
     }
@@ -37,14 +49,15 @@
   });
 
   async function act(path: string) {
-    problem = "";
+    let failed = "";
     try {
       await send(path);
     } catch (e) {
-      problem = problemText(e);
+      failed = problemText(e);
     }
     await changed();
     await load();
+    if (failed) problem = failed;
   }
 
   function jobWords(j: ExportJob): string {
@@ -58,27 +71,60 @@
   }
 </script>
 
-<h1>Home</h1>
-{#if problem}<p class="warn" role="alert">{problem}</p>{/if}
+<h1 class="offscreen">Home</h1>
+{#if problem}<Notice text={problem} again={load} />{/if}
 
 {#if home}
-  <section class="card hero">
-    <p>You could free up to</p>
-    <p class="big">{size(home.space)}</p>
+  <section class="hero">
+    <div class="headline">
+      <p>You could free up to</p>
+      <p class="big">{size(home.space)}</p>
+      {#if home.lastScan}
+        <div class="meter" aria-hidden="true"><span style:width={`${Math.min(100, share * 100)}%`}></span></div>
+        <p class="soft">
+          {percent(share)} of the {size(home.seenBytes)} in {plural(home.seenFiles, "file", "files")} the scan listed
+        </p>
+      {/if}
+    </div>
+    <div class="tiles">
+      <a class="tile" href="#/findings?kind=folder&min=0">
+        <span class="name"><Icon name="folder" />Folder findings</span><span class="value">{count(home.folders)}</span>
+      </a>
+      <a class="tile" href="#/findings?kind=file&min=0">
+        <span class="name"><Icon name="file" />File findings</span><span class="value">{count(home.files)}</span>
+      </a>
+      <a class="tile" href="#/protected">
+        <span class="name"><Icon name="lock" />Protect marks</span><span class="value">{count(home.marks)}</span>
+      </a>
+      <div class="tile">
+        <span class="name"><Icon name="clock" />Last finished scan</span>
+        <span class="value text">{home.lastScan ? when(home.lastScan) : "None yet"}</span>
+      </div>
+    </div>
+  </section>
+  <details class="honest">
+    <summary>What this figure means</summary>
     <p class="muted">
       Space comes back only after cleanup and after the snapshots holding these files expire.
       This counts file sizes; on a compressed disk, or with files that have empty parts, the real
       space can be less.
     </p>
-    <p class="muted">
-      {plural(home.folders, "folder finding", "folder findings")} and
-      {plural(home.files, "file finding", "file findings")}.
-      {#if home.lastScan}Last finished scan: {when(home.lastScan)}.{/if}
+  </details>
+  {#if home.allProtected || home.leftAlone || home.hidden}
+    <p class="chips">
+      {#if home.allProtected}
+        <Chip icon="lock" tone="protect" text={`${plural(home.allProtected, "finding", "findings")} all protected`} />
+      {/if}
+      {#if home.leftAlone}
+        <Chip icon="leave" tone="leave" text={`${plural(home.leftAlone, "finding", "findings")} left alone`} />
+      {/if}
       {#if home.hidden}
-        {plural(home.hidden, "finding is", "findings are")} hidden because of private folders.
+        <span class="muted">{plural(home.hidden, "finding is", "findings are")} hidden because of private folders.</span>
       {/if}
     </p>
-  </section>
+  {/if}
+{:else if !problem}
+  <Loading rows={3} />
 {/if}
 
 {#if progress}
@@ -104,11 +150,11 @@
       </p>
     {/if}
     <div class="buttons">
-      <button disabled={running} onclick={() => act("/api/scan/start")}>Scan now</button>
+      <button disabled={running} onclick={() => act("/api/scan/start")}><Icon name="play" />Scan now</button>
       {#if progress.userPaused}
-        <button onclick={() => act("/api/resume")}>Resume</button>
+        <button onclick={() => act("/api/resume")}><Icon name="play" />Resume</button>
       {:else}
-        <button class="quiet" onclick={() => act("/api/pause")}>Pause now</button>
+        <button class="quiet" onclick={() => act("/api/pause")}><Icon name="pause" />Pause now</button>
       {/if}
     </div>
     {#if progress.userPaused && !running}<p class="muted">Pause is on: no scan or export reads anything.</p>{/if}
@@ -117,23 +163,26 @@
 
 {#if home && home.top.length > 0}
   <section class="card">
-    <h2>Largest findings</h2>
+    <div class="heading"><h2>Largest findings</h2><a href="#/findings">All findings</a></div>
     <ul class="list">
       {#each home.top as f (f.id)}<FindingRow finding={f} />{/each}
     </ul>
-    <p><a href="#/findings">All findings</a></p>
   </section>
+{:else if home?.lastScan}
+  <Empty icon="sparkle" title="Nothing to free">The last scan found no extra copies that could go.</Empty>
+{:else if home}
+  <Empty icon="search" title="No finished scan yet">Press "Scan now". It only reads; nothing is changed.</Empty>
 {/if}
 
 <section class="card">
   <h2>Export</h2>
   <p class="muted">
     Makes a list for a spreadsheet (CSV) and for programs (JSON). Every copy is read again first, so
-    it can take as long as a scan. Re-verify before you delete.
+    it can take as long as a scan. Protected and left-alone copies are never listed as extra. Re-verify before you delete.
   </p>
   <div class="buttons">
     <button disabled={running || exporting || !home?.lastScan} onclick={() => act("/api/exports/new")}>
-      Make an export
+      <Icon name="save" />Make an export
     </button>
   </div>
   {#if jobs.length > 0}
@@ -141,7 +190,9 @@
       {#each jobs as j (j.id)}
         <li>
           {when(j.created)}: {jobWords(j)}
-          {#if j.state === "done"}
+          {#if j.state === "done" && j.outdated}
+            <span class="muted">Something was protected after it, so make a new one.</span>
+          {:else if j.state === "done"}
             <a href={`/api/exports/${j.id}/csv`} download>CSV</a>
             <a href={`/api/exports/${j.id}/json`} download>JSON</a>
           {/if}

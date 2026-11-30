@@ -3,12 +3,20 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
     <title>TidyDrive - log in</title>
     <link rel="stylesheet" href="/login.css" />
   </head>
   <body>
     <main>
-      <h1>TidyDrive</h1>
+      <h1>
+        <svg viewBox="0 0 32 32" aria-hidden="true">
+          <rect width="32" height="32" rx="8" />
+          <rect class="one" x="7" y="7" width="13" height="13" rx="2.5" />
+          <rect class="two" x="12" y="12" width="13" height="13" rx="2.5" />
+        </svg>
+        TidyDrive
+      </h1>
       <form id="form">
         <label for="password">Password</label>
         <input id="password" type="password" autocomplete="current-password" required autofocus />

@@ -1,4 +1,4 @@
-import type { Copy, Finding, Progress } from "./api";
+import type { Copy, Finding, LeaveRule, Mark, MarkKind, Progress, Stay } from "./api";
 
 export function size(bytes: number): string {
   const units = ["bytes", "KB", "MB", "GB", "TB"];
@@ -31,15 +31,70 @@ export function when(seconds: number | null): string {
   });
 }
 
-/** One plain sentence for one finding. */
-export function sentence(f: Finding): string {
-  const amount =
-    f.kind === "folder" ? `${plural(f.files, "file", "files")}, ${size(f.size)}` : size(f.size);
+/** What one copy is, in size. */
+export function amount(f: Finding): string {
+  return f.kind === "folder" ? `${plural(f.files, "file", "files")}, ${size(f.size)}` : size(f.size);
+}
+
+/** The words between the two paths of a finding. */
+export function isCopyOf(f: Finding): string {
   // Keep and other are both there for every finding with a kept copy.
   const others = f.members - 2;
   const also = others > 0 ? ` and ${plural(others, "other place", "other places")}` : "";
-  const verb = others > 0 ? "are exact copies of" : "is an exact copy of";
-  return `${f.other ?? "Another place"}${also} ${verb} ${f.keep ?? "a kept place"}: ${amount}`;
+  return `${also} ${others > 0 ? "are exact copies of" : "is an exact copy of"}`;
+}
+
+/** Why a copy stays, for its label. */
+export function leaveWords(s: Stay): string {
+  return s.inside ? `Leave: holds ${s.label}` : `Leave: ${s.label}`;
+}
+
+export function markWords(s: Stay): string {
+  return s.inside ? `Holds ${s.label}` : `Protected: ${s.label}`;
+}
+
+/** What a finding with nothing to remove says instead of a size. */
+export function guardWords(f: Finding): string {
+  return f.guard === "protected" ? "All protected" : "Left alone";
+}
+
+export const MARKS: Record<MarkKind, { name: string; help: string }> = {
+  copy: { name: "This copy only", help: "Just this one file, at this place." },
+  same: { name: "All copies of this file", help: "Every file with this content, also copies found later." },
+  folder: {
+    name: "Everything directly in this folder",
+    help: "All files in the folder itself, also ones added later. Not its subfolders.",
+  },
+  tree: {
+    name: "This folder and all subfolders",
+    help: "Everything below it, also files added later.",
+  },
+};
+
+/** How the thing behind a mark is now. */
+export function markState(m: Mark): string {
+  const files = `${plural(m.files, "file", "files")}, ${size(m.bytes)}`;
+  const folder = m.kind === "folder" || m.kind === "tree";
+  if (m.state === "gone") {
+    if (m.kind === "same") return "The last scan found no file with this content any more. The mark stays.";
+    return `The last scan did not find this ${folder ? "folder" : "file"} any more. The mark stays.`;
+  }
+  if (m.state === "changed") return `The file has changed since you protected it (${size(m.bytes)} now). The mark stays.`;
+  if (folder) {
+    const gone = m.gone ? ` ${plural(m.gone, "file has", "files have")} disappeared since.` : "";
+    const newer = m.newer ? ` ${plural(m.newer, "file is", "files are")} new or changed since.` : "";
+    return `${files}.${gone}${newer}`;
+  }
+  if (m.kind === "same") {
+    const copies = plural(m.files, "copy", "copies");
+    if (m.state === "fewer") return `${copies} now, ${m.filesThen} when you protected it: some changed or disappeared.`;
+    return `${copies}, ${size(m.bytes)} together.`;
+  }
+  return `There and unchanged, ${size(m.bytes)}.`;
+}
+
+export function ruleWords(r: LeaveRule): string {
+  return r.name ? `Anything named ${r.name}, and everything in it` : `${r.path} and everything below it`;
 }
 
 const STEPS: Record<string, string> = {
@@ -63,11 +118,13 @@ export function scanWords(p: Progress): string {
 }
 
 export const ROLES: Record<Copy["role"], string> = {
-  keep: "Suggested to keep",
+  keep: "Keep this one",
   extra: "Extra copy",
   link: "Shares the same physical file as the kept one, frees nothing",
   in_extra: "Already inside a folder listed as an extra copy",
   in_kept: "Inside a folder suggested to keep",
+  protected: "Protected",
+  leave: "Left alone",
 };
 
 export const REASONS: Record<string, string> = {

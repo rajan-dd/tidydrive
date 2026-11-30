@@ -1,7 +1,11 @@
 <script lang="ts">
   import { get, problemText, type FindingList } from "../api";
   import { plural, size } from "../words";
+  import Empty from "./Empty.svelte";
   import FindingRow from "./FindingRow.svelte";
+  import Icon from "./Icon.svelte";
+  import Loading from "./Loading.svelte";
+  import Notice from "./Notice.svelte";
 
   let { hash }: { hash: string } = $props();
 
@@ -11,13 +15,18 @@
 
   let data = $state<FindingList | null>(null);
   let problem = $state("");
+  let tries = $state(0);
+
+  const leftShown = $derived(query.get("left") === "1");
 
   $effect(() => {
+    void tries;
     const ask = new URLSearchParams({
       kind: query.get("kind") ?? "",
       min: String(Math.round(Number(query.get("min") ?? "1") * 1_000_000) || 0),
       ext: query.get("ext") ?? "",
       prefix: query.get("prefix") ?? "",
+      left: query.get("left") ?? "",
       page: String(page),
     });
     let late = false;
@@ -44,14 +53,15 @@
     location.hash = `#/findings?${next}`;
   }
 
-  function pageLink(to: number): string {
+  function link(change: Record<string, string>): string {
     const next = new URLSearchParams(query);
-    next.set("page", String(to));
+    for (const [key, value] of Object.entries(change)) next.set(key, value);
     return `#/findings?${next}`;
   }
 </script>
 
 <h1>Findings</h1>
+<p class="lead">Exact copies, proved by reading every byte. Open one to see every place, and to protect what matters.</p>
 <form class="card filters" onsubmit={apply}>
   <label>
     Show
@@ -73,18 +83,24 @@
     Inside folder
     <input name="prefix" placeholder="Photos/2019" autocapitalize="none" value={query.get("prefix") ?? ""} />
   </label>
-  <button>Show</button>
+  <label class="tick">
+    <input name="left" type="checkbox" value="1" checked={leftShown} />
+    Also show findings that are left alone
+  </label>
+  <button><Icon name="search" />Show</button>
 </form>
 
-{#if problem}<p class="warn" role="alert">{problem}</p>{/if}
+{#if problem}<Notice text={problem} again={() => (tries += 1)} />{/if}
 {#if data}
   {#if data.noSuchFolder}
-    <p>There is no such folder. Capital letters matter.</p>
+    <Empty icon="search" title="There is no such folder">Capital letters matter.</Empty>
   {:else if data.total === 0}
-    <p>Nothing to show with these choices.</p>
+    <Empty icon="sparkle" title="Nothing to show with these choices">
+      Try a smaller size, or another folder or file type.
+    </Empty>
   {:else}
     <p class="muted">
-      {plural(data.total, "finding", "findings")}. Together these rows name {size(data.space)}; a file can be
+      <b>{plural(data.total, "finding", "findings")}.</b> Together these rows name {size(data.space)}; a file can be
       in more than one row.
     </p>
     <ul class="list card">
@@ -92,10 +108,25 @@
     </ul>
     {#if data.pages > 1}
       <nav class="pager" aria-label="Pages of findings">
-        {#if data.page > 0}<a href={pageLink(data.page - 1)}>Back</a>{/if}
+        {#if data.page > 0}<a href={link({ page: String(data.page - 1) })}><Icon name="back" />Back</a>{/if}
         <span>Page {data.page + 1} of {data.pages}</span>
-        {#if data.page < data.pages - 1}<a href={pageLink(data.page + 1)}>Next</a>{/if}
+        {#if data.page < data.pages - 1}<a href={link({ page: String(data.page + 1) })}>Next<Icon name="next" /></a>{/if}
       </nav>
     {/if}
   {/if}
+  {#if data.leftAlone > 0}
+    <p class="muted aside">
+      <Icon name="leave" />
+      {#if leftShown}
+        <span>{plural(data.leftAlone, "finding here is", "findings here are")} left alone. <a href={link({ left: "", page: "0" })}>Hide</a></span>
+      {:else}
+        <span>
+          {plural(data.leftAlone, "finding is", "findings are")} left alone and not shown: nothing in them is suggested
+          for removal. <a href={link({ left: "1", page: "0" })}>Show</a>
+        </span>
+      {/if}
+    </p>
+  {/if}
+{:else if !problem}
+  <Loading rows={6} />
 {/if}

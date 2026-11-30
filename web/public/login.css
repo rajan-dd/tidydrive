@@ -1,11 +1,33 @@
 /* The log-in page. It is the only page that shows before logging in, so it stands alone. */
-:root { color-scheme: light; font: 16px/1.5 system-ui, sans-serif; color: #1c2b2a; background: #f3f6f5; }
-body { margin: 0; }
-main { max-width: 22rem; margin: 15vh auto 0; padding: 0 1rem; }
-h1 { color: #1f5f5b; margin: 0 0 1rem; }
-form { display: grid; gap: 0.5rem; background: #fff; border: 1px solid #d5dfdd; border-radius: 10px; padding: 1.25rem; }
-input, button { font: inherit; padding: 0.6rem 0.75rem; border-radius: 8px; border: 1px solid #9fb3b0; }
-button { background: #1f5f5b; color: #fff; border-color: #1f5f5b; margin-top: 0.5rem; cursor: pointer; }
+:root {
+  color-scheme: light dark;
+  --ink: light-dark(#16211f, #e7efed);
+  --muted: light-dark(#566663, #9db0ac);
+  --card: light-dark(#ffffff, #182120);
+  --line: light-dark(#dde5e3, #2a3634);
+  --edge: light-dark(#a3b5b1, #4a5c58);
+  --accent: light-dark(#14665f, #5cc8bc);
+  --on-accent: light-dark(#ffffff, #06201d);
+  --focus: light-dark(#1d8f84, #7be0d4);
+  --danger: light-dark(#a3261b, #ff9d92);
+  font: 16px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  color: var(--ink);
+  background: light-dark(#f2f5f4, #0f1615);
+}
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100dvh; display: grid; place-items: center; background: radial-gradient(90% 60% at 50% 0%, light-dark(#d7ece9, #16302d), transparent); }
+main { width: min(24rem, 100%); padding: 1rem; }
+h1 { display: flex; align-items: center; justify-content: center; gap: 0.6rem; font-size: 1.6rem; letter-spacing: -0.02em; margin: 0 0 1.25rem; }
+h1 svg { width: 2.4rem; height: 2.4rem; fill: #0f5a54; }
+h1 .one { fill: none; stroke: #fff; stroke-width: 2.2; }
+h1 .two { fill: #fff; }
+form { display: grid; gap: 0.5rem; background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 1.5rem; box-shadow: 0 14px 34px light-dark(rgb(16 40 36 / 10%), rgb(0 0 0 / 34%)); }
+label { font-weight: 500; color: var(--muted); }
+input, button { font: inherit; padding: 0.7rem 0.85rem; border-radius: 10px; border: 1px solid var(--edge); }
+input { color: inherit; background: transparent; }
+button { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 600; margin-top: 0.5rem; cursor: pointer; transition: filter 160ms; }
+button:hover { filter: brightness(1.08); }
 button:disabled { opacity: 0.6; }
-input:focus-visible, button:focus-visible { outline: 3px solid #7fb8b2; outline-offset: 1px; }
-#message { color: #a3261b; margin: 0; min-height: 1.5em; }
+input:focus-visible, button:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+#message { color: var(--danger); margin: 0; }
+#message:empty { display: none; }
