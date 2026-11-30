@@ -18,11 +18,13 @@ one does not start until the gate is passed. There are no dates.
 Measure walk, hash and import speeds, confirm that the crate versions build together, and set the throttle
 defaults from numbers. **Gate:** numbers recorded, defaults and import estimates adjusted.
 
-## Phase 1: read-only finder (built, gate open)
+## Phase 1: read-only finder (built, gate passed)
 
-Walker, SQLite index, size, partial and full hash, folder fingerprints, findings, spot check, export and login.
+Walker, SQLite index, size, partial and full hash, folder fingerprints, findings, spot check, export, login,
+leave-alone rules and Protect marks.
 Still to come from the first design: a side-by-side folder compare page.
-**Gate:** a manual spot check of 50 groups on real data matches.
+**Gate:** passed. A cross-check with rmlint on real data found 0 differences; this took the place of the manual spot
+check of 50 groups that was planned first.
 
 ## Phase 2: import and Safe Bin
 

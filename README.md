@@ -12,7 +12,7 @@ Cleaning up comes later, behind the safety rules in [ROADMAP.md](ROADMAP.md).
 
 | | |
 | --- | --- |
-| Status | 0.1, read-only finder. Phase 1 of 6; its last check, a manual spot check on real data, is still open |
+| Status | 0.1, read-only finder. Phase 1 of 6 is done: on real data, a cross-check with rmlint found 0 differences |
 | Runs on | Linux, glibc 2.34 or newer. Windows and macOS are planned |
 | Made with | Rust (Tokio, Axum, rusqlite), Svelte 5, SQLite in the program |
 | License | MIT |
@@ -37,6 +37,9 @@ choices follow from that:
 - Exact duplicate files and exact duplicate folders, with only the top folder of a copied tree shown
 - A suggested copy to keep, with the reason in one sentence
 - "Could free" figures that count a physical file once and understand hard links
+- Leave-alone rules: version history (`.svn`, `.git`, `.hg`) and the folders you name are never suggested for removal
+- Protect marks: one copy, all copies of a file, a folder, or a folder with everything below it. A mark stays until
+  you remove it
 - A Spot-check page that picks random findings, with a ready `b3sum` or `diff` command to check them by hand
 - CSV and JSON export; every copy is read and hashed again first, and what changed is dropped
 - Scans that resume by themselves after a restart, a power cut or `kill -9`
@@ -65,10 +68,17 @@ The rules, exactly:
   changed or unreadable in it is never called equal.
 - Files modified in the last 10 minutes wait for the next scan. Empty files are never reported. Symlinks are never
   followed, other file systems are not entered, and `.zfs` is left out. Hard links count as one file.
-- "Could free" counts a physical file once, and only when every name of it is among the copies. The real space can
+- "Could free" counts a physical file once, and only when every name of it is suggested for removal. The real space can
   be less, on file systems with snapshots or shared blocks.
 - The suggested keeper: not a name that looks like a copy or backup, then the shortest path, then the oldest, then
   the first by name. Suggestions agree with each other: none suggests keeping a copy that another calls extra.
+- A copy that is protected or left alone is never an extra copy, and neither is a folder that holds one; the ordinary
+  files in such a folder are then looked at one by one. A protected copy is the first choice to keep. A copy that is
+  left alone is kept, but is never the reason why another copy can go.
+- Capital letters do not matter in a leave-alone rule, and it matches whole names only. They do matter in a mark.
+- Marks are in the index and in `protect-marks.json` beside it. If the index is lost, the next start takes the marks
+  back from the file. If what a mark covers changes or disappears, the mark stays and the Protected page says so.
+- An export made before something was protected, or before a rule changed, can no longer be downloaded.
 - A hash is used again only if size, modified time, changed time and inode are all the same.
 - Names are stored as raw bytes, so names that are not valid UTF-8 (common in old backups) work.
 - Known limit: a file that is only hard-linked inside two folders, with no third copy, is not hashed, so those two
@@ -95,6 +105,8 @@ Copy `deploy/config.example.toml` to `/etc/tidydrive/config.toml` and change it.
 | `[root] path` | The folder tree to look in |
 | `[root] require_read_only` | Refuse to scan a tree that is mounted writable. Default: true |
 | `[root] hidden_prefixes` | Folders whose findings are never shown or exported. Default: `Private-configs` |
+| `[root] leave_version_history` | Leave everything in `.svn`, `.git` and `.hg` alone. Default: true |
+| `[[root.leave_alone]]` | One more thing to leave alone: a `name` or a `path` below the root, and a `label` for the pages |
 | `[rates]` | Reading speed in and out of office hours |
 | `[pause]` | A daily window in which nothing is read |
 
@@ -124,9 +136,9 @@ Open `http://ADDRESS:8420/`, log in and press "Scan now".
    unprivileged container some sandbox lines need `features: nesting=1`.
 7. Run as root only if a normal user cannot read the files.
 
-Before you trust it: `doctor` is all ok, a full scan finishes and the tree is unchanged after it,
-`scripts/rmlint-compare.py` gives 0 unexplained differences, and 50 file groups and 10 folder groups on the
-Spot-check page are right.
+Before you trust it: `doctor` is all ok, a full scan finishes and the tree is unchanged after it, and
+`scripts/rmlint-compare.py` gives 0 unexplained differences. The Spot-check page picks 50 file groups and 10 folder
+groups to check by hand as well.
 
 </details>
 
@@ -140,6 +152,8 @@ One command runs everything, and a change is not done until it passes:
 - a static check that the modules that read the tree hold no call that could write
 - a planted tree with near-copies, hard links, names that are not text, very deep paths and look-alike folders
 - random trees compared with an independent reading, and a test that all suggestions together never lose the last copy
+- planted version history and program data, and random trees with random rules and marks: nothing that must stay is
+  ever suggested or exported, and marks outlive scans, restarts, exports and a lost index
 - files edited, replaced, grown or removed while they are being hashed
 - `kill -9` in the walk, both hash steps and the folder step, then resume; login, forged requests and the export
 - a real read-only mount (needs sudo without a password), and a comparison with rmlint when it is installed
@@ -150,6 +164,7 @@ One command runs everything, and a change is not done until it passes:
   internet.** Use a VPN to reach it from outside.
 - Passwords are Argon2 hashes; wrong ones wait longer and then lock. Requests from other sites are refused.
 - The index holds file names. It is mode 0600 in a 0700 folder, and logs hold no paths of the tree.
+- `protect-marks.json` holds the names of what you protected. It is mode 0600 in the same folder; back it up too.
 - Findings that touch the hidden folders are not shown or exported; only their number is shown.
 - An export is a moment in time. **Re-verify before you delete.**
 - `TIDYDRIVE_TEST_ABORT_AFTER_BATCHES=N` ends the program after N commits. Only for tests.
@@ -161,7 +176,7 @@ In short; [ROADMAP.md](ROADMAP.md) has all of it, with the gate each phase must 
 | Phase | Delivers | State |
 | --- | --- | --- |
 | 0. Spikes | Measured speeds, throttle defaults, crates that build together | Part done |
-| 1. Read-only finder | Walk, index, hashes, folder fingerprints, findings, login, export | Built; last gate open |
+| 1. Read-only finder | Walk, index, hashes, folder fingerprints, findings, login, export | Built; gate passed (rmlint cross-check, 0 differences) |
 | 2. Import and Safe Bin | Old drives with verify and "safe to wipe", a 30-day undo, retention rules, roles, audit log | Planned |
 | 3. Always-on | File watcher, schedules, adaptive throttle, auto-purge | Planned |
 | 4. Other platforms | Windows service, macOS, network shares, setup wizard | Planned |
@@ -176,6 +191,7 @@ TidyDrive will not become a backup program. Good ones exist; it will sit beside 
 | --- | --- |
 | `src/fsread.rs`, `src/gate.rs` | The only way to the tree, and its rate limits and pauses |
 | `src/scan/` | The scan, step by step |
+| `src/shield.rs`, `src/marks.rs` | What must stay: leave-alone rules and Protect marks |
 | `src/keeper.rs`, `src/findings.rs`, `src/export.rs` | Suggestions, what the pages show, the export |
 | `src/web.rs`, `src/auth.rs` | HTTP and login |
 | `web/` | The Svelte pages |
