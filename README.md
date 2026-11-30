@@ -1,13 +1,78 @@
 # TidyDrive
 
-TidyDrive finds exact copies of files and folders in one folder tree, such as an archive that grew
-from years of hand-made backups, and shows them on web pages. It is made for homes and small offices.
-It is one program for Linux, with its web pages built in and its index in one SQLite file.
+Find the exact copies hiding in years of hand-made backups, without risking a single file.
 
-**It only reads.** It has no button, call or script that changes, moves or deletes anything in the
-tree. You decide what to delete, and you do it with your own tools.
+TidyDrive is a self-hosted duplicate finder for homes and small offices. One Rust program walks a folder tree,
+proves which files and which whole folders are identical, and shows the result on web pages that a person who is
+not technical can read. The pages and the database engine are inside the program: no database server, no Node
+at run time, nothing to sync.
 
-Status: version 1, a read-only finder. There is no clean-up step in it.
+**Version 1 only reads.** It has no button, call or script that changes, moves or deletes anything in the tree.
+Cleaning up comes later, behind the safety rules in [ROADMAP.md](ROADMAP.md).
+
+| | |
+| --- | --- |
+| Status | 0.1, read-only finder. Phase 1 of 6; its last check, a manual spot check on real data, is still open |
+| Runs on | Linux, glibc 2.34 or newer. Windows and macOS are planned |
+| Made with | Rust (Tokio, Axum, rusqlite), Svelte 5, SQLite in the program |
+| License | MIT |
+
+## Why another duplicate finder
+
+Finding equal files is easy. Trusting a tool enough to act on the answer is the hard part, and a few design
+choices follow from that:
+
+- **Folders, not only files.** Repeated backups make duplicate *folders*. "Backup 2019/Photos is an exact copy of
+  Photos" is one decision; two thousand single files are two thousand.
+- **Proof, not likelihood.** Equal size and equal partial hash only rule files *out*. Two files are called equal
+  only when their full BLAKE3 hashes match.
+- **When in doubt, leave it out.** A file that changes while it is read, or a folder with anything unreadable in
+  it, is never reported as a copy. A missed duplicate costs some space; a wrong one costs a file.
+- **A polite neighbour.** The tree often sits on disks that people are using. TidyDrive limits its own reading,
+  because I/O priorities from the operating system do little on ZFS.
+- **Plain words.** The pages talk about copies, folders and space. Hashes are on the Advanced page.
+
+## What it does today
+
+- Exact duplicate files and exact duplicate folders, with only the top folder of a copied tree shown
+- A suggested copy to keep, with the reason in one sentence
+- "Could free" figures that count a physical file once and understand hard links
+- A Spot-check page that picks random findings, with a ready `b3sum` or `diff` command to check them by hand
+- CSV and JSON export; every copy is read and hashed again first, and what changed is dropped
+- Scans that resume by themselves after a restart, a power cut or `kill -9`
+- Rate limits for office hours and other hours, a nightly window with no reading at all, and Pause
+- One admin login, and `tidydrive doctor`, which checks the set-up in plain words
+
+## How it works
+
+    walk ──> same size ──> partial hash ──> full hash ──> file groups ──> folder fingerprints ──> folder groups
+    (metadata)             XXH3, part of    BLAKE3, all                   names + full hashes
+                           the file         of the file
+
+Each step looks only at what survived the step before, so most files are never read in full. The step and its
+place are stored in SQLite in the same transaction as the results; that is what makes a scan safe to stop anywhere.
+
+The browser never reaches the tree. The web layer reads the index and queues work; every read of the tree goes
+through one module (`src/fsread.rs`), which can open for reading, list and stat and nothing else, and through one
+gate (`src/gate.rs`) that holds the rate limits and the pauses.
+
+The rules, exactly:
+
+- Two files are equal only when their full BLAKE3 hashes match. Files of 256 KiB or less skip the partial hash.
+  A file that is different in any way after hashing (size, times, inode, or its name now points elsewhere) is
+  thrown out, flagged, and tried again next scan.
+- Two folders are equal only when every name and every full hash inside match. A folder with anything skipped,
+  changed or unreadable in it is never called equal.
+- Files modified in the last 10 minutes wait for the next scan. Empty files are never reported. Symlinks are never
+  followed, other file systems are not entered, and `.zfs` is left out. Hard links count as one file.
+- "Could free" counts a physical file once, and only when every name of it is among the copies. The real space can
+  be less, on file systems with snapshots or shared blocks.
+- The suggested keeper: not a name that looks like a copy or backup, then the shortest path, then the oldest, then
+  the first by name. Suggestions agree with each other: none suggests keeping a copy that another calls extra.
+- A hash is used again only if size, modified time, changed time and inode are all the same.
+- Names are stored as raw bytes, so names that are not valid UTF-8 (common in old backups) work.
+- Known limit: a file that is only hard-linked inside two folders, with no third copy, is not hashed, so those two
+  folders are not reported as equal.
 
 ## Build
 
@@ -16,29 +81,24 @@ Needs Rust 1.91 or newer, a C compiler (for SQLite) and Node 22.
     (cd web && npm ci --ignore-scripts && npm run build)
     cargo build --release --locked
 
-The pages are built into the one program, `target/release/tidydrive`. It needs glibc 2.34 or
-newer, so a program built on Ubuntu 24.04 runs on Debian 12.
-
-## Test
-
-    ./test.sh
-
-runs everything: page types and build, the check that the reading code has no writing call, lint,
-unit tests, the planted tree, changes during a hash, kill -9 and resume, login and forged requests,
-the export, a real read-only mount (needs sudo, private to the test), and rmlint when installed.
+The result is one file, `target/release/tidydrive`. A program built on Ubuntu 24.04 runs on Debian 12.
 
 ## Configure
 
-Copy `deploy/config.example.toml` to `/etc/tidydrive/config.toml` and change it:
+Copy `deploy/config.example.toml` to `/etc/tidydrive/config.toml` and change it.
 
-- `bind`: the addresses to listen on. Without it, only this machine (`127.0.0.1:8420`).
-- `allowed_cidrs`: the networks that may open the pages. Without it, only this machine.
-- `[root] path`: the folder tree to look in. With `require_read_only` (the default in the example),
-  the program refuses a tree that is mounted writable.
-- `hidden_prefixes`: folders whose findings are never shown or exported. Without it, `Private-configs`.
-- `[rates]` and `[pause]`: how fast to read in and out of office hours, and when not to read at all.
+| Setting | Meaning |
+| --- | --- |
+| `bind` | Addresses to listen on. Default: only this machine (`127.0.0.1:8420`). `0.0.0.0` and `[::]` are refused |
+| `allowed_cidrs` | Networks that may open the pages. Default: only this machine |
+| `expected_utc_offset` | Refuse to run when the clock is in another zone, as the pause is in local time |
+| `[root] path` | The folder tree to look in |
+| `[root] require_read_only` | Refuse to scan a tree that is mounted writable. Default: true |
+| `[root] hidden_prefixes` | Folders whose findings are never shown or exported. Default: `Private-configs` |
+| `[rates]` | Reading speed in and out of office hours |
+| `[pause]` | A daily window in which nothing is read |
 
-The addresses in the example are from the ranges for documentation and private use. Use your own.
+The addresses in the example come from ranges for documentation and private use. Use your own.
 
 ## Run
 
@@ -46,59 +106,86 @@ The addresses in the example are from the ranges for documentation and private u
     tidydrive doctor --config FILE          # checks the set-up, in plain words
     tidydrive serve --config FILE
 
-The config is `/etc/tidydrive/config.toml` unless named; see `deploy/config.example.toml`.
-Open `http://ADDRESS:8420/`, log in, press "Scan now". A scan that is cut short (restart, power,
-kill -9) goes on by itself at the next start.
+Open `http://ADDRESS:8420/`, log in and press "Scan now".
 
-## Install in a container
+<details>
+<summary><b>Install in a container</b></summary>
 
-1. Mount the archive read-only (in Proxmox: `mp0: /mnt/archive,mp=/srv/archive,ro=1`). Set the container's
-   time zone with `timedatectl set-timezone`, and the same offset as `expected_utc_offset`. The pause window is in the machine's time.
+1. Mount the archive read-only (in Proxmox: `mp0: /mnt/archive,mp=/srv/archive,ro=1`). Set the time zone with
+   `timedatectl set-timezone`, and the same offset as `expected_utc_offset`.
 2. `useradd --system --home /var/lib/tidydrive --shell /usr/sbin/nologin tidydrive`
-3. Put the program in `/usr/local/bin`, the config in `/etc/tidydrive/config.toml`
-   (`chown tidydrive`, mode 0600, folder 0700), and make `/var/lib/tidydrive` (tidydrive, 0700).
-4. Firewall: change the networks in `deploy/nftables.conf`, then copy it to `/etc/nftables.conf`, `systemctl enable --now nftables`.
-   It refuses everything in but the networks you name. **The public IPv6 address must be
-   blocked too**; this file does it. Check from outside.
+3. Put the program in `/usr/local/bin`, the config in `/etc/tidydrive/config.toml` (`chown tidydrive`, mode 0600,
+   folder 0700), and make `/var/lib/tidydrive` (tidydrive, 0700). Keep it off the disks being scanned.
+4. Firewall: change the networks in `deploy/nftables.conf`, copy it to `/etc/nftables.conf`, then
+   `systemctl enable --now nftables`. It refuses everything in but the networks you name. **A public IPv6 address
+   must be blocked too**; this file does it. Check from outside.
 5. `runuser -u tidydrive -- tidydrive set-password`, then `... tidydrive doctor`; every line must say ok.
-6. `deploy/tidydrive.service` to `/etc/systemd/system`, `systemctl enable --now tidydrive`.
-   In an unprivileged container some sandbox lines need `features: nesting=1`.
-7. Run as root only if the first check below shows the normal user cannot read through the ACLs.
+6. `deploy/tidydrive.service` to `/etc/systemd/system`, then `systemctl enable --now tidydrive`. In an
+   unprivileged container some sandbox lines need `features: nesting=1`.
+7. Run as root only if a normal user cannot read the files.
 
-## How it decides
+Before you trust it: `doctor` is all ok, a full scan finishes and the tree is unchanged after it,
+`scripts/rmlint-compare.py` gives 0 unexplained differences, and 50 file groups and 10 folder groups on the
+Spot-check page are right.
 
-- Two files are equal only when their full BLAKE3 hashes match. The quick partial hash only rules
-  files out. A file that is different in any way after hashing (size, times, inode, or its name now
-  points elsewhere) is thrown out, flagged, and tried again next scan.
-- Two folders are equal only when every name and every full hash inside match. A folder with
-  anything skipped, changed or unreadable in it is never called equal.
-- Files modified in the last 10 minutes wait for the next scan. Empty files are never reported.
-  Symlinks are never followed. Hard links count as one file.
-- "Could free" counts a physical file once, and only when every name of it is among the copies.
-- The suggested keeper: not a name that looks like a copy or backup, then the shortest path, then
-  the oldest, then the first by name. Suggestions agree with each other: no finding suggests
-  keeping a copy that another one calls extra.
-- A hash is used again only if size, modified time, changed time and inode are all the same.
-- Known limit: a file that is only hard-linked inside two folders, with no third copy, is not
-  hashed, so those two folders are not reported as equal.
+</details>
 
-## Safety
+## Test
 
-- Login is over plain http on your own network, so the cookie has no Secure flag. Do not put the
-  program on the internet.
-- The index holds file names. It is mode 0600 in a 0700 folder; logs hold no paths of the tree.
+    ./test.sh
+
+One command runs everything, and a change is not done until it passes:
+
+- page types and build, formatting, Clippy with warnings as errors
+- a static check that the modules that read the tree hold no call that could write
+- a planted tree with near-copies, hard links, names that are not text, very deep paths and look-alike folders
+- random trees compared with an independent reading, and a test that all suggestions together never lose the last copy
+- files edited, replaced, grown or removed while they are being hashed
+- `kill -9` in the walk, both hash steps and the folder step, then resume; login, forged requests and the export
+- a real read-only mount (needs sudo without a password), and a comparison with rmlint when it is installed
+
+## Security
+
+- Login is over plain http on your own network, so the cookie has no Secure flag. **Do not put TidyDrive on the
+  internet.** Use a VPN to reach it from outside.
+- Passwords are Argon2 hashes; wrong ones wait longer and then lock. Requests from other sites are refused.
+- The index holds file names. It is mode 0600 in a 0700 folder, and logs hold no paths of the tree.
 - Findings that touch the hidden folders are not shown or exported; only their number is shown.
-- The export reads and hashes every copy again and drops what changed. **Re-verify before you delete.**
-- Test only: `TIDYDRIVE_TEST_ABORT_AFTER_BATCHES=N` ends the program after N commits.
+- An export is a moment in time. **Re-verify before you delete.**
+- `TIDYDRIVE_TEST_ABORT_AFTER_BATCHES=N` ends the program after N commits. Only for tests.
 
-## First run checklist
+## Future plans
 
-- [ ] The normal user can read the whole tree (`runuser -u tidydrive -- ...`)
-- [ ] `tidydrive doctor` is all ok; the mount is read-only
-- [ ] The first full scan finishes, and the tree is unchanged after it
-- [ ] `scripts/rmlint-compare.py` gives 0 unexplained differences
-- [ ] On the Spot-check page, 50 of 50 random file groups and 10 of 10 folder groups are right
+In short; [ROADMAP.md](ROADMAP.md) has all of it, with the gate each phase must pass.
+
+| Phase | Delivers | State |
+| --- | --- | --- |
+| 0. Spikes | Measured speeds, throttle defaults, crates that build together | Part done |
+| 1. Read-only finder | Walk, index, hashes, folder fingerprints, findings, login, export | Built; last gate open |
+| 2. Import and Safe Bin | Old drives with verify and "safe to wipe", a 30-day undo, retention rules, roles, audit log | Planned |
+| 3. Always-on | File watcher, schedules, adaptive throttle, auto-purge | Planned |
+| 4. Other platforms | Windows service, macOS, network shares, setup wizard | Planned |
+| 5. Polish | Email summaries, previews, "mostly contained" folders | Planned |
+| 6. Maybe: apps | A Windows "check before sending" app, only if existing backup tools leave a gap | Undecided |
+
+TidyDrive will not become a backup program. Good ones exist; it will sit beside them.
+
+## Where things are
+
+| | |
+| --- | --- |
+| `src/fsread.rs`, `src/gate.rs` | The only way to the tree, and its rate limits and pauses |
+| `src/scan/` | The scan, step by step |
+| `src/keeper.rs`, `src/findings.rs`, `src/export.rs` | Suggestions, what the pages show, the export |
+| `src/web.rs`, `src/auth.rs` | HTTP and login |
+| `web/` | The Svelte pages |
+| `deploy/`, `scripts/` | Example config, service, firewall; checks |
+
+## Contributing
+
+Issues with a small tree that shows the problem are the most useful thing you can send. Please leave out real file
+names. A change that touches reading, grouping or suggestions needs a test that fails without it.
 
 ## License
 
-MIT, see `LICENSE`.
+[MIT](LICENSE)
