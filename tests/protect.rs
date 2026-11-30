@@ -477,6 +477,49 @@ fn a_protected_thing_that_changes_or_goes_keeps_its_mark_and_says_so() {
     );
 }
 
+/// Marks on a few things must not cost the space of everything around them.
+#[test]
+fn a_protected_copy_lets_the_other_copies_of_it_go() {
+    let place = Place::new();
+    for top in ["a", "Backup 1", "Old/b"] {
+        for sub in ["x", "y", "z"] {
+            place.put(
+                &format!("{top}/{sub}/f.bin"),
+                &noise(sub.len() as u64 + sub.as_bytes()[0] as u64, 10_000),
+            );
+            place.put(
+                &format!("{top}/{sub}/own.bin"),
+                &noise(sub.as_bytes()[0] as u64 * 7, 2_000),
+            );
+        }
+    }
+    let config = place.config("");
+    let conn = place.scan(&config);
+    let root = scan::root_id(&conn, &config).unwrap();
+    for (kind, path) in [
+        (MarkKind::Tree, b"Backup 1/x".as_slice()),
+        (MarkKind::Copy, b"Old/b/y/f.bin"),
+        (MarkKind::Copy, b"a/z/f.bin"),
+    ] {
+        add(&conn, &config, root, kind, path, None);
+    }
+    let dirs: Vec<Vec<u8>> = groups(&conn, "folder", "nested=0 AND m.role='extra'")
+        .into_iter()
+        .flatten()
+        .collect();
+    let want: BTreeSet<String> = [
+        "a/x",
+        "Old/b/x",
+        "a/y",
+        "Backup 1/y",
+        "Backup 1/z",
+        "Old/b/z",
+    ]
+    .map(String::from)
+    .into();
+    assert_eq!(text(&dirs.into_iter().collect()), want);
+}
+
 #[test]
 fn requests_to_protect_are_checked() {
     let place = Place::new();

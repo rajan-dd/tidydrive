@@ -195,9 +195,13 @@ impl Plan {
             return Ok(None);
         };
         let keep_dir = members[keep].dir_id;
-        self.kept.insert(keep_dir);
-        self.holds_kept
-            .extend(self.paths.chain(conn, keep_dir)?.into_iter().skip(1));
+        // When every copy stays by a mark, none of them leans on this one, so it is no reason
+        // to keep the ordinary things inside it twice.
+        if !members.iter().all(|m| m.why.mark.is_some()) {
+            self.kept.insert(keep_dir);
+            self.holds_kept
+                .extend(self.paths.chain(conn, keep_dir)?.into_iter().skip(1));
+        }
         let mut roles = Vec::with_capacity(members.len());
         for (i, m) in members.iter().enumerate() {
             roles.push(if i == keep {

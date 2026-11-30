@@ -77,13 +77,13 @@ impl<'a> View<'a> {
             "SELECT f.dir_id,f.name,f.size,f.mtime_ns,1,f.status,m.role,f.ino,f.full_hash,
                     m.item_id,m.leave_label,m.mark_label,m.inside
                FROM group_members m JOIN files f ON f.id=m.item_id WHERE m.group_id=?1
-               ORDER BY m.role<>'keep', m.role='link', m.item_id LIMIT ?2"
+               ORDER BY m.role<>'keep', m.role IN ('link','protected','leave'), m.item_id LIMIT ?2"
         } else {
             "SELECT m.item_id,NULL,d.total_size,d.mtime_ns,d.file_count,
                     CASE WHEN d.generation=(SELECT max(generation) FROM dirs) THEN 'ok' ELSE 'gone' END,
                     m.role,0,d.fingerprint,m.item_id,m.leave_label,m.mark_label,m.inside
                FROM group_members m JOIN dirs d ON d.id=m.item_id WHERE m.group_id=?1
-               ORDER BY m.role<>'keep', m.role='link', m.item_id LIMIT ?2"
+               ORDER BY m.role<>'keep', m.role IN ('link','protected','leave'), m.item_id LIMIT ?2"
         };
         let mut stmt = self.conn.prepare_cached(sql)?;
         let mut rows = stmt.query(params![group, limit])?;
