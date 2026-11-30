@@ -3,7 +3,7 @@
 use crate::config::Config;
 use crate::fsread::Tree;
 use crate::gate::Gate;
-use crate::{auth, db};
+use crate::{auth, db, marks};
 use anyhow::Result;
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
@@ -87,6 +87,21 @@ pub fn run(config: &Config, config_path: &Path) -> Result<u32> {
                 "no password is set (tidydrive set-password)"
             },
         );
+    }
+    if config.marks_path().exists() {
+        let path = config.marks_path();
+        match marks::count_in_file(&path) {
+            Ok(n) => r.line(
+                mode_of(&path).is_some_and(|m| m & !0o600 == 0),
+                &format!("the Protect marks file is private and holds {n} marks"),
+            ),
+            Err(e) => r.line(
+                false,
+                &format!("the Protect marks file cannot be read: {e}"),
+            ),
+        }
+    } else {
+        r.note("there is no Protect marks file yet; the program writes it at its first start");
     }
     if let Ok(st) = rustix::fs::statvfs(&config.data_dir) {
         let free = st.f_bavail.saturating_mul(st.f_frsize);

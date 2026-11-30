@@ -1,0 +1,447 @@
+//! Protect marks: kept in the index and, as a small file beside it, outside it. A mark goes
+//! away only when the admin removes it; no scan, restart, export or new index clears one.
+
+use crate::config::{Config, RootConfig};
+use crate::db;
+use crate::scan::groups;
+use crate::shield::{MarkKind, folder_word};
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::fs::File;
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+
+const NOTE: &str =
+    "What TidyDrive must never suggest for removal. TidyDrive writes this file; do not edit it.";
+
+/// One mark in the file beside the index. `pathHex` counts; `path` is for a person to read.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Saved {
+    key: String,
+    kind: String,
+    path: String,
+    path_hex: String,
+    hash: Option<String>,
+    size: Option<i64>,
+    mtime_ns: Option<i64>,
+    files_then: i64,
+    set_by: String,
+    set: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedFile {
+    note: String,
+    version: u32,
+    marks: Vec<Saved>,
+}
+
+/// A new mark, already looked up in the index.
+pub struct NewMark {
+    pub kind: MarkKind,
+    pub path: Vec<u8>,
+    pub hash: Option<Vec<u8>>,
+    pub size: Option<i64>,
+    pub mtime_ns: Option<i64>,
+}
+
+// ---- The version: a number that goes up whenever something more must stay ----
+
+pub fn version(conn: &Connection) -> Result<i64> {
+    Ok(db::setting(conn, "shield_version")?
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0))
+}
+
+fn raise_version(conn: &Connection) -> Result<()> {
+    db::set_setting(conn, "shield_version", &(version(conn)? + 1).to_string())
+}
+
+// ---- Start ----
+
+/// Called at every start: takes back marks from the file, writes the file again, and settles
+/// the findings when the marks or the rules changed.
+pub fn start(conn: &mut Connection, config: &Config, root_id: i64) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let have: i64 = tx.query_row("SELECT count(*) FROM protect_marks", [], |r| r.get(0))?;
+    let saved = match read_file(&config.marks_path()) {
+        Ok(saved) => saved,
+        Err(e) if have == 0 => {
+            // Going on would look as if nothing were protected.
+            return Err(e.context(
+                "the Protect marks file cannot be read; put a good copy back, or move it away to start without marks",
+            ));
+        }
+        Err(e) => {
+            let aside = config
+                .data_dir
+                .join(format!("protect-marks.unreadable-{}.json", db::now()));
+            std::fs::rename(config.marks_path(), &aside)
+                .context("cannot move the unreadable Protect marks file aside")?;
+            tracing::error!(problem = %e, "the Protect marks file could not be read; moved aside and written again from the index");
+            Vec::new()
+        }
+    };
+    let mut back = 0;
+    for mark in saved {
+        back += take_back(&tx, &mark)?;
+    }
+    let rules = format!("{:?}", config.root.leave_rules());
+    let rules_changed = db::setting(&tx, "leave_rules")?.as_deref() != Some(&rules);
+    if rules_changed {
+        db::set_setting(&tx, "leave_rules", &rules)?;
+    }
+    if back > 0 || rules_changed {
+        raise_version(&tx)?;
+    }
+    groups::settle_if_ready(&tx, &config.root, root_id)?;
+    write_file(&tx, &config.marks_path())?;
+    tx.commit()?;
+    if back > 0 {
+        tracing::info!(marks = back, "Protect marks taken back from the file");
+    }
+    Ok(())
+}
+
+fn take_back(tx: &Connection, mark: &Saved) -> Result<usize> {
+    let hash = mark.hash.as_deref().map(hex::decode).transpose()?;
+    let path = hex::decode(&mark.path_hex)?;
+    if mark.kind == MarkKind::Same.word() && hash.is_none() {
+        bail!("a Protect mark in the file has no content hash");
+    }
+    let generation: i64 =
+        tx.query_row("SELECT coalesce(max(generation),0) FROM runs", [], |r| {
+            r.get(0)
+        })?;
+    Ok(tx.execute(
+        "INSERT INTO protect_marks(mark_key,kind,path,hash,size,mtime_ns,files_then,generation,set_by,created)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(mark_key) DO NOTHING",
+        params![
+            mark.key, mark.kind, path, hash, mark.size, mark.mtime_ns, mark.files_then, generation,
+            mark.set_by, mark.set
+        ],
+    )?)
+}
+
+/// The marks in the file; none when there is no file yet.
+fn read_file(path: &Path) -> Result<Vec<Saved>> {
+    let text = match std::fs::read(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let file: SavedFile = serde_json::from_slice(&text)?;
+    if file.version != 1 {
+        bail!("it was written by a newer TidyDrive");
+    }
+    for mark in &file.marks {
+        if MarkKind::from_word(&mark.kind).is_none() || hex::decode(&mark.path_hex).is_err() {
+            bail!("it holds a mark that this TidyDrive does not know");
+        }
+    }
+    Ok(file.marks)
+}
+
+pub fn count_in_file(path: &Path) -> Result<usize> {
+    Ok(read_file(path)?.len())
+}
+
+/// Writes the file whole and then puts it in place, so a power cut leaves the old or the new
+/// one. Called before the commit: should the commit fail, the next write sets it right.
+fn write_file(conn: &Connection, path: &Path) -> Result<()> {
+    let marks: Vec<Saved> = conn
+        .prepare(
+            "SELECT mark_key,kind,path,hash,size,mtime_ns,files_then,set_by,created FROM protect_marks ORDER BY id",
+        )?
+        .query_map([], |r| {
+            let path: Vec<u8> = r.get(2)?;
+            let hash: Option<Vec<u8>> = r.get(3)?;
+            Ok(Saved {
+                key: r.get(0)?,
+                kind: r.get(1)?,
+                path: db::lossy(&path),
+                path_hex: hex::encode(&path),
+                hash: hash.map(hex::encode),
+                size: r.get(4)?,
+                mtime_ns: r.get(5)?,
+                files_then: r.get(6)?,
+                set_by: r.get(7)?,
+                set: r.get(8)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    let mut text = serde_json::to_vec_pretty(&SavedFile {
+        note: NOTE.into(),
+        version: 1,
+        marks,
+    })?;
+    text.push(b'\n');
+    let write = || -> std::io::Result<()> {
+        let part = path.with_extension("json.part");
+        let mut file = File::options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&part)?;
+        file.write_all(&text)?;
+        file.sync_all()?;
+        std::fs::rename(&part, path)?;
+        File::open(path.parent().unwrap_or(path))?.sync_all()
+    };
+    write().context("cannot write the Protect marks file")
+}
+
+// ---- Changes ----
+
+/// What came of a change: false when the figures wait for the end of a scan.
+pub type Settled = bool;
+
+/// Sets a mark. None when the same mark is already there.
+pub fn add(
+    conn: &Connection,
+    config: &Config,
+    root_id: i64,
+    mark: &NewMark,
+    set_by: &str,
+) -> Result<Option<Settled>> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let same_kind = mark.kind == MarkKind::Same;
+    let there: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM protect_marks WHERE kind=?1 AND CASE WHEN ?4 THEN hash=?3 ELSE path=?2 END)",
+        params![mark.kind.word(), mark.path, mark.hash, same_kind],
+        |r| r.get(0),
+    )?;
+    if there {
+        return Ok(None);
+    }
+    let mut secret = [0u8; 16];
+    rand::fill(&mut secret);
+    let generation: i64 =
+        tx.query_row("SELECT coalesce(max(generation),0) FROM runs", [], |r| {
+            r.get(0)
+        })?;
+    tx.execute(
+        "INSERT INTO protect_marks(mark_key,kind,path,hash,size,mtime_ns,generation,set_by,created)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![
+            hex::encode(secret),
+            mark.kind.word(),
+            mark.path,
+            mark.hash,
+            mark.size,
+            mark.mtime_ns,
+            generation,
+            set_by,
+            db::now()
+        ],
+    )?;
+    let id = tx.last_insert_rowid();
+    let now = files_now(&tx, root_id, mark.kind, &mark.path, mark.hash.as_deref())?;
+    tx.execute(
+        "UPDATE protect_marks SET files_then=?2 WHERE id=?1",
+        params![id, now.files],
+    )?;
+    raise_version(&tx)?;
+    finish(tx, config, root_id).map(Some)
+}
+
+/// Removes a mark. None when there is no such mark.
+pub fn remove(
+    conn: &Connection,
+    config: &Config,
+    root_id: i64,
+    id: i64,
+) -> Result<Option<Settled>> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if tx.execute("DELETE FROM protect_marks WHERE id=?1", [id])? == 0 {
+        return Ok(None);
+    }
+    finish(tx, config, root_id).map(Some)
+}
+
+fn finish(tx: Transaction, config: &Config, root_id: i64) -> Result<Settled> {
+    let settled = groups::settle_if_ready(&tx, &config.root, root_id)?;
+    write_file(&tx, &config.marks_path())?;
+    tx.commit()?;
+    Ok(settled)
+}
+
+// ---- What the Protected page shows ----
+
+#[derive(Default)]
+struct Now {
+    /// The marked file or folder itself is there.
+    there: bool,
+    changed: bool,
+    files: i64,
+    bytes: i64,
+    /// For folders: files that disappeared, and files new or changed, since the mark.
+    gone: i64,
+    newer: i64,
+}
+
+/// The newest finished scan; files from it that are not gone count as present.
+fn last_done(conn: &Connection, root_id: i64) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT coalesce(max(generation),0) FROM runs WHERE state='done' AND root_id=?1",
+        [root_id],
+        |r| r.get(0),
+    )?)
+}
+
+fn split(path: &[u8]) -> (&[u8], &[u8]) {
+    match path.iter().rposition(|b| *b == b'/') {
+        Some(cut) => (&path[..cut], &path[cut + 1..]),
+        None => (b"", path),
+    }
+}
+
+fn files_now(
+    conn: &Connection,
+    root_id: i64,
+    kind: MarkKind,
+    path: &[u8],
+    hash: Option<&[u8]>,
+) -> Result<Now> {
+    let done = last_done(conn, root_id)?;
+    let mut now = Now::default();
+    match kind {
+        MarkKind::Copy => {
+            let (dir, name) = split(path);
+            if let Some(dir) = db::dir_at(conn, root_id, dir)? {
+                let row: Option<i64> = conn
+                    .query_row(
+                        "SELECT size FROM files WHERE dir_id=?1 AND name=?2 AND status<>'gone' AND generation>=?3",
+                        params![dir, name, done],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(size) = row {
+                    (now.there, now.files, now.bytes) = (true, 1, size);
+                }
+            }
+        }
+        MarkKind::Same => {
+            (now.files, now.bytes) = conn.query_row(
+                "SELECT count(*),coalesce(sum(size),0) FROM files
+                  WHERE full_hash=?1 AND status<>'gone' AND generation>=?2",
+                params![hash, done],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            now.there = now.files > 0;
+        }
+        MarkKind::Folder | MarkKind::Tree => {
+            if let Some(dir) = db::dir_at(conn, root_id, path)? {
+                now.there = conn.query_row(
+                    "SELECT generation>=?2 FROM dirs WHERE id=?1",
+                    params![dir, done],
+                    |r| r.get(0),
+                )?;
+                (now.files, now.bytes) = conn.query_row(
+                    &format!(
+                        "{} SELECT count(*),coalesce(sum(size),0) FROM files
+                          WHERE dir_id IN (SELECT id FROM b) AND status<>'gone' AND generation>=?2",
+                        below(kind)
+                    ),
+                    params![dir, done],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+            }
+        }
+    }
+    Ok(now)
+}
+
+fn below(kind: MarkKind) -> &'static str {
+    if kind == MarkKind::Tree {
+        "WITH RECURSIVE b(id) AS (SELECT ?1 UNION ALL SELECT d.id FROM dirs d JOIN b ON d.parent_id=b.id)"
+    } else {
+        "WITH b(id) AS (SELECT ?1)"
+    }
+}
+
+/// Every mark, and whether what it protects is still as it was.
+pub fn list(conn: &Connection, root: &RootConfig, root_id: i64) -> Result<Value> {
+    type Row = (
+        i64,
+        String,
+        Vec<u8>,
+        Option<Vec<u8>>,
+        Option<i64>,
+        Option<i64>,
+        i64,
+        i64,
+        String,
+        i64,
+    );
+    let rows: Vec<Row> = conn
+        .prepare(
+            "SELECT id,kind,path,hash,size,mtime_ns,files_then,generation,set_by,created FROM protect_marks
+              ORDER BY created DESC,id DESC",
+        )?
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?,
+                r.get(7)?, r.get(8)?, r.get(9)?,
+            ))
+        })?
+        .collect::<Result<_, _>>()?;
+    let mut out = Vec::new();
+    for (id, word, path, hash, size, mtime_ns, then, generation, set_by, created) in rows {
+        let kind = MarkKind::from_word(&word).unwrap_or(MarkKind::Tree);
+        let mut now = files_now(conn, root_id, kind, &path, hash.as_deref())?;
+        match kind {
+            MarkKind::Copy if now.there => {
+                let (dir, name) = split(&path);
+                let dir = db::dir_at(conn, root_id, dir)?;
+                now.changed = conn.query_row(
+                    "SELECT coalesce((size<>?3 OR mtime_ns<>?4)
+                        AND (full_hash IS NULL OR ?5 IS NULL OR full_hash<>?5),0)
+                       FROM files WHERE dir_id=?1 AND name=?2",
+                    params![dir, name, size, mtime_ns, hash],
+                    |r| r.get(0),
+                )?;
+            }
+            MarkKind::Folder | MarkKind::Tree => {
+                if let Some(dir) = db::dir_at(conn, root_id, &path)? {
+                    (now.gone, now.newer) = conn.query_row(
+                        &format!(
+                            "{} SELECT coalesce(sum(status='gone' AND generation>=?2),0),
+                                    coalesce(sum(status<>'gone' AND ctime_ns>=?3),0)
+                               FROM files WHERE dir_id IN (SELECT id FROM b)",
+                            below(kind)
+                        ),
+                        params![dir, generation, created.saturating_mul(1_000_000_000)],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?;
+                }
+            }
+            _ => {}
+        }
+        let state = if !now.there {
+            "gone"
+        } else if now.changed {
+            "changed"
+        } else if now.gone > 0 || (kind == MarkKind::Same && now.files < then) {
+            "fewer"
+        } else {
+            "ok"
+        };
+        out.push(json!({
+            "id": id, "kind": word, "path": folder_word(&path), "state": state,
+            "files": now.files, "bytes": now.bytes, "filesThen": then,
+            "gone": now.gone, "newer": now.newer, "setBy": set_by, "created": created,
+        }));
+    }
+    let rules: Vec<Value> = root
+        .leave_rules()
+        .into_iter()
+        .map(|r| json!({"name": r.name, "path": r.path, "label": r.label}))
+        .collect();
+    Ok(json!({"rows": out, "rules": rules}))
+}

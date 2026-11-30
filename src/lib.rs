@@ -11,6 +11,8 @@ pub mod findings;
 pub mod fsread;
 pub mod gate;
 pub mod keeper;
+pub mod marks;
 pub mod scan;
+pub mod shield;
 pub mod web;
 pub mod worker;

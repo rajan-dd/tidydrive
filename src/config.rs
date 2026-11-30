@@ -42,9 +42,71 @@ pub struct RootConfig {
     /// Folders (relative to the root) whose findings are never shown or exported.
     #[serde(default = "default_hidden")]
     pub hidden_prefixes: Vec<String>,
+    /// Leave everything in a folder named .svn, .git or .hg alone: it is version history.
+    #[serde(default = "yes")]
+    pub leave_version_history: bool,
+    /// More things never to suggest for removal.
+    #[serde(default)]
+    pub leave_alone: Vec<LeaveAlone>,
     /// Refuse to scan unless the root is on a read-only mount.
     #[serde(default = "yes")]
     pub require_read_only: bool,
+}
+
+/// One leave-alone rule: a name anywhere in a path, or one path below the root.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeaveAlone {
+    pub name: Option<String>,
+    pub path: Option<String>,
+    /// Shown on the pages, for example "program data".
+    pub label: String,
+}
+
+const VERSION_HISTORY: [&str; 3] = [".svn", ".git", ".hg"];
+
+impl RootConfig {
+    /// The rules from the config first, as their labels say more, then the version history.
+    pub fn leave_rules(&self) -> Vec<LeaveAlone> {
+        let mut rules = self.leave_alone.clone();
+        if self.leave_version_history {
+            rules.extend(VERSION_HISTORY.map(|name| LeaveAlone {
+                name: Some(name.into()),
+                path: None,
+                label: "version history".into(),
+            }));
+        }
+        rules
+    }
+}
+
+impl LeaveAlone {
+    fn check(&self) -> Result<()> {
+        let label = self.label.trim();
+        if label.is_empty() || label.chars().count() > 40 {
+            bail!("every leave_alone rule needs a label of 1 to 40 letters");
+        }
+        match (&self.name, &self.path) {
+            (Some(name), None) => {
+                if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+                    bail!("leave_alone name \"{name}\" must be one name, without \"/\"");
+                }
+            }
+            (None, Some(path)) => {
+                let mut parts = path.split('/').filter(|p| !p.is_empty()).peekable();
+                if path.starts_with('/') || parts.peek().is_none() {
+                    bail!(
+                        "leave_alone path \"{path}\" must be a path below the root, like Backups/AppData"
+                    );
+                }
+                if parts.any(|p| p == "." || p == "..") {
+                    bail!("leave_alone path \"{path}\" must not hold . or ..");
+                }
+            }
+            _ => bail!("every leave_alone rule needs either a name or a path"),
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -226,6 +288,9 @@ impl Config {
                 bail!("bind must name exact addresses, not 0.0.0.0 or [::]");
             }
         }
+        for rule in &self.root.leave_alone {
+            rule.check()?;
+        }
         if self.scan.batch_rows == 0 {
             bail!("scan.batch_rows must be at least 1");
         }
@@ -264,6 +329,11 @@ impl Config {
 
     pub fn db_path(&self) -> PathBuf {
         self.data_dir.join("tidydrive.db")
+    }
+
+    /// The Protect marks, kept beside the index so that they outlive it.
+    pub fn marks_path(&self) -> PathBuf {
+        self.data_dir.join("protect-marks.json")
     }
 
     pub fn export_dir(&self) -> PathBuf {
@@ -352,5 +422,44 @@ mod tests {
         let c: Config =
             toml::from_str("data_dir='/srv/a/d'\n[root]\nname='A'\npath='/srv/a'\n").unwrap();
         assert!(c.check().is_err());
+    }
+
+    #[test]
+    fn leave_alone_rules() {
+        let load = |extra: &str| {
+            toml::from_str::<Config>(&format!(
+                "data_dir='/tmp/d'\n[root]\nname='A'\npath='/srv/a'\n{extra}"
+            ))
+            .map_err(anyhow::Error::from)
+            .and_then(|c| c.check().map(|()| c))
+        };
+        let names = |c: &Config| -> Vec<String> {
+            c.root
+                .leave_rules()
+                .into_iter()
+                .filter_map(|r| r.name)
+                .collect()
+        };
+        assert_eq!(names(&load("").unwrap()), [".svn", ".git", ".hg"]);
+        let c =
+            load("[[root.leave_alone]]\npath='Backups/AppData'\nlabel='program data'\n").unwrap();
+        assert_eq!(c.root.leave_rules()[0].label, "program data");
+        assert_eq!(names(&c).len(), 3, "the usual ones stay");
+        assert!(names(&load("leave_version_history=false").unwrap()).is_empty());
+        for bad in [
+            "label='x'",
+            "name='a'\npath='b'\nlabel='x'",
+            "name='a/b'\nlabel='x'",
+            "path='/a'\nlabel='x'",
+            "path='a/../b'\nlabel='x'",
+            "path='/'\nlabel='x'",
+            "name='a'\nlabel=' '",
+            "name='a'",
+        ] {
+            assert!(
+                load(&format!("[[root.leave_alone]]\n{bad}\n")).is_err(),
+                "{bad}"
+            );
+        }
     }
 }

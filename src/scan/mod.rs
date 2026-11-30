@@ -8,7 +8,7 @@ pub mod hash;
 pub mod plan;
 pub mod walk;
 
-use crate::config::{Config, ScanConfig};
+use crate::config::{Config, RootConfig, ScanConfig};
 use crate::db;
 use crate::fsread::{ReadError, Tree};
 use crate::gate::{Gate, Stopped};
@@ -107,7 +107,7 @@ pub fn run(conn: Connection, config: &Config, gate: &Gate, run_id: i64) -> Resul
         bytes_counted: gate.bytes_read.load(std::sync::atomic::Ordering::Relaxed),
         last_commit: Instant::now(),
     };
-    match scan.all_phases(&config.root.hidden_prefixes) {
+    match scan.all_phases(&config.root) {
         Ok(()) => Ok(()),
         Err(e) => {
             let stopped =
@@ -168,7 +168,7 @@ fn prepare(
 }
 
 impl Scan<'_> {
-    fn all_phases(&mut self, hidden: &[String]) -> Result<()> {
+    fn all_phases(&mut self, root: &RootConfig) -> Result<()> {
         loop {
             let (phase, cursor): (String, i64) = self.conn.query_row(
                 "SELECT phase,cursor FROM runs WHERE id=?1",
@@ -184,7 +184,7 @@ impl Scan<'_> {
                 "groups" => groups::file_groups(self)?,
                 "folders" => folders::fingerprints(self, cursor)?,
                 "folder-groups" => {
-                    groups::folder_groups(self, hidden)?;
+                    groups::folder_groups(self, root)?;
                     tracing::info!(run = self.run_id, "scan finished");
                     return Ok(());
                 }

@@ -2,10 +2,11 @@
 //! It never serves anything out of the scanned tree.
 
 use crate::config::Config;
-use crate::findings::View;
+use crate::findings::{Choice, View};
 use crate::gate::Gate;
+use crate::shield::MarkKind;
 use crate::worker::{Job, Worker};
-use crate::{auth, db, export, scan};
+use crate::{auth, db, export, marks, scan};
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
@@ -89,6 +90,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/home", get(home))
         .route("/api/findings", get(findings))
         .route("/api/finding/{id}", get(finding))
+        .route("/api/protected", get(protected))
+        .route("/api/protect", post(protect))
+        .route("/api/protect/{id}/remove", post(unprotect))
+        .route("/api/protect/folders/{group}/{item}", get(protect_folders))
         .route("/api/spotcheck", get(spot_checks))
         .route("/api/spotcheck/new", post(new_spot_checks))
         .route("/api/spotcheck/{id}/mark", post(mark_spot_check))
@@ -407,7 +412,9 @@ async fn progress(State(app): Shared) -> Answer {
 
 async fn home(State(app): Shared) -> Answer {
     with_db(&app, |conn, app| {
-        Ok(Json(View::new(conn, app.root_id)?.home()?))
+        Ok(Json(
+            View::new(conn, &app.config.root, app.root_id)?.home()?,
+        ))
     })
     .await
 }
@@ -422,6 +429,9 @@ struct Filters {
     ext: String,
     #[serde(default)]
     prefix: String,
+    /// "1" shows the findings that leave-alone rules leave nothing of.
+    #[serde(default)]
+    left: String,
     #[serde(default)]
     page: i64,
 }
@@ -431,9 +441,16 @@ fn one_mb() -> i64 {
 
 async fn findings(State(app): Shared, Query(f): Query<Filters>) -> Answer {
     with_db(&app, move |conn, app| {
-        Ok(Json(
-            View::new(conn, app.root_id)?.list(&f.kind, f.min, &f.ext, &f.prefix, f.page)?,
-        ))
+        Ok(Json(View::new(conn, &app.config.root, app.root_id)?.list(
+            &Choice {
+                kind: &f.kind,
+                min: f.min,
+                ext: &f.ext,
+                prefix: &f.prefix,
+                left_alone: f.left == "1",
+                page: f.page,
+            },
+        )?))
     })
     .await
 }
@@ -449,21 +466,125 @@ fn found(value: Option<Value>) -> Answer {
 
 async fn finding(State(app): Shared, Path(id): Path<i64>) -> Answer {
     with_db(&app, move |conn, app| {
-        found(View::new(conn, app.root_id)?.one(id)?)
+        found(View::new(conn, &app.config.root, app.root_id)?.one(id)?)
     })
     .await
 }
 
 async fn hashes(State(app): Shared, Path(id): Path<i64>) -> Answer {
     with_db(&app, move |conn, app| {
-        found(View::new(conn, app.root_id)?.hashes(id)?)
+        found(View::new(conn, &app.config.root, app.root_id)?.hashes(id)?)
+    })
+    .await
+}
+
+// ---- Protect ----
+
+async fn protected(State(app): Shared) -> Answer {
+    with_db(&app, |conn, app| {
+        Ok(Json(marks::list(conn, &app.config.root, app.root_id)?))
+    })
+    .await
+}
+
+async fn protect_folders(State(app): Shared, Path((group, item)): Path<(i64, i64)>) -> Answer {
+    with_db(&app, move |conn, app| {
+        found(View::new(conn, &app.config.root, app.root_id)?.folder_choices(group, item)?)
+    })
+    .await
+}
+
+/// Either a copy in a finding (`group` and `item`, and `up` levels above its folder), or a
+/// typed path.
+#[derive(Deserialize)]
+struct Protect {
+    kind: String,
+    group: Option<i64>,
+    item: Option<i64>,
+    #[serde(default)]
+    up: usize,
+    path: Option<String>,
+}
+
+async fn protect(State(app): Shared, Json(p): Json<Protect>) -> Answer {
+    with_db(&app, move |conn, app| {
+        let kind = MarkKind::from_word(&p.kind)
+            .ok_or_else(|| problem(StatusCode::BAD_REQUEST, "There is no such kind of Protect."))?;
+        let mut view = View::new(conn, &app.config.root, app.root_id)?;
+        let mark = match (p.group, p.item, &p.path) {
+            (Some(group), Some(item), None) => view.mark_for_copy(kind, group, item, p.up)?,
+            (None, None, Some(path)) => view.mark_for_path(kind, path)?,
+            _ => {
+                return Err(problem(
+                    StatusCode::BAD_REQUEST,
+                    "Name a copy in a finding, or a path.",
+                ));
+            }
+        };
+        let Some(mark) = mark else {
+            return Err(problem(
+                StatusCode::NOT_FOUND,
+                if p.path.is_some() {
+                    "The last scan saw nothing at this path. Capital letters matter."
+                } else {
+                    "This copy is no longer in the list. Load the page again."
+                },
+            ));
+        };
+        if kind == MarkKind::Same && mark.hash.is_none() {
+            return Err(problem(
+                StatusCode::CONFLICT,
+                "The last scan found no other file of this size, so its content was not read. Protect this copy instead.",
+            ));
+        }
+        // There is one login, the admin, and every way here needs it.
+        match marks::add(conn, &app.config, app.root_id, &mark, "admin")? {
+            Some(settled) => {
+                tracing::info!(kind = kind.word(), "Protect mark set");
+                Ok(Json(json!({"ok": true, "settled": settled})))
+            }
+            None => Err(problem(
+                StatusCode::CONFLICT,
+                "This is already protected in the same way.",
+            )),
+        }
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct Unprotect {
+    #[serde(default)]
+    confirm: bool,
+}
+
+async fn unprotect(State(app): Shared, Path(id): Path<i64>, Json(u): Json<Unprotect>) -> Answer {
+    with_db(&app, move |conn, app| {
+        if !u.confirm {
+            return Err(problem(
+                StatusCode::BAD_REQUEST,
+                "Removing a Protect mark must be confirmed.",
+            ));
+        }
+        match marks::remove(conn, &app.config, app.root_id, id)? {
+            Some(settled) => {
+                tracing::info!(id, "Protect mark removed");
+                Ok(Json(json!({"ok": true, "settled": settled})))
+            }
+            None => Err(problem(
+                StatusCode::NOT_FOUND,
+                "This mark is no longer in the list.",
+            )),
+        }
     })
     .await
 }
 
 async fn spot_checks(State(app): Shared) -> Answer {
     with_db(&app, |conn, app| {
-        Ok(Json(View::new(conn, app.root_id)?.spot_checks()?))
+        Ok(Json(
+            View::new(conn, &app.config.root, app.root_id)?.spot_checks()?,
+        ))
     })
     .await
 }
@@ -476,7 +597,7 @@ async fn new_spot_checks(State(app): Shared) -> Answer {
                 "Wait until the scan has finished.",
             ));
         }
-        View::new(conn, app.root_id)?.pick_spot_checks()?;
+        View::new(conn, &app.config.root, app.root_id)?.pick_spot_checks()?;
         Ok(Json(json!({"ok": true})))
     })
     .await
@@ -495,7 +616,9 @@ async fn mark_spot_check(State(app): Shared, Path(id): Path<i64>, Json(m): Json<
                 "The mark must be ok or wrong.",
             ));
         }
-        if !View::new(conn, app.root_id)?.mark_spot_check(id, m.mark.as_deref())? {
+        if !View::new(conn, &app.config.root, app.root_id)?
+            .mark_spot_check(id, m.mark.as_deref())?
+        {
             return Err(problem(
                 StatusCode::NOT_FOUND,
                 "This check is no longer in the list.",
@@ -508,7 +631,9 @@ async fn mark_spot_check(State(app): Shared, Path(id): Path<i64>, Json(m): Json<
 
 async fn runs(State(app): Shared) -> Answer {
     with_db(&app, |conn, app| {
-        Ok(Json(View::new(conn, app.root_id)?.runs()?))
+        Ok(Json(
+            View::new(conn, &app.config.root, app.root_id)?.runs()?,
+        ))
     })
     .await
 }
@@ -524,7 +649,7 @@ struct SkippedFilter {
 async fn skipped(State(app): Shared, Query(f): Query<SkippedFilter>) -> Answer {
     with_db(&app, move |conn, app| {
         Ok(Json(
-            View::new(conn, app.root_id)?.skipped(&f.reason, f.page)?,
+            View::new(conn, &app.config.root, app.root_id)?.skipped(&f.reason, f.page)?,
         ))
     })
     .await
@@ -569,14 +694,16 @@ async fn resume(State(app): Shared) -> Answer {
 
 async fn exports(State(app): Shared) -> Answer {
     with_db(&app, |conn, _| {
+        let now = marks::version(conn)?;
         let rows: Vec<Value> = conn
             .prepare(
-                "SELECT id,created,finished,state,done,total,dropped,groups_out,message FROM export_jobs
+                "SELECT id,created,finished,state,done,total,dropped,groups_out,message,shield FROM export_jobs
                   ORDER BY id DESC LIMIT 10",
             )?
             .query_map([], |r| {
                 Ok(json!({
                     "id": r.get::<_, i64>(0)?, "created": r.get::<_, i64>(1)?,
+                    "outdated": r.get::<_, i64>(9)? != now,
                     "finished": r.get::<_, Option<i64>>(2)?, "state": r.get::<_, String>(3)?,
                     "done": r.get::<_, i64>(4)?, "total": r.get::<_, i64>(5)?,
                     "dropped": r.get::<_, i64>(6)?, "groups": r.get::<_, i64>(7)?,
@@ -633,7 +760,24 @@ async fn download_export(
         "json" => (json, "application/json"),
         _ => return Err(problem(StatusCode::NOT_FOUND, "No such file.")),
     };
-    let data = with_db(&app, move |_, _| {
+    let data = with_db(&app, move |conn, _| {
+        let made: Option<i64> = conn
+            .query_row(
+                "SELECT shield FROM export_jobs WHERE id=?1 AND state='done'",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(made) = made else {
+            return Err(problem(StatusCode::NOT_FOUND, "No such export."));
+        };
+        if made != marks::version(conn)? {
+            // It may list something as extra that must stay now.
+            return Err(problem(
+                StatusCode::GONE,
+                "Something was protected after this export. Please make a new one.",
+            ));
+        }
         std::fs::read(path).map_err(|_| problem(StatusCode::NOT_FOUND, "No such export."))
     })
     .await?;

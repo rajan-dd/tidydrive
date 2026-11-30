@@ -2,9 +2,13 @@
 //! could suggest keeping the very copy another one calls extra, and following both would
 //! lose every copy. Folder findings are settled first, largest first:
 //! a kept folder is never inside an extra one, and an extra one never holds a kept one.
+//! Protected copies and copies under a leave-alone rule are never extra, and neither is a
+//! folder that holds one.
 
+use crate::config::RootConfig;
 use crate::db::Paths;
 use crate::keeper::{self, Candidate};
+use crate::shield::{Reason, Shield, Why};
 use anyhow::Result;
 use rusqlite::{Connection, params};
 use std::collections::HashSet;
@@ -19,6 +23,10 @@ pub enum Role {
     InExtra,
     /// Inside a folder we suggest keeping, or holding one.
     InKept,
+    /// The admin protected it, or something in it.
+    Protected,
+    /// A leave-alone rule covers it, or something in it.
+    Leave,
 }
 
 impl Role {
@@ -29,16 +37,18 @@ impl Role {
             Role::Link => "link",
             Role::InExtra => "in_extra",
             Role::InKept => "in_kept",
+            Role::Protected => "protected",
+            Role::Leave => "leave",
         }
     }
 }
 
-#[derive(Default)]
 pub struct Plan {
     kept: HashSet<i64>,
     holds_kept: HashSet<i64>,
     extra: HashSet<i64>,
     pub paths: Paths,
+    pub shield: Shield,
 }
 
 pub struct Member {
@@ -47,11 +57,80 @@ pub struct Member {
     pub candidate: Candidate,
     /// For files: the physical file.
     pub inode: (i64, i64),
+    pub why: Why,
 }
 
+/// The role of a member that stays by rule or by mark. A leave-alone rule is the stronger one.
+fn staying(why: &Why) -> Option<Role> {
+    if why.leave.is_some() {
+        Some(Role::Leave)
+    } else if why.mark.is_some() {
+        Some(Role::Protected)
+    } else {
+        None
+    }
+}
+
+const PROTECTED_REASON: &str = "You protected this copy.";
+const HOLDS_PROTECTED_REASON: &str = "It holds something you protected.";
 const IN_KEPT_REASON: &str = "It is inside a folder we already suggest keeping.";
 
 impl Plan {
+    /// Settles the shield too: `find_holders` runs here, so a plan never goes without it.
+    pub fn new(
+        conn: &Connection,
+        root: &RootConfig,
+        root_id: i64,
+        generation: i64,
+    ) -> Result<Plan> {
+        let mut paths = Paths::default();
+        let mut shield = Shield::load(conn, root)?;
+        shield.find_holders(conn, root_id, generation, &mut paths)?;
+        Ok(Plan {
+            kept: HashSet::new(),
+            holds_kept: HashSet::new(),
+            extra: HashSet::new(),
+            paths,
+            shield,
+        })
+    }
+
+    pub fn folder_member(&mut self, conn: &Connection, id: i64, mtime_ns: i64) -> Result<Member> {
+        let path = self.paths.bytes(conn, id, None)?;
+        Ok(Member {
+            dir_id: id,
+            why: self.shield.folder(id, &path),
+            candidate: Candidate {
+                path,
+                mtime_ns,
+                is_folder: true,
+            },
+            inode: (0, id),
+        })
+    }
+
+    pub fn file_member(
+        &mut self,
+        conn: &Connection,
+        dir_id: i64,
+        name: &[u8],
+        mtime_ns: i64,
+        inode: (i64, i64),
+        hash: &[u8],
+    ) -> Result<Member> {
+        let path = self.paths.bytes(conn, dir_id, Some(name))?;
+        Ok(Member {
+            dir_id,
+            why: self.shield.file(&path, Some(hash)),
+            candidate: Candidate {
+                path,
+                mtime_ns,
+                is_folder: false,
+            },
+            inode,
+        })
+    }
+
     fn places(&mut self, conn: &Connection, members: &[Member]) -> Result<Vec<(bool, bool)>> {
         let mut out = Vec::with_capacity(members.len());
         for m in members {
@@ -64,11 +143,36 @@ impl Plan {
         Ok(out)
     }
 
-    /// Picks the copy to keep: never one in an extra folder, best one in a kept folder.
+    /// Picks the copy to keep: never one in an extra folder; first one the admin protected,
+    /// then one in a kept folder, then the best of the rest. A copy under a leave-alone rule
+    /// is picked only when nothing else is there, so it is never why another copy can go.
     /// None when every copy is in an extra folder (their kept twins are in other findings).
     fn pick(members: &[Member], places: &[(bool, bool)]) -> Option<(usize, &'static str)> {
         let list: Vec<Candidate> = members.iter().map(|m| m.candidate.clone()).collect();
         let free: Vec<usize> = (0..members.len()).filter(|i| !places[*i].0).collect();
+        let ordinary: Vec<usize> = free
+            .iter()
+            .copied()
+            .filter(|i| members[*i].why.leave.is_none())
+            .collect();
+        let protected: Vec<usize> = ordinary
+            .iter()
+            .copied()
+            .filter(|i| members[*i].why.mark.is_some())
+            .collect();
+        if !protected.is_empty() && protected.len() < members.len() {
+            let best = keeper::choose_among(&list, &protected).0;
+            let whole = members[best].why.mark.as_ref().is_some_and(|r| !r.inside);
+            return Some((
+                best,
+                if whole {
+                    PROTECTED_REASON
+                } else {
+                    HOLDS_PROTECTED_REASON
+                },
+            ));
+        }
+        let free = if ordinary.is_empty() { free } else { ordinary };
         let in_kept: Vec<usize> = free.iter().copied().filter(|i| places[*i].1).collect();
         if !in_kept.is_empty() && in_kept.len() < members.len() {
             return Some((keeper::choose_among(&list, &in_kept).0, IN_KEPT_REASON));
@@ -98,6 +202,8 @@ impl Plan {
         for (i, m) in members.iter().enumerate() {
             roles.push(if i == keep {
                 Role::Keep
+            } else if let Some(role) = staying(&m.why) {
+                role
             } else if places[i].0 {
                 Role::InExtra
             } else if places[i].1 || self.holds_kept.contains(&m.dir_id) {
@@ -129,6 +235,8 @@ impl Plan {
             .map(|(i, m)| {
                 if i == keep {
                     Role::Keep
+                } else if let Some(role) = staying(&m.why) {
+                    role
                 } else if m.inode == inode {
                     Role::Link
                 } else if places[i].0 {
@@ -162,6 +270,7 @@ fn save(
     conn: &Connection,
     group: i64,
     items: &[i64],
+    members: &[Member],
     settled: Option<(Vec<Role>, &'static str)>,
 ) -> Result<()> {
     let (roles, reason) = settled.unwrap_or_else(|| {
@@ -171,18 +280,28 @@ fn save(
         )
     });
     let mut update = conn.prepare_cached(
-        "UPDATE group_members SET role=?3, keeper=?4 WHERE group_id=?1 AND item_id=?2",
+        "UPDATE group_members SET role=?3, keeper=?4, leave_label=?5, mark_label=?6, inside=?7
+          WHERE group_id=?1 AND item_id=?2",
     )?;
-    for (item, role) in items.iter().zip(roles) {
-        update.execute(params![group, item, role.word(), role == Role::Keep])?;
+    for ((item, member), role) in items.iter().zip(members).zip(roles) {
+        let (leave, mark) = (&member.why.leave, &member.why.mark);
+        let inside = |r: &Option<Reason>| r.as_ref().is_some_and(|r| r.inside) as i64;
+        update.execute(params![
+            group,
+            item,
+            role.word(),
+            role == Role::Keep,
+            leave.as_ref().map(|r| &r.label),
+            mark.as_ref().map(|r| &r.label),
+            inside(leave) + 2 * inside(mark),
+        ])?;
     }
     conn.prepare_cached("UPDATE groups SET keeper_reason=?2 WHERE id=?1")?
         .execute(params![group, reason])?;
     Ok(())
 }
 
-pub fn write_roles(conn: &Connection, generation: i64) -> Result<()> {
-    let mut plan = Plan::default();
+pub fn write_roles(conn: &Connection, generation: i64, mut plan: Plan) -> Result<()> {
     let groups: Vec<i64> = conn
         .prepare("SELECT id FROM groups WHERE kind='folder' AND nested=0 ORDER BY unit_size DESC, file_count DESC, key_hash")?
         .query_map([], |r| r.get(0))?
@@ -197,21 +316,17 @@ pub fn write_roles(conn: &Connection, generation: i64) -> Result<()> {
             .collect::<Result<_, _>>()?;
         let mut members = Vec::new();
         for (id, mtime_ns) in &rows {
-            members.push(folder_member(conn, &mut plan.paths, *id, *mtime_ns)?);
+            members.push(plan.folder_member(conn, *id, *mtime_ns)?);
         }
         let settled = plan.folders(conn, generation, &members)?;
-        save(
-            conn,
-            group,
-            &rows.iter().map(|r| r.0).collect::<Vec<_>>(),
-            settled,
-        )?;
+        let items: Vec<i64> = rows.iter().map(|r| r.0).collect();
+        save(conn, group, &items, &members, settled)?;
     }
-    let groups: Vec<i64> = conn
-        .prepare("SELECT id FROM groups WHERE kind='file' ORDER BY id")?
-        .query_map([], |r| r.get(0))?
+    let groups: Vec<(i64, Vec<u8>)> = conn
+        .prepare("SELECT id,key_hash FROM groups WHERE kind='file' ORDER BY id")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
-    for group in groups {
+    for (group, hash) in groups {
         let mut items = Vec::new();
         let mut members = Vec::new();
         let mut stmt = conn.prepare_cached(
@@ -222,35 +337,11 @@ pub fn write_roles(conn: &Connection, generation: i64) -> Result<()> {
         while let Some(r) = rows.next()? {
             items.push(r.get(0)?);
             let name: Vec<u8> = r.get(2)?;
-            members.push(Member {
-                dir_id: r.get(1)?,
-                candidate: Candidate {
-                    path: plan.paths.bytes(conn, r.get(1)?, Some(&name))?,
-                    mtime_ns: r.get(3)?,
-                    is_folder: false,
-                },
-                inode: (r.get(4)?, r.get(5)?),
-            });
+            let inode = (r.get(4)?, r.get(5)?);
+            members.push(plan.file_member(conn, r.get(1)?, &name, r.get(3)?, inode, &hash)?);
         }
         let settled = plan.files(conn, &members)?;
-        save(conn, group, &items, settled)?;
+        save(conn, group, &items, &members, settled)?;
     }
     Ok(())
-}
-
-pub fn folder_member(
-    conn: &Connection,
-    paths: &mut Paths,
-    id: i64,
-    mtime_ns: i64,
-) -> Result<Member> {
-    Ok(Member {
-        dir_id: id,
-        candidate: Candidate {
-            path: paths.bytes(conn, id, None)?,
-            mtime_ns,
-            is_folder: true,
-        },
-        inode: (0, id),
-    })
 }

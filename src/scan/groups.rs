@@ -1,7 +1,9 @@
 //! Turns equal hashes and equal fingerprints into findings. Each step rebuilds its findings in
 //! one transaction, so a cut in the middle leaves the earlier findings as they were.
 
+use super::plan::Plan;
 use super::{Scan, set_phase};
+use crate::config::RootConfig;
 use crate::db::{self, Paths};
 use crate::keeper::{self, Candidate};
 use anyhow::Result;
@@ -124,7 +126,8 @@ fn add_file_group(
     Ok(())
 }
 
-pub fn folder_groups(scan: &mut Scan, hidden: &[String]) -> Result<()> {
+pub fn folder_groups(scan: &mut Scan, root: &RootConfig) -> Result<()> {
+    let hidden = &root.hidden_prefixes;
     let (run_id, generation, root_id) = (scan.run_id, scan.generation, scan.root_id);
     scan.commit(|tx| {
         clear(tx, "folder")?;
@@ -151,9 +154,7 @@ pub fn folder_groups(scan: &mut Scan, hidden: &[String]) -> Result<()> {
         add_folder_group(tx, &mut paths, &print, &members)?;
         drop(rows);
         drop(stmt);
-        mark_nested(tx)?;
-        super::plan::write_roles(tx, generation)?;
-        add_folder_space(tx, generation)?;
+        settle(tx, root, root_id, generation)?;
         tx.execute(
             "UPDATE roots SET hidden_prefixes=?2 WHERE id=?1",
             params![root_id, serde_json::to_string(hidden)?],
@@ -219,12 +220,68 @@ fn add_folder_group(
     Ok(())
 }
 
-/// A finding inside folders that are themselves findings would only repeat them.
-fn mark_nested(tx: &Connection) -> Result<()> {
+/// Works out which findings are shown, what each copy is, and the space, from the groups.
+/// Runs at the end of a scan, and again whenever what must stay changes.
+pub fn settle(tx: &Connection, root: &RootConfig, root_id: i64, generation: i64) -> Result<()> {
+    let mut plan = Plan::new(tx, root, root_id, generation)?;
+    let open = plan.shield.held_open(tx, &mut plan.paths)?;
+    mark_nested(tx, &open)?;
+    super::plan::write_roles(tx, generation, plan)?;
+    add_file_space(tx)?;
+    add_folder_space(tx, generation)?;
+    mark_guarded(tx)?;
+    db::set_setting(tx, "settled", &settle_stamp(tx, root)?)
+}
+
+/// Settles again when the marks, the rules or the program changed since the last time.
+/// False when it has to wait for the end of a scan.
+pub fn settle_if_ready(tx: &Connection, root: &RootConfig, root_id: i64) -> Result<bool> {
+    let last: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT generation,state FROM runs WHERE root_id=?1 ORDER BY id DESC LIMIT 1",
+            [root_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match last {
+        Some((generation, state)) if state == "done" => {
+            if db::setting(tx, "settled")?.as_deref() != Some(&settle_stamp(tx, root)?) {
+                settle(tx, root, root_id, generation)?;
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Changes when the result of `settle` could change without a scan.
+fn settle_stamp(tx: &Connection, root: &RootConfig) -> Result<String> {
+    let marks: String = tx.query_row(
+        "SELECT coalesce(group_concat(mark_key,' '),'') FROM (SELECT mark_key FROM protect_marks ORDER BY mark_key)",
+        [],
+        |r| r.get(0),
+    )?;
+    let text = format!("{SETTLE_VERSION} {:?} {marks}", root.leave_rules());
+    Ok(blake3::hash(text.as_bytes()).to_hex().to_string())
+}
+
+/// Raise it when `settle` itself changes, so that the next start settles old findings again.
+const SETTLE_VERSION: u32 = 1;
+
+/// A finding inside folders that are themselves findings would only repeat them. A folder in
+/// `open` cannot go as a whole, so it does not hide what is in it.
+fn mark_nested(tx: &Connection, open: &[i64]) -> Result<()> {
     tx.execute_batch(
         "DROP TABLE IF EXISTS temp.dup_dirs;
          CREATE TEMP TABLE dup_dirs AS SELECT DISTINCT m.item_id AS id FROM group_members m
-           JOIN groups g ON g.id=m.group_id WHERE g.kind='folder';
+           JOIN groups g ON g.id=m.group_id WHERE g.kind='folder';",
+    )?;
+    let mut drop = tx.prepare("DELETE FROM temp.dup_dirs WHERE id=?1")?;
+    for id in open {
+        drop.execute([id])?;
+    }
+    tx.execute_batch(
+        "
          CREATE UNIQUE INDEX temp.dup_dirs_id ON dup_dirs(id);
          UPDATE groups SET nested=NOT EXISTS(SELECT 1 FROM group_members m JOIN dirs d ON d.id=m.item_id
              WHERE m.group_id=groups.id AND d.parent_id NOT IN (SELECT id FROM dup_dirs))
@@ -233,6 +290,35 @@ fn mark_nested(tx: &Connection) -> Result<()> {
              WHERE m.group_id=groups.id AND f.dir_id NOT IN (SELECT id FROM dup_dirs))
            WHERE kind='file';
          DROP TABLE temp.dup_dirs;",
+    )?;
+    Ok(())
+}
+
+/// The space a file finding could free: each physical file whose every name can go.
+fn add_file_space(tx: &Connection) -> Result<()> {
+    tx.execute_batch(
+        "UPDATE groups SET reclaimable=unit_size*max(0,(SELECT count(*) FROM
+             (SELECT 1 FROM group_members m JOIN files f ON f.id=m.item_id WHERE m.group_id=groups.id
+               GROUP BY f.dev,f.ino
+               HAVING min(m.role IN ('extra','in_extra'))=1 AND max(f.nlink)<=count(*)))
+           -NOT EXISTS(SELECT 1 FROM group_members m WHERE m.group_id=groups.id AND m.role='keep'))
+         WHERE kind='file';",
+    )?;
+    Ok(())
+}
+
+/// Marks the findings with nothing left to remove: every copy is protected, or everything but
+/// the kept copy is left alone or protected.
+fn mark_guarded(tx: &Connection) -> Result<()> {
+    tx.execute_batch(
+        "UPDATE groups SET guard=CASE
+           WHEN NOT EXISTS(SELECT 1 FROM group_members m WHERE m.group_id=groups.id AND m.mark_label IS NULL)
+             THEN 'protected'
+           WHEN EXISTS(SELECT 1 FROM group_members m WHERE m.group_id=groups.id AND m.role='leave')
+            AND NOT EXISTS(SELECT 1 FROM group_members m WHERE m.group_id=groups.id
+                            AND m.role IN ('extra','in_extra','in_kept'))
+             THEN 'leave'
+           ELSE '' END;",
     )?;
     Ok(())
 }
@@ -315,14 +401,14 @@ pub fn find_hidden(conn: &Connection, root_id: i64, hidden: &[String]) -> Result
             let mut next = Vec::new();
             for dir in &level {
                 conn.execute("INSERT OR IGNORE INTO hidden_parents VALUES(?1)", [dir])?;
-                next.extend(named(
+                next.extend(db::named(
                     conn,
                     "SELECT id,name FROM dirs WHERE parent_id=?1",
                     *dir,
                     want,
                 )?);
                 if i + 1 == wanted.len() {
-                    for file in named(
+                    for file in db::named(
                         conn,
                         "SELECT id,name FROM files WHERE dir_id=?1",
                         *dir,
@@ -343,19 +429,6 @@ pub fn find_hidden(conn: &Connection, root_id: i64, hidden: &[String]) -> Result
         }
     }
     Ok(())
-}
-
-fn named(conn: &Connection, sql: &str, parent: i64, want: &str) -> Result<Vec<i64>> {
-    let mut stmt = conn.prepare_cached(sql)?;
-    let mut rows = stmt.query([parent])?;
-    let mut hits = Vec::new();
-    while let Some(r) = rows.next()? {
-        let name: Vec<u8> = r.get(1)?;
-        if String::from_utf8_lossy(&name).to_lowercase() == want {
-            hits.push(r.get(0)?);
-        }
-    }
-    Ok(hits)
 }
 
 fn apply_hidden(conn: &Connection, root_id: i64, hidden: &[String]) -> Result<()> {

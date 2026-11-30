@@ -1,23 +1,42 @@
 //! What the pages show, read from the index. Hidden findings never leave this module.
 
+use crate::config::RootConfig;
 use crate::db::{self, Paths};
+use crate::marks::NewMark;
 use crate::scan::groups::find_hidden;
+use crate::shield::{MarkKind, Reason, Shield, Why, folder_word};
 use anyhow::Result;
 use rusqlite::types::Value as Sql;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde_json::{Value, json};
 
 pub const PAGE: i64 = 50;
-const SHOWN: &str = "g.hidden=0 AND g.nested=0 AND g.reclaimable>0";
+/// With something to remove, or with everything protected or left alone.
+const SHOWN: &str = "g.hidden=0 AND g.nested=0 AND (g.reclaimable>0 OR g.guard<>'')";
 
 pub struct View<'a> {
     pub conn: &'a Connection,
     pub root_id: i64,
     pub root_path: String,
     pub paths: Paths,
+    shield: Shield,
+}
+
+/// The choices on the Findings page.
+#[derive(Default)]
+pub struct Choice<'c> {
+    pub kind: &'c str,
+    pub min: i64,
+    pub ext: &'c str,
+    pub prefix: &'c str,
+    /// Also show findings where nothing can go because of leave-alone rules.
+    pub left_alone: bool,
+    pub page: i64,
 }
 
 struct Member {
+    item: i64,
+    why: Why,
     path: Vec<u8>,
     size: i64,
     mtime_ns: i64,
@@ -28,12 +47,19 @@ struct Member {
     hash: Option<Vec<u8>>,
 }
 
+fn reason_json(reason: &Option<Reason>) -> Value {
+    match reason {
+        Some(r) => json!({"label": r.label, "inside": r.inside}),
+        None => Value::Null,
+    }
+}
+
 fn seconds(ns: i64) -> i64 {
     ns.div_euclid(1_000_000_000)
 }
 
 impl<'a> View<'a> {
-    pub fn new(conn: &'a Connection, root_id: i64) -> Result<View<'a>> {
+    pub fn new(conn: &'a Connection, root: &RootConfig, root_id: i64) -> Result<View<'a>> {
         let root_path = conn.query_row("SELECT path FROM roots WHERE id=?1", [root_id], |r| {
             r.get(0)
         })?;
@@ -42,18 +68,20 @@ impl<'a> View<'a> {
             root_id,
             root_path,
             paths: Paths::default(),
+            shield: Shield::load(conn, root)?,
         })
     }
 
     fn members(&mut self, group: i64, kind: &str, limit: i64) -> Result<Vec<Member>> {
         let sql = if kind == "file" {
-            "SELECT f.dir_id,f.name,f.size,f.mtime_ns,1,f.status,m.role,f.ino,f.full_hash
+            "SELECT f.dir_id,f.name,f.size,f.mtime_ns,1,f.status,m.role,f.ino,f.full_hash,
+                    m.item_id,m.leave_label,m.mark_label,m.inside
                FROM group_members m JOIN files f ON f.id=m.item_id WHERE m.group_id=?1
                ORDER BY m.role<>'keep', m.role='link', m.item_id LIMIT ?2"
         } else {
             "SELECT m.item_id,NULL,d.total_size,d.mtime_ns,d.file_count,
                     CASE WHEN d.generation=(SELECT max(generation) FROM dirs) THEN 'ok' ELSE 'gone' END,
-                    m.role,0,d.fingerprint
+                    m.role,0,d.fingerprint,m.item_id,m.leave_label,m.mark_label,m.inside
                FROM group_members m JOIN dirs d ON d.id=m.item_id WHERE m.group_id=?1
                ORDER BY m.role<>'keep', m.role='link', m.item_id LIMIT ?2"
         };
@@ -62,30 +90,59 @@ impl<'a> View<'a> {
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
             let name: Option<Vec<u8>> = r.get(1)?;
+            let path = self.paths.bytes(self.conn, r.get(0)?, name.as_deref())?;
+            let hash: Option<Vec<u8>> = r.get(8)?;
+            // Straight from the rules and marks, so that a mark set during a scan shows at
+            // once; what a folder holds inside comes from the last time it was worked out.
+            let mut why = match name {
+                Some(_) => self.shield.file(&path, hash.as_deref()),
+                None => self.shield.whole_folder(&path),
+            };
+            let inside: i64 = r.get(12)?;
+            let held = |label: Option<String>, bit: i64| {
+                label.filter(|_| inside & bit != 0).map(|label| Reason {
+                    label,
+                    inside: true,
+                })
+            };
+            why.leave = why.leave.or(held(r.get(10)?, 1));
+            why.mark = why.mark.or(held(r.get(11)?, 2));
             out.push(Member {
-                path: self.paths.bytes(self.conn, r.get(0)?, name.as_deref())?,
+                item: r.get(9)?,
+                why,
+                path,
                 size: r.get(2)?,
                 mtime_ns: r.get(3)?,
                 files: r.get(4)?,
                 status: r.get(5)?,
                 role: r.get(6)?,
                 inode: r.get(7)?,
-                hash: r.get(8)?,
+                hash,
             });
         }
         Ok(out)
     }
 
     fn summary(&mut self, id: i64, kind: &str) -> Result<Value> {
-        let (members, size, files, space, reason): (i64, i64, i64, i64, String) = self.conn.query_row(
-            "SELECT members,unit_size,file_count,reclaimable,keeper_reason FROM groups WHERE id=?1",
+        type Row = (i64, i64, i64, i64, String, String);
+        let (members, size, files, space, reason, guard): Row = self.conn.query_row(
+            "SELECT members,unit_size,file_count,reclaimable,keeper_reason,guard FROM groups WHERE id=?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            },
         )?;
         let first = self.members(id, kind, 2)?;
+        let (extra, marked, left): (i64, i64, i64) = self.conn.query_row(
+            "SELECT coalesce(sum(role IN ('extra','in_extra')),0),count(mark_label),count(leave_label)
+               FROM group_members WHERE group_id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
         Ok(json!({
             "id": id, "kind": kind, "members": members, "size": size, "files": files,
-            "reclaimable": space, "reason": reason,
+            "reclaimable": space, "reason": reason, "guard": guard,
+            "extra": extra, "protected": marked, "left": left,
             "keep": first.first().map(|m| db::lossy(&m.path)),
             "other": first.get(1).map(|m| db::lossy(&m.path)),
         }))
@@ -110,7 +167,9 @@ impl<'a> View<'a> {
         )?;
         let count = |kind: &str| -> Result<i64> {
             Ok(self.conn.query_row(
-                &format!("SELECT count(*) FROM groups g WHERE {SHOWN} AND kind=?1"),
+                &format!(
+                    "SELECT count(*) FROM groups g WHERE {SHOWN} AND g.reclaimable>0 AND kind=?1"
+                ),
                 [kind],
                 |r| r.get(0),
             )?)
@@ -122,10 +181,25 @@ impl<'a> View<'a> {
                     r.get(0)
                 })?;
         let top = self.summaries(
-            &format!("SELECT g.id,g.kind FROM groups g WHERE {SHOWN} ORDER BY g.reclaimable DESC,g.id LIMIT 5"),
+            &format!("SELECT g.id,g.kind FROM groups g WHERE {SHOWN} AND g.reclaimable>0 ORDER BY g.reclaimable DESC,g.id LIMIT 5"),
             vec![],
         )?;
+        let (protected, left): (i64, i64) = self.conn.query_row(
+            &format!("SELECT coalesce(sum(g.guard='protected'),0),coalesce(sum(g.guard='leave'),0) FROM groups g WHERE {SHOWN}"),
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let marks: i64 = self
+            .conn
+            .query_row("SELECT count(*) FROM protect_marks", [], |r| r.get(0))?;
+        let (seen_files, seen_bytes): (i64, i64) = self.conn.query_row(
+            "SELECT count(*),coalesce(sum(size),0) FROM files WHERE status<>'gone'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         Ok(json!({
+            "marks": marks, "allProtected": protected, "leftAlone": left,
+            "seenFiles": seen_files, "seenBytes": seen_bytes,
             "space": space, "folders": folders, "files": files, "hidden": hidden, "top": top,
             "lastScan": self.last_scan()?,
         }))
@@ -144,43 +218,18 @@ impl<'a> View<'a> {
         let below = prefix
             .strip_prefix(self.root_path.as_str())
             .unwrap_or(prefix);
-        let mut at: i64 = match self
-            .conn
-            .query_row(
-                "SELECT id FROM dirs WHERE root_id=?1 AND parent_id=0",
-                [self.root_id],
-                |r| r.get(0),
-            )
-            .optional()?
-        {
-            Some(id) => id,
-            None => return Ok(None),
-        };
-        for name in below.split('/').filter(|n| !n.is_empty()) {
-            let next: Option<i64> = self
-                .conn
-                .query_row(
-                    "SELECT id FROM dirs WHERE root_id=?1 AND parent_id=?2 AND name=?3",
-                    params![self.root_id, at, name.as_bytes()],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            match next {
-                Some(id) => at = id,
-                None => return Ok(None),
-            }
-        }
-        Ok(Some(at))
+        db::dir_at(self.conn, self.root_id, below.as_bytes())
     }
 
-    pub fn list(
-        &mut self,
-        kind: &str,
-        min: i64,
-        ext: &str,
-        prefix: &str,
-        page: i64,
-    ) -> Result<Value> {
+    pub fn list(&mut self, choice: &Choice) -> Result<Value> {
+        let Choice {
+            kind,
+            min,
+            ext,
+            prefix,
+            left_alone,
+            page,
+        } = *choice;
         let mut filter = format!("{SHOWN} AND g.unit_size>=?");
         let mut values: Vec<Sql> = vec![min.into()];
         if kind == "file" || kind == "folder" {
@@ -198,7 +247,7 @@ impl<'a> View<'a> {
         if !prefix.trim_matches('/').is_empty() {
             let Some(dir) = self.dir_named(prefix)? else {
                 return Ok(
-                    json!({"rows": [], "total": 0, "space": 0, "page": 0, "pages": 0, "noSuchFolder": true}),
+                    json!({"rows": [], "total": 0, "space": 0, "page": 0, "pages": 0, "leftAlone": 0, "noSuchFolder": true}),
                 );
             };
             self.conn.execute_batch(
@@ -216,6 +265,14 @@ impl<'a> View<'a> {
                      WHERE m.group_id=g.id AND f.dir_id IN (SELECT id FROM wanted))))",
             );
         }
+        let left: i64 = self.conn.query_row(
+            &format!("SELECT count(*) FROM groups g WHERE {filter} AND g.guard='leave'"),
+            params_from_iter(values.clone()),
+            |r| r.get(0),
+        )?;
+        if !left_alone {
+            filter.push_str(" AND g.guard<>'leave'");
+        }
         let (total, space): (i64, i64) = self.conn.query_row(
             &format!("SELECT count(*),coalesce(sum(reclaimable),0) FROM groups g WHERE {filter}"),
             params_from_iter(values.clone()),
@@ -226,12 +283,14 @@ impl<'a> View<'a> {
         let rows = self.summaries(
             &format!(
                 "SELECT g.id,g.kind FROM groups g WHERE {filter}
-                  ORDER BY g.kind DESC, g.reclaimable DESC, g.id LIMIT {PAGE} OFFSET {}",
+                  ORDER BY g.reclaimable=0, g.kind DESC, g.reclaimable DESC, g.id LIMIT {PAGE} OFFSET {}",
                 page * PAGE
             ),
             values,
         )?;
-        Ok(json!({"rows": rows, "total": total, "space": space, "page": page, "pages": pages}))
+        Ok(json!({
+            "rows": rows, "total": total, "space": space, "page": page, "pages": pages, "leftAlone": left,
+        }))
     }
 
     fn full_path(&self, m: &Member) -> Vec<u8> {
@@ -247,7 +306,8 @@ impl<'a> View<'a> {
             "path": db::lossy(&m.path), "fullPath": db::lossy(&full),
             "oddName": std::str::from_utf8(&m.path).is_err(),
             "size": m.size, "modified": seconds(m.mtime_ns), "files": m.files,
-            "status": m.status, "role": m.role,
+            "status": m.status, "role": m.role, "item": m.item,
+            "leave": reason_json(&m.why.leave), "mark": reason_json(&m.why.mark),
         });
         if with_hash {
             out["hash"] = json!(m.hash.as_ref().map(hex::encode));
@@ -270,6 +330,161 @@ impl<'a> View<'a> {
         let members = self.members(id, &kind, 2000)?;
         out["list"] = members.iter().map(|m| self.member_json(m, false)).collect();
         Ok(Some(out))
+    }
+
+    // ---- Protect ----
+
+    /// Looks up what a Protect request means. None when it is not in the index or not to be seen.
+    pub fn mark_for_copy(
+        &mut self,
+        kind: MarkKind,
+        group: i64,
+        item: i64,
+        up: usize,
+    ) -> Result<Option<NewMark>> {
+        let found: Option<(String, Vec<u8>)> = self
+            .conn
+            .query_row(
+                "SELECT g.kind,g.key_hash FROM groups g JOIN group_members m ON m.group_id=g.id
+                  WHERE g.id=?1 AND m.item_id=?2 AND g.hidden=0",
+                [group, item],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((group_kind, hash)) = found else {
+            return Ok(None);
+        };
+        let file: Option<(i64, Vec<u8>, i64, i64)> = if group_kind == "file" {
+            self.conn
+                .query_row(
+                    "SELECT dir_id,name,size,mtime_ns FROM files WHERE id=?1",
+                    [item],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?
+        } else {
+            None
+        };
+        match (kind, file) {
+            (MarkKind::Copy | MarkKind::Same, Some((dir, name, size, mtime_ns))) => {
+                let path = self.paths.bytes(self.conn, dir, Some(&name))?;
+                Ok(Some(NewMark {
+                    kind,
+                    path,
+                    hash: Some(hash),
+                    size: Some(size),
+                    mtime_ns: Some(mtime_ns),
+                }))
+            }
+            (MarkKind::Copy | MarkKind::Same, None) => Ok(None),
+            (MarkKind::Folder | MarkKind::Tree, file) => {
+                let mut names = self.paths.names(self.conn, file.map_or(item, |f| f.0))?;
+                if up > names.len() {
+                    return Ok(None);
+                }
+                names.truncate(names.len() - up);
+                self.mark_for_folder(kind, names.join(&b'/'))
+            }
+        }
+    }
+
+    fn mark_for_folder(&self, kind: MarkKind, path: Vec<u8>) -> Result<Option<NewMark>> {
+        let Some(dir) = db::dir_at(self.conn, self.root_id, &path)? else {
+            return Ok(None);
+        };
+        let closed = self.is_hidden(dir, 0)?;
+        Ok((!closed).then_some(NewMark {
+            kind,
+            path,
+            hash: None,
+            size: None,
+            mtime_ns: None,
+        }))
+    }
+
+    /// The same for a path that was typed: a folder, or a file for the two file kinds.
+    pub fn mark_for_path(&mut self, kind: MarkKind, typed: &str) -> Result<Option<NewMark>> {
+        if matches!(kind, MarkKind::Folder | MarkKind::Tree) {
+            let Some(dir) = self.dir_named(typed)? else {
+                return Ok(None);
+            };
+            let path = self.paths.bytes(self.conn, dir, None)?;
+            return self.mark_for_folder(kind, path);
+        }
+        let typed = typed.trim_end_matches('/');
+        let (above, name) = typed.rsplit_once('/').unwrap_or(("", typed));
+        let Some(dir) = self.dir_named(above)? else {
+            return Ok(None);
+        };
+        let file: Option<(i64, i64, i64, Option<Vec<u8>>)> = self
+            .conn
+            .query_row(
+                "SELECT id,size,mtime_ns,full_hash FROM files WHERE dir_id=?1 AND name=?2 AND status<>'gone'",
+                params![dir, name.as_bytes()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((id, size, mtime_ns, hash)) = file else {
+            return Ok(None);
+        };
+        if self.is_hidden(dir, id)? {
+            return Ok(None);
+        }
+        Ok(Some(NewMark {
+            kind,
+            path: self.paths.bytes(self.conn, dir, Some(name.as_bytes()))?,
+            hash,
+            size: Some(size),
+            mtime_ns: Some(mtime_ns),
+        }))
+    }
+
+    /// True for a folder, or a file in it, that is never shown.
+    fn is_hidden(&self, dir: i64, file: i64) -> Result<bool> {
+        let hidden: String = self.conn.query_row(
+            "SELECT hidden_prefixes FROM roots WHERE id=?1",
+            [self.root_id],
+            |r| r.get(0),
+        )?;
+        find_hidden(
+            self.conn,
+            self.root_id,
+            &serde_json::from_str::<Vec<String>>(&hidden)?,
+        )?;
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM hidden_dirs WHERE id=?1)
+                 OR EXISTS(SELECT 1 FROM hidden_files WHERE id=?2)",
+            [dir, file],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The folders a mark on this copy can be set on: its own, and each one above it.
+    pub fn folder_choices(&mut self, group: i64, item: i64) -> Result<Option<Value>> {
+        let kind: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT g.kind FROM groups g JOIN group_members m ON m.group_id=g.id
+                  WHERE g.id=?1 AND m.item_id=?2 AND g.hidden=0",
+                [group, item],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(kind) = kind else { return Ok(None) };
+        let dir = if kind == "file" {
+            self.conn
+                .query_row("SELECT dir_id FROM files WHERE id=?1", [item], |r| r.get(0))?
+        } else {
+            item
+        };
+        let names = self.paths.names(self.conn, dir)?;
+        let list: Vec<Value> = (0..=names.len())
+            .map(|up| {
+                let path = names[..names.len() - up].join(&b'/');
+                json!({"up": up, "path": folder_word(&path)})
+            })
+            .collect();
+        Ok(Some(json!({"kind": kind, "folders": list})))
     }
 
     // ---- Spot-check ----

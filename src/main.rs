@@ -9,7 +9,7 @@ use std::sync::Arc;
 use tidydrive::config::Config;
 use tidydrive::gate::Gate;
 use tidydrive::worker::Worker;
-use tidydrive::{auth, db, doctor, scan, web};
+use tidydrive::{auth, db, doctor, marks, scan, web};
 
 const USAGE: &str = "Usage: tidydrive serve|set-password|doctor [--config FILE]
 The config file is /etc/tidydrive/config.toml unless you name another.";
@@ -100,6 +100,7 @@ fn serve(config: Config) -> Result<()> {
     }
     let root_id = scan::root_id(&conn, &config)?;
     scan::groups::refresh_hidden(&mut conn, root_id, &config.root.hidden_prefixes)?;
+    marks::start(&mut conn, &config, root_id)?;
     let gate = Arc::new(Gate::new(config.schedule()?));
     gate.set_user_paused(db::setting(&conn, "paused")?.as_deref() == Some("1"));
     drop(conn);

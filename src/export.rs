@@ -7,8 +7,9 @@ use crate::fsread::{
     Facts, HashKind, HashOutcome, Kind, ReadError, Tree, hash_file, list_folder, stat_path,
 };
 use crate::gate::{Gate, Stopped};
-use crate::keeper::Candidate;
-use crate::scan::plan::{Member, Plan, Role, folder_member};
+use crate::marks;
+use crate::scan::plan::{Member, Plan, Role};
+use crate::shield::Why;
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -107,9 +108,11 @@ fn export(conn: &Connection, config: &Config, gate: &Gate, job: i64) -> Result<(
         [],
         |r| r.get(0),
     )?;
+    // Read before the plan, so that a mark set from now on is never missed.
+    let shield = marks::version(conn)?;
     conn.execute(
-        "UPDATE export_jobs SET state='running', total=?2 WHERE id=?1",
-        params![job, total],
+        "UPDATE export_jobs SET state='running', total=?2, shield=?3 WHERE id=?1",
+        params![job, total, shield],
     )?;
     let mut check = Check {
         conn,
@@ -117,7 +120,7 @@ fn export(conn: &Connection, config: &Config, gate: &Gate, job: i64) -> Result<(
         gate,
         job,
         generation,
-        plan: Plan::default(),
+        plan: Plan::new(conn, &config.root, root, generation)?,
         read: HashMap::new(),
         folders: HashMap::new(),
         dropped: 0,
@@ -126,6 +129,9 @@ fn export(conn: &Connection, config: &Config, gate: &Gate, job: i64) -> Result<(
     let mut out = Out::start(&csv_path, &json_path, config, scanned)?;
     check.folder_findings(&mut out)?;
     check.file_findings(&mut out)?;
+    if marks::version(conn)? != shield {
+        bail!("something was protected while the export ran; please export again");
+    }
     let groups = out.finish()?;
     conn.execute(
         "UPDATE export_jobs SET state='done', finished=?2, done=total, dropped=?3, groups_out=?4 WHERE id=?1",
@@ -268,7 +274,7 @@ impl Check<'_> {
             let mut members = Vec::new();
             for (id, mtime_ns) in dirs {
                 if self.folder_still_same(id)? {
-                    members.push(folder_member(conn, &mut self.plan.paths, id, mtime_ns)?);
+                    members.push(self.plan.folder_member(conn, id, mtime_ns)?);
                 } else {
                     self.dropped += 1;
                 }
@@ -282,11 +288,13 @@ impl Check<'_> {
             if !roles.contains(&Role::Extra) {
                 continue;
             }
+            guarded(&members, &roles)?;
             let space = self.folder_space(&members, &roles)?;
             let list = members
                 .iter()
                 .zip(&roles)
                 .map(|(m, role)| Line {
+                    why: &m.why,
                     path: &m.candidate.path,
                     role: *role,
                     size,
@@ -346,16 +354,14 @@ impl Check<'_> {
             for file in files {
                 match self.still_same(&file, &hash)? {
                     Some(now) => {
-                        let path = self.plan.paths.bytes(conn, file.dir_id, Some(&file.name))?;
-                        members.push(Member {
-                            dir_id: file.dir_id,
-                            candidate: Candidate {
-                                path,
-                                mtime_ns: now.mtime_ns,
-                                is_folder: false,
-                            },
-                            inode: (now.dev, now.ino),
-                        });
+                        members.push(self.plan.file_member(
+                            conn,
+                            file.dir_id,
+                            &file.name,
+                            now.mtime_ns,
+                            (now.dev, now.ino),
+                            &hash,
+                        )?);
                         nlinks.push(now.nlink);
                     }
                     None => {
@@ -371,16 +377,20 @@ impl Check<'_> {
             let Some((roles, reason)) = self.plan.files(conn, &members)? else {
                 continue;
             };
-            let keep = roles
-                .iter()
-                .position(|r| *r == Role::Keep)
-                .map(|i| members[i].inode);
+            let stays = |r: &Role| matches!(r, Role::Keep | Role::Protected | Role::Leave);
+            if roles.iter().all(stays) {
+                continue;
+            }
+            guarded(&members, &roles)?;
             let mut space = 0;
             for inode in inodes {
                 let names: Vec<usize> = (0..members.len())
                     .filter(|i| members[*i].inode == inode)
                     .collect();
-                if Some(inode) != keep && nlinks[names[0]] <= names.len() as i64 {
+                let all_go = names
+                    .iter()
+                    .all(|i| matches!(roles[*i], Role::Extra | Role::InExtra));
+                if all_go && nlinks[names[0]] <= names.len() as i64 {
                     space += size;
                 }
             }
@@ -388,6 +398,7 @@ impl Check<'_> {
                 .iter()
                 .zip(&roles)
                 .map(|(m, role)| Line {
+                    why: &m.why,
                     path: &m.candidate.path,
                     role: *role,
                     size,
@@ -401,7 +412,20 @@ impl Check<'_> {
     }
 }
 
+/// The last check before a finding is written, apart from the plan that made it.
+fn guarded(members: &[Member], roles: &[Role]) -> Result<()> {
+    let wrong = members
+        .iter()
+        .zip(roles)
+        .any(|(m, role)| m.why.stays() && matches!(role, Role::Extra | Role::InExtra));
+    if wrong {
+        bail!("a protected copy was about to be listed as extra; nothing was written");
+    }
+    Ok(())
+}
+
 struct Line<'a> {
+    why: &'a Why,
     path: &'a [u8],
     role: Role,
     size: i64,
@@ -409,14 +433,20 @@ struct Line<'a> {
     mtime_ns: i64,
 }
 
-fn role_words(role: Role) -> &'static str {
-    match role {
+fn role_words(role: Role, why: &Why) -> String {
+    let words = match role {
         Role::Keep => "keep this one",
         Role::Extra => "extra copy",
         Role::Link => "shares the same physical file with the kept one (frees nothing)",
         Role::InExtra => "already inside a folder listed as an extra copy",
         Role::InKept => "inside a folder suggested to keep, leave it",
-    }
+        Role::Protected => "protected, leave it",
+        Role::Leave => {
+            let label = why.leave.as_ref().map_or("", |r| r.label.as_str());
+            return format!("leave alone: {label}");
+        }
+    };
+    words.into()
 }
 
 /// Spreadsheets run cells that start like a formula, so those get a mark in front.
@@ -514,7 +544,7 @@ impl Out {
             self.csv.write_record([
                 self.count.to_string(),
                 kind.to_string(),
-                role_words(line.role).to_string(),
+                safe_cell(&role_words(line.role, line.why)),
                 safe_cell(&path),
                 line.size.to_string(),
                 line.files.to_string(),

@@ -42,11 +42,12 @@ CREATE TABLE IF NOT EXISTS groups(
   id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, key_hash BLOB NOT NULL,
   members INTEGER NOT NULL, unit_size INTEGER NOT NULL, file_count INTEGER NOT NULL DEFAULT 1,
   reclaimable INTEGER NOT NULL, keeper_reason TEXT NOT NULL DEFAULT '',
-  nested INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0);
+  nested INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0, guard TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS groups_list ON groups(hidden, nested, kind, reclaimable);
 CREATE TABLE IF NOT EXISTS group_members(
   group_id INTEGER NOT NULL, item_id INTEGER NOT NULL, keeper INTEGER NOT NULL DEFAULT 0,
-  role TEXT NOT NULL DEFAULT 'extra', PRIMARY KEY(group_id, item_id)) WITHOUT ROWID;
+  role TEXT NOT NULL DEFAULT 'extra', leave_label TEXT, mark_label TEXT, inside INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(group_id, item_id)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS members_item ON group_members(item_id);
 CREATE TABLE IF NOT EXISTS skipped(
   dir_id INTEGER NOT NULL, name BLOB NOT NULL, reason TEXT NOT NULL, generation INTEGER NOT NULL,
@@ -59,9 +60,22 @@ CREATE TABLE IF NOT EXISTS spot_checks(
 CREATE TABLE IF NOT EXISTS export_jobs(
   id INTEGER PRIMARY KEY AUTOINCREMENT, created INTEGER NOT NULL, finished INTEGER, state TEXT NOT NULL,
   done INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, dropped INTEGER NOT NULL DEFAULT 0,
-  groups_out INTEGER NOT NULL DEFAULT 0, message TEXT);
+  groups_out INTEGER NOT NULL DEFAULT 0, message TEXT, shield INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS protect_marks(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, mark_key TEXT NOT NULL UNIQUE, kind TEXT NOT NULL,
+  path BLOB NOT NULL, hash BLOB, size INTEGER, mtime_ns INTEGER, files_then INTEGER NOT NULL DEFAULT 0,
+  generation INTEGER NOT NULL DEFAULT 0, set_by TEXT NOT NULL, created INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
+
+/// Columns that indexes made by an earlier version do not have yet.
+const ADDED: [(&str, &str, &str); 5] = [
+    ("groups", "guard", "TEXT NOT NULL DEFAULT ''"),
+    ("group_members", "leave_label", "TEXT"),
+    ("group_members", "mark_label", "TEXT"),
+    ("group_members", "inside", "INTEGER NOT NULL DEFAULT 0"),
+    ("export_jobs", "shield", "INTEGER NOT NULL DEFAULT 0"),
+];
 
 pub fn open(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path).context("cannot open the index")?;
@@ -78,6 +92,17 @@ pub fn create(path: &Path) -> Result<Connection> {
     let conn = open(path)?;
     conn.execute_batch(SCHEMA)
         .context("cannot set up the index")?;
+    for (table, column, kind) in ADDED {
+        let there: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+            [table, column],
+            |r| r.get(0),
+        )?;
+        if !there {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))
+                .context("cannot bring the index up to date")?;
+        }
+    }
     Ok(conn)
 }
 
@@ -99,6 +124,79 @@ pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
         params![key, value],
     )?;
     Ok(())
+}
+
+/// The id of the folder at a path below the root; the root itself for an empty path.
+pub fn dir_at(conn: &Connection, root_id: i64, path: &[u8]) -> Result<Option<i64>> {
+    let mut at: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM dirs WHERE root_id=?1 AND parent_id=0",
+            [root_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    for name in path.split(|b| *b == b'/').filter(|n| !n.is_empty()) {
+        let Some(up) = at else { return Ok(None) };
+        at = conn
+            .prepare_cached("SELECT id FROM dirs WHERE root_id=?1 AND parent_id=?2 AND name=?3")?
+            .query_row(params![root_id, up, name], |r| r.get(0))
+            .optional()?;
+    }
+    Ok(at)
+}
+
+/// The folders that directly hold the file or folder a path means. The path is in small
+/// letters and capital letters do not matter, so there can be more than one.
+pub fn holders_of(conn: &Connection, root_id: i64, path: &[String]) -> Result<Vec<i64>> {
+    let Some((last, above)) = path.split_last() else {
+        return Ok(Vec::new());
+    };
+    let mut level: Vec<i64> = dir_at(conn, root_id, b"")?.into_iter().collect();
+    for want in above {
+        let mut next = Vec::new();
+        for dir in level {
+            next.extend(named(
+                conn,
+                "SELECT id,name FROM dirs WHERE parent_id=?1",
+                dir,
+                want,
+            )?);
+        }
+        level = next;
+    }
+    let mut out = Vec::new();
+    for dir in level {
+        let mut hits = named(
+            conn,
+            "SELECT id,name FROM dirs WHERE parent_id=?1",
+            dir,
+            last,
+        )?;
+        hits.extend(named(
+            conn,
+            "SELECT id,name FROM files WHERE dir_id=?1",
+            dir,
+            last,
+        )?);
+        if !hits.is_empty() {
+            out.push(dir);
+        }
+    }
+    Ok(out)
+}
+
+/// The rows below one folder with this name; `want` is in small letters.
+pub fn named(conn: &Connection, sql: &str, parent: i64, want: &str) -> Result<Vec<i64>> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let mut rows = stmt.query([parent])?;
+    let mut hits = Vec::new();
+    while let Some(r) = rows.next()? {
+        let name: Vec<u8> = r.get(1)?;
+        if String::from_utf8_lossy(&name).to_lowercase() == want {
+            hits.push(r.get(0)?);
+        }
+    }
+    Ok(hits)
 }
 
 /// Finds the folder names from the root down to a folder, remembering recent answers.
