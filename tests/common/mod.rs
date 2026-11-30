@@ -188,6 +188,55 @@ pub fn plant(place: &Place) {
     place.put("shallow.bin", &deep);
 }
 
+/// Version history and program data, with copies of them and copies inside them.
+pub fn plant_traps(place: &Place) {
+    for top in ["Work/site", "Backup 2020/site"] {
+        place.put(&format!("{top}/index.html"), &noise(70, 120_000));
+        place.put(&format!("{top}/img/logo.png"), &noise(71, 90_000));
+        // Subversion keeps a second copy of every file.
+        place.put(
+            &format!("{top}/.svn/pristine/a0/a0.svn-base"),
+            &noise(70, 120_000),
+        );
+        place.put(&format!("{top}/.svn/wc.db"), &noise(72, 60_000));
+    }
+    for top in ["Code/tool", "Code/tool - Copy"] {
+        place.put(&format!("{top}/main.c"), &noise(73, 50_000));
+        place.put(&format!("{top}/.git/objects/ab/cd"), &noise(74, 80_000));
+        place.put(&format!("{top}/.git/HEAD"), b"ref: refs/heads/main\n");
+        place.put(
+            &format!("{top}/plugin/.git"),
+            b"gitdir: ../.git/modules/plugin\n",
+        );
+    }
+    place.put("Old/OTHER/.Hg/store/x.i", &noise(75, 70_000));
+    place.put("Old/loose-x.i", &noise(75, 70_000));
+    for top in ["Backups/AppData/Vendor", "Programs/Vendor", "Old/Vendor"] {
+        place.put(&format!("{top}/engine.dll"), &noise(76, 200_000));
+        place.put(&format!("{top}/data/cache.bin"), &noise(77, 110_000));
+    }
+    place.put("Backups/AppData/only/one.bin", &noise(78, 40_000));
+    place.put("Backups/AppData/only/two.bin", &noise(78, 40_000));
+    // The shortest path is the version history's, and the ordinary copy is the only one.
+    place.put(".svn/top.bin", &noise(80, 33_000));
+    place.put("Deep/er/top.bin", &noise(80, 33_000));
+    // Names that only look like the rules.
+    place.put("Near/my.svn/a.bin", &noise(79, 30_000));
+    place.put("Near/.gitx/a.bin", &noise(79, 30_000));
+    place.put("Backups/AppData2/a.bin", &noise(79, 30_000));
+}
+
+/// True for what the traps must never lose.
+pub fn is_trap(path: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(path).to_lowercase();
+    text.starts_with("backups/appdata/")
+        || text
+            .split('/')
+            .any(|n| matches!(n, ".svn" | ".git" | ".hg"))
+}
+
+pub const TRAP_RULE: &str = "[[root.leave_alone]]\npath='Backups/AppData'\nlabel='program data'\n";
+
 pub type Groups = BTreeSet<BTreeSet<Vec<u8>>>;
 
 /// Every finding of one kind, as sets of paths.
