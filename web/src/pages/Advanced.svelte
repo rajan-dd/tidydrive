@@ -58,7 +58,7 @@
 
 <section class="card">
   <h2>Hashes of one finding</h2>
-  <form class="filters" onsubmit={showHashes}>
+  <form class="filters short" onsubmit={showHashes}>
     <label>Finding number (from its address) <input type="number" min="1" required bind:value={wanted} /></label>
     <button>Show</button>
   </form>

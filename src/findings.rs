@@ -134,9 +134,11 @@ impl<'a> View<'a> {
         )?;
         let first = self.members(id, kind, 2)?;
         let (extra, marked, left): (i64, i64, i64) = self.conn.query_row(
-            "SELECT coalesce(sum(role IN ('extra','in_extra')),0),count(mark_label),count(leave_label)
+            // The same copies as the space counts: a folder inside an extra folder is counted there.
+            "SELECT coalesce(sum(role='extra' OR (role='in_extra' AND ?2='file')),0),
+                    count(mark_label),count(leave_label)
                FROM group_members WHERE group_id=?1",
-            [id],
+            params![id, kind],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         Ok(json!({

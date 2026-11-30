@@ -78,7 +78,7 @@
 
 <form class="card" onsubmit={add}>
   <h2>Protect a folder or a file</h2>
-  <div class="filters">
+  <div class="filters path-form">
     <label class="wide">
       Path
       <input name="path" required placeholder="Photos/2019" autocapitalize="none" spellcheck="false" bind:value={path} />

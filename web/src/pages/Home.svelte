@@ -78,7 +78,7 @@
   <section class="hero">
     <div class="headline">
       <p>You could free up to</p>
-      <p class="big">{size(home.space)}</p>
+      <p class="big" class:text={!home.lastScan}>{home.lastScan ? size(home.space) : "Not known yet"}</p>
       {#if home.lastScan}
         <div class="meter" aria-hidden="true"><span style:width={`${Math.min(100, share * 100)}%`}></span></div>
         <p class="soft">
@@ -111,7 +111,7 @@
     </p>
   </details>
   {#if home.allProtected || home.leftAlone || home.hidden}
-    <p class="chips">
+    <p class="chips state">
       {#if home.allProtected}
         <Chip icon="lock" tone="protect" text={`${plural(home.allProtected, "finding", "findings")} all protected`} />
       {/if}

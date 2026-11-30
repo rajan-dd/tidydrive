@@ -55,7 +55,10 @@
     const before = hash.split("?")[0];
     hash = location.hash.slice(2);
     // A new page: the keyboard and a screen reader start at its top.
-    if (hash.split("?")[0] !== before) main?.focus();
+    if (hash.split("?")[0] !== before) {
+      main?.focus({ preventScroll: true });
+      scrollTo(0, 0);
+    }
   }
 
   async function logOut() {

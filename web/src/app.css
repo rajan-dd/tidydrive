@@ -67,7 +67,7 @@ header {
   display: flex;
   align-items: center;
   gap: 0.5rem 1.25rem;
-  padding: 0.55rem max(1rem, calc((100vw - 66rem) / 2));
+  padding: 0.55rem max(1rem, calc((100vw - 66rem) / 2 + 1rem));
   background: color-mix(in srgb, var(--card) 86%, transparent);
   backdrop-filter: saturate(1.4) blur(12px);
   border-bottom: 1px solid var(--line);
@@ -120,6 +120,7 @@ main { max-width: 66rem; margin: 0 auto; padding: 1.25rem 1rem 4rem; }
 }
 .hero p { margin: 0; }
 .hero .big { font-size: clamp(2.8rem, 8vw, 4.4rem); font-weight: 750; line-height: 1.08; letter-spacing: -0.035em; font-variant-numeric: tabular-nums; margin: 0.1rem 0 0.75rem; }
+.hero .big.text { font-size: clamp(1.8rem, 5vw, 2.6rem); }
 .hero .soft { color: var(--hero-soft); font-size: 0.95rem; }
 .meter { height: 0.5rem; border-radius: 999px; background: var(--hero-tile-on); overflow: hidden; margin-bottom: 0.5rem; }
 .meter span { display: block; height: 100%; min-width: 0.5rem; border-radius: inherit; background: var(--hero-ink); transform-origin: left; animation: grow 700ms cubic-bezier(0.2, 0.7, 0.3, 1); }
@@ -178,7 +179,8 @@ a.tile:hover { background: var(--hero-tile-on); transform: translateY(-1px); }
 .summary .frees strong { font-size: 1.7rem; letter-spacing: -0.02em; color: var(--accent); }
 .summary .why { grid-column: 1 / -1; display: flex; gap: 0.6rem; margin: 0.4rem 0 0; padding: 0.7rem 0.85rem; border-radius: 10px; background: var(--sunk); }
 .summary .why .icon { margin-top: 0.2em; color: var(--accent); }
-.copies, .marks { display: grid; gap: 0.75rem; }
+.copies, .marks { display: grid; gap: 0.75rem; margin-bottom: 1.25rem; }
+.state { margin: 0 0 1rem; }
 .copy, .mark { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.5rem 1rem; align-items: center; margin: 0; border-left: 4px solid var(--edge); }
 .copy .buttons { margin: 0; }
 .copy.keep { border-left-color: var(--keep); }
@@ -202,6 +204,8 @@ dialog .notice, form .notice { margin: 0.75rem 0 0; }
 
 /* ---- Controls ---- */
 button, input, select { font: inherit; border-radius: 10px; border: 1px solid var(--edge); padding: 0.55rem 0.85rem; max-width: 100%; color: inherit; background: var(--card); }
+input:not([type='checkbox'], [type='radio']), select, button:not(.small) { min-height: 2.85rem; }
+select { padding-inline: 0.65rem 0.4rem; text-overflow: ellipsis; }
 input::placeholder { color: var(--muted); opacity: 0.8; }
 button { display: inline-flex; align-items: center; justify-content: center; gap: 0.5rem; background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; cursor: pointer; transition: filter var(--quick), background var(--quick), border-color var(--quick), transform var(--quick); }
 button:hover:not(:disabled) { filter: brightness(1.08); }
@@ -219,12 +223,15 @@ button:disabled { opacity: 0.5; cursor: default; }
 .buttons { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 0.7rem 0 0; }
 .buttons.end { justify-content: flex-end; }
 .filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr)); gap: 0.85rem; align-items: end; }
-.filters label, .field, section > label { display: grid; gap: 0.25rem; color: var(--muted); font-size: 0.9rem; font-weight: 500; }
+.filters label, .field, section > label { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.25rem; color: var(--muted); font-size: 0.9rem; font-weight: 500; }
 .filters input, .filters select, .field select { width: 100%; color: var(--ink); font-weight: 400; }
+.filters.path-form { grid-template-columns: minmax(0, 1fr) minmax(18rem, auto) minmax(9rem, auto); }
+.filters.path-form .wide { grid-column: auto; }
 .filters .wide { grid-column: span 2; }
+.filters.short { grid-template-columns: minmax(0, 18rem) auto; justify-content: start; }
 .filters .tick { display: flex; align-items: center; gap: 0.55rem; min-height: 2.8rem; grid-column: 1 / -2; }
 .filters .tick input { width: 1.15rem; height: 1.15rem; margin: 0; flex: none; }
-progress { width: 100%; height: 0.6rem; border: 0; border-radius: 999px; overflow: hidden; background: var(--line); }
+progress { display: block; width: 100%; margin: 0.5rem 0 1rem; height: 0.6rem; border: 0; border-radius: 999px; overflow: hidden; background: var(--line); }
 progress::-webkit-progress-bar { background: var(--line); }
 progress::-webkit-progress-value { background: var(--accent); border-radius: 999px; transition: width 400ms; }
 progress::-moz-progress-bar { background: var(--accent); border-radius: 999px; }
@@ -249,7 +256,7 @@ dialog h1 { display: flex; align-items: center; gap: 0.55rem; font-size: 1.25rem
 @media (max-width: 1100px) { header nav .icon { display: none; } }
 @media (max-width: 940px) {
   main { padding: 1rem 0.85rem 7rem; }
-  header { padding: 0.5rem 0.85rem; justify-content: space-between; backdrop-filter: none; background: var(--card); }
+  header { gap: 0.5rem; padding: 0.5rem 0.85rem; justify-content: space-between; backdrop-filter: none; background: var(--card); }
   .pill { margin-left: auto; }
   header nav {
     position: fixed;
@@ -259,7 +266,7 @@ dialog h1 { display: flex; align-items: center; gap: 0.55rem; font-size: 1.25rem
     background: var(--card);
     border-top: 1px solid var(--line);
   }
-  header nav a { flex: 1; flex-direction: column; gap: 0.1rem; padding: 0.35rem 0.1rem; border-radius: 12px; font-size: 0.72rem; }
+  header nav a { flex: 1 1 0; min-width: 0; flex-direction: column; gap: 0.1rem; padding: 0.35rem 0; border-radius: 12px; font-size: min(0.72rem, 3.1vw); }
   header nav .icon { display: block; width: 1.45rem; height: 1.45rem; }
   .wide-only { display: none; }
   .narrow-only { display: block; }
@@ -276,7 +283,9 @@ dialog h1 { display: flex; align-items: center; gap: 0.55rem; font-size: 1.25rem
   .copy, .mark { grid-template-columns: minmax(0, 1fr); }
   .copy .buttons button, .mark > button { flex: 1; min-height: 2.75rem; }
   .mark .badge { display: none; }
-  .filters { grid-template-columns: 1fr 1fr; }
+  .filters, .filters.path-form, .filters.short { grid-template-columns: 1fr 1fr; }
+  .filters > label:first-child, .filters.path-form > *, .filters.short > * { grid-column: 1 / -1; }
+  .filters.path-form .wide { grid-column: 1 / -1; }
   .filters .wide, .filters .tick, .filters button { grid-column: 1 / -1; }
   .buttons.end button { flex: 1; }
 }
