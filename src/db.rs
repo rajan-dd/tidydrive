@@ -1,0 +1,177 @@
+//! The SQLite index: schema, opening it, and turning row ids back into paths.
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::Duration;
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS roots(
+  id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+  hidden_prefixes TEXT NOT NULL DEFAULT '[]');
+CREATE TABLE IF NOT EXISTS runs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, root_id INTEGER NOT NULL, generation INTEGER NOT NULL DEFAULT 0,
+  started INTEGER NOT NULL, finished INTEGER, phase TEXT NOT NULL, cursor INTEGER NOT NULL DEFAULT 0,
+  state TEXT NOT NULL, message TEXT, root_dev INTEGER NOT NULL DEFAULT 0,
+  bytes_read INTEGER NOT NULL DEFAULT 0, bytes_total INTEGER NOT NULL DEFAULT 0,
+  files_seen INTEGER NOT NULL DEFAULT 0, dirs_seen INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS dirs(
+  id INTEGER PRIMARY KEY, root_id INTEGER NOT NULL, parent_id INTEGER NOT NULL, depth INTEGER NOT NULL,
+  name BLOB NOT NULL, mtime_ns INTEGER NOT NULL DEFAULT 0, generation INTEGER NOT NULL,
+  walked INTEGER NOT NULL DEFAULT 0, listed_whole INTEGER NOT NULL DEFAULT 0,
+  fingerprint BLOB, total_size INTEGER NOT NULL DEFAULT 0, file_count INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(root_id, parent_id, name));
+CREATE INDEX IF NOT EXISTS dirs_parent ON dirs(parent_id);
+CREATE INDEX IF NOT EXISTS dirs_walk ON dirs(generation, walked, id);
+CREATE INDEX IF NOT EXISTS dirs_depth ON dirs(generation, depth, id);
+CREATE INDEX IF NOT EXISTS dirs_fingerprint ON dirs(fingerprint) WHERE fingerprint IS NOT NULL;
+CREATE TABLE IF NOT EXISTS files(
+  id INTEGER PRIMARY KEY, dir_id INTEGER NOT NULL, name BLOB NOT NULL, ext TEXT NOT NULL DEFAULT '',
+  size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, ctime_ns INTEGER NOT NULL,
+  dev INTEGER NOT NULL, ino INTEGER NOT NULL, nlink INTEGER NOT NULL,
+  partial_hash BLOB, full_hash BLOB, hashed_at INTEGER,
+  generation INTEGER NOT NULL, status TEXT NOT NULL,
+  UNIQUE(dir_id, name));
+CREATE INDEX IF NOT EXISTS files_size ON files(size);
+CREATE INDEX IF NOT EXISTS files_hash ON files(full_hash) WHERE full_hash IS NOT NULL;
+CREATE INDEX IF NOT EXISTS files_inode ON files(dev, ino);
+CREATE INDEX IF NOT EXISTS files_status ON files(status);
+CREATE TABLE IF NOT EXISTS queue(seq INTEGER PRIMARY KEY, file_id INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS groups(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, key_hash BLOB NOT NULL,
+  members INTEGER NOT NULL, unit_size INTEGER NOT NULL, file_count INTEGER NOT NULL DEFAULT 1,
+  reclaimable INTEGER NOT NULL, keeper_reason TEXT NOT NULL DEFAULT '',
+  nested INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS groups_list ON groups(hidden, nested, kind, reclaimable);
+CREATE TABLE IF NOT EXISTS group_members(
+  group_id INTEGER NOT NULL, item_id INTEGER NOT NULL, keeper INTEGER NOT NULL DEFAULT 0,
+  role TEXT NOT NULL DEFAULT 'extra', PRIMARY KEY(group_id, item_id)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS members_item ON group_members(item_id);
+CREATE TABLE IF NOT EXISTS skipped(
+  dir_id INTEGER NOT NULL, name BLOB NOT NULL, reason TEXT NOT NULL, generation INTEGER NOT NULL,
+  PRIMARY KEY(dir_id, name)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY CHECK(id = 1), password TEXT NOT NULL, changed INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions(token_hash BLOB PRIMARY KEY, created INTEGER NOT NULL, last_seen INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS spot_checks(
+  id INTEGER PRIMARY KEY, kind TEXT NOT NULL, key_hash BLOB NOT NULL, picked INTEGER NOT NULL,
+  mark TEXT, marked INTEGER);
+CREATE TABLE IF NOT EXISTS export_jobs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, created INTEGER NOT NULL, finished INTEGER, state TEXT NOT NULL,
+  done INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, dropped INTEGER NOT NULL DEFAULT 0,
+  groups_out INTEGER NOT NULL DEFAULT 0, message TEXT);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+";
+
+pub fn open(path: &Path) -> Result<Connection> {
+    let conn = Connection::open(path).context("cannot open the index")?;
+    conn.busy_timeout(Duration::from_secs(30))?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "cache_size", -32_000)?;
+    // Sorting large sets goes to disk beside the index, not to memory.
+    conn.pragma_update(None, "temp_store", "FILE")?;
+    Ok(conn)
+}
+
+pub fn create(path: &Path) -> Result<Connection> {
+    let conn = open(path)?;
+    conn.execute_batch(SCHEMA)
+        .context("cannot set up the index")?;
+    Ok(conn)
+}
+
+pub fn now() -> i64 {
+    chrono::Local::now().timestamp()
+}
+
+pub fn setting(conn: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row("SELECT value FROM settings WHERE key=?1", [key], |r| {
+            r.get(0)
+        })
+        .optional()?)
+}
+
+pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=?2",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+/// Finds the folder names from the root down to a folder, remembering recent answers.
+#[derive(Default)]
+pub struct Paths {
+    known: HashMap<i64, (i64, Vec<u8>)>,
+}
+
+impl Paths {
+    /// Names from just under the root to the folder itself; empty for the root.
+    pub fn names(&mut self, conn: &Connection, dir_id: i64) -> Result<Vec<Vec<u8>>> {
+        let mut names = Vec::new();
+        let mut at = dir_id;
+        loop {
+            if self.known.len() > 20_000 {
+                self.known.clear();
+            }
+            let (parent, name) = match self.known.get(&at) {
+                Some(hit) => hit.clone(),
+                None => {
+                    let row: (i64, Vec<u8>) = conn
+                        .prepare_cached("SELECT parent_id, name FROM dirs WHERE id=?1")?
+                        .query_row([at], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                    self.known.insert(at, row.clone());
+                    row
+                }
+            };
+            if parent == 0 {
+                break;
+            }
+            names.push(name);
+            at = parent;
+        }
+        names.reverse();
+        Ok(names)
+    }
+
+    /// The folder's own id and the ids of every folder above it, root last.
+    pub fn chain(&mut self, conn: &Connection, dir_id: i64) -> Result<Vec<i64>> {
+        self.names(conn, dir_id)?;
+        let mut ids = vec![dir_id];
+        let mut at = dir_id;
+        loop {
+            let parent: i64 = match self.known.get(&at) {
+                Some((parent, _)) => *parent,
+                None => conn
+                    .prepare_cached("SELECT parent_id FROM dirs WHERE id=?1")?
+                    .query_row([at], |r| r.get(0))?,
+            };
+            if parent == 0 {
+                return Ok(ids);
+            }
+            ids.push(parent);
+            at = parent;
+        }
+    }
+
+    /// The path below the root as raw bytes, with "/" between names.
+    pub fn bytes(
+        &mut self,
+        conn: &Connection,
+        dir_id: i64,
+        file: Option<&[u8]>,
+    ) -> Result<Vec<u8>> {
+        let mut names = self.names(conn, dir_id)?;
+        if let Some(file) = file {
+            names.push(file.to_vec());
+        }
+        Ok(names.join(&b'/'))
+    }
+}
+
+/// A path fit for a page: bytes that are not valid text show as a question mark sign.
+pub fn lossy(path: &[u8]) -> String {
+    String::from_utf8_lossy(path).into_owned()
+}

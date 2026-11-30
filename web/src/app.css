@@ -1,0 +1,87 @@
+/* All pages after logging in. Colours live only here at the top. */
+:root {
+  color-scheme: light;
+  --ink: #1c2b2a;
+  --muted: #556866;
+  --paper: #f3f6f5;
+  --card: #ffffff;
+  --line: #d5dfdd;
+  --accent: #1f5f5b;
+  --accent-soft: #e3efed;
+  --warn: #7a4b00;
+  --warn-soft: #fff3dc;
+  --danger: #a3261b;
+  --danger-soft: #fbe9e7;
+  font: 16px/1.5 system-ui, sans-serif;
+  color: var(--ink);
+  background: var(--paper);
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; }
+h1 { font-size: 1.4rem; line-height: 1.3; margin: 1rem 0 0.75rem; }
+h2 { font-size: 1.05rem; margin: 0 0 0.5rem; }
+p { margin: 0.35rem 0; }
+a { color: var(--accent); }
+ul { padding-left: 1.2rem; }
+
+header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 1rem;
+  padding: 0.6rem 1rem;
+  background: var(--card);
+  border-bottom: 1px solid var(--line);
+}
+.brand { font-weight: 700; font-size: 1.1rem; text-decoration: none; }
+header nav { display: flex; gap: 0.25rem; flex: 1; overflow-x: auto; }
+header nav a { padding: 0.45rem 0.6rem; border-radius: 8px; text-decoration: none; color: var(--ink); white-space: nowrap; }
+header nav a[aria-current="page"] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+@media (max-width: 560px) {
+  header nav { order: 3; flex-basis: 100%; }
+  header { justify-content: space-between; }
+  header nav a { padding: 0.5rem 0.5rem; }
+}
+
+main { max-width: 60rem; margin: 0 auto; padding: 0 1rem 3rem; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 1rem; margin: 0 0 1rem; }
+.hero .big { font-size: clamp(2.2rem, 10vw, 3.2rem); font-weight: 700; line-height: 1.15; color: var(--accent); }
+.muted { color: var(--muted); }
+.warn { background: var(--warn-soft); color: var(--warn); border-radius: 8px; padding: 0.6rem 0.8rem; margin: 0.8rem 0; }
+.path, .hash { overflow-wrap: anywhere; }
+.hash { font-family: ui-monospace, monospace; font-size: 0.85rem; white-space: pre-wrap; }
+.tag { display: inline-block; font-size: 0.8rem; background: var(--accent-soft); color: var(--accent); border-radius: 6px; padding: 0.05rem 0.45rem; }
+.tag.bad { background: var(--danger-soft); color: var(--danger); }
+
+.plain, .list { list-style: none; padding: 0; margin: 0; }
+.list.card { padding: 0.25rem 1rem; margin-bottom: 1rem; }
+.plain > li:not(.card) { padding: 0.35rem 0; }
+.finding a { display: grid; grid-template-columns: auto 1fr auto; gap: 0.3rem 0.75rem; align-items: baseline; padding: 0.65rem 0; color: inherit; text-decoration: none; }
+.finding + .finding { border-top: 1px solid var(--line); }
+.finding a:hover .path { text-decoration: underline; }
+/* A very long path must not fill the screen; its own page shows all of it. */
+.finding .path { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; line-clamp: 4; overflow: hidden; }
+.finding strong { white-space: nowrap; }
+@media (max-width: 560px) {
+  .finding a { grid-template-columns: auto 1fr; }
+  .finding strong { grid-row: 1; grid-column: 2; text-align: right; }
+  .finding .path { grid-column: 1 / -1; }
+}
+.copy.keep { border-color: var(--accent); }
+
+button, input, select { font: inherit; border-radius: 8px; border: 1px solid #9fb3b0; padding: 0.5rem 0.75rem; max-width: 100%; }
+button { background: var(--accent); border-color: var(--accent); color: #fff; cursor: pointer; }
+button.quiet { background: transparent; color: var(--accent); }
+button.danger:not(.quiet) { background: var(--danger); border-color: var(--danger); }
+button.danger.quiet { color: var(--danger); border-color: var(--danger); }
+button.small { padding: 0.3rem 0.7rem; font-size: 0.9rem; min-height: 2.25rem; }
+button:disabled { opacity: 0.5; cursor: default; }
+:focus-visible { outline: 3px solid #7fb8b2; outline-offset: 1px; }
+.buttons { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 0.6rem 0; }
+.filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: 0.75rem; align-items: end; }
+.filters label, section > label { display: grid; gap: 0.2rem; color: var(--muted); font-size: 0.9rem; }
+.filters input, .filters select { width: 100%; }
+progress { width: 100%; height: 0.8rem; accent-color: var(--accent); }
+.pager { display: flex; gap: 1rem; align-items: center; justify-content: center; margin: 0.75rem 0; }
+.offscreen { position: fixed; left: -100vw; top: 0; }

@@ -1,0 +1,368 @@
+//! The planted tree, and an independent check that reads everything itself.
+#![allow(dead_code, clippy::type_complexity)]
+
+use rusqlite::Connection;
+use rustix::fd::{AsFd, OwnedFd};
+use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use tidydrive::config::Config;
+use tidydrive::db::{self, Paths};
+use tidydrive::gate::Gate;
+use tidydrive::scan;
+
+pub struct Place {
+    pub dir: tempfile::TempDir,
+}
+
+impl Place {
+    pub fn new() -> Place {
+        let place = Place {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        std::fs::create_dir(place.root()).unwrap();
+        place
+    }
+    pub fn root(&self) -> PathBuf {
+        self.dir.path().join("root")
+    }
+    pub fn put(&self, path: &str, content: &[u8]) {
+        self.put_raw(path.as_bytes(), content);
+    }
+    pub fn put_raw(&self, path: &[u8], content: &[u8]) {
+        let path = self.root().join(OsStr::from_bytes(path));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    pub fn link(&self, from: &str, to: &str) {
+        let to = self.root().join(to);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::hard_link(self.root().join(from), to).unwrap();
+    }
+    pub fn config_text(&self, extra: &str) -> String {
+        format!(
+            "data_dir='{}'\n[root]\nname='Archive'\npath='{}'\nrequire_read_only=false\n\
+             [rates]\noffice_mb_per_s=1000000\nother_mb_per_s=1000000\nstats_per_s=10000000\n\
+             [pause]\nstart='04:00'\nend='04:00'\n[scan]\nfresh_minutes=0\n{extra}",
+            self.dir.path().join("data").display(),
+            self.root().display()
+        )
+    }
+    pub fn config(&self, extra: &str) -> Config {
+        let config: Config = toml::from_str(&self.config_text(extra)).unwrap();
+        config.prepare_data_dir().unwrap();
+        db::create(&config.db_path()).unwrap();
+        config
+    }
+    pub fn gate(&self, config: &Config) -> Gate {
+        Gate::new(config.schedule().unwrap())
+    }
+    /// A whole scan, from the start.
+    pub fn scan(&self, config: &Config) -> Connection {
+        self.scan_with(config, &self.gate(config))
+    }
+    pub fn scan_with(&self, config: &Config, gate: &Gate) -> Connection {
+        let mut conn = db::open(&config.db_path()).unwrap();
+        let root = scan::root_id(&conn, config).unwrap();
+        scan::groups::refresh_hidden(&mut conn, root, &config.root.hidden_prefixes).unwrap();
+        let run = scan::begin(&conn, config).unwrap();
+        scan::run(conn, config, gate, run).unwrap();
+        db::open(&config.db_path()).unwrap()
+    }
+}
+
+/// Bytes that look random but are the same every time.
+pub fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    blake3::Hasher::new()
+        .update(&seed.to_le_bytes())
+        .finalize_xof()
+        .fill(&mut out);
+    out
+}
+
+pub fn with_byte_flipped(content: &[u8], at: usize) -> Vec<u8> {
+    let mut out = content.to_vec();
+    out[at] ^= 1;
+    out
+}
+
+/// The path of the planted ~5,000-byte file: 20 folders of 250 bytes.
+pub fn deep_names() -> Vec<String> {
+    (0..20)
+        .map(|i| format!("{i:02}{}", "d".repeat(248)))
+        .collect()
+}
+
+pub fn put_deep(place: &Place, content: &[u8]) {
+    let mut fd = rustix::fs::openat(CWD, place.root(), OFlags::DIRECTORY, Mode::empty()).unwrap();
+    for name in deep_names() {
+        rustix::fs::mkdirat(&fd, &name, Mode::from(0o755)).unwrap();
+        fd = rustix::fs::openat(&fd, &name, OFlags::DIRECTORY, Mode::empty()).unwrap();
+    }
+    let file = rustix::fs::openat(
+        &fd,
+        "deep.bin",
+        OFlags::WRONLY | OFlags::CREATE,
+        Mode::from(0o644),
+    )
+    .unwrap();
+    rustix::io::write(&file, content).unwrap();
+}
+
+pub fn plant(place: &Place) {
+    let big = noise(1, 1_500_000);
+    let huge = noise(2, 65 * 1024 * 1024);
+    let small = noise(3, 40_000);
+    // Exact copies.
+    place.put("Photos/a.jpg", &big);
+    place.put("Photos/sub/b.jpg", &small);
+    place.put("Photos/empty.txt", b"");
+    place.put("Backup 2019/Photos/a.jpg", &big);
+    place.put("Backup 2019/Photos/sub/b.jpg", &small);
+    place.put("Backup 2019/Photos/empty.txt", b"");
+    place.put("loose/copy of a.jpg", &big);
+    // One byte different: in the middle (the part a partial hash does not see), at the end,
+    // and at the start.
+    place.put("near/middle.jpg", &with_byte_flipped(&big, 400_000));
+    place.put("near/end.jpg", &with_byte_flipped(&big, big.len() - 1));
+    place.put("near/start.jpg", &with_byte_flipped(&big, 0));
+    place.put("near/small-mid.jpg", &with_byte_flipped(&small, 20_000));
+    place.put("huge/one.bin", &huge);
+    place.put("huge/two.bin", &huge);
+    place.put(
+        "huge/quarter.bin",
+        &with_byte_flipped(&huge, huge.len() / 4),
+    );
+    place.put("huge/mid.bin", &with_byte_flipped(&huge, huge.len() / 2));
+    // Hard links only: one physical file, so not a finding.
+    place.put("links/only.bin", &noise(4, 300_000));
+    place.link("links/only.bin", "links/again.bin");
+    // Hard links plus a real copy: a finding that frees one file.
+    place.put("links/x.bin", &noise(5, 300_000));
+    place.link("links/x.bin", "links/x-link.bin");
+    place.put("links/x-copy.bin", &noise(5, 300_000));
+    // Symlinks, a pipe and empty files.
+    std::os::unix::fs::symlink("Photos/a.jpg", place.root().join("sym")).unwrap();
+    std::os::unix::fs::symlink(place.root(), place.root().join("loose/loop")).unwrap();
+    rustix::fs::mknodat(
+        CWD,
+        place.root().join("pipe"),
+        FileType::Fifo,
+        Mode::from(0o644),
+        0,
+    )
+    .unwrap();
+    place.put("e1.txt", b"");
+    place.put("e2.txt", b"");
+    // Names that are not valid text, names differing only by case.
+    place.put_raw(b"odd/\xff\xfe.bin", &noise(6, 5000));
+    place.put_raw(b"odd/ok.bin", &noise(6, 5000));
+    place.put("case/File.txt", &noise(7, 3000));
+    place.put("case/file.TXT", &noise(7, 3000));
+    // A subset folder and a folder with one file renamed: not equal folders.
+    place.put("Subset/a.jpg", &big);
+    place.put("Renamed/z.jpg", &big);
+    place.put("Renamed/sub/b.jpg", &small);
+    place.put("Renamed/empty.txt", b"");
+    // Equal, but with a symlink inside, so no folder finding.
+    place.put("withlink1/f.bin", &noise(8, 9000));
+    place.put("withlink2/f.bin", &noise(8, 9000));
+    for d in ["withlink1", "withlink2"] {
+        std::os::unix::fs::symlink("f.bin", place.root().join(d).join("s")).unwrap();
+    }
+    // Only empty files: ignored.
+    place.put("void1/x", b"");
+    place.put("void2/x", b"");
+    // Never entered.
+    place.put(".zfs/snapshot/a.jpg", &big);
+    place.put("loose/.tidydrive-safebin/a.jpg", &big);
+    // Hidden.
+    place.put("Private-configs/vpn.conf", &noise(9, 7000));
+    place.put("loose/vpn-copy.conf", &noise(9, 7000));
+    let deep = noise(10, 12_000);
+    put_deep(place, &deep);
+    place.put("shallow.bin", &deep);
+}
+
+pub type Groups = BTreeSet<BTreeSet<Vec<u8>>>;
+
+/// Every finding of one kind, as sets of paths.
+pub fn groups(conn: &Connection, kind: &str, only: &str) -> Groups {
+    let mut out: BTreeMap<i64, BTreeSet<Vec<u8>>> = BTreeMap::new();
+    let mut paths = Paths::default();
+    let sql = if kind == "file" {
+        format!(
+            "SELECT g.id,f.dir_id,f.name FROM groups g JOIN group_members m ON m.group_id=g.id
+                 JOIN files f ON f.id=m.item_id WHERE g.kind='file' AND {only}"
+        )
+    } else {
+        format!(
+            "SELECT g.id,m.item_id,NULL FROM groups g JOIN group_members m ON m.group_id=g.id
+                 WHERE g.kind='folder' AND {only}"
+        )
+    };
+    let mut stmt = conn.prepare(&sql).unwrap();
+    let mut rows = stmt.query([]).unwrap();
+    while let Some(r) = rows.next().unwrap() {
+        let name: Option<Vec<u8>> = r.get(2).unwrap();
+        let path = paths
+            .bytes(conn, r.get(1).unwrap(), name.as_deref())
+            .unwrap();
+        out.entry(r.get(0).unwrap()).or_default().insert(path);
+    }
+    out.into_values().collect()
+}
+
+pub fn set(paths: &[&str]) -> BTreeSet<Vec<u8>> {
+    paths.iter().map(|p| p.as_bytes().to_vec()).collect()
+}
+
+pub struct Seen {
+    pub inode: u64,
+    pub content: blake3::Hash,
+    pub size: u64,
+}
+
+/// Reads the whole tree on its own, by handles, so that long paths work.
+pub fn read_all(root: &Path) -> (BTreeMap<Vec<u8>, Seen>, String) {
+    let fd = rustix::fs::openat(CWD, root, OFlags::DIRECTORY, Mode::empty()).unwrap();
+    let mut files = BTreeMap::new();
+    let mut facts = BTreeMap::new();
+    visit(&fd, b"", &mut files, &mut facts);
+    let mut whole = String::new();
+    for (path, line) in facts {
+        whole.push_str(&format!(
+            "{} {line}\n",
+            String::from_utf8_lossy(&path).escape_default()
+        ));
+    }
+    (files, whole)
+}
+
+fn visit(
+    fd: &OwnedFd,
+    at: &[u8],
+    files: &mut BTreeMap<Vec<u8>, Seen>,
+    facts: &mut BTreeMap<Vec<u8>, String>,
+) {
+    for entry in Dir::read_from(fd.as_fd()).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        let mut path = at.to_vec();
+        if !path.is_empty() {
+            path.push(b'/');
+        }
+        path.extend(name.to_bytes());
+        let st = rustix::fs::statat(fd, name, AtFlags::SYMLINK_NOFOLLOW).unwrap();
+        let kind = FileType::from_raw_mode(st.st_mode);
+        let mut line = format!(
+            "{kind:?} {} {}.{} {}.{} {} {:o} {}",
+            st.st_size,
+            st.st_mtime,
+            st.st_mtime_nsec,
+            st.st_ctime,
+            st.st_ctime_nsec,
+            st.st_ino,
+            st.st_mode,
+            st.st_nlink
+        );
+        match kind {
+            FileType::Directory => {
+                let sub = rustix::fs::openat(fd, name, OFlags::DIRECTORY, Mode::empty()).unwrap();
+                visit(&sub, &path, files, facts);
+            }
+            FileType::RegularFile => {
+                let file = rustix::fs::openat(fd, name, OFlags::RDONLY, Mode::empty()).unwrap();
+                let mut content = Vec::new();
+                std::fs::File::from(file).read_to_end(&mut content).unwrap();
+                let content = blake3::hash(&content);
+                line.push_str(&content.to_hex());
+                files.insert(
+                    path.clone(),
+                    Seen {
+                        inode: st.st_ino,
+                        content,
+                        size: st.st_size as u64,
+                    },
+                );
+            }
+            _ => {}
+        }
+        facts.insert(path, line);
+    }
+}
+
+/// What the file findings should be, worked out from the bytes alone.
+pub fn expected_files(root: &Path) -> Groups {
+    let (files, _) = read_all(root);
+    let mut by_content: BTreeMap<[u8; 32], (BTreeSet<Vec<u8>>, BTreeSet<u64>)> = BTreeMap::new();
+    for (path, seen) in files {
+        let left_out = path
+            .split(|b| *b == b'/')
+            .any(|n| n == b".zfs" || n == b".tidydrive-safebin");
+        if seen.size == 0 || left_out {
+            continue;
+        }
+        let entry = by_content.entry(*seen.content.as_bytes()).or_default();
+        entry.0.insert(path);
+        entry.1.insert(seen.inode);
+    }
+    by_content
+        .into_values()
+        .filter(|(_, inodes)| inodes.len() > 1)
+        .map(|(p, _)| p)
+        .collect()
+}
+
+/// Everything a scan decides, without ids or times, to compare two scans.
+pub fn picture(conn: &Connection) -> String {
+    let mut out = String::new();
+    let mut paths = Paths::default();
+    let mut lines = BTreeSet::new();
+    let mut stmt = conn
+        .prepare("SELECT dir_id,name,size,hex(partial_hash),hex(full_hash),status FROM files WHERE status<>'gone'")
+        .unwrap();
+    let mut rows = stmt.query([]).unwrap();
+    while let Some(r) = rows.next().unwrap() {
+        let name: Vec<u8> = r.get(1).unwrap();
+        let path = paths.bytes(conn, r.get(0).unwrap(), Some(&name)).unwrap();
+        lines.insert(format!(
+            "{} {} {} {} {}",
+            hex::encode(path),
+            r.get::<_, i64>(2).unwrap(),
+            r.get::<_, String>(3).unwrap(),
+            r.get::<_, String>(4).unwrap(),
+            r.get::<_, String>(5).unwrap()
+        ));
+    }
+    for kind in ["file", "folder"] {
+        for only in ["nested=0", "nested=1", "hidden=1", "reclaimable>0"] {
+            lines.insert(format!("{kind} {only} {:?}", groups(conn, kind, only)));
+        }
+    }
+    for sql in [
+        "SELECT kind||hex(key_hash)||' '||members||' '||unit_size||' '||file_count||' '||reclaimable||keeper_reason||nested||hidden FROM groups",
+        "SELECT hex(fingerprint)||' '||total_size||' '||file_count||' '||depth||' '||hex(name) FROM dirs",
+        "SELECT hex(name)||reason FROM skipped",
+    ] {
+        let mut stmt = conn.prepare(sql).unwrap();
+        for row in stmt
+            .query_map([], |r| r.get::<_, Option<String>>(0))
+            .unwrap()
+        {
+            lines.insert(row.unwrap().unwrap_or_default());
+        }
+    }
+    for line in lines {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}

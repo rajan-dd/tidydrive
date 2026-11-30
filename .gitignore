@@ -1,0 +1,17 @@
+# Built files
+/target
+node_modules/
+dist/
+/tests/tmp
+
+# The index, and local settings
+*.db
+*.db-wal
+*.db-shm
+/config.toml
+*.local.toml
+.env
+.env.*
+
+*.bundle
+*.log

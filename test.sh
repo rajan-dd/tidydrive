@@ -1,0 +1,20 @@
+#!/bin/sh
+# Every check, in one command. rmlint is used when it is installed (or named in RMLINT).
+set -e
+cd "$(dirname "$0")"
+[ -f "$HOME/.local/opt/rust-1.91/env.sh" ] && . "$HOME/.local/opt/rust-1.91/env.sh"
+say() { printf '\n== %s\n' "$1"; }
+say "pages: install, types, build"
+(cd web && npm ci --ignore-scripts --no-audit --no-fund && npm run -s check && npm run -s build)
+say "no writing calls where the tree is read"; scripts/check-readonly.sh
+say "layout and lint"; cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings
+say "release build"; cargo build --release --locked --examples --bins
+say "tests"; cargo test --locked
+say "read-only mount"; scripts/test-ro-mount.sh target/release/examples/plant target/release/tidydrive
+say "rmlint"
+RMLINT=${RMLINT:-$(command -v rmlint || ls "$HOME/.local/opt/rmlint/usr/bin/rmlint" 2>/dev/null || true)}
+if [ -n "$RMLINT" ]; then scripts/test-rmlint.sh target/release/examples/plant target/release/tidydrive "$RMLINT"; else echo "rmlint: NOT RUN (not installed)"; fi
+say "known holes in libraries"
+if command -v cargo-audit > /dev/null; then cargo audit; else echo "cargo audit: NOT RUN (not installed)"; fi
+(cd web && npm audit)
+say "ALL CHECKS PASSED"

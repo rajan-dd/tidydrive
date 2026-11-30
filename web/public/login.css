@@ -1,0 +1,11 @@
+/* The log-in page. It is the only page that shows before logging in, so it stands alone. */
+:root { color-scheme: light; font: 16px/1.5 system-ui, sans-serif; color: #1c2b2a; background: #f3f6f5; }
+body { margin: 0; }
+main { max-width: 22rem; margin: 15vh auto 0; padding: 0 1rem; }
+h1 { color: #1f5f5b; margin: 0 0 1rem; }
+form { display: grid; gap: 0.5rem; background: #fff; border: 1px solid #d5dfdd; border-radius: 10px; padding: 1.25rem; }
+input, button { font: inherit; padding: 0.6rem 0.75rem; border-radius: 8px; border: 1px solid #9fb3b0; }
+button { background: #1f5f5b; color: #fff; border-color: #1f5f5b; margin-top: 0.5rem; cursor: pointer; }
+button:disabled { opacity: 0.6; }
+input:focus-visible, button:focus-visible { outline: 3px solid #7fb8b2; outline-offset: 1px; }
+#message { color: #a3261b; margin: 0; min-height: 1.5em; }

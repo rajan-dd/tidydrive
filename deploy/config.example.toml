@@ -1,0 +1,40 @@
+# /etc/tidydrive/config.toml - mode 0600, owned by the tidydrive user.
+data_dir = "/var/lib/tidydrive"
+
+# The exact addresses to listen on: your own network. Never 0.0.0.0 or [::].
+bind = ["192.0.2.10:8420"]               # an example; change to this machine's own address
+allowed_cidrs = ["127.0.0.0/8", "::1/128", "192.0.2.0/24", "10.0.0.0/24"]   # examples; use your own networks
+# Other names used in the browser's address bar, with the port.
+allowed_hosts = []
+# Refuse to run if the machine's clock is in another zone (the pause is in local time).
+expected_utc_offset = "+00:00"
+
+[root]
+name = "Archive"
+path = "/srv/archive"
+require_read_only = true
+# Findings that touch these folders are never shown or exported.
+hidden_prefixes = ["Private-configs"]
+
+[rates]
+office_mb_per_s = 20.0
+other_mb_per_s = 60.0
+stats_per_s = 2000.0
+office_start = "09:00"
+office_end = "19:00"
+# The days when the slower office speed is used.
+office_days = ["Mon", "Tue", "Wed", "Thu", "Fri"]
+
+# Nothing at all is read from the root in this window (backups and scrubs).
+[pause]
+start = "00:15"
+end = "07:00"
+
+[scan]
+fresh_minutes = 10
+
+[login]
+idle_minutes = 30
+max_hours = 12
+max_failures = 5
+lockout_minutes = 15

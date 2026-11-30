@@ -1,0 +1,190 @@
+//! Finds files that may be equal: same size, then same partial hash, then same full hash.
+//! Only the full hash counts as proof. Each physical file is read once, however many names
+//! (hard links) it has.
+
+use super::{Scan, set_phase};
+use crate::db::{self, Paths};
+use crate::fsread::{Facts, HashKind, HashOutcome, Kind, SMALL, hash_file};
+use anyhow::Result;
+use rusqlite::{Connection, params};
+
+/// Sizes that two or more different physical files share. Empty files never count.
+const SHARED_SIZES: &str = "SELECT size FROM (SELECT DISTINCT size,dev,ino FROM files
+   WHERE generation=?1 AND status='ok' AND size>0) GROUP BY size HAVING count(*)>1";
+
+fn fill_queue(tx: &Connection, sql: &str, generation: i64) -> Result<()> {
+    tx.execute("DELETE FROM queue", [])?;
+    tx.execute(sql, [generation])?;
+    Ok(())
+}
+
+pub fn queue_partial(scan: &mut Scan) -> Result<()> {
+    let (run_id, generation) = (scan.run_id, scan.generation);
+    scan.commit(|tx| {
+        let sql = format!(
+            "INSERT INTO queue(file_id) SELECT min(id) FROM files
+              WHERE generation=?1 AND status='ok' AND size>{SMALL} AND partial_hash IS NULL
+                AND full_hash IS NULL AND size IN ({SHARED_SIZES})
+              GROUP BY dev,ino ORDER BY ino"
+        );
+        fill_queue(tx, &sql, generation)?;
+        set_phase(tx, run_id, "partial")
+    })
+}
+
+/// Files whose full hash is needed: small ones that share a size, and larger ones that also
+/// share a partial hash. A file hashed in an earlier scan joins in with that hash.
+fn queue_full(tx: &Connection, generation: i64) -> Result<()> {
+    // A big file that has a full hash but no partial one would not be matched by partial
+    // hash, so its whole size class is read in full instead.
+    let sql = format!(
+        "INSERT INTO queue(file_id) SELECT min(f.id) FROM files f
+          WHERE f.generation=?1 AND f.status='ok' AND f.full_hash IS NULL AND f.size IN ({SHARED_SIZES})
+            AND (f.size<={SMALL}
+              OR (f.size,f.partial_hash) IN (SELECT size,partial_hash FROM
+                   (SELECT DISTINCT size,partial_hash,dev,ino FROM files
+                     WHERE generation=?1 AND status='ok' AND partial_hash IS NOT NULL)
+                   GROUP BY size,partial_hash HAVING count(*)>1)
+              OR f.size IN (SELECT size FROM files WHERE generation=?1 AND status='ok'
+                   AND size>{SMALL} AND full_hash IS NOT NULL AND partial_hash IS NULL))
+          GROUP BY f.dev,f.ino ORDER BY f.ino"
+    );
+    fill_queue(tx, &sql, generation)
+}
+
+pub fn partial_pass(scan: &mut Scan, cursor: i64) -> Result<()> {
+    pass(scan, cursor, HashKind::Partial)?;
+    let (run_id, generation) = (scan.run_id, scan.generation);
+    scan.commit(|tx| {
+        queue_full(tx, generation)?;
+        tx.execute(
+            "UPDATE runs SET bytes_total=bytes_read+(SELECT coalesce(sum(size),0) FROM queue q JOIN files f ON f.id=q.file_id)
+              WHERE id=?1",
+            [run_id],
+        )?;
+        set_phase(tx, run_id, "full")
+    })
+}
+
+pub fn full_pass(scan: &mut Scan, cursor: i64) -> Result<()> {
+    pass(scan, cursor, HashKind::Full)?;
+    let run_id = scan.run_id;
+    scan.commit(|tx| {
+        tx.execute("DELETE FROM queue", [])?;
+        set_phase(tx, run_id, "groups")
+    })
+}
+
+struct Job {
+    seq: i64,
+    dir_id: i64,
+    name: Vec<u8>,
+    facts: Facts,
+}
+
+fn next_jobs(conn: &Connection, after: i64) -> Result<Vec<Job>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT q.seq,f.dir_id,f.name,f.size,f.mtime_ns,f.ctime_ns,f.dev,f.ino,f.nlink
+           FROM queue q JOIN files f ON f.id=q.file_id WHERE q.seq>?1 ORDER BY q.seq LIMIT 500",
+    )?;
+    let rows = stmt.query_map([after], |r| {
+        Ok(Job {
+            seq: r.get(0)?,
+            dir_id: r.get(1)?,
+            name: r.get(2)?,
+            facts: Facts {
+                size: r.get(3)?,
+                mtime_ns: r.get(4)?,
+                ctime_ns: r.get(5)?,
+                dev: r.get(6)?,
+                ino: r.get(7)?,
+                nlink: r.get(8)?,
+                kind: Kind::File,
+            },
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn pass(scan: &mut Scan, cursor: i64, kind: HashKind) -> Result<()> {
+    let mut at = cursor;
+    let mut paths = Paths::default();
+    let mut results: Vec<(Facts, HashOutcome)> = Vec::new();
+    loop {
+        let jobs = next_jobs(&scan.conn, at)?;
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        for job in jobs {
+            let names = paths.names(&scan.conn, job.dir_id)?;
+            let outcome = hash_file(&scan.tree, &names, &job.name, &job.facts, kind, scan.gate)?;
+            results.push((job.facts, outcome));
+            at = job.seq;
+            if scan.batch_due(results.len()) {
+                write(scan, &mut results, kind, at)?;
+            }
+        }
+        write(scan, &mut results, kind, at)?;
+    }
+}
+
+fn write(
+    scan: &mut Scan,
+    results: &mut Vec<(Facts, HashOutcome)>,
+    kind: HashKind,
+    at: i64,
+) -> Result<()> {
+    let rows = std::mem::take(results);
+    let (run_id, generation) = (scan.run_id, scan.generation);
+    scan.commit(|tx| {
+        for (facts, outcome) in rows {
+            write_one(tx, generation, kind, &facts, outcome)?;
+        }
+        tx.execute("UPDATE runs SET cursor=?2 WHERE id=?1", params![run_id, at])?;
+        Ok(())
+    })
+}
+
+/// The result goes to every name of the physical file.
+fn write_one(
+    tx: &Connection,
+    generation: i64,
+    kind: HashKind,
+    facts: &Facts,
+    outcome: HashOutcome,
+) -> Result<()> {
+    let status = match outcome {
+        HashOutcome::Hashed(hash) => {
+            let sql = match kind {
+                HashKind::Partial => {
+                    "UPDATE files SET partial_hash=?1 WHERE dev=?2 AND ino=?3 AND generation=?4
+                       AND size=?5 AND mtime_ns=?6 AND ctime_ns=?7 AND status='ok' AND ?8 IS NOT NULL"
+                }
+                HashKind::Full => {
+                    "UPDATE files SET full_hash=?1, hashed_at=?8 WHERE dev=?2 AND ino=?3 AND generation=?4
+                       AND size=?5 AND mtime_ns=?6 AND ctime_ns=?7 AND status='ok'"
+                }
+            };
+            tx.prepare_cached(sql)?.execute(params![
+                hash,
+                facts.dev,
+                facts.ino,
+                generation,
+                facts.size,
+                facts.mtime_ns,
+                facts.ctime_ns,
+                db::now()
+            ])?;
+            return Ok(());
+        }
+        HashOutcome::Changed => "changed",
+        HashOutcome::Denied => "no_permission",
+        HashOutcome::Failed(_) => "error",
+    };
+    tx.prepare_cached(
+        "UPDATE files SET status=?1, partial_hash=NULL, full_hash=NULL, hashed_at=NULL
+          WHERE dev=?2 AND ino=?3 AND generation=?4",
+    )?
+    .execute(params![status, facts.dev, facts.ino, generation])?;
+    Ok(())
+}
