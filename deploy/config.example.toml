@@ -18,7 +18,11 @@ hidden_prefixes = ["Private-configs"]
 # Everything in a folder named .svn, .git or .hg is left alone: never suggested for removal.
 leave_version_history = true
 
-# More to leave alone, as many as you like. Either a path below the root, or a name at any depth.
+# Nothing on a removable drive counts as a kept copy. Folders below the root that are on one;
+# or removable = true when the whole root is.
+removable_prefixes = []
+
+# Folders can also be chosen in the app (More, Leave alone). More to leave alone, as many as you like. Either a path below the root, or a name at any depth.
 [[root.leave_alone]]
 path = "Backups/AppData"
 label = "program data"

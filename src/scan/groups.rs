@@ -180,7 +180,8 @@ pub fn settle(
             .collect::<Result<_, _>>()?;
         Plan::new(tx, root, root_id, generation, Some(&named))?
     };
-    let open = plan.shield.held_open(tx, &mut plan.paths)?;
+    let mut open = plan.shield.held_open(tx, &mut plan.paths)?;
+    open.extend(plan.by_file());
     find_dup_dirs(tx, &open)?;
     let mut folders: HashSet<i64> = mark_nested_folders(tx)?;
     folders.extend(super::plan::write_folder_roles(tx, &mut plan)?);
@@ -382,7 +383,7 @@ fn mark_nested_folders(tx: &Connection) -> Result<HashSet<i64>> {
 }
 
 /// The space a file finding could free: each physical file whose every name can go. And the
-/// space that waits for a decision: every physical file but one, where nothing is settled.
+/// space that waits for a decision: what a decision could free; one copy stays.
 fn add_file_space(tx: &Connection) -> Result<()> {
     tx.execute_batch(
         "UPDATE groups SET reclaimable=unit_size*max(0,(SELECT count(*) FROM
@@ -392,7 +393,7 @@ fn add_file_space(tx: &Connection) -> Result<()> {
            -NOT EXISTS(SELECT 1 FROM group_members m WHERE m.group_id=groups.id
                AND m.role NOT IN ('extra','in_extra'))),
            waiting=unit_size*(SELECT max(0,count(DISTINCT f.dev||' '||f.ino)-
-               NOT EXISTS(SELECT 1 FROM group_members k WHERE k.group_id=groups.id AND k.role='keep'))
+               NOT EXISTS(SELECT 1 FROM group_members k WHERE k.group_id=groups.id AND k.role IN ('keep','in_kept','protected','both')))
              FROM group_members m JOIN files f ON f.id=m.item_id WHERE m.group_id=groups.id AND m.role='check')
          WHERE kind='file' AND id IN (SELECT id FROM touched);",
     )?;
@@ -440,7 +441,7 @@ fn add_folder_space(tx: &Connection, generation: i64, only: Option<&HashSet<i64>
         tx.execute(
             "UPDATE groups SET reclaimable=?2, waiting=unit_size*max(0,
                (SELECT count(*) FROM group_members m WHERE m.group_id=?1 AND m.role='check')
-               -NOT EXISTS(SELECT 1 FROM group_members m WHERE m.group_id=?1 AND m.role='keep')) WHERE id=?1",
+               -NOT EXISTS(SELECT 1 FROM group_members m WHERE m.group_id=?1 AND m.role IN ('keep','in_kept','protected','both'))) WHERE id=?1",
             params![group, bytes],
         )?;
     }

@@ -332,8 +332,6 @@ struct Asked {
     kind: String,
     group: i64,
     keep: Vec<u8>,
-    rule: String,
-    confidence: String,
     reason: String,
     seed: i64,
 }
@@ -376,8 +374,6 @@ fn next(conn: &Connection, test: i64) -> Result<Option<Asked>> {
                     group: r.get(2)?,
                     keep: r.get(3)?,
                     reason: r.get(4)?,
-                    rule: rule.clone(),
-                    confidence: confidence.clone(),
                     seed,
                 })
             },
@@ -428,10 +424,8 @@ pub fn question(conn: &Connection, view: &mut View, test: i64) -> Result<Questio
         })
         .collect();
     list.sort_by_key(|l| l.0);
-    let name = rule_named(&asked.rule).map_or("", Rule::name);
     Ok(Question::Ask(json!({
         "test": test, "place": asked.place + 1, "of": PICKS, "kind": asked.kind,
-        "rule": name, "confidence": asked.confidence,
         "copies": list.into_iter().map(|l| l.1).collect::<Vec<_>>(),
     })))
 }

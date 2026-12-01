@@ -6,11 +6,11 @@
 //! Protected copies and copies under a leave-alone rule are never extra, and neither is a
 //! folder that holds one.
 
-use super::sets::Sets;
+use super::sets::{Sets, content_key};
 use crate::config::RootConfig;
 use crate::db::Paths;
 use crate::homes::Labels;
-use crate::keeper::{self, Candidate, Confidence, Decision, Pair, Rule};
+use crate::keeper::{self, Candidate, Confidence, Decision, Label, Pair, Rule};
 use crate::shield::{Reason, Shield, Why};
 use anyhow::Result;
 use rusqlite::{Connection, params};
@@ -101,6 +101,10 @@ pub struct Plan {
     extra: HashMap<i64, Confidence>,
     /// Folders that wait for a person's decision.
     undecided: HashSet<i64>,
+    /// Folders in findings without a Home, whose every file has a copy in a Home. Keeping one
+    /// of them as the kept folder would hold back what the Home has; their files are decided
+    /// one by one instead.
+    by_file: HashSet<i64>,
     /// Folders with a file below them that has more than one name.
     linked: Option<HashSet<i64>>,
     generation: i64,
@@ -170,11 +174,12 @@ impl Plan {
             }
         };
         shield.find_holders(conn, root_id, generation, &mut paths, named)?;
-        Ok(Plan {
+        let mut plan = Plan {
             kept: HashSet::new(),
             holds_kept: HashSet::new(),
             extra: HashMap::new(),
             undecided: HashSet::new(),
+            by_file: HashSet::new(),
             linked: None,
             generation,
             sets: Sets::default(),
@@ -182,7 +187,85 @@ impl Plan {
             away: Away::new(root),
             paths,
             shield,
-        })
+        };
+        plan.find_by_file(conn, root_id)?;
+        Ok(plan)
+    }
+
+    pub fn by_file(&self) -> &HashSet<i64> {
+        &self.by_file
+    }
+
+    fn find_by_file(&mut self, conn: &Connection, root_id: i64) -> Result<()> {
+        // The contents that a Home holds in a place that counts.
+        let mut held: HashSet<u128> = HashSet::new();
+        let homes: Vec<Vec<u8>> = self.labels.homes().map(<[u8]>::to_vec).collect();
+        for home in homes {
+            let Some(dir) = crate::db::dir_at(conn, root_id, &home)? else {
+                continue;
+            };
+            let mut stmt = conn.prepare_cached(
+                "WITH RECURSIVE b(id) AS (SELECT ?1 UNION ALL SELECT d.id FROM dirs d JOIN b ON d.parent_id=b.id)
+                 SELECT f.id,f.full_hash,f.dir_id,f.name FROM b CROSS JOIN files f ON f.dir_id=b.id
+                  WHERE f.generation=?2 AND +f.status='ok' AND f.full_hash IS NOT NULL",
+            )?;
+            let mut rows = stmt.query(params![dir, self.generation])?;
+            while let Some(r) = rows.next()? {
+                let name: Vec<u8> = r.get(3)?;
+                let path = self.paths.bytes(conn, r.get(2)?, Some(&name))?;
+                let counts = self.labels.of(&path, false) == Some(Label::Home)
+                    && !self.away.unsafe_place(&path, false)
+                    && self.shield.file(&path, None).leave.is_none();
+                if counts {
+                    held.insert(content_key(r.get_ref(1)?.as_blob_or_null()?, r.get(0)?));
+                }
+            }
+        }
+        if held.is_empty() {
+            return Ok(());
+        }
+        // Folders with something, at any depth, that no Home holds.
+        let mut lacking: HashSet<i64> = HashSet::new();
+        let mut stmt = conn.prepare(
+            "SELECT id,full_hash,dir_id FROM files WHERE generation=?1 AND size>0 AND status<>'gone'",
+        )?;
+        let mut rows = stmt.query([self.generation])?;
+        while let Some(r) = rows.next()? {
+            let dir: i64 = r.get(2)?;
+            if !lacking.contains(&dir)
+                && !held.contains(&content_key(r.get_ref(1)?.as_blob_or_null()?, r.get(0)?))
+            {
+                for id in self.paths.chain(conn, dir)? {
+                    if !lacking.insert(id) {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut stmt = conn.prepare(
+            "SELECT m.group_id,m.item_id FROM groups g CROSS JOIN group_members m ON m.group_id=g.id
+              WHERE g.kind='folder' ORDER BY m.group_id",
+        )?;
+        let rows: Vec<(i64, i64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for members in rows.chunk_by(|a, b| a.0 == b.0) {
+            let mut all = true;
+            for (_, id) in members {
+                let path = self.paths.bytes(conn, *id, None)?;
+                all = all
+                    && !lacking.contains(id)
+                    && self.labels.of(&path, true) != Some(Label::Home)
+                    && !self.shield.folder(*id, &path).stays();
+                if !all {
+                    break;
+                }
+            }
+            if all {
+                self.by_file.extend(members.iter().map(|m| m.1));
+            }
+        }
+        Ok(())
     }
 
     /// What the folder findings settled, as bits for each folder: 1 extra, 2 kept,
@@ -190,14 +273,8 @@ impl Plan {
     pub fn states(&self) -> HashMap<i64, i64> {
         let mut out = HashMap::new();
         for (id, confidence) in &self.extra {
-            out.insert(
-                *id,
-                if *confidence == Confidence::Sure {
-                    1
-                } else {
-                    17
-                },
-            );
+            let sure = *confidence == Confidence::Sure;
+            out.insert(*id, if sure { 1 } else { 17 });
         }
         for (set, bit) in [(&self.kept, 2), (&self.undecided, 4)] {
             for id in set {
@@ -327,6 +404,13 @@ impl Plan {
 
     /// Settles one folder finding. Call for the largest findings first.
     pub fn folders(&mut self, conn: &Connection, members: &[Member]) -> Result<Option<Settled>> {
+        if members.iter().all(|m| self.by_file.contains(&m.dir_id)) {
+            return Ok(Some(Settled {
+                roles: vec![Role::InKept; members.len()],
+                rule: Rule::ByFile,
+                confidence: Confidence::Check,
+            }));
+        }
         let places = self.places(conn, members)?;
         let Some(decision) = self.pick(conn, members, &places, true)? else {
             return Ok(None);

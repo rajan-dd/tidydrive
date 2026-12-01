@@ -62,6 +62,8 @@ pub enum Rule {
     Only,
     /// Every copy is inside a larger finding.
     Inside,
+    /// A folder whose every file has a copy in a Home: its files are decided one by one.
+    ByFile,
     // From here on a person has to look.
     TwoHomes,
     HomeNotFuller,
@@ -101,6 +103,7 @@ impl Rule {
             Rule::Both => "both",
             Rule::Only => "only",
             Rule::Inside => "inside",
+            Rule::ByFile => "by-file",
             Rule::TwoHomes => "two-homes",
             Rule::HomeNotFuller => "home-not-fuller",
             Rule::Fuller => "fuller",
@@ -126,6 +129,7 @@ impl Rule {
             Rule::Time => "Older file",
             Rule::Both => "Two sets",
             Rule::Only | Rule::Inside => "Larger finding",
+            Rule::ByFile => "Home",
             Rule::TwoHomes => "Home against Home",
             Rule::HomeNotFuller | Rule::Fuller | Rule::SetAgainstName => "Fuller set",
             Rule::Tie => "No difference",
@@ -158,6 +162,9 @@ impl Rule {
             Rule::Both => "Two sets: the file belongs to two different sets, so both copies stay.",
             Rule::Only => "Larger finding: it is the only copy that stays where it is.",
             Rule::Inside => "Larger finding: the copies that can go are inside larger findings.",
+            Rule::ByFile => {
+                "Home: every file in it has a copy in a Home, so each file is decided on its own."
+            }
             Rule::TwoHomes => "Home against Home: more than one copy is in a Home, so you decide.",
             Rule::HomeNotFuller => {
                 "Fuller set: the folder outside Home holds more of this set than the Home does."

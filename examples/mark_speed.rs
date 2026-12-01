@@ -4,10 +4,12 @@
 use rusqlite::{Connection, params};
 use std::time::Instant;
 use tidydrive::config::Config;
+use tidydrive::findings::View;
+use tidydrive::keeper::Label;
 use tidydrive::marks::{self, NewMark};
 use tidydrive::scan::groups;
 use tidydrive::shield::MarkKind;
-use tidydrive::{db, scan};
+use tidydrive::{db, homes, scan};
 
 const ALBUMS: usize = 1000;
 const FILES: usize = 25;
@@ -227,5 +229,41 @@ fn main() {
             "{name}: set {set:.2} s, removed {:.2} s",
             t.elapsed().as_secs_f64()
         );
+    }
+    let wish = |preview| homes::Wish {
+        label: Label::Home,
+        instead: false,
+        preview,
+    };
+    for preview in [true, false] {
+        let t = Instant::now();
+        homes::set(&conn, &config, root, b"Photos", wish(preview), "admin").unwrap();
+        println!(
+            "Home is Photos, {}: {:.2} s",
+            if preview { "preview" } else { "set" },
+            t.elapsed().as_secs_f64()
+        );
+    }
+    let mark = NewMark {
+        kind: MarkKind::Tree,
+        path: b"Backup 2019/Album 20".to_vec(),
+        hash: None,
+        size: None,
+        mtime_ns: None,
+    };
+    let t = Instant::now();
+    marks::add(&conn, &config, root, &mark, "admin").unwrap();
+    println!(
+        "a folder and below, with a Home: set {:.2} s",
+        t.elapsed().as_secs_f64()
+    );
+    for (name, from) in [("the Plan", "plan"), ("By folder, the top", "top")] {
+        let t = Instant::now();
+        let mut view = View::new(&conn, &config.root, root).unwrap();
+        match from {
+            "plan" => drop(view.plan(&config.root, false, 0).unwrap()),
+            _ => drop(view.by_folder(0, 0).unwrap()),
+        }
+        println!("{name}: {:.2} s", t.elapsed().as_secs_f64());
     }
 }

@@ -58,6 +58,14 @@ impl Labels {
             .filter(|l| *l != Label::Undecided)
     }
 
+    /// The folders chosen as Home.
+    pub fn homes(&self) -> impl Iterator<Item = &[u8]> {
+        self.known
+            .iter()
+            .filter(|(_, l)| **l == Label::Home)
+            .map(|(p, _)| p.as_slice())
+    }
+
     pub fn own(&self, path: &[u8]) -> Option<Label> {
         self.known.get(path).copied()
     }
@@ -346,9 +354,18 @@ struct Tally {
     kept: i64,
 }
 
+/// At the first start of a version that makes proposals, so that they do not wait for a scan.
+pub fn propose_once(tx: &Connection, root: &RootConfig, root_id: i64) -> Result<()> {
+    if db::setting(tx, "proposed")?.is_none() {
+        propose(tx, root, root_id, generation_done(tx, root_id)?)?;
+    }
+    Ok(())
+}
+
 /// Looks for folders that are likely Homes or Old copies. Called at the end of a scan.
 pub fn propose(tx: &Connection, root: &RootConfig, root_id: i64, generation: i64) -> Result<()> {
     tx.execute("DELETE FROM label_proposals", [])?;
+    db::set_setting(tx, "proposed", "1")?;
     let mut paths = Paths::default();
     let mut tally: HashMap<i64, Tally> = HashMap::new();
     let rows: Vec<(i64, i64, i64, i64)> = tx

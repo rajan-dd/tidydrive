@@ -71,7 +71,7 @@
   }
 </script>
 
-<h1 class="offscreen">Home</h1>
+<h1 class="offscreen">Overview</h1>
 {#if problem}<Notice text={problem} again={load} />{/if}
 
 {#if home}
@@ -82,7 +82,8 @@
       {#if home.lastScan}
         <div class="meter" aria-hidden="true"><span style:width={`${Math.min(100, share * 100)}%`}></span></div>
         <p class="soft">
-          {percent(share)} of the {size(home.seenBytes)} in {plural(home.seenFiles, "file", "files")} the scan listed
+          {percent(share)} of the {size(home.seenBytes)} in {plural(home.seenFiles, "file", "files")} the scan listed.
+          {#if home.probably}{size(home.probably)} of it is only probably extra.{/if}
         </p>
       {/if}
     </div>
@@ -93,8 +94,9 @@
       <a class="tile" href="#/findings?kind=file&min=0">
         <span class="name"><Icon name="file" />File findings</span><span class="value">{count(home.files)}</span>
       </a>
-      <a class="tile" href="#/protected">
-        <span class="name"><Icon name="lock" />Protect marks</span><span class="value">{count(home.marks)}</span>
+      <a class="tile" href="#/findings?confidence=check&min=0">
+        <span class="name"><Icon name="look" />Please check</span><span class="value">{count(home.check)}</span>
+        {#if home.waiting}<span class="name">{size(home.waiting)} waits</span>{/if}
       </a>
       <div class="tile">
         <span class="name"><Icon name="clock" />Last finished scan</span>
@@ -110,8 +112,11 @@
       space can be less.
     </p>
   </details>
-  {#if home.allProtected || home.leftAlone || home.hidden}
+  {#if home.allProtected || home.leftAlone || home.hidden || home.marks}
     <p class="chips state">
+      {#if home.marks}
+        <a class="bare" href="#/protected"><Chip icon="lock" tone="protect" text={plural(home.marks, "Protect mark", "Protect marks")} /></a>
+      {/if}
       {#if home.allProtected}
         <Chip icon="lock" tone="protect" text={`${plural(home.allProtected, "finding", "findings")} all protected`} />
       {/if}
@@ -150,11 +155,11 @@
       </p>
     {/if}
     <div class="buttons">
-      <button disabled={running} onclick={() => act("/api/scan/start")}><Icon name="play" />Scan now</button>
+      <button data-key="S" disabled={running} onclick={() => act("/api/scan/start")}><Icon name="play" />Scan now</button>
       {#if progress.userPaused}
-        <button onclick={() => act("/api/resume")}><Icon name="play" />Resume</button>
+        <button data-key="U" onclick={() => act("/api/resume")}><Icon name="play" />Resume</button>
       {:else}
-        <button class="quiet" onclick={() => act("/api/pause")}><Icon name="pause" />Pause now</button>
+        <button class="quiet" data-key="U" onclick={() => act("/api/pause")}><Icon name="pause" />Pause now</button>
       {/if}
     </div>
     {#if progress.userPaused && !running}<p class="muted">Pause is on: no scan or export reads anything.</p>{/if}
@@ -181,7 +186,7 @@
     it can take as long as a scan. Protected and left-alone copies are never listed as extra. Re-verify before you delete.
   </p>
   <div class="buttons">
-    <button disabled={running || exporting || !home?.lastScan} onclick={() => act("/api/exports/new")}>
+    <button data-key="E" disabled={running || exporting || !home?.lastScan} onclick={() => act("/api/exports/new")}>
       <Icon name="save" />Make an export
     </button>
   </div>

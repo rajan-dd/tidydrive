@@ -246,12 +246,7 @@ struct Start {
 
 async fn start_trust(State(app): Shared, Json(s): Json<Start>) -> Answer {
     with_db(&app, move |conn, app| {
-        if scan::unfinished(conn)?.is_some() {
-            return Err(problem(
-                StatusCode::CONFLICT,
-                "Wait until the scan has finished.",
-            ));
-        }
+        no_scan(conn)?;
         match trust::begin(conn, &mut view(conn, app)?, &s.rule, &s.confidence)? {
             Begin::Test(id) => Ok(Json(json!({"ok": true, "test": id}))),
             Begin::Trusted => Err(problem(
@@ -272,8 +267,20 @@ fn test_over() -> Problem {
     problem(StatusCode::NOT_FOUND, "This test is over.")
 }
 
+/// While a scan runs, the findings behind a test are not settled; the test goes on after it.
+fn no_scan(conn: &Connection) -> Result<(), Problem> {
+    match scan::unfinished(conn)? {
+        Some(_) => Err(problem(
+            StatusCode::CONFLICT,
+            "Wait until the scan has finished.",
+        )),
+        None => Ok(()),
+    }
+}
+
 async fn trust_question(State(app): Shared, Path(test): Path<i64>) -> Answer {
     with_db(&app, move |conn, app| {
+        no_scan(conn)?;
         match trust::question(conn, &mut view(conn, app)?, test)? {
             Question::Ask(value) => Ok(Json(value)),
             Question::Changed => Err(problem(
@@ -295,6 +302,7 @@ struct Pick {
 
 async fn trust_pick(State(app): Shared, Path(test): Path<i64>, Json(p): Json<Pick>) -> Answer {
     with_db(&app, move |conn, app| {
+        no_scan(conn)?;
         let answer: Option<Value> = trust::pick(
             conn,
             &app.config,

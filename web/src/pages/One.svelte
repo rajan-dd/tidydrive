@@ -7,6 +7,7 @@
   import Loading from "./Loading.svelte";
   import Notice from "./Notice.svelte";
   import PathText from "./PathText.svelte";
+  import Sureness from "./Sureness.svelte";
   import ProtectDialog from "./ProtectDialog.svelte";
 
   let { id }: { id: number } = $props();
@@ -24,6 +25,8 @@
     in_kept: "check",
     protected: "lock",
     leave: "leave",
+    check: "look",
+    both: "both",
   };
 
   async function load() {
@@ -47,11 +50,11 @@
   function tone(c: Copy): string {
     if (c.leave) return "leave";
     if (c.mark) return "protect";
-    return c.role === "keep" ? "keep" : "";
+    return c.role === "keep" || c.role === "check" || c.role === "both" ? c.role : "";
   }
 </script>
 
-<p class="top"><button class="quiet small" onclick={() => history.back()}><Icon name="back" />Back</button></p>
+<p class="top"><button class="quiet small" data-key="B" onclick={() => history.back()}><Icon name="back" />Back</button></p>
 {#if problem}<Notice text={problem} again={load} />{/if}
 {#if finding}
   <section class="card summary">
@@ -69,15 +72,22 @@
     </div>
     {#if finding.reclaimable > 0}
       <p class="frees"><strong>{size(finding.reclaimable)}</strong><span class="muted">could be freed</span></p>
+    {:else if finding.guard === "check" && finding.waiting > 0}
+      <p class="frees"><strong>{size(finding.waiting)}</strong><span class="muted">waits for your decision</span></p>
     {/if}
     <p class="why">
       {#if finding.guard === "protected"}
         <Icon name="lock" /><span><b>All protected.</b> Every copy has a Protect mark, so nothing here is suggested for removal.</span>
       {:else if finding.guard === "leave"}
         <Icon name="leave" /><span><b>Nothing to remove here.</b> The other copies are left alone or protected.</span>
+      {:else if finding.guard === "check"}
+        <Icon name="look" /><span><b>Please check.</b> {finding.reason} Nothing here is suggested for removal.</span>
+      {:else if finding.guard === "both"}
+        <Icon name="both" /><span><b>Both stay.</b> {finding.reason}</span>
       {:else}
         <Icon name="check" /><span>Suggested to keep: <b class="path">{finding.keep}</b>. {finding.reason}</span>
       {/if}
+      <Sureness confidence={finding.guard ? "" : finding.confidence} />
     </p>
   </section>
   <p class="said" role="status">{said}</p>
@@ -86,7 +96,7 @@
   {/if}
   <ul class="plain copies">
     {#each finding.list as copy (copy.item)}
-      <li class={["card", "copy", tone(copy)]}>
+      <li class={["card", "copy", tone(copy)]} data-row tabindex="-1">
         <div class="what">
           <PathText path={copy.path} />
           <p class="muted">
@@ -106,7 +116,7 @@
           </p>
         </div>
         <div class="buttons">
-          <button class="quiet small protect" onclick={() => (chosen = copy)}><Icon name="lock" />Protect</button>
+          <button class="quiet small protect" data-key="P" onclick={() => (chosen = copy)}><Icon name="lock" />Protect</button>
           <CopyButton text={copy.fullPath} />
         </div>
       </li>

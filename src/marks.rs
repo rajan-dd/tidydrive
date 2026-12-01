@@ -82,7 +82,9 @@ pub fn start(conn: &mut Connection, config: &Config, root_id: i64) -> Result<()>
     if back > 0 || left_back || labels_back || rules_changed {
         raise_version(&tx)?;
     }
-    groups::settle_if_ready(&tx, &config.root, root_id, Scope::All)?;
+    if groups::settle_if_ready(&tx, &config.root, root_id, Scope::All)? {
+        homes::propose_once(&tx, &config.root, root_id)?;
+    }
     write_file(&tx, &config.marks_path())?;
     tx.commit()?;
     if back > 0 {

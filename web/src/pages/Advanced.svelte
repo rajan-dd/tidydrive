@@ -60,7 +60,7 @@
   <h2>Hashes of one finding</h2>
   <form class="filters short" onsubmit={showHashes}>
     <label>Finding number (from its address) <input type="number" min="1" required bind:value={wanted} /></label>
-    <button>Show</button>
+    <button data-key="Enter">Show</button>
   </form>
   {#if hashes}
     <p class="hash">{hashes.kind === "file" ? "BLAKE3" : "Folder fingerprint"}: {hashes.hash}</p>
@@ -91,9 +91,9 @@
       {/each}
     </ul>
     <div class="pager">
-      {#if page > 0}<button class="quiet small" onclick={() => (page -= 1)}>Back</button>{/if}
+      {#if page > 0}<button class="quiet small" data-key="B" onclick={() => (page -= 1)}>Back</button>{/if}
       {#if (page + 1) * skipped.pageSize < shown}
-        <button class="quiet small" onclick={() => (page += 1)}>Next</button>
+        <button class="quiet small" data-key="N" onclick={() => (page += 1)}>Next</button>
       {/if}
     </div>
   {/if}

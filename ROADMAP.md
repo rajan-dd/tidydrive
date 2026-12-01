@@ -22,6 +22,9 @@ defaults from numbers. **Gate:** numbers recorded, defaults and import estimates
 
 Walker, SQLite index, size, partial and full hash, folder fingerprints, findings, spot check, export, login,
 leave-alone rules and Protect marks.
+Added since: ordered rules with Sure, Probably and Please check; Homes; leave-alone folders chosen in the app; a By folder
+view; the Plan (preview only); a trust test for each rule. Trusted rules unlock nothing yet: moving files in batches comes
+with phase 2 and only for what is Sure.
 Still to come from the first design: a side-by-side folder compare page.
 **Gate:** passed. A cross-check with rmlint on real data found 0 differences; this took the place of the manual spot
 check of 50 groups that was planned first.
@@ -42,9 +45,7 @@ check of 50 groups that was planned first.
   and the admin is told.
 - Power cuts: a record "about to move" before each rename and "moved" after it, checked against the disk at start.
 
-**Which copy to keep.** Rules in order, each with a sentence the person sees:
-Master folders; protected places; not a backup-looking path; keep folders whole; oldest; shortest path;
-first by name.
+**Which copy to keep.** Built in phase 1, see the README.
 
 **Copies that are not waste.** Each location gets a role. Primary is cleaned against itself; Messy (old dumps)
 against itself and Primary on the same pool; Backup is never cleaned. By default only copies on the same pool are

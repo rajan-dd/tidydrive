@@ -15,6 +15,10 @@ export interface Progress {
   bytesTotal?: number;
 }
 
+export type Confidence = "sure" | "probably" | "check";
+export type Label = "home" | "old" | "undecided";
+export type BadgeWord = "keep" | "extra" | "only" | "check" | "both";
+
 export interface Finding {
   id: number;
   kind: "file" | "folder";
@@ -23,8 +27,13 @@ export interface Finding {
   files: number;
   reclaimable: number;
   reason: string;
-  /** "protected": every copy is. "leave": nothing can go because of leave-alone rules. */
-  guard: "" | "protected" | "leave";
+  /** "protected": every copy is. "leave": nothing can go because of leave-alone rules.
+   *  "check": nothing is decided. "both": every copy stays, each in a set of its own. */
+  guard: "" | "protected" | "leave" | "check" | "both";
+  rule: string;
+  confidence: Confidence | "";
+  /** The space that a decision could free. */
+  waiting: number;
   /** How many copies could go, are protected, and are left alone. */
   extra: number;
   protected: number;
@@ -50,13 +59,18 @@ export interface Copy {
   modified: number;
   files: number;
   status: string;
-  role: "keep" | "extra" | "link" | "in_extra" | "in_kept" | "protected" | "leave";
+  role: "keep" | "extra" | "link" | "in_extra" | "in_kept" | "protected" | "leave" | "check" | "both";
   hash?: string | null;
   inode?: number;
 }
 
 export interface Home {
+  /** Sure and probably together. */
   space: number;
+  probably: number;
+  waiting: number;
+  /** Findings a person has to look at. */
+  check: number;
   folders: number;
   files: number;
   hidden: number;
@@ -99,6 +113,168 @@ export interface LeaveRule {
   name: string | null;
   path: string | null;
   label: string;
+}
+
+export interface LeftAlone {
+  rows: {
+    id: number;
+    path: string;
+    label: string;
+    setBy: string;
+    created: number;
+    there: boolean;
+    files: number;
+    bytes: number;
+  }[];
+  rules: LeaveRule[];
+}
+
+export interface FolderNode {
+  id: number;
+  name: string;
+  files: number;
+  bytes: number;
+  label: Label | null;
+  leave: string | null;
+  /** It has folders in it. */
+  more: boolean;
+}
+
+export interface Folder {
+  id: number;
+  path: string;
+  top: boolean;
+  crumbs: { id: number; name: string }[];
+  /** What counts here, from this folder or one above it. */
+  label: Label | null;
+  /** What was said about this very folder. */
+  own: Label | null;
+  leave: string | null;
+  children: FolderNode[];
+}
+
+export interface FolderRow {
+  kind: "file" | "folder";
+  id: number;
+  name: string;
+  files: number;
+  size: number;
+  modified?: number;
+  badge: BadgeWord | null;
+  /** Probably, not sure. */
+  hollow: boolean;
+  text: string;
+  group: number | null;
+}
+
+export interface ByFolder extends Folder {
+  rows: FolderRow[];
+  total: number;
+  page: number;
+  pages: number;
+}
+
+export interface Totals {
+  frees: number;
+  sure: number;
+  probably: number;
+  waiting: number;
+}
+
+export interface HomesPage {
+  rows: {
+    path: string;
+    dir: number | null;
+    label: Label;
+    setBy: string;
+    created: number;
+    there: boolean;
+    files: number;
+    bytes: number;
+  }[];
+  offers: {
+    path: string;
+    dir: number | null;
+    label: Label;
+    why: string;
+    files: number;
+    bytes: number;
+    twin: string | null;
+  }[];
+  /** Pairs of Homes that are nearly the same. */
+  same: [string, string][];
+  totals: Totals;
+}
+
+export interface LabelPreview {
+  path: string;
+  before: Totals;
+  after: Totals;
+  ready: boolean;
+  twin: string | null;
+}
+
+export interface PlanRow {
+  kind: "folder" | "files";
+  path: string;
+  group: number;
+  files: number;
+  bytes: number;
+  confidence: Confidence;
+  reason: string;
+  kept: string | null;
+  names: string[];
+  stay: number;
+  stayNames: string[];
+}
+
+export interface Plan {
+  scanned: boolean;
+  files: number;
+  bytes: number;
+  folders: number;
+  more: { files: number; bytes: number } | null;
+  skipped: { protected: number; left: number; check: number; both: number };
+  /** Files that would go without a kept copy. Must be 0. */
+  without: number;
+  empty: number;
+  neighbours: number;
+  neighbourFolders: number;
+  rows: PlanRow[];
+  total: number;
+  page: number;
+  pages: number;
+  probably: boolean;
+}
+
+export interface TrustRule {
+  rule: string;
+  name: string;
+  confidence: "sure" | "probably";
+  findings: number;
+  enough: boolean;
+  state: "none" | "running" | "trusted" | "locked" | "again";
+  right: number;
+  of: number;
+  test: number | null;
+  finished: number | null;
+}
+
+export interface Question {
+  test: number;
+  place: number;
+  of: number;
+  kind: "file" | "folder";
+  copies: { item: number; path: string; size: number; files: number; modified: number }[];
+}
+
+export interface PickAnswer {
+  right: boolean;
+  state: "running" | "trusted" | "locked";
+  place: number;
+  of: number;
+  keep?: string;
+  reason?: string;
 }
 
 /** `settled` is false while a scan runs: the figures follow when it ends. */

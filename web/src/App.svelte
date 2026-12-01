@@ -1,20 +1,29 @@
 <script lang="ts">
   import { get, problemText, send, type Progress } from "./api";
   import Advanced from "./pages/Advanced.svelte";
+  import ByFolder from "./pages/ByFolder.svelte";
   import Findings from "./pages/Findings.svelte";
   import Home from "./pages/Home.svelte";
+  import Homes from "./pages/Homes.svelte";
   import Icon, { type IconName } from "./pages/Icon.svelte";
+  import LeaveAlone from "./pages/LeaveAlone.svelte";
+  import More from "./pages/More.svelte";
   import Notice from "./pages/Notice.svelte";
   import One from "./pages/One.svelte";
+  import Plan from "./pages/Plan.svelte";
   import Protected from "./pages/Protected.svelte";
   import SpotCheck from "./pages/SpotCheck.svelte";
+  import Trust from "./pages/Trust.svelte";
+  import TrustTest from "./pages/TrustTest.svelte";
+  import { onKey } from "./keys";
 
   const tabs: { at: string; name: string; icon: IconName }[] = [
-    { at: "", name: "Home", icon: "home" },
+    { at: "", name: "Overview", icon: "sparkle" },
     { at: "findings", name: "Findings", icon: "copies" },
-    { at: "protected", name: "Protected", icon: "lock" },
-    { at: "spot-check", name: "Spot-check", icon: "checks" },
-    { at: "advanced", name: "Advanced", icon: "tools" },
+    { at: "folders", name: "By folder", icon: "tree" },
+    { at: "homes", name: "Homes", icon: "home" },
+    { at: "plan", name: "Plan", icon: "plan" },
+    { at: "more", name: "More", icon: "more" },
   ];
 
   let hash = $state(location.hash.slice(2));
@@ -23,8 +32,15 @@
   let main = $state<HTMLElement>();
 
   const parts = $derived(hash.split("?")[0]!.split("/"));
-  const tab = $derived(parts[0] === "finding" ? "findings" : (parts[0] ?? ""));
-  const name = $derived(tabs.find((t) => t.at === tab)?.name ?? "Home");
+  const MORE: Record<string, string> = {
+    trust: "Trust test",
+    protected: "Protected",
+    "leave-alone": "Leave alone",
+    "spot-check": "Spot-check",
+    advanced: "Advanced",
+  };
+  const tab = $derived(parts[0] === "finding" ? "findings" : MORE[parts[0] ?? ""] ? "more" : (parts[0] ?? ""));
+  const name = $derived(MORE[parts[0] ?? ""] ?? tabs.find((t) => t.at === tab)?.name ?? "Overview");
   const pill = $derived.by(() => {
     if (progress?.state !== "running") return progress?.userPaused ? "Paused" : "";
     return progress.userPaused || progress.pausedUntil ? "Scan paused" : "Scanning";
@@ -67,7 +83,7 @@
   }
 </script>
 
-<svelte:window onhashchange={moved} />
+<svelte:window onhashchange={moved} onkeydown={onKey} />
 
 <header>
   <a class="brand" href="#/">
@@ -84,7 +100,7 @@
     {/each}
   </nav>
   {#if pill}<a class={["pill", pill === "Scanning" && "busy"]} href="#/">{pill}</a>{/if}
-  <button class="quiet small" onclick={logOut}><Icon name="out" /><span class="wide-only">Log out</span><span class="offscreen narrow-only">Log out</span></button>
+  <button class="quiet small" data-key="L" onclick={logOut}><Icon name="out" /><span class="wide-only">Log out</span><span class="offscreen narrow-only">Log out</span></button>
 </header>
 
 <main bind:this={main} tabindex="-1">
@@ -92,12 +108,26 @@
   {#if progress?.incomplete}
     <Notice text="Findings may be incomplete: a scan has not finished." />
   {/if}
-  {#key parts[0] === "finding" ? parts[1] : parts[0]}
+  {#key parts[0] === "finding" || parts[0] === "trust" ? parts.join("/") : parts[0]}
     <div class="page">
       {#if parts[0] === "findings"}
         <Findings {hash} />
       {:else if parts[0] === "finding"}
         <One id={Number(parts[1])} />
+      {:else if parts[0] === "folders"}
+        <ByFolder dir={Number(parts[1] ?? "0") || 0} page={Number(new URLSearchParams(hash.split("?")[1] ?? "").get("page")) || 0} />
+      {:else if parts[0] === "homes"}
+        <Homes />
+      {:else if parts[0] === "plan"}
+        <Plan {hash} />
+      {:else if parts[0] === "more"}
+        <More />
+      {:else if parts[0] === "trust" && parts[1]}
+        <TrustTest test={Number(parts[1])} />
+      {:else if parts[0] === "trust"}
+        <Trust />
+      {:else if parts[0] === "leave-alone"}
+        <LeaveAlone />
       {:else if parts[0] === "protected"}
         <Protected />
       {:else if parts[0] === "spot-check"}

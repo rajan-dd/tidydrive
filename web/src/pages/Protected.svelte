@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { get, problemText, send, type LeaveRule, type Mark, type MarkKind, type ProtectAnswer } from "../api";
-  import { MARKS, markState, plural, ruleWords, when } from "../words";
+  import { get, problemText, send, type Mark, type MarkKind, type ProtectAnswer } from "../api";
+  import { MARKS, markState, plural, when } from "../words";
   import Chip from "./Chip.svelte";
   import Empty from "./Empty.svelte";
   import Icon from "./Icon.svelte";
@@ -8,7 +8,7 @@
   import Notice from "./Notice.svelte";
   import PathText from "./PathText.svelte";
 
-  let data = $state<{ rows: Mark[]; rules: LeaveRule[] } | null>(null);
+  let data = $state<{ rows: Mark[] } | null>(null);
   let problem = $state("");
   let formProblem = $state("");
   let said = $state("");
@@ -89,7 +89,7 @@
         {#each KINDS as k (k)}<option value={k}>{MARKS[k].name}</option>{/each}
       </select>
     </label>
-    <button class="protect" disabled={busy}><Icon name="lock" />Protect</button>
+    <button class="protect" data-key="Enter" disabled={busy}><Icon name="lock" />Protect</button>
   </div>
   <p class="muted">{MARKS[kind].help}</p>
   {#if formProblem}<Notice text={formProblem} />{/if}
@@ -105,7 +105,7 @@
     {/if}
     <ul class="plain marks">
       {#each data.rows as m (m.id)}
-        <li class="card mark">
+        <li class="card mark" data-row tabindex="-1">
           <span class="badge protect"><Icon name="lock" /></span>
           <div class="what">
             <p class="chips">
@@ -118,22 +118,16 @@
             <p class="muted">{markState(m)}</p>
             <p class="muted">Set by {m.setBy}, {when(m.created)}</p>
           </div>
-          <button class="quiet small danger" onclick={() => ask(m)}><Icon name="unlock" />Remove</button>
+          <button class="quiet small danger" data-key="R" onclick={() => ask(m)}><Icon name="unlock" />Remove</button>
         </li>
       {/each}
     </ul>
   </section>
 
-  <section class="card">
-    <h2>Always left alone</h2>
-    <p class="muted">Set in the config file. These copies are never suggested for removal either.</p>
-    {#if data.rules.length === 0}<p>No rules are set.</p>{/if}
-    <ul class="plain">
-      {#each data.rules as r, n (n)}
-        <li class="rule"><Chip icon="leave" tone="leave" text={`Leave: ${r.label}`} /> <span class="path">{ruleWords(r)}</span></li>
-      {/each}
-    </ul>
-  </section>
+  <p class="muted aside">
+    <Icon name="leave" />
+    <span>Folders with version history and program data are on the <a href="#/leave-alone">Leave alone</a> page.</span>
+  </p>
 {:else if !problem}
   <Loading rows={3} />
 {/if}
@@ -147,8 +141,8 @@
     {/if}
     <p>Copies it covers may be suggested for removal again. No file is changed.</p>
     <div class="buttons end">
-      <button class="quiet" value="keep">Keep it protected</button>
-      <button type="button" class="danger" disabled={busy} onclick={remove}>Remove the mark</button>
+      <button class="quiet" data-key="Esc" value="keep">Keep it protected</button>
+      <button type="button" class="danger" data-key="Y" disabled={busy} onclick={remove}>Remove the mark</button>
     </div>
   </form>
 </dialog>

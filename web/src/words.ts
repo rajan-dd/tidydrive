@@ -1,4 +1,5 @@
-import type { Copy, Finding, LeaveRule, Mark, MarkKind, Progress, Stay } from "./api";
+import type { BadgeWord, Copy, Finding, Label, LeaveRule, Mark, MarkKind, Progress, Stay } from "./api";
+import type { IconName } from "./pages/Icon.svelte";
 
 export function size(bytes: number): string {
   const units = ["bytes", "KB", "MB", "GB", "TB"];
@@ -53,9 +54,43 @@ export function markWords(s: Stay): string {
   return s.inside ? `Holds ${s.label}` : `Protected: ${s.label}`;
 }
 
-/** What a finding with nothing to remove says instead of a size. */
-export function guardWords(f: Finding): string {
-  return f.guard === "protected" ? "All protected" : "Left alone";
+export const GUARDS: Record<string, { icon: IconName; tone: string; text: string }> = {
+  protected: { icon: "lock", tone: "protect", text: "All protected" },
+  leave: { icon: "leave", tone: "leave", text: "Left alone" },
+  check: { icon: "look", tone: "check", text: "Please check" },
+  both: { icon: "both", tone: "both", text: "Both stay" },
+};
+
+/** A path as a person says it: Photos > 2019 > Goa. */
+export function place(path: string): string {
+  return path.split("/").join(" > ");
+}
+
+/** The folder a path is in. */
+export function folderOf(path: string): string {
+  const cut = path.lastIndexOf("/");
+  return cut < 0 ? "the top folder" : path.slice(0, cut);
+}
+
+export const BADGES: Record<BadgeWord, { icon: IconName; text: string }> = {
+  keep: { icon: "check", text: "KEEP" },
+  extra: { icon: "copies", text: "EXTRA" },
+  only: { icon: "one", text: "ONLY COPY" },
+  check: { icon: "look", text: "PLEASE CHECK" },
+  both: { icon: "both", text: "BOTH" },
+};
+
+export const LABELS: Record<Label, { icon: IconName; tone: string; name: string; help: string }> = {
+  home: { icon: "home", tone: "home", name: "Home", help: "The folder where these files belong." },
+  old: { icon: "clock", tone: "old", name: "Old copies", help: "Backups and dumps of files that belong elsewhere." },
+  undecided: { icon: "look", tone: "", name: "Not decided yet", help: "The other rules decide." },
+};
+
+/** What a button that gives a label says; it names the folder. */
+export function labelButton(label: Label, path: string): string {
+  if (label === "home") return `Home is ${place(path)}`;
+  if (label === "old") return `Old copies are in ${place(path)}`;
+  return `Not decided yet: ${place(path)}`;
 }
 
 export const MARKS: Record<MarkKind, { name: string; help: string }> = {
@@ -125,6 +160,8 @@ export const ROLES: Record<Copy["role"], string> = {
   in_kept: "Inside a folder suggested to keep",
   protected: "Protected",
   leave: "Left alone",
+  check: "Please check",
+  both: "Stays too, it belongs to another set",
 };
 
 export const REASONS: Record<string, string> = {

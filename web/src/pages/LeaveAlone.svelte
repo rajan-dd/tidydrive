@@ -1,0 +1,149 @@
+<script lang="ts">
+  import { get, problemText, send, type LeftAlone, type ProtectAnswer } from "../api";
+  import { place, plural, ruleWords, size, when } from "../words";
+  import Chip from "./Chip.svelte";
+  import Empty from "./Empty.svelte";
+  import FolderTree from "./FolderTree.svelte";
+  import Icon from "./Icon.svelte";
+  import Loading from "./Loading.svelte";
+  import Notice from "./Notice.svelte";
+
+  type Row = LeftAlone["rows"][number];
+
+  let data = $state<LeftAlone | null>(null);
+  let problem = $state("");
+  let formProblem = $state("");
+  let said = $state("");
+  let label = $state("program data");
+  let chosen = $state<{ dir: number; path: string } | null>(null);
+  let trees = $state(0);
+  let busy = $state(false);
+  let leaving = $state<Row | null>(null);
+  let dialog = $state<HTMLDialogElement>();
+
+  const LATER = "The suggestions and the sizes follow when the scan ends.";
+
+  async function load() {
+    try {
+      data = await get<LeftAlone>("/api/leave-alone");
+      problem = "";
+    } catch (e) {
+      problem = problemText(e);
+    }
+  }
+  void load();
+
+  async function add(event: SubmitEvent) {
+    event.preventDefault();
+    if (!chosen) return;
+    busy = true;
+    formProblem = said = "";
+    try {
+      const answer = await send<ProtectAnswer>("/api/leave-alone", { dir: chosen.dir, label: label.trim() });
+      said = `${place(chosen.path)} is left alone. ${answer.settled ? "" : LATER}`;
+      chosen = null;
+      trees += 1;
+      await load();
+    } catch (e) {
+      formProblem = problemText(e);
+    }
+    busy = false;
+  }
+
+  function ask(row: Row) {
+    leaving = row;
+    dialog?.showModal();
+  }
+
+  async function remove() {
+    if (!leaving) return;
+    busy = true;
+    said = "";
+    try {
+      const answer = await send<ProtectAnswer>(`/api/leave-alone/${leaving.id}/remove`, { confirm: true });
+      said = `${place(leaving.path)} is no longer left alone. ${answer.settled ? "" : LATER}`;
+      problem = "";
+    } catch (e) {
+      problem = problemText(e);
+    }
+    dialog?.close();
+    busy = false;
+    trees += 1;
+    await load();
+  }
+</script>
+
+<h1>Leave alone</h1>
+<p class="lead">
+  Program data, version history and the like. A copy in such a folder is never suggested for removal, and it is never
+  the reason another copy is called extra.
+</p>
+{#if problem}<Notice text={problem} again={load} />{/if}
+<p class="said" role="status">{said}</p>
+
+<form class="card" onsubmit={add}>
+  <h2>Leave a folder alone</h2>
+  {#key trees}<FolderTree pick={(dir, path) => (chosen = { dir, path })} />{/key}
+  <div class="filters short">
+    <label>
+      Label
+      <input required maxlength="40" placeholder="program data" bind:value={label} />
+    </label>
+  </div>
+  <div class="buttons">
+    <button data-key="Enter" disabled={busy || !chosen}>
+      <Icon name="leave" /><span class="path">{chosen ? `Leave ${place(chosen.path)} alone` : "Choose a folder above"}</span>
+    </button>
+  </div>
+  {#if formProblem}<Notice text={formProblem} />{/if}
+</form>
+
+{#if data}
+  <section>
+    <h2>Chosen here</h2>
+    {#if data.rows.length === 0}<Empty icon="leave" title="No folder is chosen yet">Choose one above.</Empty>{/if}
+    <ul class="plain marks">
+      {#each data.rows as r (r.id)}
+        <li class="card mark leave" data-row tabindex="-1">
+          <span class="badge leave"><Icon name="leave" /></span>
+          <div class="what">
+            <p class="chips">
+              <Chip icon="leave" tone="leave" text={`Leave: ${r.label}`} />
+              {#if !r.there}<Chip icon="warn" tone="bad" text="Not found any more" />{/if}
+            </p>
+            <p class="path"><b>{place(r.path)}</b></p>
+            <p class="muted">{plural(r.files, "file", "files")}, {size(r.bytes)}. Set by {r.setBy}, {when(r.created)}</p>
+          </div>
+          <button class="quiet small danger" data-key="R" onclick={() => ask(r)}><Icon name="unlock" />Remove</button>
+        </li>
+      {/each}
+    </ul>
+  </section>
+
+  <section class="card">
+    <h2>Always left alone</h2>
+    <p class="muted">Set in the config file, so it cannot be removed here.</p>
+    {#if data.rules.length === 0}<p>No rules are set.</p>{/if}
+    <ul class="plain">
+      {#each data.rules as r, n (n)}
+        <li class="rule"><Chip icon="leave" tone="leave" text={`Leave: ${r.label}`} /> <span class="path">{ruleWords(r)}</span></li>
+      {/each}
+    </ul>
+  </section>
+{:else if !problem}
+  <Loading rows={3} />
+{/if}
+
+<dialog bind:this={dialog} closedby="any" aria-labelledby="leave-title" onclose={() => (leaving = null)}>
+  <form method="dialog">
+    <h1 id="leave-title"><Icon name="unlock" />No longer leave it alone?</h1>
+    {#if leaving}<p class="path"><b>{place(leaving.path)}</b> ({leaving.label})</p>{/if}
+    <p>Copies in it may be suggested for removal again. No file is changed.</p>
+    <div class="buttons end">
+      <button class="quiet" data-key="Esc" value="keep">Keep leaving it alone</button>
+      <button type="button" class="danger" data-key="Y" disabled={busy} onclick={remove}>
+        <span class="path">Remove from {leaving ? place(leaving.path) : ""}</span>
+      </button>
+    </div>
+  </form>
+</dialog>

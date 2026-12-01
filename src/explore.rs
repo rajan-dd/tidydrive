@@ -57,6 +57,11 @@ fn label_word(label: Option<Label>) -> Option<&'static str> {
     label.map(Label::word)
 }
 
+/// A path as a person says it: Photos > 2019 > Goa.
+fn said(path: &[u8]) -> String {
+    db::lossy(path).replace('/', " > ")
+}
+
 struct File {
     id: i64,
     name: Vec<u8>,
@@ -253,12 +258,9 @@ impl View<'_> {
         let first = |roles: &[&str]| {
             list.iter()
                 .find(|m| m.item != item && roles.contains(&m.role.as_str()))
-                .map(|m| db::lossy(&m.path))
+                .map(|m| said(&m.path))
         };
-        let any = list
-            .iter()
-            .find(|m| m.item != item)
-            .map(|m| db::lossy(&m.path));
+        let any = list.iter().find(|m| m.item != item).map(|m| said(&m.path));
         let kept = first(&["keep", "in_kept", "protected", "both", "check"]).or(any.clone());
         let place = |p: Option<String>| p.unwrap_or_else(|| "another place".into());
         let more = match others {
@@ -267,6 +269,8 @@ impl View<'_> {
             n => format!(" and {} more places", n - 1),
         };
         let probably = confidence == "probably";
+        // The rule by its name; its whole sentence is on the page of the finding.
+        let rule = reason.split(':').next().unwrap_or("");
         Ok(match mine.role.as_str() {
             // What stays by a rule or a mark says so before anything else.
             _ if mine.why.leave.is_some() => {
@@ -288,7 +292,7 @@ impl View<'_> {
             "extra" => (
                 Badge::Extra,
                 probably,
-                format!("Kept copy: {}. {reason}", place(kept)),
+                format!("Kept copy: {} ({rule})", place(kept)),
             ),
             "in_extra" => (
                 Badge::Extra,
@@ -313,7 +317,7 @@ impl View<'_> {
             "keep" => (
                 Badge::Keep,
                 probably && first(&["extra", "in_extra"]).is_some(),
-                format!("Also in {}{more}. {reason}", place(any)),
+                format!("Also in {}{more} ({rule})", place(any)),
             ),
             "link" => (
                 Badge::Keep,
@@ -343,7 +347,7 @@ impl View<'_> {
             .conn
             .prepare_cached(
                 "SELECT g.id,g.hidden FROM group_members m JOIN groups g ON g.id=m.group_id
-                  WHERE m.item_id=?1 AND g.kind='folder' AND g.nested=0",
+                  WHERE m.item_id=?1 AND g.kind='folder' AND g.nested=0 AND g.rule<>'by-file'",
             )?
             .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;

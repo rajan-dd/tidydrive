@@ -442,7 +442,7 @@ fn homes_are_proposed_previewed_and_set() {
     assert_eq!(badge(&server, &cookie, "Disk/Trip", "0.jpg"), "extra");
     let row = rows(&server, &cookie, "Disk/Trip")["0.jpg"].clone();
     assert_eq!(row["hollow"], false, "a Home is sure");
-    assert!(row["text"].as_str().unwrap().contains("Home: "));
+    assert!(row["text"].as_str().unwrap().contains("(Home)"));
 
     // A second Home: nothing between them is decided.
     label(&server, &cookie, "Disk", "home");
@@ -457,6 +457,53 @@ fn homes_are_proposed_previewed_and_set() {
     );
     let body = json!({"dir": 0, "label": "home"}).to_string();
     assert_eq!(server.post("/api/homes/set", &cookie, &body).code, 400);
+}
+
+/// Two backups that are the same folder: neither is kept for the other's sake when the Home
+/// holds all of it.
+#[test]
+fn a_home_beats_two_backups_that_are_the_same() {
+    let place = Place::new();
+    for i in 0..5u64 {
+        for top in ["Photos/Goa", "Backup 1/Goa/sub", "Laptop/Goa/sub"] {
+            place.put(&format!("{top}/{i}.jpg"), &noise(100 + i, 9000));
+        }
+    }
+    place.put("Photos/Goa/own.jpg", &noise(120, 9000));
+    let (server, _) = serve(&place, "backups", "", "");
+    let cookie = server.login();
+    server.scan(&cookie);
+    let space = || {
+        server.get("/api/home", &cookie).json()["space"]
+            .as_i64()
+            .unwrap()
+    };
+    let before = server
+        .get("/api/findings?min=0&kind=folder", &cookie)
+        .json();
+    assert_eq!(before["total"], 1);
+    label(&server, &cookie, "Photos", "home");
+    assert_eq!(space(), 10 * 9000);
+    let after = server
+        .get("/api/findings?min=0&kind=folder", &cookie)
+        .json();
+    assert_eq!(after["total"], 0);
+    for top in ["Backup 1", "Laptop"] {
+        assert_eq!(
+            badge(&server, &cookie, &format!("{top}/Goa/sub"), "0.jpg"),
+            "extra"
+        );
+        assert_eq!(badge(&server, &cookie, top, "Goa"), "none");
+    }
+    let plan = server.get("/api/plan", &cookie).json();
+    assert_eq!((&plan["files"], &plan["without"]), (&json!(10), &json!(0)));
+    label(&server, &cookie, "Photos", "undecided");
+    assert_eq!(
+        server
+            .get("/api/findings?min=0&kind=folder", &cookie)
+            .json(),
+        before
+    );
 }
 
 #[test]
@@ -677,7 +724,15 @@ fn take(server: &Server, cookie: &str, test: i64, wrong_at: Option<i64>) -> Valu
         let q = server.get(&format!("/api/trust/{test}"), cookie).json();
         assert_eq!((&q["place"], &q["of"]), (&json!(place), &json!(20)), "{q}");
         let text = q.to_string();
-        for word in ["role", "reason", "keep", "mark", "extra"] {
+        for word in [
+            "rule",
+            "confidence",
+            "role",
+            "reason",
+            "keep",
+            "mark",
+            "extra",
+        ] {
             assert!(
                 !text.contains(&format!("\"{word}\"")),
                 "{word} gives it away: {text}"

@@ -201,7 +201,7 @@ impl View<'_> {
             };
             let mut kept = false;
             let mut stmt = self.conn.prepare_cached(
-                "SELECT dir_id,name FROM files WHERE full_hash=?1 AND generation=?2 AND status='ok'
+                "SELECT dir_id,name FROM files WHERE full_hash=?1 AND generation=?2 AND +status='ok'
                     AND id NOT IN (SELECT id FROM doomed)",
             )?;
             let mut rows = stmt.query(params![hash, generation])?;

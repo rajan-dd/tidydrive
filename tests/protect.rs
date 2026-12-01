@@ -360,6 +360,9 @@ fn marks_outlive_rescans_restarts_exports_and_a_new_index() {
     // Two scans, a spot-check and a restart in between; files added later are covered too.
     server.scan(&cookie);
     place.put("trip2/day/later/new.jpg", &noise(95, 45_000));
+    // With files of its own, so that the other folder is not the fuller one.
+    place.put("trip2/day/later/own1.jpg", &noise(98, 3000));
+    place.put("trip2/day/later/own2.jpg", &noise(99, 3100));
     place.put("a-better-name/new.jpg", &noise(95, 45_000));
     place.put("a-better-name/own.bin", &noise(96, 1000));
     place.put("elsewhere/own.bin", &noise(97, 1000));
@@ -368,7 +371,7 @@ fn marks_outlive_rescans_restarts_exports_and_a_new_index() {
     assert_eq!(server.post("/api/spotcheck/new", &cookie, "{}").code, 200);
     let rows = check(&server, &cookie, &place);
     assert_eq!(rows[2]["files"], 4, "a copy found later");
-    assert_eq!(rows[0]["files"], 3);
+    assert_eq!(rows[0]["files"], 5);
     let new = find_group(&server, &cookie, "a-better-name/new.jpg");
     assert_eq!(copy_in(&new, "trip2/day/later/new.jpg")["role"], "keep");
     let many = find_group(&server, &cookie, "elsewhere/same.bin");

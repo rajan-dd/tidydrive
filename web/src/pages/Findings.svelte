@@ -27,6 +27,7 @@
       ext: query.get("ext") ?? "",
       prefix: query.get("prefix") ?? "",
       left: query.get("left") ?? "",
+      confidence: query.get("confidence") ?? "",
       page: String(page),
     });
     let late = false;
@@ -72,6 +73,16 @@
     </select>
   </label>
   <label>
+    How sure
+    <select name="confidence" value={query.get("confidence") ?? ""}>
+      <option value="">All</option>
+      <option value="sure">Sure</option>
+      <option value="probably">Probably</option>
+      <option value="check">Please check</option>
+      <option value="both">Both stay</option>
+    </select>
+  </label>
+  <label>
     Smallest size (MB)
     <input name="min" type="number" min="0" step="any" value={query.get("min") ?? "1"} />
   </label>
@@ -87,7 +98,7 @@
     <input name="left" type="checkbox" value="1" checked={leftShown} />
     Also show findings that are left alone
   </label>
-  <button><Icon name="search" />Show</button>
+  <button data-key="Enter"><Icon name="search" />Show</button>
 </form>
 
 {#if problem}<Notice text={problem} again={() => (tries += 1)} />{/if}

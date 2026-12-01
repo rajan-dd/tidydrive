@@ -35,9 +35,16 @@ choices follow from that:
 ## What it does today
 
 - Exact duplicate files and exact duplicate folders, with only the top folder of a copied tree shown
-- A suggested copy to keep, with the reason in one sentence
+- A suggested copy to keep, decided by ordered rules, with the reason in one sentence and how sure it is: Sure, Probably
+  or Please check. What no rule settles is left to you, and nothing of it is called extra
+- Homes: you say which folders are Home and which hold Old copies. TidyDrive proposes labels after a scan and shows what
+  a label would change before you set it
+- A By folder view with one badge for each file, and a Plan that shows what would move to the Safe Bin. Preview only:
+  there is no button that moves anything
+- A trust test: 20 picks for each rule with the suggestion hidden, to see whether you and TidyDrive agree
 - "Could free" figures that count a physical file once and understand hard links
-- Leave-alone rules: version history (`.svn`, `.git`, `.hg`) and the folders you name are never suggested for removal
+- Leave-alone rules: version history (`.svn`, `.git`, `.hg`) and the folders you choose, in
+  the app or in the config, are never suggested for removal
 - Protect marks: one copy, all copies of a file, a folder, or a folder with everything below it. A mark stays until
   you remove it
 - A Spot-check page that picks random findings, with a ready `b3sum` or `diff` command to check them by hand
@@ -70,8 +77,16 @@ The rules, exactly:
   followed, other file systems are not entered, and `.zfs` is left out. Hard links count as one file.
 - "Could free" counts a physical file once, and only when every name of it is suggested for removal. The real space can
   be less, on file systems with snapshots or shared blocks.
-- The suggested keeper: not a name that looks like a copy or backup, then the shortest path, then the oldest, then
-  the first by name. Suggestions agree with each other: none suggests keeping a copy that another calls extra.
+- The suggested keeper, in this order: a protected copy; the copy in a Home, if its folder is at least as complete as the
+  others; one in a folder already kept; the one in the complete set, when the other folder holds only a part of it; not in
+  Old copies and not in a folder named like a backup; the shorter path; the clean name (not "(1)" or "- Copy"); and last the
+  older file. Home against Home is never decided. A copy in the fuller folder is never called extra. A file that belongs to
+  two different sets stays in both. Suggestions agree with each other: none suggests keeping a copy another calls extra.
+- "The fuller folder" counts the different contents directly in two folders. The other one is fuller when it holds at least
+  half of this one's contents, and more of them. A file that was not read counts as a content of its own.
+- A copy on a removable drive (`removable_prefixes`) or in a Safe Bin never counts as a kept copy.
+- What you decide is in the index and in small files beside it, which a new index takes back: `protect-marks.json`,
+  `leave-alone.json`, `folder-labels.json` and `trust-tests.json`.
 - A copy that is protected or left alone is never an extra copy, and neither is a folder that holds one; the ordinary
   files in such a folder are then looked at one by one. A protected copy is the first choice to keep. A copy that is
   left alone is kept, but is never the reason why another copy can go.
@@ -192,7 +207,9 @@ TidyDrive will not become a backup program. Good ones exist; it will sit beside 
 | `src/fsread.rs`, `src/gate.rs` | The only way to the tree, and its rate limits and pauses |
 | `src/scan/` | The scan, step by step |
 | `src/shield.rs`, `src/marks.rs` | What must stay: leave-alone rules and Protect marks |
-| `src/keeper.rs`, `src/findings.rs`, `src/export.rs` | Suggestions, what the pages show, the export |
+| `src/keeper.rs`, `src/scan/plan.rs`, `src/scan/sets.rs` | The rules for which copy stays, and how the findings agree |
+| `src/homes.rs`, `src/leave.rs`, `src/marks.rs`, `src/trust.rs` | What the owner decides, and the files it is kept in |
+| `src/findings.rs`, `src/explore.rs`, `src/preview.rs`, `src/export.rs` | What the pages show, the Plan, the export |
 | `src/web.rs`, `src/auth.rs` | HTTP and login |
 | `web/` | The Svelte pages |
 | `deploy/`, `scripts/` | Example config, service, firewall; checks |
