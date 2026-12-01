@@ -209,7 +209,8 @@ impl View<'_> {
                 let name: Vec<u8> = r.get(1)?;
                 let path = self.paths.bytes(self.conn, r.get(0)?, Some(&name))?;
                 // A copy that is left alone, or on a removable drive or in a Safe Bin, is none.
-                if self.shield.file(&path, None).leave.is_none() && !away.unsafe_place(&path, false)
+                if self.shield.file(&path, None).leave.is_none()
+                    && !away.uncounted_place(&path, false)
                 {
                     kept = true;
                     break;

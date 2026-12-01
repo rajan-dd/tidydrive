@@ -74,7 +74,7 @@
     {/if}
     {#if shown?.ready}
       <table class="change">
-        <thead><tr><th>What changes</th><th>Now</th><th>Then</th><th>Change</th></tr></thead>
+        <thead><tr><th>What</th><th>Now</th><th>Then</th><th>Change</th></tr></thead>
         <tbody>
           {#each rows as r (r.name)}
             <tr>

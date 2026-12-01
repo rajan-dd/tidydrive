@@ -70,7 +70,7 @@ impl Away {
         }
     }
     /// On a removable drive or in a Safe Bin, where a copy never counts as kept.
-    pub fn unsafe_place(&self, path: &[u8], is_folder: bool) -> bool {
+    pub fn uncounted_place(&self, path: &[u8], is_folder: bool) -> bool {
         self.covers(path, is_folder) || in_safe_bin(path)
     }
 
@@ -214,7 +214,7 @@ impl Plan {
                 let name: Vec<u8> = r.get(3)?;
                 let path = self.paths.bytes(conn, r.get(2)?, Some(&name))?;
                 let counts = self.labels.of(&path, false) == Some(Label::Home)
-                    && !self.away.unsafe_place(&path, false)
+                    && !self.away.uncounted_place(&path, false)
                     && self.shield.file(&path, None).leave.is_none();
                 if counts {
                     held.insert(content_key(r.get_ref(1)?.as_blob_or_null()?, r.get(0)?));
@@ -298,7 +298,7 @@ impl Plan {
             candidate: Candidate {
                 label: self.labels.of(&path, is_folder),
                 // A Home under a removable drive is still not a safe place.
-                can_keep: why.leave.is_none() && !self.away.unsafe_place(&path, is_folder),
+                can_keep: why.leave.is_none() && !self.away.uncounted_place(&path, is_folder),
                 can_go: !why.stays() && !in_safe_bin(&path),
                 protected: match &why.leave {
                     Some(_) => None,

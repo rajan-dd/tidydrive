@@ -58,7 +58,7 @@
       <h1>A miss at {end.place} of {end.of}. The rule is locked.</h1>
       <p>TidyDrive would have kept <b class="path">{place(end.keep ?? "")}</b>.</p>
       <p class="muted">{end.reason}</p>
-      <p class="muted">You can test the rule again, with other findings.</p>
+      <p class="muted">You can test the rule again.</p>
     {/if}
     <p><a href="#/trust">All rules</a></p>
   </section>
