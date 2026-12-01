@@ -8,7 +8,8 @@ use anyhow::{Result, bail};
 use rusqlite::{Connection, params};
 
 /// Never entered, wherever they are.
-const LEFT_OUT: [&[u8]; 2] = [b".zfs", b".tidydrive-safebin"];
+pub const SAFE_BIN: &[u8] = b".tidydrive-safebin";
+const LEFT_OUT: [&[u8]; 2] = [b".zfs", SAFE_BIN];
 
 enum Found {
     Folder {

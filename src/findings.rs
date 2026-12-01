@@ -2,6 +2,7 @@
 
 use crate::config::RootConfig;
 use crate::db::{self, Paths};
+use crate::homes::Totals;
 use crate::marks::NewMark;
 use crate::scan::groups::find_hidden;
 use crate::shield::{MarkKind, Reason, Shield, Why, folder_word};
@@ -11,7 +12,7 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde_json::{Value, json};
 
 pub const PAGE: i64 = 50;
-/// With something to remove, or with everything protected or left alone.
+/// With something to remove, or with everything protected or left alone, or waiting.
 const SHOWN: &str = "g.hidden=0 AND g.nested=0 AND (g.reclaimable>0 OR g.guard<>'')";
 
 pub struct View<'a> {
@@ -19,7 +20,7 @@ pub struct View<'a> {
     pub root_id: i64,
     pub root_path: String,
     pub paths: Paths,
-    shield: Shield,
+    pub shield: Shield,
 }
 
 /// The choices on the Findings page.
@@ -31,18 +32,20 @@ pub struct Choice<'c> {
     pub prefix: &'c str,
     /// Also show findings where nothing can go because of leave-alone rules.
     pub left_alone: bool,
+    /// "sure", "probably", "check" or "both"; empty for all.
+    pub confidence: &'c str,
     pub page: i64,
 }
 
-struct Member {
-    item: i64,
-    why: Why,
-    path: Vec<u8>,
-    size: i64,
-    mtime_ns: i64,
-    files: i64,
+pub struct Member {
+    pub item: i64,
+    pub why: Why,
+    pub path: Vec<u8>,
+    pub size: i64,
+    pub mtime_ns: i64,
+    pub files: i64,
     status: String,
-    role: String,
+    pub role: String,
     inode: i64,
     hash: Option<Vec<u8>>,
 }
@@ -72,7 +75,7 @@ impl<'a> View<'a> {
         })
     }
 
-    fn members(&mut self, group: i64, kind: &str, limit: i64) -> Result<Vec<Member>> {
+    pub fn members(&mut self, group: i64, kind: &str, limit: i64) -> Result<Vec<Member>> {
         let sql = if kind == "file" {
             "SELECT f.dir_id,f.name,f.size,f.mtime_ns,1,f.status,m.role,f.ino,f.full_hash,
                     m.item_id,m.leave_label,m.mark_label,m.inside
@@ -124,12 +127,18 @@ impl<'a> View<'a> {
     }
 
     fn summary(&mut self, id: i64, kind: &str) -> Result<Value> {
-        type Row = (i64, i64, i64, i64, String, String);
-        let (members, size, files, space, reason, guard): Row = self.conn.query_row(
-            "SELECT members,unit_size,file_count,reclaimable,keeper_reason,guard FROM groups WHERE id=?1",
+        let mut out = self.conn.query_row(
+            "SELECT members,unit_size,file_count,reclaimable,keeper_reason,guard,rule,confidence,waiting
+               FROM groups WHERE id=?1",
             [id],
             |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                Ok(json!({
+                    "id": id, "kind": kind, "members": r.get::<_, i64>(0)?, "size": r.get::<_, i64>(1)?,
+                    "files": r.get::<_, i64>(2)?, "reclaimable": r.get::<_, i64>(3)?,
+                    "reason": r.get::<_, String>(4)?, "guard": r.get::<_, String>(5)?,
+                    "rule": r.get::<_, String>(6)?, "confidence": r.get::<_, String>(7)?,
+                    "waiting": r.get::<_, i64>(8)?,
+                }))
             },
         )?;
         let first = self.members(id, kind, 2)?;
@@ -141,13 +150,12 @@ impl<'a> View<'a> {
             params![id, kind],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        Ok(json!({
-            "id": id, "kind": kind, "members": members, "size": size, "files": files,
-            "reclaimable": space, "reason": reason, "guard": guard,
-            "extra": extra, "protected": marked, "left": left,
-            "keep": first.first().map(|m| db::lossy(&m.path)),
-            "other": first.get(1).map(|m| db::lossy(&m.path)),
-        }))
+        out["extra"] = json!(extra);
+        out["protected"] = json!(marked);
+        out["left"] = json!(left);
+        out["keep"] = json!(first.first().map(|m| db::lossy(&m.path)));
+        out["other"] = json!(first.get(1).map(|m| db::lossy(&m.path)));
+        Ok(out)
     }
 
     fn summaries(&mut self, sql: &str, values: Vec<Sql>) -> Result<Vec<Value>> {
@@ -162,8 +170,14 @@ impl<'a> View<'a> {
     }
 
     pub fn home(&mut self) -> Result<Value> {
-        let space: i64 = self.conn.query_row(
-            "SELECT coalesce(sum(reclaimable),0) FROM groups WHERE kind='file' AND hidden=0",
+        let totals = Totals::read(self.conn)?;
+        let (space, probably, waiting) = (
+            totals.sure + totals.probably,
+            totals.probably,
+            totals.waiting,
+        );
+        let check: i64 = self.conn.query_row(
+            &format!("SELECT count(*) FROM groups g WHERE {SHOWN} AND g.guard='check'"),
             [],
             |r| r.get(0),
         )?;
@@ -202,6 +216,7 @@ impl<'a> View<'a> {
         Ok(json!({
             "marks": marks, "allProtected": protected, "leftAlone": left,
             "seenFiles": seen_files, "seenBytes": seen_bytes,
+            "waiting": waiting, "probably": probably, "check": check,
             "space": space, "folders": folders, "files": files, "hidden": hidden, "top": top,
             "lastScan": self.last_scan()?,
         }))
@@ -216,7 +231,7 @@ impl<'a> View<'a> {
     }
 
     /// The folder a typed prefix means, or None when there is no such folder.
-    fn dir_named(&self, prefix: &str) -> Result<Option<i64>> {
+    pub fn dir_named(&self, prefix: &str) -> Result<Option<i64>> {
         let below = prefix
             .strip_prefix(self.root_path.as_str())
             .unwrap_or(prefix);
@@ -230,6 +245,7 @@ impl<'a> View<'a> {
             ext,
             prefix,
             left_alone,
+            confidence,
             page,
         } = *choice;
         let mut filter = format!("{SHOWN} AND g.unit_size>=?");
@@ -237,6 +253,17 @@ impl<'a> View<'a> {
         if kind == "file" || kind == "folder" {
             filter.push_str(" AND g.kind=?");
             values.push(kind.to_string().into());
+        }
+        match confidence {
+            "sure" | "probably" => {
+                filter.push_str(" AND g.confidence=? AND g.reclaimable>0");
+                values.push(confidence.to_string().into());
+            }
+            "check" | "both" => {
+                filter.push_str(" AND g.guard=?");
+                values.push(confidence.to_string().into());
+            }
+            _ => {}
         }
         if !ext.is_empty() {
             // A file type can only describe files.
@@ -285,7 +312,7 @@ impl<'a> View<'a> {
         let rows = self.summaries(
             &format!(
                 "SELECT g.id,g.kind FROM groups g WHERE {filter}
-                  ORDER BY g.reclaimable=0, g.kind DESC, g.reclaimable DESC, g.id LIMIT {PAGE} OFFSET {}",
+                  ORDER BY g.reclaimable=0, g.kind DESC, g.reclaimable DESC, g.waiting DESC, g.id LIMIT {PAGE} OFFSET {}",
                 page * PAGE
             ),
             values,
@@ -442,7 +469,13 @@ impl<'a> View<'a> {
     }
 
     /// True for a folder, or a file in it, that is never shown.
-    fn is_hidden(&self, dir: i64, file: i64) -> Result<bool> {
+    pub fn is_hidden(&self, dir: i64, file: i64) -> Result<bool> {
+        self.load_hidden()?;
+        self.hidden_now(dir, file)
+    }
+
+    /// Finds what is never shown; `hidden_now` then answers quickly.
+    pub fn load_hidden(&self) -> Result<()> {
         let hidden: String = self.conn.query_row(
             "SELECT hidden_prefixes FROM roots WHERE id=?1",
             [self.root_id],
@@ -452,13 +485,17 @@ impl<'a> View<'a> {
             self.conn,
             self.root_id,
             &serde_json::from_str::<Vec<String>>(&hidden)?,
-        )?;
-        Ok(self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM hidden_dirs WHERE id=?1)
-                 OR EXISTS(SELECT 1 FROM hidden_files WHERE id=?2)",
-            [dir, file],
-            |r| r.get(0),
-        )?)
+        )
+    }
+
+    pub fn hidden_now(&self, dir: i64, file: i64) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM hidden_dirs WHERE id=?1)
+                     OR EXISTS(SELECT 1 FROM hidden_files WHERE id=?2)",
+            )?
+            .query_row([dir, file], |r| r.get(0))?)
     }
 
     /// The folders a mark on this copy can be set on: its own, and each one above it.
@@ -574,16 +611,7 @@ impl<'a> View<'a> {
 
     /// Everything a scan could not use, with the reason, without the hidden folders.
     pub fn skipped(&mut self, reason: &str, page: i64) -> Result<Value> {
-        let hidden: String = self.conn.query_row(
-            "SELECT hidden_prefixes FROM roots WHERE id=?1",
-            [self.root_id],
-            |r| r.get(0),
-        )?;
-        find_hidden(
-            self.conn,
-            self.root_id,
-            &serde_json::from_str::<Vec<String>>(&hidden)?,
-        )?;
+        self.load_hidden()?;
         let all = "(SELECT dir_id,name,reason,NULL AS id FROM skipped
              UNION ALL SELECT dir_id,name,status,id FROM files WHERE status NOT IN ('ok','gone'))";
         let open = "dir_id NOT IN (SELECT id FROM hidden_dirs) AND (id IS NULL OR id NOT IN (SELECT id FROM hidden_files))";

@@ -1,17 +1,14 @@
 //! Protect marks: kept in the index and, as a small file beside it, outside it. A mark goes
 //! away only when the admin removes it; no scan, restart, export or new index clears one.
 
-use crate::config::{Config, RootConfig};
-use crate::db;
-use crate::scan::groups;
+use crate::config::Config;
+use crate::scan::groups::{self, Scope, Touched};
 use crate::shield::{MarkKind, folder_word};
-use anyhow::{Context, Result, bail};
+use crate::{beside, db, homes, leave, trust};
+use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::fs::File;
-use std::io::{ErrorKind, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 const NOTE: &str =
@@ -57,7 +54,7 @@ pub fn version(conn: &Connection) -> Result<i64> {
         .unwrap_or(0))
 }
 
-fn raise_version(conn: &Connection) -> Result<()> {
+pub fn raise_version(conn: &Connection) -> Result<()> {
     db::set_setting(conn, "shield_version", &(version(conn)? + 1).to_string())
 }
 
@@ -68,37 +65,24 @@ fn raise_version(conn: &Connection) -> Result<()> {
 pub fn start(conn: &mut Connection, config: &Config, root_id: i64) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let have: i64 = tx.query_row("SELECT count(*) FROM protect_marks", [], |r| r.get(0))?;
-    let saved = match read_file(&config.marks_path()) {
-        Ok(saved) => saved,
-        Err(e) if have == 0 => {
-            // Going on would look as if nothing were protected.
-            return Err(e.context(
-                "the Protect marks file cannot be read; put a good copy back, or move it away to start without marks",
-            ));
-        }
-        Err(e) => {
-            let aside = config
-                .data_dir
-                .join(format!("protect-marks.unreadable-{}.json", db::now()));
-            std::fs::rename(config.marks_path(), &aside)
-                .context("cannot move the unreadable Protect marks file aside")?;
-            tracing::error!(problem = %e, "the Protect marks file could not be read; moved aside and written again from the index");
-            Vec::new()
-        }
-    };
+    let path = config.marks_path();
+    let saved = beside::take(&path, read_file(&path), have > 0)?;
     let mut back = 0;
     for mark in saved {
         back += take_back(&tx, &mark)?;
     }
+    let left_back = leave::start(&tx, config)?;
+    let labels_back = homes::start(&tx, config)?;
+    trust::start(&tx, config)?;
     let rules = format!("{:?}", config.root.leave_rules());
     let rules_changed = db::setting(&tx, "leave_rules")?.as_deref() != Some(&rules);
     if rules_changed {
         db::set_setting(&tx, "leave_rules", &rules)?;
     }
-    if back > 0 || rules_changed {
+    if back > 0 || left_back || labels_back || rules_changed {
         raise_version(&tx)?;
     }
-    groups::settle_if_ready(&tx, &config.root, root_id)?;
+    groups::settle_if_ready(&tx, &config.root, root_id, Scope::All)?;
     write_file(&tx, &config.marks_path())?;
     tx.commit()?;
     if back > 0 {
@@ -129,10 +113,8 @@ fn take_back(tx: &Connection, mark: &Saved) -> Result<usize> {
 
 /// The marks in the file; none when there is no file yet.
 fn read_file(path: &Path) -> Result<Vec<Saved>> {
-    let text = match std::fs::read(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
+    let Some(text) = beside::read_text(path)? else {
+        return Ok(Vec::new());
     };
     let file: SavedFile = serde_json::from_slice(&text)?;
     if file.version != 1 {
@@ -150,8 +132,6 @@ pub fn count_in_file(path: &Path) -> Result<usize> {
     Ok(read_file(path)?.len())
 }
 
-/// Writes the file whole and then puts it in place, so a power cut leaves the old or the new
-/// one. Called before the commit: should the commit fail, the next write sets it right.
 fn write_file(conn: &Connection, path: &Path) -> Result<()> {
     let marks: Vec<Saved> = conn
         .prepare(
@@ -174,26 +154,21 @@ fn write_file(conn: &Connection, path: &Path) -> Result<()> {
             })
         })?
         .collect::<Result<_, _>>()?;
-    let mut text = serde_json::to_vec_pretty(&SavedFile {
-        note: NOTE.into(),
-        version: 1,
-        marks,
-    })?;
-    text.push(b'\n');
-    let write = || -> std::io::Result<()> {
-        let part = path.with_extension("json.part");
-        let mut file = File::options()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&part)?;
-        file.write_all(&text)?;
-        file.sync_all()?;
-        std::fs::rename(&part, path)?;
-        File::open(path.parent().unwrap_or(path))?.sync_all()
-    };
-    write().context("cannot write the Protect marks file")
+    beside::write_json(
+        path,
+        &SavedFile {
+            note: NOTE.into(),
+            version: 1,
+            marks,
+        },
+    )
+}
+
+/// A name of its own for something the admin set.
+pub fn new_key() -> String {
+    let mut secret = [0u8; 16];
+    rand::fill(&mut secret);
+    hex::encode(secret)
 }
 
 // ---- Changes ----
@@ -210,6 +185,7 @@ pub fn add(
     set_by: &str,
 ) -> Result<Option<Settled>> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let current = groups::is_settled(&tx, &config.root)?;
     let same_kind = mark.kind == MarkKind::Same;
     let there: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM protect_marks WHERE kind=?1 AND CASE WHEN ?4 THEN hash=?3 ELSE path=?2 END)",
@@ -219,8 +195,6 @@ pub fn add(
     if there {
         return Ok(None);
     }
-    let mut secret = [0u8; 16];
-    rand::fill(&mut secret);
     let generation: i64 =
         tx.query_row("SELECT coalesce(max(generation),0) FROM runs", [], |r| {
             r.get(0)
@@ -229,7 +203,7 @@ pub fn add(
         "INSERT INTO protect_marks(mark_key,kind,path,hash,size,mtime_ns,generation,set_by,created)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
         params![
-            hex::encode(secret),
+            new_key(),
             mark.kind.word(),
             mark.path,
             mark.hash,
@@ -247,7 +221,15 @@ pub fn add(
         params![id, now.files],
     )?;
     raise_version(&tx)?;
-    finish(tx, config, root_id).map(Some)
+    let scope = scope(
+        &tx,
+        root_id,
+        current,
+        mark.kind,
+        &mark.path,
+        mark.hash.as_deref(),
+    )?;
+    finish(tx, config, root_id, scope).map(Some)
 }
 
 /// Removes a mark. None when there is no such mark.
@@ -258,14 +240,59 @@ pub fn remove(
     id: i64,
 ) -> Result<Option<Settled>> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    if tx.execute("DELETE FROM protect_marks WHERE id=?1", [id])? == 0 {
+    let current = groups::is_settled(&tx, &config.root)?;
+    let row: Option<(String, Vec<u8>, Option<Vec<u8>>)> = tx
+        .query_row(
+            "SELECT kind,path,hash FROM protect_marks WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((word, path, hash)) = row else {
         return Ok(None);
-    }
-    finish(tx, config, root_id).map(Some)
+    };
+    tx.execute("DELETE FROM protect_marks WHERE id=?1", [id])?;
+    let kind = MarkKind::from_word(&word).unwrap_or(MarkKind::Tree);
+    let scope = scope(&tx, root_id, current, kind, &path, hash.as_deref())?;
+    finish(tx, config, root_id, scope).map(Some)
 }
 
-fn finish(tx: Transaction, config: &Config, root_id: i64) -> Result<Settled> {
-    let settled = groups::settle_if_ready(&tx, &config.root, root_id)?;
+/// The findings a mark can have an effect on.
+fn scope(
+    tx: &Connection,
+    root_id: i64,
+    current: bool,
+    kind: MarkKind,
+    path: &[u8],
+    hash: Option<&[u8]>,
+) -> Result<Scope> {
+    if !current {
+        return Ok(Scope::All);
+    }
+    let mut touched = Touched::default();
+    match kind {
+        MarkKind::Folder | MarkKind::Tree => touched.trees.push(path.to_vec()),
+        MarkKind::Same => touched.hashes.extend(hash.map(<[u8]>::to_vec)),
+        MarkKind::Copy => {
+            // The content it has now; the one it had when it was marked may be another.
+            let (dir, name) = split(path);
+            if let Some(dir) = db::dir_at(tx, root_id, dir)? {
+                let now: Option<Option<Vec<u8>>> = tx
+                    .query_row(
+                        "SELECT full_hash FROM files WHERE dir_id=?1 AND name=?2",
+                        params![dir, name],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                touched.hashes.extend(now.flatten());
+            }
+        }
+    }
+    Ok(Scope::Touched(touched))
+}
+
+fn finish(tx: Transaction, config: &Config, root_id: i64, scope: Scope) -> Result<Settled> {
+    let settled = groups::settle_if_ready(&tx, &config.root, root_id, scope)?;
     write_file(&tx, &config.marks_path())?;
     tx.commit()?;
     Ok(settled)
@@ -357,6 +384,12 @@ fn files_now(
     Ok(now)
 }
 
+/// Whether a folder is there, and the files and bytes in it and below.
+pub fn there(conn: &Connection, root_id: i64, path: &[u8]) -> Result<(bool, i64, i64)> {
+    let now = files_now(conn, root_id, MarkKind::Tree, path, None)?;
+    Ok((now.there, now.files, now.bytes))
+}
+
 fn below(kind: MarkKind) -> &'static str {
     if kind == MarkKind::Tree {
         "WITH RECURSIVE b(id) AS (SELECT ?1 UNION ALL SELECT d.id FROM dirs d JOIN b ON d.parent_id=b.id)"
@@ -366,7 +399,7 @@ fn below(kind: MarkKind) -> &'static str {
 }
 
 /// Every mark, and whether what it protects is still as it was.
-pub fn list(conn: &Connection, root: &RootConfig, root_id: i64) -> Result<Value> {
+pub fn list(conn: &Connection, root_id: i64) -> Result<Value> {
     type Row = (
         i64,
         String,
@@ -438,10 +471,5 @@ pub fn list(conn: &Connection, root: &RootConfig, root_id: i64) -> Result<Value>
             "gone": now.gone, "newer": now.newer, "setBy": set_by, "created": created,
         }));
     }
-    let rules: Vec<Value> = root
-        .leave_rules()
-        .into_iter()
-        .map(|r| json!({"name": r.name, "path": r.path, "label": r.label}))
-        .collect();
-    Ok(json!({"rows": out, "rules": rules}))
+    Ok(json!({"rows": out}))
 }

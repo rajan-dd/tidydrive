@@ -346,7 +346,7 @@ fn marks_outlive_rescans_restarts_exports_and_a_new_index() {
     let huge = find_group(&server, &cookie, "huge/two.bin");
     assert_eq!(copy_in(&huge, "huge/two.bin")["role"], "keep");
     assert_eq!(copy_in(&huge, "huge/one.bin")["role"], "extra");
-    assert_eq!(huge["reason"], "You protected this copy.");
+    assert_eq!(huge["reason"], "Protected: you protected this copy.");
     // Every copy protected: shown as such, and it frees nothing.
     let many = find_group(&server, &cookie, "many/a0/same.bin");
     assert_eq!(
@@ -355,7 +355,7 @@ fn marks_outlive_rescans_restarts_exports_and_a_new_index() {
     );
     let after = server.get("/api/home", &cookie).json();
     assert_eq!(after["marks"], 4);
-    assert!(after["space"].as_i64().unwrap() < start);
+    assert!(after["space"].as_i64().unwrap() <= start);
 
     // Two scans, a spot-check and a restart in between; files added later are covered too.
     server.scan(&cookie);

@@ -6,6 +6,7 @@ pub mod folders;
 pub mod groups;
 pub mod hash;
 pub mod plan;
+pub mod sets;
 pub mod walk;
 
 use crate::config::{Config, RootConfig, ScanConfig};

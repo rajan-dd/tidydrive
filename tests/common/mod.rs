@@ -35,7 +35,24 @@ impl Place {
     pub fn put_raw(&self, path: &[u8], content: &[u8]) {
         let path = self.root().join(OsStr::from_bytes(path));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, content).unwrap();
+        std::fs::write(&path, content).unwrap();
+        // Minutes apart, in the order they were put: so near together, times would say nothing.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let minute = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let when =
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000 + minute * 60);
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(when).unwrap();
+        // The folders above too, as far as the tree goes.
+        let root = self.root();
+        let mut at = path.parent();
+        while let Some(dir) = at.filter(|d| d.starts_with(&root)) {
+            std::fs::File::open(dir)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+            at = dir.parent();
+        }
     }
     pub fn link(&self, from: &str, to: &str) {
         let to = self.root().join(to);

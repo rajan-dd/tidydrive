@@ -42,7 +42,8 @@ CREATE TABLE IF NOT EXISTS groups(
   id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, key_hash BLOB NOT NULL,
   members INTEGER NOT NULL, unit_size INTEGER NOT NULL, file_count INTEGER NOT NULL DEFAULT 1,
   reclaimable INTEGER NOT NULL, keeper_reason TEXT NOT NULL DEFAULT '',
-  nested INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0, guard TEXT NOT NULL DEFAULT '');
+  nested INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0, guard TEXT NOT NULL DEFAULT '',
+  rule TEXT NOT NULL DEFAULT '', confidence TEXT NOT NULL DEFAULT '', waiting INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS groups_list ON groups(hidden, nested, kind, reclaimable);
 CREATE TABLE IF NOT EXISTS group_members(
   group_id INTEGER NOT NULL, item_id INTEGER NOT NULL, keeper INTEGER NOT NULL DEFAULT 0,
@@ -65,11 +66,33 @@ CREATE TABLE IF NOT EXISTS protect_marks(
   id INTEGER PRIMARY KEY AUTOINCREMENT, mark_key TEXT NOT NULL UNIQUE, kind TEXT NOT NULL,
   path BLOB NOT NULL, hash BLOB, size INTEGER, mtime_ns INTEGER, files_then INTEGER NOT NULL DEFAULT 0,
   generation INTEGER NOT NULL DEFAULT 0, set_by TEXT NOT NULL, created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS leave_marks(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, mark_key TEXT NOT NULL UNIQUE, path BLOB NOT NULL UNIQUE,
+  label TEXT NOT NULL, set_by TEXT NOT NULL, created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS folder_labels(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, path BLOB NOT NULL UNIQUE, label TEXT NOT NULL,
+  set_by TEXT NOT NULL, created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS label_proposals(
+  path BLOB PRIMARY KEY, label TEXT NOT NULL, why TEXT NOT NULL, files INTEGER NOT NULL,
+  bytes INTEGER NOT NULL, twin BLOB) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS trust_tests(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, rule TEXT NOT NULL, confidence TEXT NOT NULL, inputs TEXT NOT NULL,
+  state TEXT NOT NULL, started INTEGER NOT NULL, finished INTEGER, seed INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS trust_picks(
+  test_id INTEGER NOT NULL, place INTEGER NOT NULL, kind TEXT NOT NULL, key_hash BLOB NOT NULL,
+  keep BLOB NOT NULL, picked BLOB, ok INTEGER, at INTEGER, PRIMARY KEY(test_id, place)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS plan_dirs(dir_id INTEGER PRIMARY KEY, state INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS held_names(dir_id INTEGER PRIMARY KEY, label TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS groups_key ON groups(key_hash);
+CREATE INDEX IF NOT EXISTS files_linked ON files(dir_id) WHERE nlink>1;
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
 
 /// Columns that indexes made by an earlier version do not have yet.
-const ADDED: [(&str, &str, &str); 5] = [
+const ADDED: [(&str, &str, &str); 8] = [
+    ("groups", "rule", "TEXT NOT NULL DEFAULT ''"),
+    ("groups", "confidence", "TEXT NOT NULL DEFAULT ''"),
+    ("groups", "waiting", "INTEGER NOT NULL DEFAULT 0"),
     ("groups", "guard", "TEXT NOT NULL DEFAULT ''"),
     ("group_members", "leave_label", "TEXT"),
     ("group_members", "mark_label", "TEXT"),
@@ -80,6 +103,7 @@ const ADDED: [(&str, &str, &str); 5] = [
 pub fn open(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path).context("cannot open the index")?;
     conn.busy_timeout(Duration::from_secs(30))?;
+    conn.set_prepared_statement_cache_capacity(64);
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "cache_size", -32_000)?;
@@ -211,7 +235,7 @@ impl Paths {
         let mut names = Vec::new();
         let mut at = dir_id;
         loop {
-            if self.known.len() > 20_000 {
+            if self.known.len() > 200_000 {
                 self.known.clear();
             }
             let (parent, name) = match self.known.get(&at) {

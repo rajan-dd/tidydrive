@@ -301,14 +301,12 @@ fn pages_show_findings_and_hide_private_ones() {
 
     let home = server.get("/api/home", &cookie).json();
     assert_eq!(home["hidden"], 1);
-    // 1.5 MB twice (a.jpg has 4 copies: three extra), 40 kB twice, the 65 MiB copy, and the rest.
+    // 40 kB twice, the 65 MiB copy, and the rest. Of a.jpg only the copy in the backup folder
+    // can go: "loose" holds another file too, so it is the fuller folder and a person looks.
     let expected: i64 =
-        3 * 1_500_000 + 2 * 40_000 + 65 * 1024 * 1024 + 300_000 + 5000 + 3000 + 9000 + 12_000;
-    assert_eq!(
-        home["space"],
-        expected + 1_500_000,
-        "a.jpg is in five places"
-    );
+        1_500_000 + 2 * 40_000 + 65 * 1024 * 1024 + 300_000 + 5000 + 3000 + 9000 + 12_000;
+    assert_eq!(home["space"], expected);
+    assert_eq!(home["waiting"], 3 * 1_500_000);
     let all = server.get("/api/findings?min=0", &cookie).json();
     assert_eq!(all["rows"][0]["kind"], "folder");
     assert_eq!(all["rows"][0]["keep"], "Photos");

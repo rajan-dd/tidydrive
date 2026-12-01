@@ -1,5 +1,5 @@
-//! What must never be suggested for removal: the leave-alone rules of the config, and the
-//! Protect marks of the admin. One place decides it, for the pages, the plan and the export.
+//! What must never be suggested for removal: the leave-alone rules of the config, the folders
+//! the admin chose to leave alone, and the Protect marks. One place decides it, for the pages, the plan and the export.
 
 use crate::config::RootConfig;
 use crate::db::{self, Paths};
@@ -78,6 +78,8 @@ struct Rule {
 #[derive(Default)]
 pub struct Shield {
     rules: Vec<Rule>,
+    /// Folders chosen in the app to be left alone, with their labels.
+    left: HashMap<Vec<u8>, String>,
     copies: HashSet<Vec<u8>>,
     same: HashSet<Vec<u8>>,
     folders: HashSet<Vec<u8>>,
@@ -90,7 +92,7 @@ fn small(name: &[u8]) -> String {
     String::from_utf8_lossy(name).to_lowercase()
 }
 
-fn parent(path: &[u8]) -> &[u8] {
+pub fn parent(path: &[u8]) -> &[u8] {
     match path.iter().rposition(|b| *b == b'/') {
         Some(cut) => &path[..cut],
         None => b"",
@@ -98,7 +100,7 @@ fn parent(path: &[u8]) -> &[u8] {
 }
 
 /// The path itself and every folder above it, the root ("") last.
-fn upwards(path: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub fn upwards(path: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut next = Some(path);
     std::iter::from_fn(move || {
         let now = next?;
@@ -139,6 +141,11 @@ impl Shield {
                 .collect(),
             ..Shield::default()
         };
+        let mut stmt = conn.prepare("SELECT path,label FROM leave_marks")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            shield.left.insert(r.get(0)?, r.get(1)?);
+        }
         let mut stmt = conn.prepare("SELECT kind,path,hash FROM protect_marks")?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
@@ -156,6 +163,12 @@ impl Shield {
     }
 
     fn leave(&self, path: &[u8]) -> Option<Reason> {
+        if let Some(label) = upwards(path).find_map(|p| self.left.get(p)) {
+            return Some(Reason {
+                label: label.clone(),
+                inside: false,
+            });
+        }
         let parts: Vec<String> = path.split(|b| *b == b'/').map(small).collect();
         let hit = self.rules.iter().find(|rule| match &rule.name {
             Some(name) => parts.contains(name),
@@ -217,15 +230,15 @@ impl Shield {
         why
     }
 
-    /// Finds every folder that holds something that stays, at any depth.
-    pub fn find_holders(
-        &mut self,
+    /// The folders that directly hold something left alone by its name. Reads every name, so
+    /// the answer is kept between changes that cannot alter it.
+    pub fn named_holders(
+        &self,
         conn: &Connection,
         root_id: i64,
         generation: i64,
-        paths: &mut Paths,
-    ) -> Result<()> {
-        self.held.clear();
+    ) -> Result<Vec<(i64, String)>> {
+        let mut found = HashMap::new();
         let names: HashMap<String, String> = self
             .rules
             .iter()
@@ -240,9 +253,34 @@ impl Shield {
                 let mut rows = stmt.query(params![generation, root_id])?;
                 while let Some(r) = rows.next()? {
                     if let Some(label) = names.get(&small(r.get_ref(1)?.as_blob()?)) {
-                        self.hold_leave(conn, paths, r.get(0)?, label)?;
+                        found.entry(r.get(0)?).or_insert_with(|| label.clone());
                     }
                 }
+            }
+        }
+        let mut found: Vec<_> = found.into_iter().collect();
+        found.sort();
+        Ok(found)
+    }
+
+    /// Finds every folder that holds something that stays, at any depth.
+    pub fn find_holders(
+        &mut self,
+        conn: &Connection,
+        root_id: i64,
+        generation: i64,
+        paths: &mut Paths,
+        named: &[(i64, String)],
+    ) -> Result<()> {
+        self.held.clear();
+        for (dir, label) in named {
+            self.hold_leave(conn, paths, *dir, label)?;
+        }
+        for (path, label) in self.left.clone() {
+            if let (false, Some(up)) = (path.is_empty(), db::dir_at(conn, root_id, parent(&path))?)
+                && db::dir_at(conn, root_id, &path)?.is_some()
+            {
+                self.hold_leave(conn, paths, up, &label)?;
             }
         }
         let prefixes: Vec<(Vec<String>, String)> = self
@@ -318,12 +356,12 @@ impl Shield {
 
     /// Folders that hold something that stays but are not covered as a whole. What is inside
     /// such a folder is looked at on its own, because the folder cannot go as one.
-    pub fn held_open(&self, conn: &Connection, paths: &mut Paths) -> Result<Vec<i64>> {
-        let mut out = Vec::new();
+    pub fn held_open(&self, conn: &Connection, paths: &mut Paths) -> Result<HashSet<i64>> {
+        let mut out = HashSet::new();
         for id in self.held.keys() {
             let path = paths.bytes(conn, *id, None)?;
             if !self.whole_folder(&path).stays() {
-                out.push(*id);
+                out.insert(*id);
             }
         }
         Ok(out)

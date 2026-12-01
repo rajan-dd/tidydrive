@@ -120,7 +120,7 @@ fn export(conn: &Connection, config: &Config, gate: &Gate, job: i64) -> Result<(
         gate,
         job,
         generation,
-        plan: Plan::new(conn, &config.root, root, generation)?,
+        plan: Plan::new(conn, &config.root, root, generation, None)?,
         read: HashMap::new(),
         folders: HashMap::new(),
         dropped: 0,
@@ -282,17 +282,18 @@ impl Check<'_> {
             if members.len() < 2 {
                 continue;
             }
-            let Some((roles, reason)) = self.plan.folders(conn, self.generation, &members)? else {
+            let Some(settled) = self.plan.folders(conn, &members)? else {
                 continue;
             };
+            let (roles, reason) = (&settled.roles, settled.reason());
             if !roles.contains(&Role::Extra) {
                 continue;
             }
-            guarded(&members, &roles)?;
-            let space = self.folder_space(&members, &roles)?;
+            guarded(&members, roles)?;
+            let space = self.folder_space(&members, roles)?;
             let list = members
                 .iter()
-                .zip(&roles)
+                .zip(roles)
                 .map(|(m, role)| Line {
                     why: &m.why,
                     path: &m.candidate.path,
@@ -370,22 +371,29 @@ impl Check<'_> {
                     }
                 }
             }
-            let inodes: HashSet<(i64, i64)> = members.iter().map(|m| m.inode).collect();
+            let inodes: HashSet<(i64, i64)> = members.iter().map(|m| m.candidate.inode).collect();
             if inodes.len() < 2 {
                 continue;
             }
-            let Some((roles, reason)) = self.plan.files(conn, &members)? else {
+            let Some(settled) = self.plan.files(conn, &members)? else {
                 continue;
             };
-            let stays = |r: &Role| matches!(r, Role::Keep | Role::Protected | Role::Leave);
-            if roles.iter().all(stays) {
+            let (roles, reason) = (&settled.roles, settled.reason());
+            let stays = |r: &Role| {
+                matches!(
+                    r,
+                    Role::Keep | Role::Protected | Role::Leave | Role::Check | Role::Both
+                )
+            };
+            // Without a kept copy in the list, the copies are inside larger findings.
+            if roles.iter().all(stays) || !roles.contains(&Role::Keep) {
                 continue;
             }
-            guarded(&members, &roles)?;
+            guarded(&members, roles)?;
             let mut space = 0;
             for inode in inodes {
                 let names: Vec<usize> = (0..members.len())
-                    .filter(|i| members[*i].inode == inode)
+                    .filter(|i| members[*i].candidate.inode == inode)
                     .collect();
                 let all_go = names
                     .iter()
@@ -396,7 +404,7 @@ impl Check<'_> {
             }
             let list = members
                 .iter()
-                .zip(&roles)
+                .zip(roles)
                 .map(|(m, role)| Line {
                     why: &m.why,
                     path: &m.candidate.path,
@@ -441,6 +449,8 @@ fn role_words(role: Role, why: &Why) -> String {
         Role::InExtra => "already inside a folder listed as an extra copy",
         Role::InKept => "inside a folder suggested to keep, leave it",
         Role::Protected => "protected, leave it",
+        Role::Check => "please check, nothing is decided",
+        Role::Both => "belongs to another set too, leave it",
         Role::Leave => {
             let label = why.leave.as_ref().map_or("", |r| r.label.as_str());
             return format!("leave alone: {label}");

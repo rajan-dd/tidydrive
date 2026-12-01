@@ -48,6 +48,12 @@ pub struct RootConfig {
     /// More things never to suggest for removal.
     #[serde(default)]
     pub leave_alone: Vec<LeaveAlone>,
+    /// The whole root is a removable drive, so nothing on it counts as a kept copy.
+    #[serde(default)]
+    pub removable: bool,
+    /// Folders below the root that are on a removable drive.
+    #[serde(default)]
+    pub removable_prefixes: Vec<String>,
     /// Refuse to scan unless the root is on a read-only mount.
     #[serde(default = "yes")]
     pub require_read_only: bool,
@@ -291,6 +297,11 @@ impl Config {
         for rule in &self.root.leave_alone {
             rule.check()?;
         }
+        for path in &self.root.removable_prefixes {
+            if path.trim_matches('/').is_empty() || path.starts_with('/') {
+                bail!("removable_prefixes \"{path}\" must be a path below the root");
+            }
+        }
         if self.scan.batch_rows == 0 {
             bail!("scan.batch_rows must be at least 1");
         }
@@ -334,6 +345,20 @@ impl Config {
     /// The Protect marks, kept beside the index so that they outlive it.
     pub fn marks_path(&self) -> PathBuf {
         self.data_dir.join("protect-marks.json")
+    }
+
+    /// The folders chosen in the app to be left alone.
+    pub fn leave_path(&self) -> PathBuf {
+        self.data_dir.join("leave-alone.json")
+    }
+
+    /// What the owner said about folders: Home, Old copies or not decided yet.
+    pub fn labels_path(&self) -> PathBuf {
+        self.data_dir.join("folder-labels.json")
+    }
+
+    pub fn trust_path(&self) -> PathBuf {
+        self.data_dir.join("trust-tests.json")
     }
 
     pub fn export_dir(&self) -> PathBuf {

@@ -2,16 +2,19 @@
 //! could suggest keeping the very copy another one calls extra, and following both would
 //! lose every copy. Folder findings are settled first, largest first:
 //! a kept folder is never inside an extra one, and an extra one never holds a kept one.
+//! Which copy stays is decided in `keeper`; here its answer is fitted to what is settled already.
 //! Protected copies and copies under a leave-alone rule are never extra, and neither is a
 //! folder that holds one.
 
+use super::sets::Sets;
 use crate::config::RootConfig;
 use crate::db::Paths;
-use crate::keeper::{self, Candidate};
+use crate::homes::Labels;
+use crate::keeper::{self, Candidate, Confidence, Decision, Pair, Rule};
 use crate::shield::{Reason, Shield, Why};
 use anyhow::Result;
 use rusqlite::{Connection, params};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -27,6 +30,10 @@ pub enum Role {
     Protected,
     /// A leave-alone rule covers it, or something in it.
     Leave,
+    /// Nothing is decided; a person has to look.
+    Check,
+    /// It stays beside the kept copy, as part of another set or of a Home.
+    Both,
 }
 
 impl Role {
@@ -39,14 +46,67 @@ impl Role {
             Role::InKept => "in_kept",
             Role::Protected => "protected",
             Role::Leave => "leave",
+            Role::Check => "check",
+            Role::Both => "both",
         }
     }
+}
+
+/// Places that never hold a kept copy: removable drives.
+pub struct Away {
+    whole: bool,
+    prefixes: Vec<String>,
+}
+
+impl Away {
+    pub fn new(root: &RootConfig) -> Away {
+        Away {
+            whole: root.removable,
+            prefixes: root
+                .removable_prefixes
+                .iter()
+                .map(|p| format!("{}/", p.trim_matches('/').to_lowercase()))
+                .collect(),
+        }
+    }
+    /// On a removable drive or in a Safe Bin, where a copy never counts as kept.
+    pub fn unsafe_place(&self, path: &[u8], is_folder: bool) -> bool {
+        self.covers(path, is_folder) || in_safe_bin(path)
+    }
+
+    /// Also true for a folder that holds such a place.
+    fn covers(&self, path: &[u8], is_folder: bool) -> bool {
+        if self.whole {
+            return true;
+        }
+        if self.prefixes.is_empty() {
+            return false;
+        }
+        let path = format!("{}/", String::from_utf8_lossy(path).to_lowercase());
+        self.prefixes
+            .iter()
+            .any(|p| path.starts_with(p) || (is_folder && p.starts_with(&path)))
+    }
+}
+
+fn in_safe_bin(path: &[u8]) -> bool {
+    path.split(|b| *b == b'/')
+        .any(|n| n == super::walk::SAFE_BIN)
 }
 
 pub struct Plan {
     kept: HashSet<i64>,
     holds_kept: HashSet<i64>,
-    extra: HashSet<i64>,
+    /// Folders that go, and how sure that is.
+    extra: HashMap<i64, Confidence>,
+    /// Folders that wait for a person's decision.
+    undecided: HashSet<i64>,
+    /// Folders with a file below them that has more than one name.
+    linked: Option<HashSet<i64>>,
+    generation: i64,
+    sets: Sets,
+    labels: Labels,
+    away: Away,
     pub paths: Paths,
     pub shield: Shield,
 }
@@ -55,9 +115,27 @@ pub struct Member {
     /// The folder itself, or the folder a file is in.
     pub dir_id: i64,
     pub candidate: Candidate,
-    /// For files: the physical file.
-    pub inode: (i64, i64),
     pub why: Why,
+}
+
+/// Where a copy is, next to what is already settled.
+struct Place {
+    extra: Option<Confidence>,
+    kept: bool,
+    undecided: bool,
+}
+
+/// What is settled for one finding.
+pub struct Settled {
+    pub roles: Vec<Role>,
+    pub rule: Rule,
+    pub confidence: Confidence,
+}
+
+impl Settled {
+    pub fn reason(&self) -> &'static str {
+        self.rule.reason()
+    }
 }
 
 /// The role of a member that stays by rule or by mark. A leave-alone rule is the stronger one.
@@ -71,42 +149,98 @@ fn staying(why: &Why) -> Option<Role> {
     }
 }
 
-const PROTECTED_REASON: &str = "You protected this copy.";
-const HOLDS_PROTECTED_REASON: &str = "It holds something you protected.";
-const IN_KEPT_REASON: &str = "It is inside a folder we already suggest keeping.";
-
 impl Plan {
     /// Settles the shield too: `find_holders` runs here, so a plan never goes without it.
+    /// `named`: the folders that hold something left alone by name, when they are known.
     pub fn new(
         conn: &Connection,
         root: &RootConfig,
         root_id: i64,
         generation: i64,
+        named: Option<&[(i64, String)]>,
     ) -> Result<Plan> {
         let mut paths = Paths::default();
         let mut shield = Shield::load(conn, root)?;
-        shield.find_holders(conn, root_id, generation, &mut paths)?;
+        let found;
+        let named = match named {
+            Some(named) => named,
+            None => {
+                found = shield.named_holders(conn, root_id, generation)?;
+                &found
+            }
+        };
+        shield.find_holders(conn, root_id, generation, &mut paths, named)?;
         Ok(Plan {
             kept: HashSet::new(),
             holds_kept: HashSet::new(),
-            extra: HashSet::new(),
+            extra: HashMap::new(),
+            undecided: HashSet::new(),
+            linked: None,
+            generation,
+            sets: Sets::default(),
+            labels: Labels::load(conn)?,
+            away: Away::new(root),
             paths,
             shield,
         })
     }
 
-    pub fn folder_member(&mut self, conn: &Connection, id: i64, mtime_ns: i64) -> Result<Member> {
-        let path = self.paths.bytes(conn, id, None)?;
-        Ok(Member {
-            dir_id: id,
-            why: self.shield.folder(id, &path),
+    /// What the folder findings settled, as bits for each folder: 1 extra, 2 kept,
+    /// 4 undecided, 16 extra but not for sure.
+    pub fn states(&self) -> HashMap<i64, i64> {
+        let mut out = HashMap::new();
+        for (id, confidence) in &self.extra {
+            out.insert(
+                *id,
+                if *confidence == Confidence::Sure {
+                    1
+                } else {
+                    17
+                },
+            );
+        }
+        for (set, bit) in [(&self.kept, 2), (&self.undecided, 4)] {
+            for id in set {
+                *out.entry(*id).or_insert(0) |= bit;
+            }
+        }
+        out
+    }
+
+    fn member(
+        &self,
+        dir_id: i64,
+        path: Vec<u8>,
+        mtime_ns: i64,
+        is_folder: bool,
+        inode: (i64, i64),
+        why: Why,
+    ) -> Member {
+        Member {
+            dir_id,
             candidate: Candidate {
+                label: self.labels.of(&path, is_folder),
+                // A Home under a removable drive is still not a safe place.
+                can_keep: why.leave.is_none() && !self.away.unsafe_place(&path, is_folder),
+                can_go: !why.stays() && !in_safe_bin(&path),
+                protected: match &why.leave {
+                    Some(_) => None,
+                    None => why.mark.as_ref().map(|r| r.inside),
+                },
+                in_kept: false,
                 path,
                 mtime_ns,
-                is_folder: true,
+                is_folder,
+                inode,
             },
-            inode: (0, id),
-        })
+            why,
+        }
+    }
+
+    pub fn folder_member(&mut self, conn: &Connection, id: i64, mtime_ns: i64) -> Result<Member> {
+        let path = self.paths.bytes(conn, id, None)?;
+        let why = self.shield.folder(id, &path);
+        Ok(self.member(id, path, mtime_ns, true, (0, id), why))
     }
 
     pub fn file_member(
@@ -119,140 +253,210 @@ impl Plan {
         hash: &[u8],
     ) -> Result<Member> {
         let path = self.paths.bytes(conn, dir_id, Some(name))?;
-        Ok(Member {
-            dir_id,
-            why: self.shield.file(&path, Some(hash)),
-            candidate: Candidate {
-                path,
-                mtime_ns,
-                is_folder: false,
-            },
-            inode,
-        })
+        let why = self.shield.file(&path, Some(hash));
+        Ok(self.member(dir_id, path, mtime_ns, false, inode, why))
     }
 
-    fn places(&mut self, conn: &Connection, members: &[Member]) -> Result<Vec<(bool, bool)>> {
+    fn places(&mut self, conn: &Connection, members: &[Member]) -> Result<Vec<Place>> {
         let mut out = Vec::with_capacity(members.len());
         for m in members {
             let chain = self.paths.chain(conn, m.dir_id)?;
-            out.push((
-                chain.iter().any(|id| self.extra.contains(id)),
-                chain.iter().any(|id| self.kept.contains(id)),
-            ));
+            let on = |set: &HashSet<i64>| chain.iter().any(|id| set.contains(id));
+            out.push(Place {
+                extra: chain.iter().find_map(|id| self.extra.get(id).copied()),
+                kept: on(&self.kept),
+                undecided: on(&self.undecided),
+            });
         }
         Ok(out)
     }
 
-    /// Picks the copy to keep: never one in an extra folder; first one the admin protected,
-    /// then one in a kept folder, then the best of the rest. A copy under a leave-alone rule
-    /// is picked only when nothing else is there, so it is never why another copy can go.
-    /// None when every copy is in an extra folder (their kept twins are in other findings).
-    fn pick(members: &[Member], places: &[(bool, bool)]) -> Option<(usize, &'static str)> {
-        let list: Vec<Candidate> = members.iter().map(|m| m.candidate.clone()).collect();
-        let free: Vec<usize> = (0..members.len()).filter(|i| !places[*i].0).collect();
-        let ordinary: Vec<usize> = free
+    /// Decides which copy stays. None when every copy is in an extra folder (their kept twins
+    /// are in other findings).
+    fn pick(
+        &mut self,
+        conn: &Connection,
+        members: &[Member],
+        places: &[Place],
+        folders: bool,
+    ) -> Result<Option<Decision>> {
+        if places.iter().all(|p| p.extra.is_some()) {
+            return Ok(None);
+        }
+        let list: Vec<Candidate> = members
             .iter()
-            .copied()
-            .filter(|i| members[*i].why.leave.is_none())
+            .zip(places)
+            .map(|(m, p)| {
+                let mut c = m.candidate.clone();
+                c.in_kept = p.kept;
+                c.can_keep &= p.extra.is_none() && !p.undecided;
+                let held = folders && self.holds_kept.contains(&m.dir_id);
+                c.can_go &= !(p.extra.is_some() || p.undecided || p.kept || held);
+                c
+            })
             .collect();
-        let protected: Vec<usize> = ordinary
-            .iter()
-            .copied()
-            .filter(|i| members[*i].why.mark.is_some())
-            .collect();
-        if !protected.is_empty() && protected.len() < members.len() {
-            let best = keeper::choose_among(&list, &protected).0;
-            let whole = members[best].why.mark.as_ref().is_some_and(|r| !r.inside);
-            return Some((
-                best,
-                if whole {
-                    PROTECTED_REASON
-                } else {
-                    HOLDS_PROTECTED_REASON
-                },
-            ));
+        if !list.iter().any(|c| c.can_keep) {
+            let free = |i: &usize| places[*i].extra.is_none();
+            let ordinary = |i: &usize| free(i) && members[*i].why.leave.is_none();
+            let all: Vec<usize> = (0..list.len()).collect();
+            if all.iter().any(|i| ordinary(i) && places[*i].undecided) {
+                return Ok(Some(Decision::look(Rule::FolderFirst)));
+            }
+            if all.iter().any(ordinary) {
+                return Ok(Some(Decision::look(Rule::Away)));
+            }
+            // Only copies under a leave-alone rule are left, and nothing leans on them.
+            let free: Vec<usize> = all.into_iter().filter(|i| free(i)).collect();
+            return Ok(Some(Decision {
+                keep: Some(keeper::best_among(&list, &free)),
+                both: Vec::new(),
+                check: false,
+                rule: Rule::Only,
+                confidence: Confidence::Sure,
+            }));
         }
-        let free = if ordinary.is_empty() { free } else { ordinary };
-        let in_kept: Vec<usize> = free.iter().copied().filter(|i| places[*i].1).collect();
-        if !in_kept.is_empty() && in_kept.len() < members.len() {
-            return Some((keeper::choose_among(&list, &in_kept).0, IN_KEPT_REASON));
-        }
-        if free.is_empty() {
-            return None;
-        }
-        Some(keeper::choose_among(&list, &free))
+        let (sets, generation) = (&mut self.sets, self.generation);
+        let mut pair = |i: usize, j: usize| -> Result<Pair> {
+            if folders {
+                return Ok(Pair::SAME);
+            }
+            sets.pair(conn, generation, members[i].dir_id, members[j].dir_id)
+        };
+        keeper::decide(&list, &mut pair).map(Some)
     }
 
     /// Settles one folder finding. Call for the largest findings first.
-    pub fn folders(
-        &mut self,
-        conn: &Connection,
-        generation: i64,
-        members: &[Member],
-    ) -> Result<Option<(Vec<Role>, &'static str)>> {
+    pub fn folders(&mut self, conn: &Connection, members: &[Member]) -> Result<Option<Settled>> {
         let places = self.places(conn, members)?;
-        let Some((keep, reason)) = Plan::pick(members, &places) else {
+        let Some(decision) = self.pick(conn, members, &places, true)? else {
             return Ok(None);
         };
-        let keep_dir = members[keep].dir_id;
         // When every copy stays by a mark, none of them leans on this one, so it is no reason
         // to keep the ordinary things inside it twice.
         if !members.iter().all(|m| m.why.mark.is_some()) {
-            self.kept.insert(keep_dir);
-            self.holds_kept
-                .extend(self.paths.chain(conn, keep_dir)?.into_iter().skip(1));
+            for k in decision.keep.iter().chain(&decision.both) {
+                let dir = members[*k].dir_id;
+                self.kept.insert(dir);
+                self.holds_kept
+                    .extend(self.paths.chain(conn, dir)?.into_iter().skip(1));
+            }
         }
         let mut roles = Vec::with_capacity(members.len());
         for (i, m) in members.iter().enumerate() {
-            roles.push(if i == keep {
+            roles.push(if Some(i) == decision.keep {
                 Role::Keep
             } else if let Some(role) = staying(&m.why) {
                 role
-            } else if places[i].0 {
+            } else if places[i].extra.is_some() {
                 Role::InExtra
-            } else if places[i].1 || self.holds_kept.contains(&m.dir_id) {
+            } else if places[i].kept || self.holds_kept.contains(&m.dir_id) {
                 Role::InKept
-            } else if share_a_file(conn, generation, keep_dir, m.dir_id)? {
+            } else if decision.both.contains(&i) {
+                Role::Both
+            } else if decision.check || places[i].undecided || !m.candidate.can_go {
+                self.undecided.insert(m.dir_id);
+                Role::Check
+            } else if self.share_a_file(conn, decision.keep, members, m.dir_id)? {
                 Role::Link
             } else {
-                self.extra.insert(m.dir_id);
+                self.extra.insert(m.dir_id, decision.confidence);
                 Role::Extra
             });
         }
-        Ok(Some((roles, reason)))
+        Ok(Some(Settled {
+            roles,
+            rule: decision.rule,
+            confidence: decision.confidence,
+        }))
     }
 
     /// Settles one file finding. Call after every folder finding.
-    pub fn files(
-        &mut self,
-        conn: &Connection,
-        members: &[Member],
-    ) -> Result<Option<(Vec<Role>, &'static str)>> {
+    pub fn files(&mut self, conn: &Connection, members: &[Member]) -> Result<Option<Settled>> {
         let places = self.places(conn, members)?;
-        let Some((keep, reason)) = Plan::pick(members, &places) else {
-            return Ok(None);
+        let Some(decision) = self.pick(conn, members, &places, false)? else {
+            return Ok(Some(Settled {
+                roles: vec![Role::InExtra; members.len()],
+                rule: Rule::Inside,
+                confidence: places
+                    .iter()
+                    .filter_map(|p| p.extra)
+                    .min()
+                    .unwrap_or(Confidence::Check),
+            }));
         };
-        let inode = members[keep].inode;
-        let roles = members
+        let inode = decision.keep.map(|k| members[k].candidate.inode);
+        let roles: Vec<Role> = members
             .iter()
             .enumerate()
             .map(|(i, m)| {
-                if i == keep {
+                if Some(i) == decision.keep {
                     Role::Keep
                 } else if let Some(role) = staying(&m.why) {
                     role
-                } else if m.inode == inode {
+                } else if Some(m.candidate.inode) == inode {
                     Role::Link
-                } else if places[i].0 {
+                } else if places[i].extra.is_some() {
                     Role::InExtra
-                } else if places[i].1 {
+                } else if places[i].kept {
                     Role::InKept
+                } else if decision.both.contains(&i) {
+                    Role::Both
+                } else if decision.check || places[i].undecided || !m.candidate.can_go {
+                    Role::Check
                 } else {
                     Role::Extra
                 }
             })
             .collect();
-        Ok(Some((roles, reason)))
+        let mut settled = Settled {
+            rule: decision.rule,
+            confidence: decision.confidence,
+            roles,
+        };
+        // A copy inside a folder that goes is as sure to go as that folder is.
+        let with_folder = (0..members.len())
+            .filter(|i| settled.roles[*i] == Role::InExtra)
+            .filter_map(|i| places[i].extra)
+            .min();
+        if let Some(sure) = with_folder {
+            if settled.roles.contains(&Role::Extra) {
+                settled.confidence = settled.confidence.min(sure);
+            } else if !decision.check {
+                settled.rule = Rule::Inside;
+                settled.confidence = sure;
+            }
+        }
+        Ok(Some(settled))
+    }
+
+    fn share_a_file(
+        &mut self,
+        conn: &Connection,
+        keep: Option<usize>,
+        members: &[Member],
+        dir: i64,
+    ) -> Result<bool> {
+        let Some(keep) = keep.map(|k| members[k].dir_id) else {
+            return Ok(false);
+        };
+        if self.linked.is_none() {
+            let dirs: Vec<i64> = conn
+                .prepare(
+                    "SELECT DISTINCT dir_id FROM files WHERE nlink>1 AND size>0 AND generation=?1",
+                )?
+                .query_map([self.generation], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            let mut linked = HashSet::new();
+            for dir in dirs {
+                linked.extend(self.paths.chain(conn, dir)?);
+            }
+            self.linked = Some(linked);
+        }
+        let linked = self.linked.as_ref().unwrap();
+        if !linked.contains(&keep) || !linked.contains(&dir) {
+            return Ok(false);
+        }
+        share_a_file(conn, self.generation, keep, dir)
     }
 }
 
@@ -270,82 +474,168 @@ fn share_a_file(conn: &Connection, generation: i64, one: i64, two: i64) -> Resul
         .query_row(params![one, two, generation], |r| r.get(0))?)
 }
 
+/// One copy as it is in the index, to write only what changed.
+#[derive(PartialEq)]
+struct Stored {
+    role: String,
+    leave: Option<String>,
+    mark: Option<String>,
+    inside: i64,
+}
+
+/// True when something was written.
 fn save(
     conn: &Connection,
     group: i64,
     items: &[i64],
+    stored: &[Stored],
     members: &[Member],
-    settled: Option<(Vec<Role>, &'static str)>,
-) -> Result<()> {
-    let (roles, reason) = settled.unwrap_or_else(|| {
-        (
-            vec![Role::InExtra; items.len()],
-            "Every copy is inside a larger finding.",
-        )
+    settled: Option<Settled>,
+) -> Result<bool> {
+    let settled = settled.unwrap_or_else(|| Settled {
+        roles: vec![Role::InExtra; items.len()],
+        rule: Rule::Inside,
+        confidence: Confidence::Sure,
     });
-    let mut update = conn.prepare_cached(
-        "UPDATE group_members SET role=?3, keeper=?4, leave_label=?5, mark_label=?6, inside=?7
-          WHERE group_id=?1 AND item_id=?2",
-    )?;
-    for ((item, member), role) in items.iter().zip(members).zip(roles) {
+    let mut changed = false;
+    for (i, (item, member)) in items.iter().zip(members).enumerate() {
         let (leave, mark) = (&member.why.leave, &member.why.mark);
         let inside = |r: &Option<Reason>| r.as_ref().is_some_and(|r| r.inside) as i64;
-        update.execute(params![
-            group,
-            item,
-            role.word(),
-            role == Role::Keep,
-            leave.as_ref().map(|r| &r.label),
-            mark.as_ref().map(|r| &r.label),
-            inside(leave) + 2 * inside(mark),
-        ])?;
+        let label = |r: &Option<Reason>| r.as_ref().map(|r| r.label.clone());
+        let new = Stored {
+            role: settled.roles[i].word().into(),
+            leave: label(leave),
+            mark: label(mark),
+            inside: inside(leave) + 2 * inside(mark),
+        };
+        if new != stored[i] {
+            changed = true;
+            conn.prepare_cached(
+                "UPDATE group_members SET role=?3, keeper=?4, leave_label=?5, mark_label=?6, inside=?7
+                  WHERE group_id=?1 AND item_id=?2",
+            )?
+            .execute(params![
+                group,
+                item,
+                new.role,
+                settled.roles[i] == Role::Keep,
+                new.leave,
+                new.mark,
+                new.inside,
+            ])?;
+        }
     }
-    conn.prepare_cached("UPDATE groups SET keeper_reason=?2 WHERE id=?1")?
-        .execute(params![group, reason])?;
-    Ok(())
+    conn.prepare_cached(
+        "UPDATE groups SET keeper_reason=?2, rule=?3, confidence=?4
+          WHERE id=?1 AND (keeper_reason<>?2 OR rule<>?3 OR confidence<>?4)",
+    )?
+    .execute(params![
+        group,
+        settled.reason(),
+        settled.rule.word(),
+        settled.confidence.word()
+    ])?;
+    Ok(changed)
 }
 
-pub fn write_roles(conn: &Connection, generation: i64, mut plan: Plan) -> Result<()> {
+/// Settles every folder finding; gives those that changed.
+pub fn write_folder_roles(conn: &Connection, plan: &mut Plan) -> Result<Vec<i64>> {
     let groups: Vec<i64> = conn
         .prepare("SELECT id FROM groups WHERE kind='folder' AND nested=0 ORDER BY unit_size DESC, file_count DESC, key_hash")?
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
+    let mut changed = Vec::new();
     for group in groups {
-        let rows: Vec<(i64, i64)> = conn
-            .prepare_cached(
-                "SELECT d.id,d.mtime_ns FROM group_members m JOIN dirs d ON d.id=m.item_id
-                  WHERE m.group_id=?1 ORDER BY d.id",
-            )?
-            .query_map([group], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<Result<_, _>>()?;
-        let mut members = Vec::new();
-        for (id, mtime_ns) in &rows {
-            members.push(plan.folder_member(conn, *id, *mtime_ns)?);
-        }
-        let settled = plan.folders(conn, generation, &members)?;
-        let items: Vec<i64> = rows.iter().map(|r| r.0).collect();
-        save(conn, group, &items, &members, settled)?;
-    }
-    let groups: Vec<(i64, Vec<u8>)> = conn
-        .prepare("SELECT id,key_hash FROM groups WHERE kind='file' ORDER BY id")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<Result<_, _>>()?;
-    for (group, hash) in groups {
-        let mut items = Vec::new();
-        let mut members = Vec::new();
+        let (mut items, mut stored, mut members) = (Vec::new(), Vec::new(), Vec::new());
         let mut stmt = conn.prepare_cached(
-            "SELECT f.id,f.dir_id,f.name,f.mtime_ns,f.dev,f.ino FROM group_members m
-               JOIN files f ON f.id=m.item_id WHERE m.group_id=?1 ORDER BY f.id",
+            "SELECT d.id,d.mtime_ns,m.role,m.leave_label,m.mark_label,m.inside
+               FROM group_members m JOIN dirs d ON d.id=m.item_id WHERE m.group_id=?1 ORDER BY m.item_id",
         )?;
         let mut rows = stmt.query([group])?;
         while let Some(r) = rows.next()? {
             items.push(r.get(0)?);
-            let name: Vec<u8> = r.get(2)?;
-            let inode = (r.get(4)?, r.get(5)?);
-            members.push(plan.file_member(conn, r.get(1)?, &name, r.get(3)?, inode, &hash)?);
+            stored.push(Stored {
+                role: r.get(2)?,
+                leave: r.get(3)?,
+                mark: r.get(4)?,
+                inside: r.get(5)?,
+            });
+            members.push(plan.folder_member(conn, r.get(0)?, r.get(1)?)?);
         }
-        let settled = plan.files(conn, &members)?;
-        save(conn, group, &items, &members, settled)?;
+        let settled = plan.folders(conn, &members)?;
+        if save(conn, group, &items, &stored, &members, settled)? {
+            changed.push(group);
+        }
     }
-    Ok(())
+    Ok(changed)
+}
+
+struct FileRow {
+    item: i64,
+    dir_id: i64,
+    name: Vec<u8>,
+    mtime_ns: i64,
+    inode: (i64, i64),
+    stored: Stored,
+}
+
+/// So many findings are read at a time; one query for each would take far longer.
+const BLOCK: i64 = 2000;
+
+/// Settles the file findings in the temp table `touched`.
+pub fn write_file_roles(conn: &Connection, plan: &mut Plan) -> Result<()> {
+    let mut last = 0;
+    loop {
+        let end: Option<i64> = conn.query_row(
+            "SELECT max(id) FROM (SELECT id FROM touched WHERE id>?1 ORDER BY id LIMIT ?2)",
+            [last, BLOCK],
+            |r| r.get(0),
+        )?;
+        let Some(end) = end else { return Ok(()) };
+        let mut groups: Vec<(i64, Vec<u8>, Vec<FileRow>)> = Vec::new();
+        let mut stmt = conn.prepare_cached(
+            "SELECT g.id,g.key_hash,f.id,f.dir_id,f.name,f.mtime_ns,f.dev,f.ino,m.role,m.leave_label,m.mark_label,m.inside
+               FROM touched t CROSS JOIN groups g ON g.id=t.id CROSS JOIN group_members m ON m.group_id=t.id
+               CROSS JOIN files f ON f.id=m.item_id
+              WHERE t.id>?1 AND t.id<=?2 AND g.kind='file' ORDER BY t.id,m.item_id",
+        )?;
+        let mut rows = stmt.query([last, end])?;
+        while let Some(r) = rows.next()? {
+            let group: i64 = r.get(0)?;
+            if groups.last().is_none_or(|g| g.0 != group) {
+                groups.push((group, r.get(1)?, Vec::new()));
+            }
+            groups.last_mut().unwrap().2.push(FileRow {
+                item: r.get(2)?,
+                dir_id: r.get(3)?,
+                name: r.get(4)?,
+                mtime_ns: r.get(5)?,
+                inode: (r.get(6)?, r.get(7)?),
+                stored: Stored {
+                    role: r.get(8)?,
+                    leave: r.get(9)?,
+                    mark: r.get(10)?,
+                    inside: r.get(11)?,
+                },
+            });
+        }
+        for (group, hash, rows) in groups {
+            let (mut items, mut stored, mut members) = (Vec::new(), Vec::new(), Vec::new());
+            for row in rows {
+                members.push(plan.file_member(
+                    conn,
+                    row.dir_id,
+                    &row.name,
+                    row.mtime_ns,
+                    row.inode,
+                    &hash,
+                )?);
+                items.push(row.item);
+                stored.push(row.stored);
+            }
+            let settled = plan.files(conn, &members)?;
+            save(conn, group, &items, &stored, &members, settled)?;
+        }
+        last = end;
+    }
 }

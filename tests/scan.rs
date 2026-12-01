@@ -34,7 +34,7 @@ fn planted_tree_is_found_exactly_and_left_untouched() {
             |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap();
     assert_eq!(keeper, b"Photos");
-    assert!(reason.contains("look like copies"));
+    assert!(reason.contains("look like backups"));
 
     // Photos frees a.jpg and b.jpg, once each.
     let free: i64 = conn
@@ -307,6 +307,13 @@ fn fresh_files_wait_and_future_dates_do_not() {
     let place = Place::new();
     place.put("a/x", &noise(1, 5000));
     place.put("b/x", &noise(1, 5000));
+    for n in ["a/x", "b/x"] {
+        let f = std::fs::File::options()
+            .write(true)
+            .open(place.root().join(n))
+            .unwrap();
+        f.set_modified(std::time::SystemTime::now()).unwrap();
+    }
     let mut config = place.config("");
     config.scan.fresh_minutes = 10;
     let conn = place.scan(&config);

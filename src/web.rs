@@ -30,7 +30,7 @@ pub struct App {
     pub password_turn: tokio::sync::Semaphore,
 }
 
-type Shared = State<Arc<App>>;
+pub type Shared = State<Arc<App>>;
 
 #[derive(rust_embed::Embed)]
 #[folder = "web/dist"]
@@ -61,14 +61,14 @@ impl From<rusqlite::Error> for Problem {
     }
 }
 
-fn problem(code: StatusCode, text: &str) -> Problem {
+pub fn problem(code: StatusCode, text: &str) -> Problem {
     Problem(code, text.into())
 }
 
-type Answer = Result<Json<Value>, Problem>;
+pub type Answer = Result<Json<Value>, Problem>;
 
 /// Runs index work off the async threads, on its own connection.
-async fn with_db<T: Send + 'static>(
+pub async fn with_db<T: Send + 'static>(
     app: &Arc<App>,
     work: impl FnOnce(&Connection, &App) -> Result<T, Problem> + Send + 'static,
 ) -> Result<T, Problem> {
@@ -94,6 +94,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/protect", post(protect))
         .route("/api/protect/{id}/remove", post(unprotect))
         .route("/api/protect/folders/{group}/{item}", get(protect_folders))
+        .merge(crate::web_plan::routes())
         .route("/api/spotcheck", get(spot_checks))
         .route("/api/spotcheck/new", post(new_spot_checks))
         .route("/api/spotcheck/{id}/mark", post(mark_spot_check))
@@ -433,6 +434,8 @@ struct Filters {
     #[serde(default)]
     left: String,
     #[serde(default)]
+    confidence: String,
+    #[serde(default)]
     page: i64,
 }
 fn one_mb() -> i64 {
@@ -448,6 +451,7 @@ async fn findings(State(app): Shared, Query(f): Query<Filters>) -> Answer {
                 ext: &f.ext,
                 prefix: &f.prefix,
                 left_alone: f.left == "1",
+                confidence: &f.confidence,
                 page: f.page,
             },
         )?))
@@ -481,10 +485,7 @@ async fn hashes(State(app): Shared, Path(id): Path<i64>) -> Answer {
 // ---- Protect ----
 
 async fn protected(State(app): Shared) -> Answer {
-    with_db(&app, |conn, app| {
-        Ok(Json(marks::list(conn, &app.config.root, app.root_id)?))
-    })
-    .await
+    with_db(&app, |conn, app| Ok(Json(marks::list(conn, app.root_id)?))).await
 }
 
 async fn protect_folders(State(app): Shared, Path((group, item)): Path<(i64, i64)>) -> Answer {
