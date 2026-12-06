@@ -507,6 +507,29 @@ fn a_home_beats_two_backups_that_are_the_same() {
 }
 
 #[test]
+fn inside_one_home_a_clean_name_wins() {
+    let place = Place::new();
+    place.put("Photos/Goa/a.jpg", &noise(1, 9000));
+    place.put("Photos/Goa/a (1).jpg", &noise(1, 9000));
+    place.put("Photos/Goa/b.jpg", &noise(2, 9000));
+    place.put("Work/b.jpg", &noise(2, 9000));
+    place.put("Work/own.txt", &noise(3, 900));
+    let (server, _) = serve(&place, "clean", "", "");
+    let cookie = server.login();
+    server.scan(&cookie);
+    label(&server, &cookie, "Photos", "home");
+    assert_eq!(badge(&server, &cookie, "Photos/Goa", "a.jpg"), "keep");
+    assert_eq!(badge(&server, &cookie, "Photos/Goa", "a (1).jpg"), "extra");
+    let row = rows(&server, &cookie, "Photos/Goa")["a (1).jpg"].clone();
+    assert_eq!(row["hollow"], false, "in one folder it is sure");
+    // A copy in a different Home is never decided for you.
+    label(&server, &cookie, "Work", "home");
+    assert_eq!(badge(&server, &cookie, "Photos/Goa", "b.jpg"), "check");
+    assert_eq!(badge(&server, &cookie, "Work", "b.jpg"), "check");
+    assert_eq!(badge(&server, &cookie, "Photos/Goa", "a (1).jpg"), "extra");
+}
+
+#[test]
 fn a_home_that_is_less_complete_does_not_win() {
     let place = Place::new();
     plant_photos(&place);

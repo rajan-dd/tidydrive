@@ -297,6 +297,7 @@ impl Plan {
             dir_id,
             candidate: Candidate {
                 label: self.labels.of(&path, is_folder),
+                home: self.labels.home_of(&path, is_folder),
                 // A Home under a removable drive is still not a safe place.
                 can_keep: why.leave.is_none() && !self.away.uncounted_place(&path, is_folder),
                 can_go: !why.stays() && !in_safe_bin(&path),

@@ -227,6 +227,8 @@ pub struct Candidate {
     pub mtime_ns: i64,
     pub is_folder: bool,
     pub label: Option<Label>,
+    /// Which Home it is in; the same number for one Home, 0 for none.
+    pub home: u64,
     /// Some(true) when only something inside the folder is protected.
     pub protected: Option<bool>,
     pub in_kept: bool,
@@ -466,12 +468,19 @@ pub fn decide(
         .copied()
         .filter(|i| list[*i].label == Some(Label::Home))
         .collect();
-    if let Some(first) = homes.first() {
-        if homes.iter().any(|i| list[*i].inode != list[*first].inode) {
-            return Ok(Decision::look(Rule::TwoHomes));
-        }
+    if !homes.is_empty() {
         let b = best(&keys, &homes);
-        for j in (0..list.len()).filter(|j| list[*j].can_go && !homes.contains(j)) {
+        let others = |i: &usize| list[*i].inode != list[b].inode;
+        if homes.iter().any(others) {
+            // Inside one Home a clean name beats "(1)" and "- Copy"; a Home against another
+            // Home is never decided.
+            let one_home = homes.iter().all(|i| list[*i].home == list[b].home);
+            let clean = !keys[b].3 && homes.iter().filter(|i| others(i)).all(|i| keys[*i].3);
+            if !one_home || !clean {
+                return Ok(Decision::look(Rule::TwoHomes));
+            }
+        }
+        for j in (0..list.len()).filter(|j| list[*j].can_go && *j != b) {
             if pair(b, j)?.theirs_fuller() {
                 return Ok(Decision::look(Rule::HomeNotFuller));
             }
@@ -530,7 +539,24 @@ fn finish(
     for j in rest {
         let c = &list[j];
         if c.label == Some(Label::Home) {
-            both.push(j);
+            let same_home = c.home == list[b].home && list[b].label == Some(Label::Home);
+            if !(same_home && keys[j].3 && !keys[b].3) {
+                both.push(j);
+                continue;
+            }
+            if pair(b, j)?.theirs_fuller() {
+                return Ok(Decision::look(Rule::Fuller));
+            }
+            let same_place = parts(keys[b].5).split_last().unwrap().1
+                == parts(keys[j].5).split_last().unwrap().1;
+            let sure = if same_place {
+                Confidence::Sure
+            } else {
+                Confidence::Probably
+            };
+            if weakest.is_none_or(|(r, s)| sure < s || (sure == s && Rule::Clean as u8 > r as u8)) {
+                weakest = Some((Rule::Clean, sure));
+            }
             continue;
         }
         // It can go when it can go beside any one copy that stays; it is a set of its own only
@@ -591,6 +617,7 @@ mod tests {
             mtime_ns: 0,
             is_folder: false,
             label: None,
+            home: 0,
             protected: None,
             in_kept: false,
             can_keep: true,
@@ -604,6 +631,7 @@ mod tests {
     fn home(path: &str) -> Candidate {
         Candidate {
             label: Some(Label::Home),
+            home: 1 + path.split('/').next().unwrap().len() as u64,
             ..c(path)
         }
     }
@@ -762,13 +790,32 @@ mod tests {
     fn home_against_home_is_never_decided() {
         let list = [home("Photos/a"), home("Work/a"), c("backup/a")];
         assert_eq!(said(&list, &[]), (Rule::TwoHomes, Check, None, vec![]));
-        let list = [home("Photos/a"), home("Photos/a (1)")];
+        // Clean names on both sides, or "(1)" on both: a person decides.
+        let list = [home("Photos/a"), home("Photos/x/a")];
+        assert_eq!(said(&list, &[]), (Rule::TwoHomes, Check, None, vec![]));
+        let list = [home("Photos/a (2)"), home("Photos/a (1)")];
+        assert_eq!(said(&list, &[]), (Rule::TwoHomes, Check, None, vec![]));
+        // Another Home with a "(1)" is still another Home.
+        let list = [home("Photos/a"), home("Work/a (1)")];
         assert_eq!(said(&list, &[]), (Rule::TwoHomes, Check, None, vec![]));
         // Two names of one physical file are not two copies.
         let mut twin = home("Work/a");
         twin.inode = list[0].inode;
         let list = [list[0].clone(), twin, c("backup/a")];
         assert_eq!(said(&list, &[]), (Rule::Home, Sure, Some(0), vec![2]));
+    }
+
+    #[test]
+    fn inside_one_home_a_clean_name_beats_a_second_copy() {
+        let list = [home("Photos/a (1)"), home("Photos/a"), c("backup/a")];
+        assert_eq!(said(&list, &[]), (Rule::Clean, Sure, Some(1), vec![0, 2]));
+        let list = [home("Photos/x/a - Copy"), home("Photos/a")];
+        assert_eq!(said(&list, &[]), (Rule::Clean, Probably, Some(1), vec![0]));
+        // Never the fuller folder.
+        assert_eq!(said(&list, &[(1, 0, 3, 9, 3)]).0, Rule::HomeNotFuller);
+        // A copy in another Home stays, as before.
+        let list = [home("Photos/a (1)"), home("Photos/a"), home("Work/a")];
+        assert_eq!(said(&list, &[]), (Rule::TwoHomes, Check, None, vec![]));
     }
 
     #[test]
@@ -911,6 +958,11 @@ mod tests {
                     let end = ["a", "a (1)", "a - Copy"][roll(3)];
                     let mut k = at(&format!("{top}{i}/{end}"), roll(3) as i64 * 10);
                     k.label = [None, None, Some(Label::Home), Some(Label::Old)][roll(4)];
+                    k.home = if k.label == Some(Label::Home) {
+                        1 + roll(2) as u64
+                    } else {
+                        0
+                    };
                     k.protected = [None, None, None, Some(false)][roll(4)];
                     k.in_kept = roll(5) == 0;
                     k.can_keep = roll(5) != 0;
@@ -937,7 +989,12 @@ mod tests {
             went += gone.len();
             assert!(gone.is_empty() || list[d.keep.unwrap()].can_keep);
             for j in gone {
-                assert!(list[j].can_go && list[j].label != Some(Label::Home));
+                let b = d.keep.unwrap();
+                assert!(list[j].can_go);
+                // A Home copy goes only for a clean name in the same Home.
+                if list[j].label == Some(Label::Home) {
+                    assert!(list[j].home == list[b].home && keys(&list)[j].3 && !keys(&list)[b].3);
+                }
                 let fuller = |k: usize| {
                     pairs.iter().any(|(a, z, mine, theirs, shared)| {
                         let (mine, theirs, shared) = (*mine, *theirs, *shared);

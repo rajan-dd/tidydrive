@@ -58,6 +58,20 @@ impl Labels {
             .filter(|l| *l != Label::Undecided)
     }
 
+    /// Which Home a path is in, as a number: the same for two paths in one Home, 0 for none.
+    /// A folder that holds a Home is a Home of its own here.
+    pub fn home_of(&self, path: &[u8], is_folder: bool) -> u64 {
+        let root = match self.of(path, is_folder) {
+            Some(Label::Home) => upwards(path).find(|p| self.known.contains_key(*p)),
+            _ => return 0,
+        };
+        let key = match root {
+            Some(root) if self.known.get(root) == Some(&Label::Home) => [b"in ", root].concat(),
+            _ => [b"holds ", path].concat(),
+        };
+        u64::from_le_bytes(blake3::hash(&key).as_bytes()[..8].try_into().unwrap()) | 1
+    }
+
     /// The folders chosen as Home.
     pub fn homes(&self) -> impl Iterator<Item = &[u8]> {
         self.known
