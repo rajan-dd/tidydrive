@@ -5,7 +5,12 @@
   import Icon from "./Icon.svelte";
 
   // With `pick` the folders are choices; without it they are links to the folder view.
-  let { current = 0, pick }: { current?: number; pick?: (dir: number, path: string) => void } = $props();
+  let { current = 0, pick, go }: {
+    current?: number;
+    pick?: (dir: number, path: string) => void;
+    /** Instead of a link: what choosing a folder does. */
+    go?: (dir: number) => void;
+  } = $props();
 
   let below = $state<Record<number, FolderNode[]>>({});
   let open = $state<Record<number, boolean>>({});
@@ -36,7 +41,7 @@
         }
         await tick();
         const here = box?.querySelector("[aria-current]");
-        const side = box?.closest<HTMLElement>(".side");
+        const side = box?.closest<HTMLElement>(".side, .scroller");
         if (here && side) side.scrollTop += here.getBoundingClientRect().top - side.getBoundingClientRect().top - side.clientHeight / 2;
       },
       () => {},
@@ -56,7 +61,7 @@
       <span class="name" title={node.name}>{node.name}</span>
     </label>
   {:else}
-    <a class="node" href={`#/folders/${node.id}`} aria-current={node.id === current ? "page" : undefined}><span class="name" title={node.name}>{node.name}</span></a>
+    <a class="node" href={`#/folders/${node.id}`} onclick={(e) => { if (go) { e.preventDefault(); go(node.id); } }} aria-current={node.id === current ? "page" : undefined}><span class="name" title={node.name}>{node.name}</span></a>
   {/if}
   {#if node.label}<span class={["dot", LABELS[node.label].tone]} title={LABELS[node.label].name}><Icon name={LABELS[node.label].icon} /><span class="offscreen">{LABELS[node.label].name}</span></span>{/if}
   {#if node.leave}<span class="dot leave" title={`Left alone: ${node.leave}`}><Icon name="leave" /><span class="offscreen">Left alone</span></span>{/if}

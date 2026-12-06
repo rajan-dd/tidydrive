@@ -7,5 +7,5 @@
 <div class="notice" role="alert">
   <Icon name="warn" />
   <p>{text}</p>
-  {#if again}<button class="quiet small" data-key="T" onclick={again}>Try again</button>{/if}
+  {#if again}<button class="quiet small" data-key="Alt+G" onclick={again}>Try again</button>{/if}
 </div>

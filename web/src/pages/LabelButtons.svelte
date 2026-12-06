@@ -15,7 +15,7 @@
 
   let chosen = $state<Label | null>(null);
 
-  const KEYS: Record<Label, string> = { home: "H", old: "O", undecided: "N" };
+  const KEYS: Record<Label, string> = { home: "Alt+H", old: "Alt+O", undecided: "Alt+N" };
   const all: Label[] = ["home", "old", "undecided"];
   const offered = $derived(
     all.filter((l) => l !== now).sort((a, b) => Number(b === first) - Number(a === first)),

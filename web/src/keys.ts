@@ -1,5 +1,6 @@
-/** Every button prints its key; this makes the keys work. A key acts on the row in focus
- *  first, then on the page, then on the first row. Up and down go from row to row. */
+/** Every button prints its key; this makes the keys work. A letter always goes with Alt, so
+ *  that typing a name never runs a command; digits, Enter and Esc work alone. A key acts in
+ *  the open dialog, else in the active panel, then on the row in focus, then on the page. */
 
 const TYPING = "input:not([type='checkbox'], [type='radio']), textarea, select, [contenteditable]";
 
@@ -21,25 +22,40 @@ function step(scope: ParentNode, by: number): boolean {
   return true;
 }
 
+/** The name a key event has, as the buttons print it: "Alt+H", "Ctrl+K", "1". */
+export function keyName(event: KeyboardEvent): string | null {
+  const letter = /^Key([A-Z])$/.exec(event.code)?.[1];
+  if (event.ctrlKey || event.metaKey) return letter ? `Ctrl+${letter}` : null;
+  if (event.altKey) return letter ? `Alt+${letter}` : null;
+  if (event.key.length === 1 && /[0-9]/.test(event.key)) return event.key;
+  return null;
+}
+
 export function onKey(event: KeyboardEvent) {
-  if (event.ctrlKey || event.metaKey || event.altKey || event.repeat || event.defaultPrevented) return;
+  if (event.repeat || event.defaultPrevented) return;
   const target = event.target as HTMLElement;
-  if (target.matches(TYPING)) return;
   const dialog = document.querySelector<HTMLElement>("dialog[open]");
   const scope: ParentNode = dialog ?? document;
-  if ((event.key === "ArrowDown" || event.key === "ArrowUp") && !dialog && !target.matches("input, summary")) {
+  const plain = !event.ctrlKey && !event.metaKey && !event.altKey;
+  if (plain && (event.key === "ArrowDown" || event.key === "ArrowUp") && !dialog) {
+    if (target.matches("input, summary") || target.closest("[data-panel]")) return;
     if (target.closest("[data-row]") && step(scope, event.key === "ArrowDown" ? 1 : -1)) event.preventDefault();
     return;
   }
-  // Enter and Esc work by themselves in a form and a dialog.
-  if (event.key.length !== 1 || event.key === " ") return;
+  const name = keyName(event);
+  // Digits alone never interrupt typing.
+  if (!name || (/^[0-9]$/.test(name) && target.matches(TYPING))) return;
   const hits = [...scope.querySelectorAll<HTMLButtonElement>("button[data-key]")].filter(
-    (b) => b.dataset.key!.toLowerCase() === event.key.toLowerCase() && !b.disabled && seen(b),
+    (b) => b.dataset.key === name && !b.disabled && seen(b),
   );
   const row = document.activeElement?.closest("[data-row]");
-  const hit = hits.find((b) => row?.contains(b)) ?? hits.find((b) => !b.closest("[data-row]")) ?? hits[0];
+  const hit =
+    hits.find((b) => b.closest("[data-active]")) ??
+    hits.find((b) => row?.contains(b)) ??
+    hits.find((b) => !b.closest("[data-row]") && !b.closest("[data-panel]")) ??
+    hits[0];
   if (!hit) return;
   event.preventDefault();
-  hit.focus();
+  hit.focus({ preventScroll: true });
   hit.click();
 }

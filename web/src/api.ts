@@ -277,6 +277,74 @@ export interface PickAnswer {
   reason?: string;
 }
 
+export type Where = "also opposite" | "elsewhere in Archive" | "only here" | "not checked yet" | "empty" | "";
+
+export interface PanelRow extends FolderRow {
+  where: Where;
+  /** How many copies there are in all; 0 when it is nowhere else. */
+  copies: number;
+}
+
+export interface PanelSlice {
+  id: number;
+  rows: PanelRow[];
+  offset: number;
+  total: number;
+  found?: number | null;
+  // With the first slice only.
+  path?: string;
+  top?: boolean;
+  crumbs?: { id: number; name: string }[];
+  label?: Label | null;
+  own?: Label | null;
+  leave?: string | null;
+}
+
+export interface CopiesOf extends Finding {
+  list: (Copy & { dir: number })[];
+  places: { place: string; label: Label | null; count: number }[];
+}
+
+export interface FileFacts extends FolderRow {
+  path: string;
+  dir: number;
+  changed: number;
+  hash: string | null;
+  links: number;
+  label: Label | null;
+  leave: string | null;
+  mark: string | null;
+}
+
+export interface Compared {
+  a: string;
+  b: string;
+  same: boolean;
+  tooLarge?: boolean;
+  aFiles?: number;
+  bFiles?: number;
+  shared?: number;
+}
+
+export interface Found {
+  kind: "file" | "folder";
+  id: number;
+  dir: number;
+  name: string;
+  in: string;
+}
+
+export interface Selected {
+  files: number;
+  folders: number;
+  frees: number;
+  /** Protected or left alone: they would stay. */
+  skipped: number;
+  /** Files with no copy that stays. */
+  without: number;
+  going: number;
+}
+
 /** `settled` is false while a scan runs: the figures follow when it ends. */
 export interface ProtectAnswer {
   ok: boolean;

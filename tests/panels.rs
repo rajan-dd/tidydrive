@@ -127,6 +127,15 @@ fn a_panel_shows_slices_with_one_mark_each() {
     assert_eq!(row(&all, "own.jpg")["copies"], 0);
     assert!(!all.to_string().contains("Private"));
 
+    let id = row(&all, "own.jpg")["id"].clone();
+    let at = server
+        .get(&format!("/api/panel/{photos}?limit=1&find=f{id}"), &cookie)
+        .json();
+    assert_eq!(at["rows"][0]["name"], "00.jpg");
+    assert_eq!(
+        all["rows"][at["found"].as_u64().unwrap() as usize]["name"],
+        "own.jpg"
+    );
     // Filters: by name, and only what exists only here.
     let named = server
         .get(&format!("/api/panel/{photos}?name=ELSE"), &cookie)

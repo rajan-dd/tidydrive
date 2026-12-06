@@ -14,13 +14,14 @@
   import Protected from "./pages/Protected.svelte";
   import SpotCheck from "./pages/SpotCheck.svelte";
   import Trust from "./pages/Trust.svelte";
+  import TwoPanels from "./pages/TwoPanels.svelte";
   import TrustTest from "./pages/TrustTest.svelte";
   import { onKey } from "./keys";
 
   const tabs: { at: string; name: string; icon: IconName }[] = [
     { at: "", name: "Overview", icon: "sparkle" },
     { at: "findings", name: "Findings", icon: "copies" },
-    { at: "folders", name: "By folder", icon: "tree" },
+    { at: "panels", name: "Two panels", icon: "both" },
     { at: "homes", name: "Homes", icon: "home" },
     { at: "plan", name: "Plan", icon: "plan" },
     { at: "more", name: "More", icon: "more" },
@@ -37,6 +38,7 @@
     protected: "Protected",
     "leave-alone": "Leave alone",
     "spot-check": "Spot-check",
+    folders: "By folder",
     advanced: "Advanced",
   };
   const tab = $derived(parts[0] === "finding" ? "findings" : MORE[parts[0] ?? ""] ? "more" : (parts[0] ?? ""));
@@ -100,7 +102,7 @@
     {/each}
   </nav>
   {#if pill}<a class={["pill", pill === "Scanning" && "busy"]} href="#/">{pill}</a>{/if}
-  <button class="quiet small" data-key="L" onclick={logOut}><Icon name="out" /><span class="wide-only">Log out</span><span class="offscreen narrow-only">Log out</span></button>
+  <button class="quiet small" data-key="Alt+Q" onclick={logOut}><Icon name="out" /><span class="wide-only">Log out</span><span class="offscreen narrow-only">Log out</span></button>
 </header>
 
 <main bind:this={main} tabindex="-1">
@@ -108,14 +110,16 @@
   {#if progress?.incomplete}
     <Notice text="Findings may be incomplete: a scan has not finished." />
   {/if}
-  {#key parts[0] === "finding" || parts[0] === "trust" ? parts.join("/") : parts[0]}
+  {#key parts[0] === "finding" || parts[0] === "trust" || parts[0] === "folders" ? parts.join("/") : parts[0]}
     <div class="page">
       {#if parts[0] === "findings"}
         <Findings {hash} />
       {:else if parts[0] === "finding"}
         <One id={Number(parts[1])} />
       {:else if parts[0] === "folders"}
-        <ByFolder dir={Number(parts[1] ?? "0") || 0} page={Number(new URLSearchParams(hash.split("?")[1] ?? "").get("page")) || 0} />
+        <ByFolder dir={parts[1] ? Number(parts[1]) || 0 : null} />
+      {:else if parts[0] === "panels"}
+        <TwoPanels preset="panels" />
       {:else if parts[0] === "homes"}
         <Homes />
       {:else if parts[0] === "plan"}

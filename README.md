@@ -39,6 +39,11 @@ choices follow from that:
   or Please check. What no rule settles is left to you, and nothing of it is called extra
 - Homes: you say which folders are Home and which hold Old copies. TidyDrive proposes labels after a scan and shows what
   a label would change before you set it
+- Two panels, as in a file manager: each side a folder, a tree, the details or every copy of the row opposite. Each
+  row has one badge and one grey word for where else it is (also opposite, elsewhere, only here, not checked yet);
+  "Show where this copy lives" opens the copy on the other side. Marking rows shows what they would free in the Plan.
+  Keys as in Windows Explorer (arrows, Space marks, Enter, Backspace, Tab, typing filters by name); Ctrl+K for every
+  command and file name. By folder is the same engine with a tree on one side
 - A By folder view with one badge for each file, and a Plan that shows what would move to the Safe Bin. Preview only:
   there is no button that moves anything
 - A trust test: 20 picks for each rule with the suggestion hidden, to see whether you and TidyDrive agree
@@ -80,7 +85,8 @@ The rules, exactly:
 - The suggested keeper, in this order: a protected copy; the copy in a Home, if its folder is at least as complete as the
   others; one in a folder already kept; the one in the complete set, when the other folder holds only a part of it; not in
   Old copies and not in a folder named like a backup; the shorter path; the clean name (not "(1)" or "- Copy"); and last the
-  older file. Home against Home is never decided. A copy in the fuller folder is never called extra. A file that belongs to
+  older file. Home against another Home is never decided; inside
+  one Home, a clean name beats "(1)" and "- Copy". A copy in the fuller folder is never called extra. A file that belongs to
   two different sets stays in both. Suggestions agree with each other: none suggests keeping a copy another calls extra.
 - "The fuller folder" counts the different contents directly in two folders. The other one is fuller when it holds at least
   half of this one's contents, and more of them. A file that was not read counts as a content of its own.

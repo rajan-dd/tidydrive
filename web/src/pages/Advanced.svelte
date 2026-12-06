@@ -91,9 +91,9 @@
       {/each}
     </ul>
     <div class="pager">
-      {#if page > 0}<button class="quiet small" data-key="B" onclick={() => (page -= 1)}>Back</button>{/if}
+      {#if page > 0}<button class="quiet small" data-key="Alt+B" onclick={() => (page -= 1)}>Back</button>{/if}
       {#if (page + 1) * skipped.pageSize < shown}
-        <button class="quiet small" data-key="N" onclick={() => (page += 1)}>Next</button>
+        <button class="quiet small" data-key="Alt+N" onclick={() => (page += 1)}>Next</button>
       {/if}
     </div>
   {/if}

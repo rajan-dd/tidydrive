@@ -155,11 +155,11 @@
       </p>
     {/if}
     <div class="buttons">
-      <button data-key="S" disabled={running} onclick={() => act("/api/scan/start")}><Icon name="play" />Scan now</button>
+      <button data-key="Alt+S" disabled={running} onclick={() => act("/api/scan/start")}><Icon name="play" />Scan now</button>
       {#if progress.userPaused}
-        <button data-key="U" onclick={() => act("/api/resume")}><Icon name="play" />Resume</button>
+        <button data-key="Alt+U" onclick={() => act("/api/resume")}><Icon name="play" />Resume</button>
       {:else}
-        <button class="quiet" data-key="U" onclick={() => act("/api/pause")}><Icon name="pause" />Pause now</button>
+        <button class="quiet" data-key="Alt+U" onclick={() => act("/api/pause")}><Icon name="pause" />Pause now</button>
       {/if}
     </div>
     {#if progress.userPaused && !running}<p class="muted">Pause is on: no scan or export reads anything.</p>{/if}
@@ -186,7 +186,7 @@
     it can take as long as a scan. Protected and left-alone copies are never listed as extra. Re-verify before you delete.
   </p>
   <div class="buttons">
-    <button data-key="E" disabled={running || exporting || !home?.lastScan} onclick={() => act("/api/exports/new")}>
+    <button data-key="Alt+X" disabled={running || exporting || !home?.lastScan} onclick={() => act("/api/exports/new")}>
       <Icon name="save" />Make an export
     </button>
   </div>

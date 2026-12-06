@@ -54,7 +54,7 @@
   }
 </script>
 
-<p class="top"><button class="quiet small" data-key="B" onclick={() => history.back()}><Icon name="back" />Back</button></p>
+<p class="top"><button class="quiet small" data-key="Alt+B" onclick={() => history.back()}><Icon name="back" />Back</button></p>
 {#if problem}<Notice text={problem} again={load} />{/if}
 {#if finding}
   <section class="card summary">
@@ -116,7 +116,7 @@
           </p>
         </div>
         <div class="buttons">
-          <button class="quiet small protect" data-key="P" onclick={() => (chosen = copy)}><Icon name="lock" />Protect</button>
+          <button class="quiet small protect" data-key="Alt+P" onclick={() => (chosen = copy)}><Icon name="lock" />Protect</button>
           <CopyButton text={copy.fullPath} />
         </div>
       </li>

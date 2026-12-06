@@ -118,7 +118,7 @@
             <p class="muted">{markState(m)}</p>
             <p class="muted">Set by {m.setBy}, {when(m.created)}</p>
           </div>
-          <button class="quiet small danger" data-key="R" onclick={() => ask(m)}><Icon name="unlock" />Remove</button>
+          <button class="quiet small danger" data-key="Alt+R" onclick={() => ask(m)}><Icon name="unlock" />Remove</button>
         </li>
       {/each}
     </ul>
@@ -142,7 +142,7 @@
     <p>Copies it covers may be suggested for removal again. No file is changed.</p>
     <div class="buttons end">
       <button class="quiet" data-key="Esc" value="keep">Keep it protected</button>
-      <button type="button" class="danger" data-key="Y" disabled={busy} onclick={remove}>Remove the mark</button>
+      <button type="button" class="danger" data-key="Alt+Y" disabled={busy} onclick={remove}>Remove the mark</button>
     </div>
   </form>
 </dialog>

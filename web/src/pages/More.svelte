@@ -2,6 +2,7 @@
   import Icon, { type IconName } from "./Icon.svelte";
 
   const pages: { at: string; icon: IconName; name: string; help: string }[] = [
+    { at: "folders", icon: "tree", name: "By folder", help: "A tree on one side, the folder with one badge for each file on the other." },
     { at: "trust", icon: "shield", name: "Trust test", help: "20 picks for each rule, to see whether you and TidyDrive agree." },
     { at: "protected", icon: "lock", name: "Protected", help: "What you protected, so it is never suggested for removal." },
     { at: "leave-alone", icon: "leave", name: "Leave alone", help: "Folders with program data, version history and the like." },

@@ -77,7 +77,7 @@
           </p>
         </div>
         {#if r.state !== "trusted" && (r.enough || r.state === "running")}
-          <button class="small" data-key="S" onclick={() => start(r)}><Icon name="play" />{button(r)}</button>
+          <button class="small" data-key="Alt+S" onclick={() => start(r)}><Icon name="play" />{button(r)}</button>
         {/if}
       </li>
     {/each}

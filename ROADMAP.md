@@ -22,6 +22,7 @@ defaults from numbers. **Gate:** numbers recorded, defaults and import estimates
 
 Walker, SQLite index, size, partial and full hash, folder fingerprints, findings, spot check, export, login,
 leave-alone rules and Protect marks.
+Phase 2 built: Two panels, read-only (Show where this copy lives, comparison, marks with a live Plan line, Ctrl+K).
 Added since: ordered rules with Sure, Probably and Please check; Homes; leave-alone folders chosen in the app; a By folder
 view; the Plan (preview only); a trust test for each rule. Trusted rules unlock nothing yet: moving files in batches comes
 with phase 2 and only for what is Sure.

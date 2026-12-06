@@ -58,6 +58,9 @@ struct PanelAsk {
     vs: Option<i64>,
     #[serde(default)]
     counts: String,
+    /// "d12" for a folder, "f34" for a file.
+    #[serde(default)]
+    find: String,
 }
 fn sixty() -> usize {
     60
@@ -73,6 +76,11 @@ async fn panel(State(app): Shared, Path(dir): Path<i64>, Query(q): Query<PanelAs
             only: q.only == "1",
             vs: q.vs,
             counts: q.counts == "1",
+            find: match q.find.split_at_checked(1) {
+                Some(("d", id)) => id.parse().ok().map(|id| (true, id)),
+                Some(("f", id)) => id.parse().ok().map(|id| (false, id)),
+                _ => None,
+            },
         };
         found(view(conn, app)?.panel(dir, &ask)?, "folder")
     })

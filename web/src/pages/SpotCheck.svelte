@@ -51,7 +51,7 @@
   shown, then mark it OK or Wrong.
 </p>
 <div class="buttons">
-  <button data-key="K" onclick={pick}>{rows?.length ? "Pick a new random set" : "Pick a random set"}</button>
+  <button data-key="Alt+K" onclick={pick}>{rows?.length ? "Pick a new random set" : "Pick a random set"}</button>
 </div>
 {#if problem}<Notice text={problem} again={load} />{/if}
 {#if rows?.length}
@@ -84,8 +84,8 @@
           {/if}
           <div class="buttons">
             {#if row.command}<CopyButton text={row.command} label="Copy command" />{/if}
-            <button class="small" data-key="O" class:quiet={row.mark !== "ok"} aria-pressed={row.mark === "ok"} onclick={() => mark(row, "ok")}>OK</button>
-            <button class="small danger" data-key="W" class:quiet={row.mark !== "wrong"} aria-pressed={row.mark === "wrong"} onclick={() => mark(row, "wrong")}>Wrong</button>
+            <button class="small" data-key="Alt+O" class:quiet={row.mark !== "ok"} aria-pressed={row.mark === "ok"} onclick={() => mark(row, "ok")}>OK</button>
+            <button class="small danger" data-key="Alt+W" class:quiet={row.mark !== "wrong"} aria-pressed={row.mark === "wrong"} onclick={() => mark(row, "wrong")}>Wrong</button>
           </div>
         {:else}
           <p class="muted">No longer a finding after the latest scan.</p>

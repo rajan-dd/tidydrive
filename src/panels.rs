@@ -32,6 +32,8 @@ pub struct Ask<'a> {
     pub vs: Option<i64>,
     /// For each folder, how many copies in it are extra or wait: slower, for By folder.
     pub counts: bool,
+    /// A row to find: a folder (true) or a file, by its id. Its place comes back as `found`.
+    pub find: Option<(bool, i64)>,
 }
 
 /// Where else a row is: the grey word beside its badge.
@@ -198,6 +200,17 @@ impl View<'_> {
                 row
             };
             rows.push(row);
+        }
+        if let Some((folder, id)) = ask.find {
+            let at = if folder {
+                folders.iter().position(|f| f.0 == id)
+            } else {
+                files
+                    .iter()
+                    .position(|f| f.0.id == id)
+                    .map(|i| i + folders.len())
+            };
+            out["found"] = json!(at);
         }
         out["rows"] = json!(rows);
         out["offset"] = json!(ask.offset);

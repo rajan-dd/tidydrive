@@ -114,7 +114,7 @@
             <p class="path"><b>{place(r.path)}</b></p>
             <p class="muted">{plural(r.files, "file", "files")}, {size(r.bytes)}. Set by {r.setBy}, {when(r.created)}</p>
           </div>
-          <button class="quiet small danger" data-key="R" onclick={() => ask(r)}><Icon name="unlock" />Remove</button>
+          <button class="quiet small danger" data-key="Alt+R" onclick={() => ask(r)}><Icon name="unlock" />Remove</button>
         </li>
       {/each}
     </ul>
@@ -141,7 +141,7 @@
     <p>Copies in it may be suggested for removal again. No file is changed.</p>
     <div class="buttons end">
       <button class="quiet" data-key="Esc" value="keep">Keep leaving it alone</button>
-      <button type="button" class="danger" data-key="Y" disabled={busy} onclick={remove}>
+      <button type="button" class="danger" data-key="Alt+Y" disabled={busy} onclick={remove}>
         <span class="path">Remove from {leaving ? place(leaving.path) : ""}</span>
       </button>
     </div>
