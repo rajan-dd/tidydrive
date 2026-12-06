@@ -344,6 +344,7 @@ pub fn plant_binned(
             purge_after: days,
         }]);
     }
+    write(&[Line::Closed { at: now }]);
     Planted {
         batch,
         items: paths.iter().map(|p| p.to_vec()).collect(),

@@ -357,3 +357,33 @@ fn cr05_a_damaged_index_refuses_moves_but_put_back_works() {
     tree_check(&s.place, &before, &[]);
     let _ = Path::new("");
 }
+
+#[test]
+fn a_cut_off_clean_up_still_gets_its_history_line() {
+    let s = setup(3);
+    let m = members(&s);
+    let b = button(&s, &m);
+    let o = tidy(
+        &s,
+        &["clean-up", "members", &m, "--confirm", &b],
+        Some("manifest:2"),
+    );
+    assert!(killed(&o), "{}", text(&o));
+    recover(&s);
+    let (lines, _) = History::new(&s.config.data_dir).read_all().unwrap();
+    let cut = lines
+        .iter()
+        .find(|l| l.kind == "moved")
+        .expect("a line about what had moved");
+    assert!(
+        cut.text.contains("was cut off") && cut.text.contains("2 files"),
+        "{}",
+        cut.text
+    );
+    assert_eq!(cut.detail["items"].as_array().unwrap().len(), 2);
+    // Only once.
+    recover(&s);
+    let (lines, _) = History::new(&s.config.data_dir).read_all().unwrap();
+    assert_eq!(lines.iter().filter(|l| l.kind == "moved").count(), 1);
+    history_ok(&s.config);
+}

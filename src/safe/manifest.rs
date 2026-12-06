@@ -128,6 +128,11 @@ pub enum Line {
         at: i64,
         why: String,
     },
+    /// The clean-up that made the batch came to its end (it may have stopped early, but it
+    /// was not cut off). A batch without it was cut off: the next start says what had moved.
+    Closed {
+        at: i64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,6 +190,7 @@ pub struct Batch {
     pub items: BTreeMap<u32, ItemState>,
     /// Lines that could not be read: a torn last line after a power cut, or damage.
     pub bad_lines: usize,
+    pub closed: bool,
 }
 
 impl Batch {
@@ -220,6 +226,7 @@ impl Batch {
                         root_dev,
                         items: BTreeMap::new(),
                         bad_lines: 0,
+                        closed: false,
                     })
                 }
                 (Some(b), line) => b.apply(&line),
@@ -293,6 +300,7 @@ impl Batch {
                 s.state = State::Purged;
                 s.purged_at = Some(*at);
             }),
+            Line::Closed { .. } => self.closed = true,
             Line::Held { n, why, .. } => self.with(*n, |s| {
                 if why == "released" {
                     s.held = None;

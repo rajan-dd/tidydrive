@@ -664,6 +664,44 @@ impl Engine {
                 json!({}),
             )?;
         }
+        if !bd.batch.closed {
+            // The clean-up was cut off before its own History line: say what had moved.
+            let moved: Vec<&ItemState> = bd
+                .batch
+                .items
+                .values()
+                .filter(|s| s.moved_at.is_some())
+                .collect();
+            let files: i64 = moved.iter().map(|s| s.item.files).sum();
+            let bytes: i64 = moved.iter().map(|s| s.item.bytes).sum();
+            let who = if bd.batch.by == "owner" {
+                self.owner().to_string()
+            } else {
+                bd.batch.by.clone()
+            };
+            let text = if moved.is_empty() {
+                format!("A clean-up by {who} stopped before anything was moved.")
+            } else {
+                format!(
+                    "A clean-up by {who} was cut off before its end; {} ({}) had been moved to the Safe Bin by then, and can be put back.",
+                    count(files, "file", "files"),
+                    size_words(bytes)
+                )
+            };
+            let detail = json!({
+                "items": moved.iter().take(1000).map(|s| json!({
+                    "n": s.item.n,
+                    "path": lossy(&s.item.path_bytes()),
+                    "original_date": s.item.mtime_ns / 1_000_000_000,
+                    "kept": s.item.keeper_bytes().map(|k| lossy(&k)),
+                })).collect::<Vec<_>>(),
+                "files": files,
+                "bytes": bytes,
+            });
+            self.log(conn, "TidyDrive", "moved", &bd.batch.id, &text, detail)?;
+            said.push(text);
+            bd.add(Line::Closed { at: self.now() }).ok();
+        }
         Ok(said)
     }
 

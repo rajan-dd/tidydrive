@@ -355,6 +355,22 @@ def audit():
     return r.stdout.strip().splitlines()[-1]
 
 
+def history_covers_every_move():
+    """Every batch that moved anything has its own "moved" line in History (also when cut off)."""
+    lines = [json.loads(l) for l in open(f"{DATA}/history.log", "rb") if l.strip()]
+    told = {l["batch"] for l in lines if l["kind"] == "moved"}
+    top = os.path.join(ROOT, BIN)
+    missing = []
+    for b in os.listdir(top) if os.path.isdir(top) else []:
+        try:
+            kinds = {json.loads(l)["t"] for l in open(os.path.join(top, b, "manifest.jsonl"), "rb") if l.strip()}
+        except (OSError, ValueError):
+            continue
+        if "moved" in kinds and b not in told:
+            missing.append(b)
+    need(not missing, f"History has no line for what batches {missing[:3]} moved")
+
+
 def safebin_check():
     r = tidy("safebin", "check", check=False)
     need(r.returncode == 0, f"safebin check: {r.stdout[-1500:]}")
@@ -669,6 +685,7 @@ def drill8(base):
         kills[kind] += 1
         tidy("safebin", "recover")
         safebin_check()
+        history_covers_every_move()
         tree_check(base)
     # Everything back first, so that moving the clock below only touches drill 8's own corner.
     all_back()

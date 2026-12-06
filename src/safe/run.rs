@@ -166,6 +166,7 @@ impl Engine {
                 root_dev,
                 items: Default::default(),
                 bad_lines: 0,
+                closed: false,
             },
         };
         // The whole Plan goes into the manifest before anything moves. When that cannot be
@@ -541,6 +542,8 @@ impl Engine {
                 "restore_point": out.restore_point,
             }),
         )?;
+        // After the History line: a stop between the two gives the line twice, never not at all.
+        bd.add(Line::Closed { at: self.now() }).ok();
         Ok(out)
     }
 
