@@ -1,0 +1,491 @@
+//! The data of the Two panels page: one folder a slice at a time, with a quiet mark for each
+//! row that says where else it is; the copies of one thing; two folders compared; names found
+//! by a search; and what a selection would mean in the Plan. Read from the index only.
+
+use crate::db;
+use crate::explore::File;
+use crate::findings::View;
+use crate::homes::{Labels, contents_below};
+use crate::scan::plan::Away;
+use crate::scan::sets::content_key;
+use crate::shield::folder_word;
+use anyhow::Result;
+use rusqlite::{OptionalExtension, params};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+
+/// At most this many rows in one answer.
+pub const MOST_ROWS: usize = 500;
+/// Folders larger than this are not compared as a whole: it would take too long.
+const MOST_COMPARED: i64 = 400_000;
+
+/// What one panel asks for.
+#[derive(Default)]
+pub struct Ask<'a> {
+    pub offset: usize,
+    pub limit: usize,
+    /// Only names that hold this, in small letters.
+    pub name: &'a str,
+    /// Only what exists only here.
+    pub only: bool,
+    /// The folder in the other panel, to say what is also there.
+    pub vs: Option<i64>,
+}
+
+/// Where else a row is: the grey word beside its badge.
+fn where_word(opposite: bool, copies: bool, status: &str, size: i64) -> &'static str {
+    if status != "ok" {
+        "not checked yet"
+    } else if opposite {
+        "also opposite"
+    } else if copies {
+        "elsewhere in Archive"
+    } else if size == 0 {
+        "empty"
+    } else {
+        "only here"
+    }
+}
+
+/// What is directly in a folder: its contents, and the prints of the folders in it.
+struct Opposite {
+    contents: HashSet<u128>,
+    prints: HashSet<Vec<u8>>,
+}
+
+impl View<'_> {
+    fn opposite(&self, dir: i64, done: i64) -> Result<Opposite> {
+        let mut out = Opposite {
+            contents: HashSet::new(),
+            prints: HashSet::new(),
+        };
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id,full_hash FROM files WHERE dir_id=?1 AND generation>=?2 AND size>0 AND status='ok'",
+        )?;
+        let mut rows = stmt.query(params![dir, done])?;
+        while let Some(r) = rows.next()? {
+            out.contents
+                .insert(content_key(r.get_ref(1)?.as_blob_or_null()?, r.get(0)?));
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT fingerprint FROM dirs WHERE (parent_id=?1 OR id=?1) AND generation>=?2 AND fingerprint IS NOT NULL",
+        )?;
+        let mut rows = stmt.query(params![dir, done])?;
+        while let Some(r) = rows.next()? {
+            out.prints.insert(r.get(0)?);
+        }
+        Ok(out)
+    }
+
+    /// One folder for a panel: its facts when `offset` is 0, and a slice of what is in it.
+    pub fn panel(&mut self, dir: i64, ask: &Ask) -> Result<Option<Value>> {
+        let Some(mut out) = (if ask.offset == 0 {
+            self.folder(dir)?
+        } else {
+            self.open_dir(dir)?.map(|id| json!({"id": id}))
+        }) else {
+            return Ok(None);
+        };
+        let dir = out["id"].as_i64().unwrap_or(0);
+        let done = self.last_done()?;
+        let fits = |name: &[u8]| {
+            ask.name.is_empty()
+                || String::from_utf8_lossy(name)
+                    .to_lowercase()
+                    .contains(ask.name)
+        };
+        let mut folders = self.subfolders(dir, done)?;
+        folders.retain(|f| fits(&f.1));
+        // The copies of what is here, in one go.
+        let in_findings: HashMap<i64, i64> = self
+            .conn
+            .prepare_cached(
+                "SELECT f.id,g.members FROM files f JOIN group_members m ON m.item_id=f.id
+                   JOIN groups g ON g.id=m.group_id AND g.kind='file' AND g.hidden=0
+                  WHERE f.dir_id=?1 AND f.generation>=?2",
+            )?
+            .query_map([dir, done], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut files = Vec::new();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id,name,size,mtime_ns,status,generation,full_hash FROM files
+              WHERE dir_id=?1 AND generation>=?2 AND status<>'gone' ORDER BY lower(CAST(name AS TEXT)),id",
+        )?;
+        let mut rows = stmt.query([dir, done])?;
+        while let Some(r) = rows.next()? {
+            let f = File {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                size: r.get(2)?,
+                mtime_ns: r.get(3)?,
+                status: r.get(4)?,
+                generation: r.get(5)?,
+            };
+            let lonely = f.status == "ok" && f.size > 0 && !in_findings.contains_key(&f.id);
+            if fits(&f.name) && (!ask.only || lonely) && !self.hidden_now(dir, f.id)? {
+                let key = content_key(r.get_ref(6)?.as_blob_or_null()?, f.id);
+                files.push((f, key));
+            }
+        }
+        drop(rows);
+        drop(stmt);
+        if ask.only {
+            // A folder that is a copy as a whole has nothing that is only here.
+            let mut keep = Vec::new();
+            for f in folders {
+                let whole: bool = self
+                    .conn
+                    .prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM group_members m JOIN groups g ON g.id=m.group_id
+                           WHERE m.item_id=?1 AND g.kind='folder' AND g.hidden=0)",
+                    )?
+                    .query_row([f.0], |r| r.get(0))?;
+                if !whole {
+                    keep.push(f);
+                }
+            }
+            folders = keep;
+        }
+        let opposite = match ask.vs {
+            Some(vs) if vs != dir => self
+                .open_dir(vs)?
+                .map(|vs| self.opposite(vs, done))
+                .transpose()?,
+            _ => None,
+        };
+        let total = folders.len() + files.len();
+        let limit = ask.limit.clamp(1, MOST_ROWS);
+        let above = self.extra_above(dir)?;
+        let mut rows = Vec::new();
+        for i in ask.offset..(ask.offset + limit).min(total) {
+            let row = if let Some((id, name, count, bytes)) = folders.get(i) {
+                let mut row = self.folder_row(*id, name, *count, *bytes, above.as_deref())?;
+                let print: Option<Vec<u8>> = self
+                    .conn
+                    .prepare_cached("SELECT fingerprint FROM dirs WHERE id=?1")?
+                    .query_row([id], |r| r.get(0))?;
+                let twin = print
+                    .as_ref()
+                    .is_some_and(|p| opposite.as_ref().is_some_and(|o| o.prints.contains(p)));
+                let copies: Option<i64> = self
+                    .conn
+                    .prepare_cached(
+                        "SELECT g.members FROM group_members m JOIN groups g ON g.id=m.group_id
+                          WHERE m.item_id=?1 AND g.kind='folder' AND g.hidden=0",
+                    )?
+                    .query_row([id], |r| r.get(0))
+                    .optional()?;
+                row["where"] = json!(if twin {
+                    "also opposite"
+                } else if copies.is_some() {
+                    "elsewhere in Archive"
+                } else {
+                    ""
+                });
+                row["copies"] = json!(copies.unwrap_or(0));
+                row
+            } else {
+                let (f, key) = &files[i - folders.len()];
+                let mut row = self.file_row(f, done, above.as_deref())?;
+                let opposite = opposite.as_ref().is_some_and(|o| o.contents.contains(key));
+                let copies = in_findings.get(&f.id).copied();
+                row["where"] = json!(where_word(opposite, copies.is_some(), &f.status, f.size));
+                row["copies"] = json!(copies.unwrap_or(0));
+                row
+            };
+            rows.push(row);
+        }
+        out["rows"] = json!(rows);
+        out["offset"] = json!(ask.offset);
+        out["total"] = json!(total);
+        Ok(Some(out))
+    }
+
+    /// Every copy of one file or folder, and how many are in each place.
+    pub fn copies(&mut self, kind: &str, item: i64) -> Result<Option<Value>> {
+        let group: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT g.id FROM group_members m JOIN groups g ON g.id=m.group_id
+                  WHERE m.item_id=?1 AND g.kind=?2 AND g.hidden=0",
+                params![item, kind],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(group) = group else { return Ok(None) };
+        let Some(mut out) = self.one_any(group, kind)? else {
+            return Ok(None);
+        };
+        let labels = Labels::load(self.conn)?;
+        let mut places: Vec<(String, Option<&str>, i64)> = Vec::new();
+        for copy in out["list"].as_array().into_iter().flatten() {
+            let path = copy["path"].as_str().unwrap_or("");
+            let top = path.split('/').next().unwrap_or("").to_string();
+            let top = if top == path && kind == "file" {
+                "the top folder".to_string()
+            } else {
+                top
+            };
+            let label = labels
+                .of(path.as_bytes(), kind == "folder")
+                .map(|l| l.word());
+            match places.iter_mut().find(|p| p.0 == top && p.1 == label) {
+                Some(p) => p.2 += 1,
+                None => places.push((top, label, 1)),
+            }
+        }
+        places.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+        out["places"] = places
+            .into_iter()
+            .map(|(place, label, count)| json!({"place": place, "label": label, "count": count}))
+            .collect();
+        Ok(Some(out))
+    }
+
+    /// The facts of one file, for the Details mode.
+    pub fn file_facts(&mut self, file: i64) -> Result<Option<Value>> {
+        let row: Option<(i64, Vec<u8>, i64, i64, i64, String, Option<Vec<u8>>, i64, i64)> = self
+            .conn
+            .query_row(
+                "SELECT dir_id,name,size,mtime_ns,ctime_ns,status,full_hash,nlink,generation FROM files WHERE id=?1",
+                [file],
+                |r| {
+                    Ok((
+                        r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?,
+                        r.get(6)?, r.get(7)?, r.get(8)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((dir, name, size, mtime_ns, ctime_ns, status, hash, links, generation)) = row
+        else {
+            return Ok(None);
+        };
+        if self.open_dir(dir)?.is_none() || self.hidden_now(dir, file)? {
+            return Ok(None);
+        }
+        let done = self.last_done()?;
+        let f = File {
+            id: file,
+            name: name.clone(),
+            size,
+            mtime_ns,
+            status,
+            generation,
+        };
+        let above = self.extra_above(dir)?;
+        let mut out = self.file_row(&f, done, above.as_deref())?;
+        let path = self.paths.bytes(self.conn, dir, Some(&name))?;
+        let labels = Labels::load(self.conn)?;
+        let why = self.shield.file(&path, hash.as_deref());
+        out["path"] = json!(db::lossy(&path));
+        out["dir"] = json!(dir);
+        out["changed"] = json!(ctime_ns.div_euclid(1_000_000_000));
+        out["hash"] = json!(hash.map(hex::encode));
+        out["links"] = json!(links);
+        out["label"] = json!(labels.of(&path, false).map(|l| l.word()));
+        out["leave"] = json!(why.leave.map(|r| r.label));
+        out["mark"] = json!(why.mark.map(|r| r.label));
+        Ok(Some(out))
+    }
+
+    /// Two folders compared by what is in them, at any depth.
+    pub fn compare(&mut self, a: i64, b: i64) -> Result<Option<Value>> {
+        let (Some(a), Some(b)) = (self.open_dir(a)?, self.open_dir(b)?) else {
+            return Ok(None);
+        };
+        let done = self.last_done()?;
+        let count = |dir: i64| -> Result<i64> {
+            Ok(self
+                .conn
+                .query_row("SELECT file_count FROM dirs WHERE id=?1", [dir], |r| {
+                    r.get(0)
+                })?)
+        };
+        let (pa, pb) = (
+            self.paths.bytes(self.conn, a, None)?,
+            self.paths.bytes(self.conn, b, None)?,
+        );
+        let mut out = json!({"a": folder_word(&pa), "b": folder_word(&pb), "same": a == b});
+        if a == b || count(a)? > MOST_COMPARED || count(b)? > MOST_COMPARED {
+            out["tooLarge"] = json!(a != b);
+            return Ok(Some(out));
+        }
+        let (one, two) = (
+            contents_below(self.conn, a, done)?,
+            contents_below(self.conn, b, done)?,
+        );
+        let shared = one.iter().filter(|k| two.contains(k)).count();
+        out["aFiles"] = json!(one.len());
+        out["bFiles"] = json!(two.len());
+        out["shared"] = json!(shared);
+        Ok(Some(out))
+    }
+
+    /// Files and folders whose name holds the words, for the command palette.
+    pub fn search(&mut self, words: &str) -> Result<Value> {
+        let words = words.trim().to_lowercase();
+        if words.chars().count() < 2 {
+            return Ok(json!({"rows": []}));
+        }
+        self.load_hidden()?;
+        let done = self.last_done()?;
+        let like = format!(
+            "%{}%",
+            words
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+        );
+        let mut found = Vec::new();
+        for (kind, sql) in [
+            (
+                "folder",
+                "SELECT id,id,name FROM dirs WHERE generation>=?2 AND parent_id>0
+                   AND lower(CAST(name AS TEXT)) LIKE ?1 ESCAPE '\\' LIMIT 60",
+            ),
+            (
+                "file",
+                "SELECT id,dir_id,name FROM files WHERE generation>=?2 AND status<>'gone'
+                   AND lower(CAST(name AS TEXT)) LIKE ?1 ESCAPE '\\' LIMIT 60",
+            ),
+        ] {
+            let rows: Vec<(i64, i64, Vec<u8>)> = self
+                .conn
+                .prepare_cached(sql)?
+                .query_map(params![like, done], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<Result<_, _>>()?;
+            for (id, dir, name) in rows {
+                let file = if kind == "file" { id } else { 0 };
+                if found.len() >= 40 || self.hidden_now(dir, file)? {
+                    continue;
+                }
+                let path = self.paths.bytes(self.conn, dir, None)?;
+                found.push(json!({
+                    "kind": kind, "id": id, "dir": dir, "name": db::lossy(&name),
+                    "in": if kind == "file" { folder_word(&path) } else { folder_word(crate::shield::parent(&path)) },
+                }));
+            }
+        }
+        Ok(json!({"rows": found}))
+    }
+
+    /// What marked files and folders would mean if they went to the Safe Bin. It only counts.
+    pub fn selection(&mut self, away: &Away, files: &[i64], dirs: &[i64]) -> Result<Value> {
+        self.load_hidden()?;
+        let done = self.last_done()?;
+        self.conn.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS sel_dirs(id INTEGER PRIMARY KEY); DELETE FROM sel_dirs;
+             CREATE TEMP TABLE IF NOT EXISTS sel(id INTEGER PRIMARY KEY); DELETE FROM sel;",
+        )?;
+        for dir in dirs {
+            if !self.hidden_now(*dir, 0)? {
+                self.conn
+                    .prepare_cached("INSERT OR IGNORE INTO sel_dirs VALUES(?1)")?
+                    .execute([dir])?;
+            }
+        }
+        self.conn.execute_batch(
+            "INSERT OR IGNORE INTO sel_dirs WITH RECURSIVE b(id) AS (SELECT id FROM sel_dirs
+               UNION SELECT d.id FROM dirs d JOIN b ON d.parent_id=b.id) SELECT id FROM b;
+             DELETE FROM sel_dirs WHERE id IN (SELECT id FROM hidden_dirs);",
+        )?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO sel SELECT f.id FROM sel_dirs s CROSS JOIN files f ON f.dir_id=s.id
+              WHERE f.generation>=?1 AND f.status<>'gone'",
+            [done],
+        )?;
+        for file in files {
+            self.conn
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO sel SELECT id FROM files WHERE id=?1 AND generation>=?2 AND status<>'gone'",
+                )?
+                .execute([file, &done])?;
+        }
+        self.conn.execute(
+            "DELETE FROM sel WHERE id IN (SELECT id FROM hidden_files)",
+            [],
+        )?;
+        let rows: Vec<(i64, i64, Vec<u8>, i64, Option<Vec<u8>>, i64, i64, i64)> = self
+            .conn
+            .prepare(
+                "SELECT f.id,f.dir_id,f.name,f.size,f.full_hash,f.dev,f.ino,f.nlink FROM sel s JOIN files f ON f.id=s.id",
+            )?
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?,
+                    r.get(7)?,
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
+        let (mut skipped, mut without, mut going) = (0i64, 0i64, Vec::new());
+        let mut kept_for: HashMap<Vec<u8>, bool> = HashMap::new();
+        for (_, dir, name, size, hash, dev, ino, nlink) in &rows {
+            let path = self.paths.bytes(self.conn, *dir, Some(name))?;
+            if self.shield.file(&path, hash.as_deref()).stays() {
+                skipped += 1;
+                continue;
+            }
+            if *size == 0 {
+                going.push((*dev, *ino, *nlink, 0));
+                continue;
+            }
+            let Some(hash) = hash else {
+                without += 1;
+                continue;
+            };
+            let kept = match kept_for.get(hash) {
+                Some(known) => *known,
+                None => {
+                    let known = self.kept_elsewhere(away, hash, done)?;
+                    kept_for.insert(hash.clone(), known);
+                    known
+                }
+            };
+            if kept {
+                going.push((*dev, *ino, *nlink, *size));
+            } else {
+                without += 1;
+            }
+        }
+        // Space comes back only for a physical file whose every name goes.
+        let mut names: HashMap<(i64, i64), (i64, i64, i64)> = HashMap::new();
+        for (dev, ino, nlink, size) in &going {
+            names.entry((*dev, *ino)).or_insert((0, *nlink, *size)).0 += 1;
+        }
+        let frees: i64 = names
+            .values()
+            .filter(|(seen, nlink, _)| nlink <= seen)
+            .map(|v| v.2)
+            .sum();
+        let folders: i64 = self
+            .conn
+            .query_row("SELECT count(*) FROM sel_dirs", [], |r| r.get(0))?;
+        Ok(json!({
+            "files": rows.len(), "folders": folders, "frees": frees, "skipped": skipped,
+            "without": without, "going": going.len(),
+        }))
+    }
+
+    /// True when a copy of this content stays outside the selection, in a place that counts.
+    fn kept_elsewhere(&mut self, away: &Away, hash: &[u8], done: i64) -> Result<bool> {
+        let rows: Vec<(i64, Vec<u8>)> = self
+            .conn
+            .prepare_cached(
+                "SELECT dir_id,name FROM files WHERE full_hash=?1 AND generation>=?2 AND +status='ok'
+                   AND id NOT IN (SELECT id FROM sel)",
+            )?
+            .query_map(params![hash, done], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for (dir, name) in rows {
+            let path = self.paths.bytes(self.conn, dir, Some(&name))?;
+            if self.shield.file(&path, None).leave.is_none() && !away.uncounted_place(&path, false)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}

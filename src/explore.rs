@@ -62,17 +62,17 @@ fn said(path: &[u8]) -> String {
     db::lossy(path).replace('/', " > ")
 }
 
-struct File {
-    id: i64,
-    name: Vec<u8>,
-    size: i64,
-    mtime_ns: i64,
-    status: String,
-    generation: i64,
+pub(crate) struct File {
+    pub(crate) id: i64,
+    pub(crate) name: Vec<u8>,
+    pub(crate) size: i64,
+    pub(crate) mtime_ns: i64,
+    pub(crate) status: String,
+    pub(crate) generation: i64,
 }
 
 impl View<'_> {
-    fn last_done(&self) -> Result<i64> {
+    pub(crate) fn last_done(&self) -> Result<i64> {
         Ok(self.conn.query_row(
             "SELECT coalesce(max(generation),0) FROM runs WHERE state='done' AND root_id=?1",
             [self.root_id],
@@ -100,7 +100,7 @@ impl View<'_> {
         }
     }
 
-    fn subfolders(&self, dir: i64, done: i64) -> Result<Vec<(i64, Vec<u8>, i64, i64)>> {
+    pub(crate) fn subfolders(&self, dir: i64, done: i64) -> Result<Vec<(i64, Vec<u8>, i64, i64)>> {
         let all: Vec<(i64, Vec<u8>, i64, i64)> = self
             .conn
             .prepare_cached(
@@ -216,7 +216,7 @@ impl View<'_> {
     }
 
     /// When a folder is in one that is called extra: how sure that is.
-    fn extra_above(&mut self, dir: i64) -> Result<Option<String>> {
+    pub(crate) fn extra_above(&mut self, dir: i64) -> Result<Option<String>> {
         for id in self.paths.chain(self.conn, dir)? {
             let found: Option<String> = self
                 .conn
@@ -335,7 +335,7 @@ impl View<'_> {
         })
     }
 
-    fn folder_row(
+    pub(crate) fn folder_row(
         &mut self,
         id: i64,
         name: &[u8],
@@ -390,7 +390,7 @@ impl View<'_> {
         Ok(out)
     }
 
-    fn file_row(&mut self, f: &File, done: i64, above: Option<&str>) -> Result<Value> {
+    pub(crate) fn file_row(&mut self, f: &File, done: i64, above: Option<&str>) -> Result<Value> {
         let group: Option<(i64, bool)> = self
             .conn
             .prepare_cached(

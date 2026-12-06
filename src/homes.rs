@@ -273,7 +273,7 @@ fn put(tx: &Connection, path: &[u8], label: Label, set_by: &str) -> Result<()> {
 
 // ---- Two folders that are the same folder twice ----
 
-fn contents_below(conn: &Connection, dir: i64, generation: i64) -> Result<HashSet<u128>> {
+pub fn contents_below(conn: &Connection, dir: i64, generation: i64) -> Result<HashSet<u128>> {
     let mut out = HashSet::new();
     let mut stmt = conn.prepare_cached(
         "WITH RECURSIVE b(id) AS (SELECT ?1 UNION ALL SELECT d.id FROM dirs d JOIN b ON d.parent_id=b.id)

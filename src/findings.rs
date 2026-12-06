@@ -39,6 +39,8 @@ pub struct Choice<'c> {
 
 pub struct Member {
     pub item: i64,
+    /// The folder itself, or the folder a file is in.
+    pub dir: i64,
     pub why: Why,
     pub path: Vec<u8>,
     pub size: i64,
@@ -112,6 +114,7 @@ impl<'a> View<'a> {
             why.mark = why.mark.or(held(r.get(11)?, 2));
             out.push(Member {
                 item: r.get(9)?,
+                dir: r.get(0)?,
                 why,
                 path,
                 size: r.get(2)?,
@@ -335,7 +338,7 @@ impl<'a> View<'a> {
             "path": db::lossy(&m.path), "fullPath": db::lossy(&full),
             "oddName": std::str::from_utf8(&m.path).is_err(),
             "size": m.size, "modified": seconds(m.mtime_ns), "files": m.files,
-            "status": m.status, "role": m.role, "item": m.item,
+            "status": m.status, "role": m.role, "item": m.item, "dir": m.dir,
             "leave": reason_json(&m.why.leave), "mark": reason_json(&m.why.mark),
         });
         if with_hash {
@@ -343,6 +346,22 @@ impl<'a> View<'a> {
             out["inode"] = json!(m.inode);
         }
         out
+    }
+
+    /// A finding by its row, nested or not; for the copies of a thing.
+    pub fn one_any(&mut self, id: i64, kind: &str) -> Result<Option<Value>> {
+        let there: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM groups WHERE id=?1 AND kind=?2 AND hidden=0)",
+            params![id, kind],
+            |r| r.get(0),
+        )?;
+        if !there {
+            return Ok(None);
+        }
+        let mut out = self.summary(id, kind)?;
+        let members = self.members(id, kind, 2000)?;
+        out["list"] = members.iter().map(|m| self.member_json(m, false)).collect();
+        Ok(Some(out))
     }
 
     pub fn one(&mut self, id: i64) -> Result<Option<Value>> {

@@ -95,6 +95,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/protect/{id}/remove", post(unprotect))
         .route("/api/protect/folders/{group}/{item}", get(protect_folders))
         .merge(crate::web_plan::routes())
+        .merge(crate::web_panels::routes())
         .route("/api/spotcheck", get(spot_checks))
         .route("/api/spotcheck/new", post(new_spot_checks))
         .route("/api/spotcheck/{id}/mark", post(mark_spot_check))
