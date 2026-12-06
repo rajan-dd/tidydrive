@@ -56,6 +56,8 @@ struct PanelAsk {
     #[serde(default)]
     only: String,
     vs: Option<i64>,
+    #[serde(default)]
+    counts: String,
 }
 fn sixty() -> usize {
     60
@@ -70,6 +72,7 @@ async fn panel(State(app): Shared, Path(dir): Path<i64>, Query(q): Query<PanelAs
             name: &name,
             only: q.only == "1",
             vs: q.vs,
+            counts: q.counts == "1",
         };
         found(view(conn, app)?.panel(dir, &ask)?, "folder")
     })

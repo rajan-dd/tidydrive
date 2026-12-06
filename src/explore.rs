@@ -135,6 +135,20 @@ impl View<'_> {
             .collect())
     }
 
+    /// One folder without what is in it: where it is and what was said about it.
+    pub fn header(&mut self, dir: i64) -> Result<Option<Value>> {
+        let Some(dir) = self.open_dir(dir)? else {
+            return Ok(None);
+        };
+        let labels = Labels::load(self.conn)?;
+        let path = self.paths.bytes(self.conn, dir, None)?;
+        Ok(Some(json!({
+            "id": dir, "path": folder_word(&path), "top": path.is_empty(), "crumbs": self.crumbs(dir)?,
+            "label": label_word(labels.of(&path, false)), "own": label_word(labels.own(&path)),
+            "leave": self.shield.whole_folder(&path).leave.map(|r| r.label),
+        })))
+    }
+
     /// One folder and the folders directly in it, for the tree and the folder picker.
     pub fn folder(&mut self, dir: i64) -> Result<Option<Value>> {
         let Some(dir) = self.open_dir(dir)? else {
@@ -203,7 +217,7 @@ impl View<'_> {
         let mut rows = Vec::new();
         for i in (page * PAGE)..((page + 1) * PAGE).min(total) {
             rows.push(if let Some((id, name, files, bytes)) = folders.get(i) {
-                self.folder_row(*id, name, *files, *bytes, above.as_deref())?
+                self.folder_row(*id, name, *files, *bytes, above.as_deref(), true)?
             } else {
                 self.file_row(&open[i - folders.len()], done, above.as_deref())?
             });
@@ -342,6 +356,7 @@ impl View<'_> {
         files: i64,
         bytes: i64,
         above: Option<&str>,
+        counts: bool,
     ) -> Result<Value> {
         let group: Option<(i64, bool)> = self
             .conn
@@ -368,6 +383,7 @@ impl View<'_> {
                 out["hollow"] = json!(above == Some("probably"));
                 out["text"] = json!("Goes with the folder it is in");
             }
+            _ if !counts => {}
             _ => {
                 let (extra, check): (i64, i64) = self.conn.query_row(
                     "WITH RECURSIVE b(id) AS (SELECT ?1 UNION ALL SELECT d.id FROM dirs d JOIN b ON d.parent_id=b.id)

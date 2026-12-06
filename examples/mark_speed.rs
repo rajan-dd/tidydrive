@@ -266,4 +266,44 @@ fn main() {
         }
         println!("{name}: {:.2} s", t.elapsed().as_secs_f64());
     }
+    // The Two panels page: the first rows of a folder, with the other panel's folder beside.
+    let at = |path: &str| db::dir_at(&conn, root, path.as_bytes()).unwrap().unwrap();
+    let mut view = View::new(&conn, &config.root, root).unwrap();
+    for (name, path, vs) in [
+        ("the top folder", "", "Photos"),
+        ("a folder of 1,000 folders", "Photos", "Backup 2019"),
+        ("an album", "Photos/Album 4", "Backup 2019/Album 4"),
+        ("a folder of 100 files", "Own/Job 7", "Own/Job 8"),
+    ] {
+        let ask = tidydrive::panels::Ask {
+            limit: 60,
+            vs: Some(at(vs)),
+            ..Default::default()
+        };
+        let t = Instant::now();
+        let first = view.panel(at(path), &ask).unwrap().unwrap();
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        let more = tidydrive::panels::Ask { offset: 60, ..ask };
+        let t = Instant::now();
+        view.panel(at(path), &more).unwrap().unwrap();
+        println!(
+            "first {} rows of {name}: {ms:.0} ms, the next ones {:.0} ms",
+            first["rows"].as_array().unwrap().len(),
+            t.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    let t = Instant::now();
+    view.compare(at("Photos"), at("Backup 2019")).unwrap();
+    println!(
+        "Photos compared with Backup 2019: {:.0} ms",
+        t.elapsed().as_secs_f64() * 1000.0
+    );
+    let away = tidydrive::scan::plan::Away::new(&config.root);
+    let t = Instant::now();
+    let s = view.selection(&away, &[], &[at("Backup 2019")]).unwrap();
+    println!(
+        "Backup 2019 marked, {} files: {:.0} ms",
+        s["files"],
+        t.elapsed().as_secs_f64() * 1000.0
+    );
 }

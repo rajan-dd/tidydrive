@@ -30,6 +30,8 @@ pub struct Ask<'a> {
     pub only: bool,
     /// The folder in the other panel, to say what is also there.
     pub vs: Option<i64>,
+    /// For each folder, how many copies in it are extra or wait: slower, for By folder.
+    pub counts: bool,
 }
 
 /// Where else a row is: the grey word beside its badge.
@@ -60,7 +62,7 @@ impl View<'_> {
             prints: HashSet::new(),
         };
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id,full_hash FROM files WHERE dir_id=?1 AND generation>=?2 AND size>0 AND status='ok'",
+            "SELECT id,full_hash FROM files WHERE dir_id=?1 AND generation>=?2 AND size>0 AND +status='ok'",
         )?;
         let mut rows = stmt.query(params![dir, done])?;
         while let Some(r) = rows.next()? {
@@ -68,7 +70,8 @@ impl View<'_> {
                 .insert(content_key(r.get_ref(1)?.as_blob_or_null()?, r.get(0)?));
         }
         let mut stmt = self.conn.prepare_cached(
-            "SELECT fingerprint FROM dirs WHERE (parent_id=?1 OR id=?1) AND generation>=?2 AND fingerprint IS NOT NULL",
+            "SELECT fingerprint FROM dirs WHERE parent_id=?1 AND generation>=?2 AND fingerprint IS NOT NULL
+             UNION ALL SELECT fingerprint FROM dirs WHERE id=?1 AND fingerprint IS NOT NULL",
         )?;
         let mut rows = stmt.query(params![dir, done])?;
         while let Some(r) = rows.next()? {
@@ -80,7 +83,7 @@ impl View<'_> {
     /// One folder for a panel: its facts when `offset` is 0, and a slice of what is in it.
     pub fn panel(&mut self, dir: i64, ask: &Ask) -> Result<Option<Value>> {
         let Some(mut out) = (if ask.offset == 0 {
-            self.folder(dir)?
+            self.header(dir)?
         } else {
             self.open_dir(dir)?.map(|id| json!({"id": id}))
         }) else {
@@ -100,9 +103,9 @@ impl View<'_> {
         let in_findings: HashMap<i64, i64> = self
             .conn
             .prepare_cached(
-                "SELECT f.id,g.members FROM files f JOIN group_members m ON m.item_id=f.id
-                   JOIN groups g ON g.id=m.group_id AND g.kind='file' AND g.hidden=0
-                  WHERE f.dir_id=?1 AND f.generation>=?2",
+                "SELECT f.id,g.members FROM files f CROSS JOIN group_members m ON m.item_id=f.id
+                   CROSS JOIN groups g ON g.id=m.group_id
+                  WHERE f.dir_id=?1 AND f.generation>=?2 AND g.kind='file' AND g.hidden=0",
             )?
             .query_map([dir, done], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
@@ -159,7 +162,8 @@ impl View<'_> {
         let mut rows = Vec::new();
         for i in ask.offset..(ask.offset + limit).min(total) {
             let row = if let Some((id, name, count, bytes)) = folders.get(i) {
-                let mut row = self.folder_row(*id, name, *count, *bytes, above.as_deref())?;
+                let mut row =
+                    self.folder_row(*id, name, *count, *bytes, above.as_deref(), ask.counts)?;
                 let print: Option<Vec<u8>> = self
                     .conn
                     .prepare_cached("SELECT fingerprint FROM dirs WHERE id=?1")?
