@@ -1,0 +1,655 @@
+//! Running a Plan: the one call that moves files into the Safe Bin.
+
+use super::back::{BatchDir, purge_date};
+use super::disk::{self, Folder, Kind};
+use super::manifest::{self, Item, Line, Parent};
+use super::plan::{self, PlanGroup, Thing};
+use super::verify::{self, Content, Look};
+use super::{Engine, Refusal, Who, count, lossy, mirror, refuse, size_words};
+use crate::scan::plan::Away;
+use crate::shield::Shield;
+use anyhow::{Result, anyhow};
+use rusqlite::{Connection, params};
+use rustix::io::Errno;
+use serde::Serialize;
+use serde_json::json;
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RunOutcome {
+    pub batch: Option<String>,
+    pub moved_items: i64,
+    pub moved_files: i64,
+    pub bytes: i64,
+    /// Plain sentences about what stayed in its place, and why.
+    pub skipped: Vec<String>,
+    /// Why the clean-up stopped before the end, when it did.
+    pub stopped: Option<String>,
+    pub restore_point: Option<String>,
+    pub text: String,
+}
+
+/// The mode and owner of every folder above a path, from the top down.
+fn parents_of(root: &Folder, above: &[Vec<u8>]) -> Result<Vec<Parent>, Errno> {
+    let mut out = Vec::new();
+    let mut at = root.open_self()?;
+    for name in above {
+        let st = at.stat(name)?;
+        out.push(Parent {
+            mode: st.mode,
+            uid: st.uid,
+            gid: st.gid,
+        });
+        at = at.open(name)?;
+    }
+    Ok(out)
+}
+
+impl Engine {
+    /// Runs a Plan the engine made. `confirm` is the text of the Plan's button, which a Plan
+    /// that needs the dialog must be confirmed with.
+    pub fn run(
+        &self,
+        conn: &Connection,
+        who: &Who,
+        plan_id: &str,
+        confirm: &str,
+    ) -> Result<RunOutcome> {
+        let who_name = who.name(self.owner());
+        let out = self.run_inner(conn, who, plan_id, confirm);
+        if let Err(e) = &out
+            && let Some(r) = e.downcast_ref::<Refusal>()
+        {
+            self.log(
+                Some(conn),
+                &who_name,
+                "refused",
+                "",
+                &format!("A clean-up by {who_name} was refused: {}", r.text),
+                json!({"plan": plan_id}),
+            )?;
+        }
+        out
+    }
+
+    fn run_inner(
+        &self,
+        conn: &Connection,
+        who: &Who,
+        plan_id: &str,
+        confirm: &str,
+    ) -> Result<RunOutcome> {
+        let _lock = self.lock()?;
+        let Some((state, expires, body)) = plan::load(conn, plan_id)? else {
+            return refuse(
+                "That is not a Plan TidyDrive made. Make a Plan first; only a Plan can move files.",
+            );
+        };
+        if state != "open" {
+            return refuse("That Plan was used already. Make a new one.");
+        }
+        if expires < self.now() {
+            return refuse(
+                "That Plan is more than an hour old. Make a new one, as things may have changed.",
+            );
+        }
+        if body.by != who.key() {
+            return Err(Refusal::not_allowed("That Plan was made by someone else.").into());
+        }
+        if body.needs_dialog && confirm != body.button {
+            return refuse(format!(
+                "This clean-up must be confirmed in the Plan, with \"{}\".",
+                body.button
+            ));
+        }
+        let quick: String = conn
+            .query_row("PRAGMA quick_check", [], |r| r.get(0))
+            .unwrap_or_else(|_| "damaged".into());
+        if quick != "ok" {
+            return refuse("The index is damaged, so nothing can be moved. Put back still works.");
+        }
+        let root = self.root()?;
+        if root.is_read_only().unwrap_or(true) {
+            return refuse(format!(
+                "{} is mounted read-only, so nothing can be moved. Changes have to be allowed on the server first.",
+                self.config.root.name
+            ));
+        }
+        let root_dev = root
+            .stat_self()
+            .map_err(|e| anyhow!("cannot look at the root: {e}"))?
+            .dev;
+        conn.execute(
+            "UPDATE cleanup_plans SET state='running' WHERE id=?1 AND state='open'",
+            [plan_id],
+        )?;
+        let restore_point = match self.ensure_restore_point(conn) {
+            Ok(p) => p,
+            Err(e) => {
+                conn.execute(
+                    "UPDATE cleanup_plans SET state='refused' WHERE id=?1",
+                    [plan_id],
+                )?;
+                return Err(e);
+            }
+        };
+        let bin = self
+            .bin(&root, true)?
+            .ok_or_else(|| anyhow!("the Safe Bin cannot be made"))?;
+        if bin.stat_self().map_err(|e| anyhow!("{e}"))?.dev != root_dev {
+            conn.execute(
+                "UPDATE cleanup_plans SET state='refused' WHERE id=?1",
+                [plan_id],
+            )?;
+            return refuse(
+                "The Safe Bin is on another file system than the root, so nothing can be moved.",
+            );
+        }
+
+        // The batch and its manifest, on the disk before the first rename.
+        let id = manifest::batch_name(self.now());
+        bin.make_folder(id.as_bytes(), 0o700)
+            .map_err(|e| anyhow!("cannot make a batch in the Safe Bin: {e}"))?;
+        let dir = bin
+            .open(id.as_bytes())
+            .map_err(|e| anyhow!("cannot open the new batch: {e}"))?;
+        dir.make_folder(manifest::ITEMS, 0o700)
+            .map_err(|e| anyhow!("cannot make the batch's items folder: {e}"))?;
+        bin.sync().ok();
+        let mut bd = BatchDir {
+            dir,
+            batch: manifest::Batch {
+                id: id.clone(),
+                created: self.now(),
+                by: who.key(),
+                plan: plan_id.to_string(),
+                root_dev,
+                items: Default::default(),
+                bad_lines: 0,
+            },
+        };
+        // The whole Plan goes into the manifest before anything moves. When that cannot be
+        // written (a full disk), nothing has moved: a plain refusal.
+        let written: Result<Vec<(usize, usize, u32)>> = (|| {
+            bd.add(Line::Batch {
+                batch: id.clone(),
+                version: manifest::VERSION,
+                created: self.now(),
+                by: who.key(),
+                plan: plan_id.into(),
+                root_dev,
+            })?;
+            let mut n: u32 = 0;
+            let mut numbered = Vec::new();
+            for (gi, g) in body.groups.iter().enumerate() {
+                for (ti, t) in g.extras.iter().enumerate() {
+                    bd.add(Line::Item(planned_item(n, g, t, body.retention_days)))?;
+                    numbered.push((gi, ti, n));
+                    n += 1;
+                }
+            }
+            Ok(numbered)
+        })();
+        let numbered = match written {
+            Ok(n) => n,
+            Err(e) => {
+                conn.execute(
+                    "UPDATE cleanup_plans SET state='refused' WHERE id=?1",
+                    [plan_id],
+                )?;
+                return refuse(format!(
+                    "The Plan could not be written down before the first move ({e:#}), so nothing was moved."
+                ));
+            }
+        };
+        mirror::write(conn, &bd.batch)?;
+        let items = bd.items()?;
+
+        let shield = Shield::load(conn, &self.config.root)?;
+        let away = Away::new(&self.config.root);
+        let in_bin = mirror::in_bin_paths(conn)?;
+        let mut out = RunOutcome {
+            batch: Some(id.clone()),
+            restore_point,
+            ..Default::default()
+        };
+        let mut keeper_cache: HashMap<Vec<u8>, Result<(Content, disk::Stat), String>> =
+            HashMap::new();
+        let mut moved_detail = Vec::new();
+        let mut since_write = 0;
+        'groups: for (gi, g) in body.groups.iter().enumerate() {
+            let ns: Vec<(usize, u32)> = numbered
+                .iter()
+                .filter(|x| x.0 == gi)
+                .map(|x| (x.1, x.2))
+                .collect();
+            if out.stopped.is_some() {
+                for (_, n) in &ns {
+                    bd.add(Line::NotMoved {
+                        n: *n,
+                        at: self.now(),
+                        why: "the clean-up stopped".into(),
+                    })
+                    .ok();
+                }
+                continue;
+            }
+            // The copy that stays, read again now.
+            let keeper = if body.only_copy {
+                None
+            } else {
+                match self.check_keepers(&root, g, &mut keeper_cache) {
+                    Ok(k) => Some(k),
+                    Err(why) => {
+                        let first = lossy(&g.extras[0].path_bytes());
+                        out.skipped.push(format!("{first} stays: {why}."));
+                        for (_, n) in &ns {
+                            bd.add(Line::NotMoved {
+                                n: *n,
+                                at: self.now(),
+                                why: why.clone(),
+                            })
+                            .ok();
+                        }
+                        continue;
+                    }
+                }
+            };
+            for (ti, n) in ns {
+                let t = &g.extras[ti];
+                let path = t.path_bytes();
+                let shown = lossy(&path);
+                let skip = |bd: &mut BatchDir, out: &mut RunOutcome, why: String| -> Result<()> {
+                    out.skipped.push(format!("{shown} stays: {why}."));
+                    // Best effort: an item left without a line is recorded as not moved later.
+                    bd.add(Line::NotMoved {
+                        n,
+                        at: self.now(),
+                        why,
+                    })
+                    .ok();
+                    Ok(())
+                };
+                if !who.may_touch(&path) {
+                    skip(&mut bd, &mut out, "it is not in your folders".into())?;
+                    continue;
+                }
+                if in_bin.contains(&path) {
+                    skip(&mut bd, &mut out, "it is in the Safe Bin already".into())?;
+                    continue;
+                }
+                if away.uncounted_place(&path, t.kind == "folder")
+                    && !self.config.safety.removable_allow_changes
+                {
+                    skip(
+                        &mut bd,
+                        &mut out,
+                        "it is on a removable drive that may not be changed".into(),
+                    )?;
+                    continue;
+                }
+                let found = match verify::find(&root, &path) {
+                    Ok(f) => f,
+                    Err(Errno::NOENT) => {
+                        skip(&mut bd, &mut out, "it is not there any more".into())?;
+                        continue;
+                    }
+                    Err(Errno::LOOP) | Err(Errno::NOTDIR) => {
+                        skip(
+                            &mut bd,
+                            &mut out,
+                            "a folder on its way is now a link".into(),
+                        )?;
+                        continue;
+                    }
+                    Err(e) => {
+                        skip(&mut bd, &mut out, format!("it cannot be found ({e})"))?;
+                        continue;
+                    }
+                };
+                let want = if t.kind == "folder" {
+                    Kind::Folder
+                } else {
+                    Kind::File
+                };
+                if found.stat.kind == Kind::Symlink {
+                    skip(
+                        &mut bd,
+                        &mut out,
+                        "it is a link, which is never followed or moved".into(),
+                    )?;
+                    continue;
+                }
+                if found.stat.kind != want {
+                    skip(
+                        &mut bd,
+                        &mut out,
+                        "it was replaced by something else".into(),
+                    )?;
+                    continue;
+                }
+                if found.stat.dev != root_dev {
+                    skip(
+                        &mut bd,
+                        &mut out,
+                        "it is on another file system than the Safe Bin".into(),
+                    )?;
+                    continue;
+                }
+                let look = Look {
+                    now: self.now(),
+                    not_recent: true,
+                    not_in_use: true,
+                    shield: Some((&shield, path.clone())),
+                    dev: Some(root_dev),
+                };
+                let content = match verify::content(&found.parent, &found.name, &found.stat, &look)
+                {
+                    Ok(c) => c,
+                    Err(why) => {
+                        skip(&mut bd, &mut out, why)?;
+                        continue;
+                    }
+                };
+                if let Some(k) = &keeper {
+                    // The copy that stays, looked at again just before this move: the same
+                    // file, not changed or gone while the copies before were moved.
+                    let still =
+                        verify::find(&root, &k.path).is_ok_and(|f| f.stat.same_thing(&k.stat));
+                    if !still {
+                        keeper_cache.remove(&k.path);
+                        skip(
+                            &mut bd,
+                            &mut out,
+                            "the copy that stays changed during the clean-up".into(),
+                        )?;
+                        continue;
+                    }
+                    if content.hash != k.hash {
+                        skip(
+                            &mut bd,
+                            &mut out,
+                            "it is not the same as the copy that stays any more".into(),
+                        )?;
+                        continue;
+                    }
+                    if !content.inodes.is_disjoint(&k.inodes) {
+                        skip(&mut bd, &mut out, "it and the copy that stays are two names of the same file, not two copies".into())?;
+                        continue;
+                    }
+                }
+                let (above, _) = verify::split(&path);
+                let parents = match parents_of(&root, &above) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        skip(
+                            &mut bd,
+                            &mut out,
+                            format!("its folder cannot be read ({e})"),
+                        )?;
+                        continue;
+                    }
+                };
+                let mut item = planned_item(n, g, t, body.retention_days);
+                item.parents = parents;
+                item.size = found.stat.size;
+                item.mtime_ns = found.stat.mtime_ns;
+                item.mode = found.stat.mode;
+                item.uid = found.stat.uid;
+                item.gid = found.stat.gid;
+                item.dev = found.stat.dev;
+                item.ino = found.stat.ino;
+                item.hash = hex::encode(&content.hash);
+                item.files = content.files;
+                item.bytes = content.bytes;
+                item.keeper = keeper.as_ref().map(|k| hex::encode(&k.path));
+                item.keeper_ino = keeper
+                    .as_ref()
+                    .filter(|_| t.kind == "file")
+                    .and_then(|k| k.inodes.iter().next().map(|i| i.1));
+                // Announce, move, record. A stop between any two is finished at the next start.
+                let announced = bd
+                    .add(Line::Item(item.clone()))
+                    .and_then(|_| bd.add(Line::Moving { n, at: self.now() }));
+                if let Err(e) = announced {
+                    out.stopped = Some(format!("the manifest could not be written ({e})"));
+                    if let Some(s) = bd.batch.items.get_mut(&n) {
+                        s.state = manifest::State::Planned;
+                    }
+                    continue 'groups;
+                }
+                super::failpoint::hit("journal_write");
+                let key = n.to_string().into_bytes();
+                match disk::rename_new(&found.parent, &found.name, &items, &key, "rename") {
+                    Ok(()) => {}
+                    Err(e) => {
+                        let why = match e {
+                            Errno::NOSPC | Errno::DQUOT => "the disk is full".to_string(),
+                            Errno::XDEV => "it is on another file system".to_string(),
+                            Errno::INVAL => "this file system cannot rename without the risk of replacing something".to_string(),
+                            other => format!("the rename failed ({other})"),
+                        };
+                        // Was it moved after all (the error came after the rename)?
+                        if items.stat(&key).is_ok_and(|st| st.ino == found.stat.ino) {
+                            self.record_moved(&mut bd, n, found.stat.ino, body.retention_days)?;
+                        } else {
+                            bd.add(Line::NotMoved {
+                                n,
+                                at: self.now(),
+                                why: why.clone(),
+                            })
+                            .ok();
+                        }
+                        out.stopped = Some(why);
+                        continue 'groups;
+                    }
+                }
+                super::failpoint::hit("after_rename");
+                let now_in_bin = items.stat(&key);
+                if !now_in_bin.is_ok_and(|st| st.ino == found.stat.ino) {
+                    // Something was swapped in at the last moment: it goes straight back.
+                    match disk::rename_new(&items, &key, &found.parent, &found.name, "rename") {
+                        Ok(()) => bd.add(Line::NotMoved {
+                            n,
+                            at: self.now(),
+                            why: "it was replaced at the last moment".into(),
+                        })?,
+                        Err(_) => {
+                            self.record_moved(
+                                &mut bd,
+                                n,
+                                now_in_bin.map(|s| s.ino).unwrap_or(0),
+                                body.retention_days,
+                            )?;
+                            self.hold(
+                                &mut bd,
+                                n,
+                                "it was replaced at the last moment and could not go back",
+                            )?;
+                        }
+                    }
+                    out.skipped.push(format!(
+                        "{shown} stays: it was replaced at the last moment."
+                    ));
+                    continue;
+                }
+                if let Err(e) = self.record_moved(&mut bd, n, found.stat.ino, body.retention_days) {
+                    // On the disk it is in the bin; the next start records it from the disk.
+                    out.stopped = Some(format!("the manifest could not be written ({e})"));
+                    continue 'groups;
+                }
+                super::failpoint::hit("manifest");
+                out.moved_items += 1;
+                out.moved_files += item.files;
+                out.bytes += item.bytes;
+                if moved_detail.len() < 1000 {
+                    moved_detail.push(json!({
+                        "n": n,
+                        "path": shown,
+                        "original_date": item.mtime_ns / 1_000_000_000,
+                        "kept": keeper.as_ref().map(|k| lossy(&k.path)),
+                    }));
+                }
+                since_write += 1;
+                if since_write >= 200 {
+                    mirror::write(conn, &bd.batch)?;
+                    super::failpoint::hit("db_commit");
+                    since_write = 0;
+                }
+            }
+        }
+        mirror::write(conn, &bd.batch)?;
+        super::failpoint::hit("db_commit");
+        conn.execute(
+            "UPDATE cleanup_plans SET state='ran' WHERE id=?1",
+            [plan_id],
+        )?;
+        let who_name = who.name(self.owner());
+        let mut text = format!(
+            "{who_name} moved {} ({}) to the Safe Bin, kept {}.",
+            count(out.moved_files, "file", "files"),
+            size_words(out.bytes),
+            manifest::retention_word(body.retention_days)
+        );
+        if !out.skipped.is_empty() {
+            text.push_str(&format!(
+                " {} stayed where they were.",
+                count(out.skipped.len() as i64, "thing", "things")
+            ));
+        }
+        if let Some(why) = &out.stopped {
+            text.push_str(&format!(
+                " The clean-up stopped early: {why}. Everything moved so far can be put back."
+            ));
+        }
+        if body.only_copy {
+            text.push_str(" It was the only copy, so it stays until it is deleted by hand.");
+        }
+        out.text = text.clone();
+        self.log(
+            Some(conn),
+            &who_name,
+            "moved",
+            &id,
+            &text,
+            json!({
+                "items": moved_detail,
+                "skipped": out.skipped.iter().take(1000).collect::<Vec<_>>(),
+                "files": out.moved_files,
+                "bytes": out.bytes,
+                "retention_days": body.retention_days,
+                "restore_point": out.restore_point,
+            }),
+        )?;
+        Ok(out)
+    }
+
+    fn record_moved(&self, bd: &mut BatchDir, n: u32, ino: i64, retention_days: i64) -> Result<()> {
+        let at = self.now();
+        let days = if bd.batch.items.get(&n).is_some_and(|s| s.item.only_copy) {
+            manifest::NEVER
+        } else {
+            retention_days
+        };
+        bd.add(Line::Moved {
+            n,
+            at,
+            ino,
+            purge_after: purge_date(at, days),
+        })
+    }
+
+    /// Reads the copies that may stay, best first, until one matches the finding.
+    fn check_keepers(
+        &self,
+        root: &Folder,
+        g: &PlanGroup,
+        cache: &mut HashMap<Vec<u8>, Result<(Content, disk::Stat), String>>,
+    ) -> Result<Kept, String> {
+        let mut last = "no copy that stays was found".to_string();
+        for k in &g.keepers {
+            let path = k.path_bytes();
+            let result = cache.entry(path.clone()).or_insert_with(|| {
+                let found = verify::find(root, &path)
+                    .map_err(|_| "the copy that stays is not there any more".to_string())?;
+                let want = if g.kind == "folder" {
+                    Kind::Folder
+                } else {
+                    Kind::File
+                };
+                if found.stat.kind != want {
+                    return Err("the copy that stays was replaced".into());
+                }
+                let look = Look {
+                    now: self.now(),
+                    not_recent: false,
+                    not_in_use: true,
+                    shield: None,
+                    dev: None,
+                };
+                verify::content(&found.parent, &found.name, &found.stat, &look)
+                    .map(|c| (c, found.stat))
+                    .map_err(|why| format!("the copy that stays cannot be trusted: {why}"))
+            });
+            match result {
+                Ok((c, st)) if g.kind == "folder" || hex::encode(&c.hash) == g.hash => {
+                    return Ok(Kept {
+                        path,
+                        hash: c.hash.clone(),
+                        inodes: c.inodes.clone(),
+                        stat: *st,
+                    });
+                }
+                Ok(_) => last = "the copy that stays has changed since the scan".into(),
+                Err(why) => last = why.clone(),
+            }
+        }
+        Err(last)
+    }
+}
+
+struct Kept {
+    path: Vec<u8>,
+    hash: Vec<u8>,
+    inodes: std::collections::HashSet<(i64, i64)>,
+    /// What the file system said of it when it was read, to see before each move that it is
+    /// still the same one.
+    stat: disk::Stat,
+}
+
+fn planned_item(n: u32, g: &PlanGroup, t: &Thing, retention_days: i64) -> Item {
+    Item {
+        n,
+        kind: t.kind.clone(),
+        path: t.path.clone(),
+        parents: Vec::new(),
+        size: t.size,
+        mtime_ns: t.mtime_ns,
+        mode: 0,
+        uid: 0,
+        gid: 0,
+        dev: t.dev,
+        ino: t.ino,
+        hash: g.hash.clone(),
+        files: t.files,
+        bytes: t.bytes,
+        group: g.group,
+        keeper: None,
+        keeper_ino: None,
+        only_copy: g.group == 0,
+        retention_days: if g.group == 0 {
+            manifest::NEVER
+        } else {
+            retention_days
+        },
+    }
+}
+
+/// Lets go of open Plans past their hour; used by the daily round.
+pub fn expire_plans(conn: &Connection, now: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE cleanup_plans SET state='expired' WHERE state='open' AND expires<?1",
+        params![now],
+    )?;
+    Ok(())
+}

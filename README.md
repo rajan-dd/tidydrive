@@ -7,12 +7,14 @@ proves which files and which whole folders are identical, and shows the result o
 not technical can read. The pages and the database engine are inside the program: no database server, no Node
 at run time, nothing to sync.
 
-**Version 1 only reads.** It has no button, call or script that changes, moves or deletes anything in the tree.
-Cleaning up comes later, behind the safety rules in [ROADMAP.md](ROADMAP.md).
+**It never deletes on the spot.** Finding copies only reads. Cleaning up moves extra copies to a **Safe Bin** on the
+same disk, by a rename that never replaces anything, and every move can be put back. One part of the program, the
+safety engine in `src/safe/`, can change the tree; it moves only what is in a Plan it made itself, and it checks again,
+on the disk and just before each move, that a copy stays. While the tree is mounted read-only, nothing moves at all.
 
 | | |
 | --- | --- |
-| Status | 0.1, read-only finder. Phase 1 of 6 is done: on real data, a cross-check with rmlint found 0 differences |
+| Status | 0.2: finder plus Safe Bin. On real data, a cross-check with rmlint found 0 differences; the Safe Bin was rehearsed on a throwaway ZFS pool |
 | Runs on | Linux, glibc 2.34 or newer. Windows and macOS are planned |
 | Made with | Rust (Tokio, Axum, rusqlite), Svelte 5, SQLite in the program |
 | License | MIT |
@@ -44,8 +46,23 @@ choices follow from that:
   "Show where this copy lives" opens the copy on the other side. Marking rows shows what they would free in the Plan.
   Keys as in Windows Explorer (arrows, Space marks, Enter, Backspace, Tab, typing filters by name); Ctrl+K for every
   command and file name. By folder is the same engine with a tree on one side
-- A By folder view with one badge for each file, and a Plan that shows what would move to the Safe Bin. Preview only:
-  there is no button that moves anything
+- A By folder view with one badge for each file, and a Plan that shows what would move to the Safe Bin
+- **The Safe Bin.** The Plan's button (it says what it does: "Move 2,314 files to the Safe Bin") moves the extra
+  copies into a hidden `.tidydrive-safebin` folder on the same disk. Before each move the file and its kept copy are
+  read again; a change, a link, something open for writing or changed in the last 24 hours, or a kept copy that is
+  gone leaves that finding where it is. Two names of one file (hard links) are one copy, never two
+- Put back a whole batch or one item, also from the console and without the index (`tidydrive safebin put-back-all`).
+  A taken name gets "(restored)"; nothing is ever replaced
+- Time in the Safe Bin chosen at the move: 30, 90, 180 or 365 days, or until you delete it. Before anything goes for
+  good, History says so a day ahead, and the kept copy is read again; if it changed or went, the item is held for you.
+  A file with no other copy stays until you delete it by hand, with typed words
+- History: one plain sentence for every move, put back, removal, hold and refusal, with "Show me the kept one".
+  Lines are only ever added; each carries the hash of the one before, so a changed or removed line is found
+- Restore points: one ZFS snapshot before the first clean-up of the day, kept 14 days unless you keep it, through a
+  small root helper (`deploy/tidydrive-snap`) that can only touch its own snapshots. Open one read-only and copy a
+  file back
+- Family logins: a name, a password and their own folders. They see the Safe Bin for their folders and can put
+  back; everything else says who to ask
 - A trust test: 20 picks for each rule with the suggestion hidden, to see whether you and TidyDrive agree
 - "Could free" figures that count a physical file once and understand hard links
 - Leave-alone rules: version history (`.svn`, `.git`, `.hg`) and the folders you choose, in
@@ -56,7 +73,7 @@ choices follow from that:
 - CSV and JSON export; every copy is read and hashed again first, and what changed is dropped
 - Scans that resume by themselves after a restart, a power cut or `kill -9`
 - Rate limits for office hours and other hours, a nightly window with no reading at all, and Pause
-- One admin login, and `tidydrive doctor`, which checks the set-up in plain words
+- An owner login, family logins, and `tidydrive doctor`, which checks the set-up in plain words
 
 ## How it works
 
@@ -178,6 +195,12 @@ One command runs everything, and a change is not done until it passes:
 - files edited, replaced, grown or removed while they are being hashed
 - `kill -9` in the walk, both hash steps and the folder step, then resume; login, forged requests and the export
 - a real read-only mount (needs sudo without a password), and a comparison with rmlint when it is installed
+- the Safe Bin, with a tree check after every test (every file in exactly one place, same bytes, time, mode, owner and
+  inode): Put back first, against items planted in the bin, then keeping a copy, moving, retention with a test clock,
+  History, Restore points with a fake `zfs`, and the snapshot helper's own test
+- `kill -9` at failpoints in moves, put backs and removals, and 200 rounds at random points
+- a real read-only mount and a second file system below the root (sudo), and a check that a release build has no
+  test clock and no failpoints. The tests need `--features testing`; `test.sh` passes it
 
 ## Security
 
@@ -189,6 +212,10 @@ One command runs everything, and a change is not done until it passes:
 - Findings that touch the hidden folders are not shown or exported; only their number is shown.
 - An export is a moment in time. **Re-verify before you delete.**
 - `TIDYDRIVE_TEST_ABORT_AFTER_BATCHES=N` ends the program after N commits. Only for tests.
+- The test clock (`TIDYDRIVE_FAKE_NOW_FILE`) and the failpoints (`TIDYDRIVE_FAILPOINT`) exist only in a build made with
+  `--features testing`. Never run such a build on real data; `doctor` says when it is one.
+- The snapshot helper runs as root and takes only fixed words and names it checks itself; the dataset comes from its
+  own config.
 
 ## Future plans
 
@@ -198,7 +225,7 @@ In short; [ROADMAP.md](ROADMAP.md) has all of it, with the gate each phase must 
 | --- | --- | --- |
 | 0. Spikes | Measured speeds, throttle defaults, crates that build together | Part done |
 | 1. Read-only finder | Walk, index, hashes, folder fingerprints, findings, login, export | Built; gate passed (rmlint cross-check, 0 differences) |
-| 2. Import and Safe Bin | Old drives with verify and "safe to wipe", a 30-day undo, retention rules, roles, audit log | Planned |
+| 2. Import and Safe Bin | The Safe Bin, put back, retention, History, restore points, family role | Safe Bin built and rehearsed; old-drive import planned |
 | 3. Always-on | File watcher, schedules, adaptive throttle, auto-purge | Planned |
 | 4. Other platforms | Windows service, macOS, network shares, setup wizard | Planned |
 | 5. Polish | Email summaries, previews, "mostly contained" folders | Planned |
@@ -216,7 +243,8 @@ TidyDrive will not become a backup program. Good ones exist; it will sit beside 
 | `src/keeper.rs`, `src/scan/plan.rs`, `src/scan/sets.rs` | The rules for which copy stays, and how the findings agree |
 | `src/homes.rs`, `src/leave.rs`, `src/marks.rs`, `src/trust.rs` | What the owner decides, and the files it is kept in |
 | `src/findings.rs`, `src/explore.rs`, `src/preview.rs`, `src/export.rs` | What the pages show, the Plan, the export |
-| `src/web.rs`, `src/auth.rs` | HTTP and login |
+| `src/safe/` | The safety engine: the Plan, moves, put back, removal, History, restore points. `safe/disk.rs` is the only file that changes the tree |
+| `src/web.rs`, `src/web_safe.rs`, `src/auth.rs` | HTTP, the Safe Bin's JSON, logins |
 | `web/` | The Svelte pages |
 | `deploy/`, `scripts/` | Example config, service, firewall; checks |
 

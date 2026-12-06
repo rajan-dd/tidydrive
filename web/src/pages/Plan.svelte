@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { get, problemText, type Plan } from "../api";
+  import { get, problemText, type Me, type MoveOutcome, type Plan } from "../api";
+  import MoveDialog from "./MoveDialog.svelte";
   import { count, place, plural, size } from "../words";
   import Empty from "./Empty.svelte";
   import Icon from "./Icon.svelte";
@@ -7,7 +8,9 @@
   import Notice from "./Notice.svelte";
   import Sureness from "./Sureness.svelte";
 
-  let { hash }: { hash: string } = $props();
+  let { hash, me }: { hash: string; me: Me | null } = $props();
+  let moving = $state(false);
+  let moved = $state("");
 
   const query = $derived(new URLSearchParams(hash.split("?")[1] ?? ""));
   const probably = $derived(query.get("probably") === "1");
@@ -47,9 +50,9 @@
 
 <h1>The Plan</h1>
 <p class="lead">
-  A preview of what would move to the Safe Bin. This version cannot move anything: there is no button for it, and
-  TidyDrive only reads.
+  What would move to the Safe Bin. Nothing moves until you press the button in the Plan; everything moved can be put back.
 </p>
+<p class="said" role="status">{moved}</p>
 {#if problem}<Notice text={problem} again={() => (tries += 1)} />{/if}
 {#if data && !data.scanned}
   <Empty icon="plan" title="No finished scan yet">The Plan follows after the first scan.</Empty>
@@ -76,6 +79,21 @@
       <a class="tile" href="#/findings?confidence=both&min=0"><span class="name"><Icon name="both" />Both stay</span><span class="value">{count(data.skipped.both)}</span></a>
     </div>
   </section>
+
+  {#if me?.owner && data.total > 0 && data.without === 0}
+    <p><button onclick={() => (moving = true)}><Icon name="bin" />{probably ? "Move what is Sure and Probably…" : "Move what is Sure…"}</button></p>
+  {/if}
+  {#if moving && me}
+    <MoveDialog
+      ask={probably ? { kind: "probably" } : { kind: "sure" }}
+      {me}
+      done={(o: MoveOutcome) => (moved = o.text)}
+      close={() => {
+        moving = false;
+        tries += 1;
+      }}
+    />
+  {/if}
 
   {#if data.without === 0}
     <p class="proof good">

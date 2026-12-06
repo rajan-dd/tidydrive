@@ -135,5 +135,42 @@ pub fn run(config: &Config, config_path: &Path) -> Result<u32> {
         "reading speed right now: at most {:.0} MB/s",
         gate.rate_now() / 1e6
     ));
+    safety(config, &mut r);
     Ok(r.bad)
+}
+
+/// The Safe Bin: whether anything can be moved, and why not.
+fn safety(config: &Config, r: &mut Report) {
+    let s = &config.safety;
+    match crate::safe::disk::Folder::open_path(&config.root.path).and_then(|f| f.is_read_only()) {
+        Ok(true) => r.note("the root is read-only: nothing can be moved to the Safe Bin (Put back too waits for changes to be allowed)"),
+        Ok(false) => r.note("the root can be changed: clean-ups to the Safe Bin are possible"),
+        Err(_) => {}
+    }
+    if s.snapshots == "off" {
+        r.note("restore points are off (safety.snapshots = \"off\")");
+    } else if s.snapshot_helper.is_empty() {
+        r.note("no snapshot helper is set up (safety.snapshot_helper): every clean-up is refused until there is one");
+    } else {
+        let helper =
+            std::path::Path::new(s.snapshot_helper.last().map(String::as_str).unwrap_or(""));
+        r.line(
+            helper.is_absolute() && helper.exists(),
+            &format!("the snapshot helper is {}", helper.display()),
+        );
+    }
+    let history = config.data_dir.join(crate::safe::history::FILE);
+    if history.exists() {
+        match crate::safe::history::History::new(&config.data_dir).read_all() {
+            Ok((lines, check)) if check.problems.is_empty() => r.line(
+                true,
+                &format!("History has {} lines and none was changed", lines.len()),
+            ),
+            Ok((_, check)) => r.line(false, &format!("History: {}", check.problems.join(" "))),
+            Err(e) => r.line(false, &format!("History cannot be read: {e}")),
+        }
+    }
+    if crate::safe::clock::TEST_BUILD {
+        r.note("THIS IS A TEST BUILD, with a test clock and failpoints: never use it for real");
+    }
 }

@@ -86,10 +86,34 @@ CREATE TABLE IF NOT EXISTS held_names(dir_id INTEGER PRIMARY KEY, label TEXT NOT
 CREATE INDEX IF NOT EXISTS groups_key ON groups(key_hash);
 CREATE INDEX IF NOT EXISTS files_linked ON files(dir_id) WHERE nlink>1;
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS bin_batches(
+  id TEXT PRIMARY KEY, created INTEGER NOT NULL, by_who TEXT NOT NULL, plan TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS bin_items(
+  batch TEXT NOT NULL, n INTEGER NOT NULL, kind TEXT NOT NULL, path BLOB NOT NULL, size INTEGER NOT NULL,
+  mtime_ns INTEGER NOT NULL, ino INTEGER NOT NULL, hash TEXT NOT NULL, files INTEGER NOT NULL,
+  bytes INTEGER NOT NULL, grp INTEGER NOT NULL, keeper BLOB, only_copy INTEGER NOT NULL,
+  retention_days INTEGER NOT NULL, state TEXT NOT NULL, moved_at INTEGER, purge_after INTEGER,
+  announced_at INTEGER, put_back_at INTEGER, put_back_to BLOB, purged_at INTEGER, held TEXT,
+  changed_in_bin INTEGER NOT NULL DEFAULT 0, not_moved_why TEXT, by_who TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY(batch, n)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS bin_items_state ON bin_items(state, purge_after);
+CREATE TABLE IF NOT EXISTS cleanup_plans(
+  id TEXT PRIMARY KEY, by_who TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL,
+  state TEXT NOT NULL, body TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS restore_points(
+  name TEXT PRIMARY KEY, day TEXT NOT NULL, taken INTEGER NOT NULL, kept INTEGER NOT NULL DEFAULT 0,
+  removed INTEGER);
+CREATE TABLE IF NOT EXISTS history(
+  seq INTEGER PRIMARY KEY, at INTEGER NOT NULL, who TEXT NOT NULL, kind TEXT NOT NULL, batch TEXT NOT NULL,
+  text TEXT NOT NULL, detail TEXT NOT NULL, prev TEXT NOT NULL, hash TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS people(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, password TEXT NOT NULL,
+  folders TEXT NOT NULL, created INTEGER NOT NULL);
 ";
 
 /// Columns that indexes made by an earlier version do not have yet.
-const ADDED: [(&str, &str, &str); 8] = [
+const ADDED: [(&str, &str, &str); 9] = [
+    ("sessions", "who", "INTEGER NOT NULL DEFAULT 0"),
     ("groups", "rule", "TEXT NOT NULL DEFAULT ''"),
     ("groups", "confidence", "TEXT NOT NULL DEFAULT ''"),
     ("groups", "waiting", "INTEGER NOT NULL DEFAULT 0"),

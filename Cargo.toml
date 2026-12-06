@@ -14,6 +14,7 @@ blake3 = "1.8.8"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 csv = "1.4.0"
 hex = "0.4.3"
+libc = "0.2.191"
 ipnet = { version = "2.12.3", features = ["serde"] }
 rand = "0.10.4"
 rpassword = "7.5.5"
@@ -33,6 +34,12 @@ xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 tempfile = "3.27.0"
 
 # The hashing libraries are far too slow without this, even in tests.
+[features]
+# Only for tests and the rehearsal: a clock that can be set, and failpoints that stop the program.
+# The tests need it: cargo test --features testing. A release build must never have it;
+# test.sh checks the built program for it.
+testing = []
+
 [profile.dev.package."*"]
 opt-level = 2
 

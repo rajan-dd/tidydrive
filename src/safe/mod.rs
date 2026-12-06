@@ -1,0 +1,319 @@
+//! The safety engine: the only part of TidyDrive that moves files. It moves to the Safe Bin,
+//! puts back, and removes for good when the time an item was given is over.
+//!
+//! The rules it keeps, whatever the pages send:
+//! - It moves only what is in a Plan it made itself and handed out by id; never a list of paths.
+//! - At least one copy of everything stays, checked again on the disk just before each move.
+//!   Two names of one file (hard links) are one copy, not two.
+//! - A move is a rename on the same file system, which never replaces anything.
+//! - The manifest beside the moved files is written and on the disk before each step, so a
+//!   Put back works even without the index, and a crash at any point is finished or undone at
+//!   the next start.
+
+pub mod back;
+pub mod clock;
+pub mod console;
+pub mod disk;
+pub mod failpoint;
+pub mod history;
+pub mod manifest;
+pub mod mirror;
+pub mod plan;
+pub mod run;
+pub mod snap;
+pub mod verify;
+
+use crate::config::Config;
+use anyhow::{Context, Result};
+use clock::Clock;
+use disk::Folder;
+use history::History;
+use rusqlite::Connection;
+use serde_json::Value;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// The hidden folder at the top of the root that holds the Safe Bin.
+pub const BIN: &[u8] = crate::scan::walk::SAFE_BIN;
+
+/// Who asks. Only the owner may move an only copy, empty the Safe Bin or use restore points.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Who {
+    Owner,
+    /// A family member, with the folders (paths below the root) they were given.
+    Family {
+        id: i64,
+        name: String,
+        folders: Vec<Vec<u8>>,
+    },
+    /// The program itself, for the daily removal of what is due.
+    System,
+}
+
+impl Who {
+    pub fn key(&self) -> String {
+        match self {
+            Who::Owner => "owner".into(),
+            Who::Family { id, .. } => format!("family:{id}"),
+            Who::System => "system".into(),
+        }
+    }
+
+    pub fn name(&self, owner: &str) -> String {
+        match self {
+            Who::Owner => owner.to_string(),
+            Who::Family { name, .. } => name.clone(),
+            Who::System => "TidyDrive".into(),
+        }
+    }
+
+    pub fn is_owner(&self) -> bool {
+        matches!(self, Who::Owner)
+    }
+
+    /// Whether this person may move or put back something at `path`.
+    pub fn may_touch(&self, path: &[u8]) -> bool {
+        match self {
+            Who::Owner | Who::System => true,
+            Who::Family { folders, .. } => folders.iter().any(|f| {
+                let f = trim_slashes(f);
+                !f.is_empty()
+                    && (path == f || (path.starts_with(f) && path.get(f.len()) == Some(&b'/')))
+            }),
+        }
+    }
+}
+
+fn trim_slashes(p: &[u8]) -> &[u8] {
+    let start = p.iter().position(|b| *b != b'/').unwrap_or(p.len());
+    let end = p.iter().rposition(|b| *b != b'/').map_or(start, |e| e + 1);
+    &p[start..end.max(start)]
+}
+
+/// A plain answer of "no", for the person who asked. Nothing was changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub text: String,
+    /// The findings (groups) it is about, with a few words each.
+    pub groups: Vec<(i64, String)>,
+    /// True when the person may not do this at all (a family member), rather than "not now".
+    pub not_allowed: bool,
+}
+
+impl Refusal {
+    pub fn new(text: impl Into<String>) -> Refusal {
+        Refusal {
+            text: text.into(),
+            groups: Vec::new(),
+            not_allowed: false,
+        }
+    }
+    pub fn not_allowed(text: impl Into<String>) -> Refusal {
+        Refusal {
+            text: text.into(),
+            groups: Vec::new(),
+            not_allowed: true,
+        }
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+impl std::error::Error for Refusal {}
+
+/// A refusal as an error, to return with `?`.
+pub fn refuse<T>(text: impl Into<String>) -> Result<T> {
+    Err(Refusal::new(text).into())
+}
+
+pub struct Engine {
+    pub config: Config,
+    pub clock: Arc<dyn Clock>,
+    pub history: History,
+}
+
+/// Held while anything in the Safe Bin changes, by this program or another on the same index.
+pub struct Lock {
+    _file: std::fs::File,
+}
+
+impl Engine {
+    pub fn new(config: &Config, clock: Arc<dyn Clock>) -> Engine {
+        Engine {
+            history: History::new(&config.data_dir),
+            config: config.clone(),
+            clock,
+        }
+    }
+
+    pub fn now(&self) -> i64 {
+        self.clock.now()
+    }
+
+    pub fn owner(&self) -> &str {
+        &self.config.safety.owner_name
+    }
+
+    pub fn ask_owner(&self) -> String {
+        format!("Ask {}.", self.owner())
+    }
+
+    pub fn lock(&self) -> Result<Lock> {
+        let path: PathBuf = self.config.data_dir.join("safebin.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .context("cannot open the Safe Bin lock")?;
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)?;
+        Ok(Lock { _file: file })
+    }
+
+    /// The index, when it opens and reads; None when it is damaged. A lost index is made
+    /// again, empty; the Safe Bin part is filled from the manifests at `recover`. (This is a
+    /// light look, as it runs often; a clean-up also runs SQLite's full quick check first.)
+    pub fn healthy_db(&self) -> Option<Connection> {
+        let conn = crate::db::create(&self.config.db_path()).ok()?;
+        conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .ok()?;
+        Some(conn)
+    }
+
+    pub fn root(&self) -> Result<Folder> {
+        Folder::open_path(&self.config.root.path)
+            .map_err(|e| anyhow::anyhow!("cannot open the root folder: {e}"))
+    }
+
+    /// The Safe Bin folder, made (0700) when `make` is set and it is not there.
+    pub fn bin(&self, root: &Folder, make: bool) -> Result<Option<Folder>> {
+        match root.open(BIN) {
+            Ok(f) => Ok(Some(f)),
+            Err(rustix::io::Errno::NOENT) if make => {
+                root.make_folder(BIN, 0o700)
+                    .map_err(|e| anyhow::anyhow!("cannot make the Safe Bin: {e}"))?;
+                root.sync().ok();
+                Ok(Some(root.open(BIN).map_err(|e| {
+                    anyhow::anyhow!("cannot open the Safe Bin: {e}")
+                })?))
+            }
+            Err(rustix::io::Errno::NOENT) => Ok(None),
+            Err(e) => Err(anyhow::anyhow!("cannot open the Safe Bin: {e}")),
+        }
+    }
+
+    /// Adds a History line; a History that cannot be written stops the step that wanted it.
+    pub fn log(
+        &self,
+        conn: Option<&Connection>,
+        who: &str,
+        kind: &str,
+        batch: &str,
+        text: &str,
+        detail: Value,
+    ) -> Result<()> {
+        self.history
+            .add(conn, self.now(), who, kind, batch, text, detail)
+            .map(|_| ())
+    }
+}
+
+/// "1 file", "2,314 files".
+pub fn count(n: i64, one: &str, many: &str) -> String {
+    let digits = n.abs().to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    if n < 0 {
+        out.insert(0, '-');
+    }
+    format!("{out} {}", if n == 1 { one } else { many })
+}
+
+/// "1.5 MB", for sentences.
+pub fn size_words(bytes: i64) -> String {
+    let b = bytes as f64;
+    if b < 1000.0 {
+        format!("{bytes} bytes")
+    } else if b < 1e6 {
+        format!("{:.1} kB", b / 1e3)
+    } else if b < 1e9 {
+        format!("{:.1} MB", b / 1e6)
+    } else if b < 1e12 {
+        format!("{:.1} GB", b / 1e9)
+    } else {
+        format!("{:.2} TB", b / 1e12)
+    }
+}
+
+/// A date for sentences, in UTC.
+pub fn date_words(at: i64) -> String {
+    chrono::DateTime::from_timestamp(at, 0)
+        .map(|d| d.format("%-d %b %Y").to_string())
+        .unwrap_or_default()
+}
+
+pub fn lossy(path: &[u8]) -> String {
+    String::from_utf8_lossy(path).into_owned()
+}
+
+/// Once an hour: remove from the Safe Bin what is due (announced a day before), let go of old
+/// Plans, and once a day let old restore points go.
+pub fn start_daily(engine: Arc<Engine>) {
+    std::thread::Builder::new()
+        .name("safe-bin-daily".into())
+        .spawn(move || {
+            let mut last_day = String::new();
+            loop {
+                if let Err(e) = engine.purge_due() {
+                    tracing::error!(problem = %e, "safe bin round failed");
+                }
+                if let Some(conn) = engine.healthy_db() {
+                    let _ = run::expire_plans(&conn, engine.now());
+                    let today = engine.day_of(engine.now());
+                    if today != last_day {
+                        if let Err(e) = engine.expire_points(Some(&conn)) {
+                            tracing::error!(problem = %e, "restore point round failed");
+                        }
+                        last_day = today;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            }
+        })
+        .expect("a thread can start");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn family_folders() {
+        let who = Who::Family {
+            id: 1,
+            name: "A".into(),
+            folders: vec![b"Kids/Asha/".to_vec()],
+        };
+        assert!(who.may_touch(b"Kids/Asha/x.jpg"));
+        assert!(who.may_touch(b"Kids/Asha"));
+        assert!(!who.may_touch(b"Kids/Ashaa/x.jpg"));
+        assert!(!who.may_touch(b"Kids/x.jpg"));
+        assert!(Who::Owner.may_touch(b"anything"));
+    }
+
+    #[test]
+    fn words() {
+        assert_eq!(count(2314, "file", "files"), "2,314 files");
+        assert_eq!(count(1, "file", "files"), "1 file");
+        assert_eq!(count(500, "file", "files"), "500 files");
+    }
+}

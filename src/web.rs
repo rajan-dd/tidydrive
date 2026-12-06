@@ -28,6 +28,8 @@ pub struct App {
     pub root_id: i64,
     /// Checking a password takes memory on purpose, so only one runs at a time.
     pub password_turn: tokio::sync::Semaphore,
+    /// The only part that moves files.
+    pub engine: Arc<crate::safe::Engine>,
 }
 
 pub type Shared = State<Arc<App>>;
@@ -96,6 +98,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/protect/folders/{group}/{item}", get(protect_folders))
         .merge(crate::web_plan::routes())
         .merge(crate::web_panels::routes())
+        .merge(crate::web_safe::routes())
         .route("/api/spotcheck", get(spot_checks))
         .route("/api/spotcheck/new", post(new_spot_checks))
         .route("/api/spotcheck/{id}/mark", post(mark_spot_check))
@@ -248,20 +251,26 @@ async fn checked(
     }
     let token = cookie(request.headers());
     let touch = path != "/api/progress";
-    let live = match token {
-        None => false,
+    let who = match token {
+        None => None,
         Some(token) => with_db(app, move |conn, app| {
-            Ok(auth::session_is_live(
-                conn,
-                &app.config.login,
-                &token,
-                touch,
-            )?)
+            Ok(auth::session_who(conn, &app.config.login, &token, touch)?)
         })
         .await
         .map_err(IntoResponse::into_response)?,
     };
-    if live {
+    if let Some(who) = who {
+        if who != 0 && !crate::web_safe::family_may_use(&path) {
+            let owner = &app.config.safety.owner_name;
+            return Err(refuse(
+                StatusCode::FORBIDDEN,
+                &format!("This is for {owner} only. Ask {owner}."),
+            ));
+        }
+        let mut request = request;
+        request
+            .extensions_mut()
+            .insert(crate::web_safe::Caller(who));
         Ok(next.run(request).await)
     } else if path.starts_with("/api/") {
         Err(refuse(StatusCode::UNAUTHORIZED, "Please log in."))
@@ -308,6 +317,9 @@ async fn page(uri: Uri) -> Response {
 #[derive(Deserialize)]
 struct Login {
     password: String,
+    /// Empty for the owner; a family member's name otherwise.
+    #[serde(default)]
+    name: String,
 }
 
 async fn login(
@@ -329,10 +341,17 @@ async fn login(
     let token = {
         let _turn = app.password_turn.acquire().await;
         with_db(&app, move |conn, app| {
-            if auth::password_is_right(conn, &form.password)? {
-                Ok(Some(auth::new_session(conn, &app.config.login)?))
+            if form.name.trim().is_empty() {
+                if auth::password_is_right(conn, &form.password)? {
+                    Ok(Some(auth::new_session(conn, &app.config.login)?))
+                } else {
+                    Ok(None)
+                }
             } else {
-                Ok(None)
+                match auth::family_login(conn, &form.name, &form.password)? {
+                    Some(id) => Ok(Some(auth::new_session_for(conn, &app.config.login, id)?)),
+                    None => Ok(None),
+                }
             }
         })
         .await?

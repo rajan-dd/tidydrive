@@ -1,0 +1,132 @@
+//! The index's copy of the manifests, for the pages. The manifests are the truth: the copy is
+//! made again from them, and where the two disagree the manifest wins and the item is held.
+
+use super::manifest::{Batch, ItemState, State};
+use anyhow::Result;
+use rusqlite::{Connection, OptionalExtension, params};
+
+fn rank(state: &str) -> i32 {
+    match state {
+        "planned" => 0,
+        "moving" => 1,
+        "in_bin" | "not_moved" => 2,
+        "putting_back" | "purging" => 3,
+        "put_back" | "purged" => 4,
+        _ => 9,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Row {
+    kind: String,
+    path: Vec<u8>,
+    size: i64,
+    ino: i64,
+    hash: String,
+    state: String,
+}
+
+/// Items whose index copy says something the manifest does not: another path, file or hash,
+/// or a later state than the manifest has. A copy that is only behind (after a crash) is fine.
+pub fn disagreements(conn: &Connection, batch: &Batch) -> Result<Vec<(u32, String)>> {
+    let mut out = Vec::new();
+    for (n, s) in &batch.items {
+        let row: Option<Row> = conn
+            .prepare_cached(
+                "SELECT kind,path,size,ino,hash,state FROM bin_items WHERE batch=?1 AND n=?2",
+            )?
+            .query_row(params![batch.id, n], |r| {
+                Ok(Row {
+                    kind: r.get(0)?,
+                    path: r.get(1)?,
+                    size: r.get(2)?,
+                    ino: r.get(3)?,
+                    hash: r.get(4)?,
+                    state: r.get(5)?,
+                })
+            })
+            .optional()?;
+        let Some(row) = row else { continue };
+        let i = &s.item;
+        let mut diff = Vec::new();
+        if row.path != i.path_bytes() {
+            diff.push("its old place");
+        }
+        if row.kind != i.kind || row.size != i.size || row.ino != i.ino || row.hash != i.hash {
+            diff.push("what it is");
+        }
+        if rank(&row.state) > rank(s.state.word()) {
+            diff.push("what happened to it");
+        }
+        if !diff.is_empty() {
+            out.push((*n, diff.join(" and ")));
+        }
+    }
+    Ok(out)
+}
+
+/// Writes the index copy of one batch from its manifest.
+pub fn write(conn: &Connection, batch: &Batch) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "INSERT INTO bin_batches(id,created,by_who,plan) VALUES(?1,?2,?3,?4)
+         ON CONFLICT(id) DO NOTHING",
+        params![batch.id, batch.created, batch.by, batch.plan],
+    )?;
+    tx.execute("DELETE FROM bin_items WHERE batch=?1", [&batch.id])?;
+    for s in batch.items.values() {
+        insert(&tx, &batch.id, &batch.by, s)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn insert(conn: &Connection, batch: &str, by: &str, s: &ItemState) -> Result<()> {
+    let i = &s.item;
+    conn.prepare_cached(
+        "INSERT INTO bin_items(batch,n,kind,path,size,mtime_ns,ino,hash,files,bytes,grp,keeper,only_copy,
+           retention_days,state,moved_at,purge_after,announced_at,put_back_at,put_back_to,purged_at,held,
+           changed_in_bin,not_moved_why,by_who)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
+    )?
+    .execute(params![
+        batch,
+        i.n,
+        i.kind,
+        i.path_bytes(),
+        i.size,
+        i.mtime_ns,
+        i.ino,
+        i.hash,
+        i.files,
+        i.bytes,
+        i.group,
+        i.keeper_bytes(),
+        i.only_copy,
+        i.retention_days,
+        s.state.word(),
+        s.moved_at,
+        s.purge_after,
+        s.announced_at,
+        s.put_back_at,
+        s.put_back_to.as_ref().and_then(|t| hex::decode(t).ok()),
+        s.purged_at,
+        s.held,
+        s.changed_in_bin,
+        s.not_moved_why,
+        by,
+    ])?;
+    Ok(())
+}
+
+/// Paths now in the Safe Bin, so a new Plan leaves them out.
+pub fn in_bin_paths(conn: &Connection) -> Result<std::collections::HashSet<Vec<u8>>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT path FROM bin_items WHERE state IN ('{}','{}','{}')",
+        State::Moved.word(),
+        State::Moving.word(),
+        State::PuttingBack.word()
+    ))?;
+    let rows = stmt.query_map([], |r| r.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}

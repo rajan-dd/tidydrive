@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { get, problemText, type Copy, type Finding } from "../api";
+  import { get, problemText, type Copy, type Finding, type Me, type MoveOutcome } from "../api";
   import { amount, isCopyOf, leaveWords, markWords, plural, ROLES, size, STATUS, when } from "../words";
   import Chip from "./Chip.svelte";
   import CopyButton from "./CopyButton.svelte";
@@ -9,8 +9,10 @@
   import PathText from "./PathText.svelte";
   import Sureness from "./Sureness.svelte";
   import ProtectDialog from "./ProtectDialog.svelte";
+  import MoveDialog from "./MoveDialog.svelte";
 
-  let { id }: { id: number } = $props();
+  let { id, me }: { id: number; me: Me | null } = $props();
+  let moving = $state<[number, number][] | null>(null);
 
   let finding = $state<(Finding & { list: Copy[] }) | null>(null);
   let problem = $state("");
@@ -117,11 +119,25 @@
         </div>
         <div class="buttons">
           <button class="quiet small protect" data-key="Alt+P" onclick={() => (chosen = copy)}><Icon name="lock" />Protect</button>
+          {#if me?.owner && copy.role !== "keep" && !copy.mark && !copy.leave}
+            <button class="quiet small" onclick={() => finding && (moving = [[finding.id, copy.item]])}><Icon name="bin" />Move to Safe Bin</button>
+          {/if}
           <CopyButton text={copy.fullPath} />
         </div>
       </li>
     {/each}
   </ul>
+  {#if moving && me}
+    <MoveDialog
+      ask={{ kind: "members", members: moving }}
+      {me}
+      done={(o: MoveOutcome) => (said = o.text)}
+      close={() => {
+        moving = null;
+        void load();
+      }}
+    />
+  {/if}
   {#if chosen}
     {#key chosen.item}
       <ProtectDialog group={finding.id} copy={chosen} kind={finding.kind} done={marked} close={() => (chosen = null)} />

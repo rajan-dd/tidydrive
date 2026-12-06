@@ -1,4 +1,4 @@
-//! The one admin: password, sessions, and slowing down guesses.
+//! The owner and family members: passwords, sessions, and slowing down guesses.
 
 use crate::config::LoginConfig;
 use crate::db;
@@ -61,16 +61,89 @@ fn token_hash(token: &str) -> Vec<u8> {
 }
 
 pub fn new_session(conn: &Connection, login: &LoginConfig) -> Result<String> {
+    new_session_for(conn, login, 0)
+}
+
+/// A session for the owner (0) or for one family member (their id).
+pub fn new_session_for(conn: &Connection, login: &LoginConfig, who: i64) -> Result<String> {
     drop_old(conn, login)?;
     let mut secret = [0u8; 32];
     rand::fill(&mut secret);
     let token = hex::encode(secret);
     let now = db::now();
     conn.execute(
-        "INSERT INTO sessions(token_hash,created,last_seen) VALUES(?1,?2,?2)",
-        params![token_hash(&token), now],
+        "INSERT INTO sessions(token_hash,created,last_seen,who) VALUES(?1,?2,?2,?3)",
+        params![token_hash(&token), now, who],
     )?;
     Ok(token)
+}
+
+// ---- Family members: a name, a password and the folders they were given ----
+
+fn hash_password(password: &str) -> Result<String> {
+    if password.chars().count() < MIN_PASSWORD || password.len() > MAX_PASSWORD {
+        return Err(anyhow!(
+            "the password must have {MIN_PASSWORD} to {MAX_PASSWORD} letters"
+        ));
+    }
+    Ok(Argon2::default()
+        .hash_password(password.as_bytes())
+        .map_err(|e| anyhow!("cannot hash the password: {e}"))?
+        .to_string())
+}
+
+/// Adds a family member, or gives one a new password and folders (which ends their sessions).
+pub fn set_family(
+    conn: &Connection,
+    name: &str,
+    folders: &[String],
+    password: &str,
+) -> Result<i64> {
+    let hash = hash_password(password)?;
+    let folders = serde_json::to_string(folders)?;
+    conn.execute(
+        "INSERT INTO people(name,password,folders,created) VALUES(?1,?2,?3,?4)
+         ON CONFLICT(name) DO UPDATE SET password=?2, folders=?3",
+        params![name, hash, folders, db::now()],
+    )?;
+    let id: i64 = conn.query_row("SELECT id FROM people WHERE name=?1", [name], |r| r.get(0))?;
+    conn.execute("DELETE FROM sessions WHERE who=?1", [id])?;
+    Ok(id)
+}
+
+/// The family member's id when the name and password are right.
+pub fn family_login(conn: &Connection, name: &str, password: &str) -> Result<Option<i64>> {
+    if password.len() > MAX_PASSWORD {
+        return Ok(None);
+    }
+    let row: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT id,password FROM people WHERE name=?1",
+            [name.trim()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((id, stored)) = row else {
+        return Ok(None);
+    };
+    let hash = PasswordHash::new(&stored).map_err(|e| anyhow!("stored password: {e}"))?;
+    Ok(Argon2::default()
+        .verify_password(password.as_bytes(), &hash)
+        .is_ok()
+        .then_some(id))
+}
+
+/// A family member's name and folders.
+pub fn family(conn: &Connection, id: i64) -> Result<Option<(String, Vec<String>)>> {
+    let row: Option<(String, String)> = conn
+        .query_row("SELECT name,folders FROM people WHERE id=?1", [id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    Ok(match row {
+        Some((name, folders)) => Some((name, serde_json::from_str(&folders)?)),
+        None => None,
+    })
 }
 
 fn drop_old(conn: &Connection, login: &LoginConfig) -> Result<()> {
@@ -89,21 +162,31 @@ pub fn session_is_live(
     token: &str,
     touch: bool,
 ) -> Result<bool> {
+    Ok(session_who(conn, login, token, touch)?.is_some())
+}
+
+/// Whose session this is: 0 for the owner, a family member's id, or None when it is not live.
+pub fn session_who(
+    conn: &Connection,
+    login: &LoginConfig,
+    token: &str,
+    touch: bool,
+) -> Result<Option<i64>> {
     let now = db::now();
     let hash = token_hash(token);
-    let last_seen: Option<i64> = conn
+    let row: Option<(i64, i64)> = conn
         .query_row(
-            "SELECT last_seen FROM sessions WHERE token_hash=?1 AND last_seen>?2 AND created>?3",
+            "SELECT last_seen,who FROM sessions WHERE token_hash=?1 AND last_seen>?2 AND created>?3",
             params![
                 hash,
                 now - login.idle_minutes * 60,
                 now - login.max_hours * 3600
             ],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some(last_seen) = last_seen else {
-        return Ok(false);
+    let Some((last_seen, who)) = row else {
+        return Ok(None);
     };
     if touch && now - last_seen >= 30 {
         // A busy index must not log anybody out, so a missed note of "last seen" is fine.
@@ -112,7 +195,7 @@ pub fn session_is_live(
             params![hash, now],
         );
     }
-    Ok(true)
+    Ok(Some(who))
 }
 
 pub fn end_session(conn: &Connection, token: &str) -> Result<()> {

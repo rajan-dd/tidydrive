@@ -32,6 +32,65 @@ pub struct Config {
     pub scan: ScanConfig,
     #[serde(default)]
     pub login: LoginConfig,
+    #[serde(default)]
+    pub safety: SafetyConfig,
+}
+
+/// Moving to the Safe Bin, putting back, and restore points.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SafetyConfig {
+    /// Who refusals tell family members to ask, for example "Ask Sam".
+    pub owner_name: String,
+    /// "required": one restore point is taken before the first clean-up of each day, and a
+    /// clean-up is refused when that fails. "off": no restore points (only for a root that is
+    /// not on ZFS); the pages say so.
+    pub snapshots: String,
+    /// The command that takes, lists, keeps and removes restore points, as a list of words,
+    /// for example ["sudo", "-n", "/usr/local/sbin/tidydrive-snap"].
+    pub snapshot_helper: Vec<String>,
+    /// Where the restore points can be read, below the root.
+    pub snapshot_dir: String,
+    /// The owner's clock, as an offset like "+05:30": a new day starts at midnight there.
+    pub day_utc_offset: String,
+    /// Folders on a removable drive may be changed too.
+    pub removable_allow_changes: bool,
+    /// Days in the Safe Bin when nothing else is chosen.
+    pub default_retention_days: i64,
+}
+
+impl Default for SafetyConfig {
+    fn default() -> Self {
+        SafetyConfig {
+            owner_name: "the owner".into(),
+            snapshots: "required".into(),
+            snapshot_helper: Vec::new(),
+            snapshot_dir: ".zfs/snapshot".into(),
+            day_utc_offset: "+00:00".into(),
+            removable_allow_changes: false,
+            default_retention_days: 30,
+        }
+    }
+}
+
+impl SafetyConfig {
+    /// Seconds east of UTC.
+    pub fn day_offset(&self) -> Result<i32> {
+        let t = self.day_utc_offset.trim();
+        let (sign, rest) = match t.as_bytes().first() {
+            Some(b'+') => (1, &t[1..]),
+            Some(b'-') => (-1, &t[1..]),
+            _ => bail!("safety.day_utc_offset must look like +05:30"),
+        };
+        let (h, m) = rest
+            .split_once(':')
+            .context("safety.day_utc_offset must look like +05:30")?;
+        let (h, m): (i32, i32) = (h.parse()?, m.parse()?);
+        if !(0..=14).contains(&h) || !(0..60).contains(&m) {
+            bail!("safety.day_utc_offset must look like +05:30");
+        }
+        Ok(sign * (h * 3600 + m * 60))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -301,6 +360,24 @@ impl Config {
             if path.trim_matches('/').is_empty() || path.starts_with('/') {
                 bail!("removable_prefixes \"{path}\" must be a path below the root");
             }
+        }
+        let safety = &self.safety;
+        safety.day_offset()?;
+        if !matches!(safety.snapshots.as_str(), "required" | "off") {
+            bail!("safety.snapshots must be \"required\" or \"off\"");
+        }
+        if safety.snapshots == "required" && safety.snapshot_helper.is_empty() {
+            // Allowed: nothing can be moved then, and the pages say why.
+        }
+        if !crate::safe::manifest::CHOICES.contains(&safety.default_retention_days) {
+            bail!("safety.default_retention_days must be 30, 90, 180, 365 or -1 (never)");
+        }
+        if safety.owner_name.trim().is_empty() || safety.owner_name.chars().count() > 40 {
+            bail!("safety.owner_name needs 1 to 40 letters");
+        }
+        if safety.snapshot_dir.starts_with('/') || safety.snapshot_dir.split('/').any(|p| p == "..")
+        {
+            bail!("safety.snapshot_dir must be a path below the root");
         }
         if self.scan.batch_rows == 0 {
             bail!("scan.batch_rows must be at least 1");

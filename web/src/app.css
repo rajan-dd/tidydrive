@@ -557,3 +557,9 @@ dialog h1 { display: flex; align-items: center; gap: 0.55rem; font-size: 1.25rem
   .chip, .badge, .card, .choice, .tile, .meter { border: 1px solid CanvasText; }
   .meter span { background: Highlight; }
 }
+
+/* The safety line under the header, on every page while anything is in the Safe Bin. */
+.safety { display: flex; gap: 0.5rem; align-items: center; justify-content: center; padding: 0.4rem 1rem; font-size: 0.9rem; font-weight: 600; text-decoration: none; text-align: center; }
+.safety .icon { flex: none; }
+.safety.good { background: var(--keep-soft); color: var(--keep); }
+.safety.bad { background: var(--danger-soft); color: var(--danger); }

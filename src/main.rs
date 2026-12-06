@@ -1,4 +1,4 @@
-//! tidydrive serve | set-password | doctor, each with --config FILE.
+//! tidydrive serve | set-password | doctor | safebin | clean-up | add-family, each with --config FILE.
 
 use anyhow::{Context, Result, bail};
 use std::io::IsTerminal;
@@ -9,9 +9,10 @@ use std::sync::Arc;
 use tidydrive::config::Config;
 use tidydrive::gate::Gate;
 use tidydrive::worker::Worker;
-use tidydrive::{auth, db, doctor, marks, scan, web};
+use tidydrive::{auth, db, doctor, marks, safe, scan, web};
 
 const USAGE: &str = "Usage: tidydrive serve|set-password|doctor [--config FILE]
+       tidydrive safebin|clean-up|add-family ... [--config FILE]   (tidydrive safebin help)
 The config file is /etc/tidydrive/config.toml unless you name another.";
 
 fn main() -> ExitCode {
@@ -32,13 +33,18 @@ fn start() -> Result<ExitCode> {
         bail!("{USAGE}")
     };
     let mut config_path = PathBuf::from("/etc/tidydrive/config.toml");
+    let mut rest = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--config" => config_path = args.next().context(USAGE)?.into(),
-            _ => bail!("{USAGE}"),
+            _ => rest.push(arg),
         }
     }
-    if !matches!(command.as_str(), "serve" | "set-password" | "doctor") {
+    let takes_more = matches!(command.as_str(), "safebin" | "clean-up" | "add-family");
+    if !matches!(command.as_str(), "serve" | "set-password" | "doctor") && !takes_more {
+        bail!("{USAGE}");
+    }
+    if !takes_more && !rest.is_empty() {
         bail!("{USAGE}");
     }
     let config = Config::load(&config_path)?;
@@ -55,6 +61,9 @@ fn start() -> Result<ExitCode> {
             set_password(&config)?;
             Ok(ExitCode::SUCCESS)
         }
+        "safebin" => safe::console::safebin(&config, &rest),
+        "clean-up" => safe::console::clean_up(&config, &rest),
+        "add-family" => safe::console::add_family(&config, &rest),
         _ => {
             tracing_subscriber::fmt()
                 .json()
@@ -104,6 +113,12 @@ fn serve(config: Config) -> Result<()> {
     let gate = Arc::new(Gate::new(config.schedule()?));
     gate.set_user_paused(db::setting(&conn, "paused")?.as_deref() == Some("1"));
     drop(conn);
+    // Finish what a stop left half done in the Safe Bin before anything else.
+    let engine = Arc::new(safe::Engine::new(&config, safe::clock::from_env()));
+    for line in engine.recover()? {
+        tracing::warn!(note = %line, "safe bin at start");
+    }
+    safe::start_daily(engine.clone());
     let config = Arc::new(config);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -126,6 +141,7 @@ fn serve(config: Config) -> Result<()> {
             guard: auth::Guard::new(&config.login),
             root_id,
             password_turn: tokio::sync::Semaphore::new(1),
+            engine,
         });
         let router = web::router(app);
         let (stop, stopped) = tokio::sync::watch::channel(false);

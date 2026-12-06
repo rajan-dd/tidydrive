@@ -49,3 +49,22 @@ idle_minutes = 30
 max_hours = 12
 max_failures = 5
 lockout_minutes = 15
+
+# The Safe Bin. Nothing can be moved while the root is mounted read-only (require_read_only above).
+[safety]
+# Who refusals tell family members to ask.
+owner_name = "the owner"
+# "required": a restore point (ZFS snapshot) before the first clean-up of each day; no clean-up without one.
+# "off": no restore points, for a root that is not on ZFS.
+snapshots = "required"
+# The helper that takes them, as root: see deploy/tidydrive-snap. For example through sudo:
+# snapshot_helper = ["sudo", "-n", "/usr/local/sbin/tidydrive-snap"]
+snapshot_helper = []
+# Where the snapshots can be read, below the root.
+snapshot_dir = ".zfs/snapshot"
+# Your clock, for "the first clean-up of the day".
+day_utc_offset = "+00:00"
+# Days in the Safe Bin when nothing else is chosen: 30, 90, 180, 365, or -1 for "until I delete it".
+default_retention_days = 30
+# Folders on a removable drive (removable_prefixes) may be cleaned up too.
+removable_allow_changes = false

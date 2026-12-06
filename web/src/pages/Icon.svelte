@@ -2,6 +2,9 @@
   // Simple line drawings on a 24 by 24 grid.
   const SHAPES = {
     home: ["M4 11.5 12 4.5l8 7", "M6 10v9.5h12V10", "M10 19.5v-5h4v5"],
+    bin: ["M4.5 7h15", "M9.5 7V4.5h5V7", "M6.5 7l1 13h9l1-13", "M10.5 11v5.5", "M13.5 11v5.5"],
+    undo: ["M9 8.5H15a4.5 4.5 0 0 1 0 9H8", "M11.5 5 8 8.5l3.5 3.5"],
+    camera: ["M4 8h4l1.5-2.5h5L16 8h4v11H4z", "M12 10.5a3 3 0 1 1 0 6 3 3 0 0 1 0-6z"],
     copies: ["M8 8h11v11H8z", "M16 8V5H5v11h3"],
     lock: ["M6 11h12v9H6z", "M8.5 11V8a3.5 3.5 0 0 1 7 0v3", "M12 14.5v2"],
     unlock: ["M6 11h12v9H6z", "M8.5 11V8a3.5 3.5 0 0 1 6.8-1.2"],

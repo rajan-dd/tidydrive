@@ -18,8 +18,10 @@
         TidyDrive
       </h1>
       <form id="form">
+        <label for="name">Name <span class="soft">(empty for the owner)</span></label>
+        <input id="name" autocomplete="username" autofocus />
         <label for="password">Password</label>
-        <input id="password" type="password" autocomplete="current-password" required autofocus />
+        <input id="password" type="password" autocomplete="current-password" required />
         <button id="go">Log in <kbd>Enter</kbd></button>
         <p id="message" role="alert"></p>
       </form>

@@ -1,4 +1,5 @@
-//! TidyDrive: finds exact copies in a read-only tree and shows them. It changes nothing there.
+//! TidyDrive: finds exact copies and shows them. Only the safety engine (`safe`) changes the
+//! tree: it moves extra copies to a Safe Bin, puts them back, and removes them when their time is over.
 // Rows read from the index are short tuples, named where they are read.
 #![allow(clippy::type_complexity)]
 
@@ -18,10 +19,12 @@ pub mod leave;
 pub mod marks;
 pub mod panels;
 pub mod preview;
+pub mod safe;
 pub mod scan;
 pub mod shield;
 pub mod trust;
 pub mod web;
 pub mod web_panels;
 pub mod web_plan;
+pub mod web_safe;
 pub mod worker;

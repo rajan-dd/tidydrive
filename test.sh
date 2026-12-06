@@ -7,10 +7,15 @@ say() { printf '\n== %s\n' "$1"; }
 say "pages: install, types, build"
 (cd web && npm ci --ignore-scripts --no-audit --no-fund && npm run -s check && npm run -s build)
 say "no writing calls where the tree is read"; scripts/check-readonly.sh
-say "layout and lint"; cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings
+say "layout and lint"; cargo fmt --check && cargo clippy --locked --all-targets --features testing -- -D warnings && cargo clippy --locked --bins -- -D warnings
 say "release build"; cargo build --release --locked --examples --bins
-say "tests"; cargo test --locked
+say "tests"; cargo test --locked --features testing
+say "a release build has no test clock and no failpoints"
+if grep -qa 'TIDYDRIVE_FAILPOINT\|TIDYDRIVE_FAKE_NOW_FILE\|failpoint ' target/release/tidydrive; then echo "PROBLEM: test hooks in the release build"; exit 1; fi
+echo "release build: ok"
+say "snapshot helper"; sh scripts/test-snapshot-helper.sh deploy/tidydrive-snap
 say "read-only mount"; scripts/test-ro-mount.sh target/release/examples/plant target/release/tidydrive
+say "Safe Bin on real mounts"; scripts/test-safebin-mounts.sh target/release/tidydrive
 say "rmlint"
 RMLINT=${RMLINT:-$(command -v rmlint || ls "$HOME/.local/opt/rmlint/usr/bin/rmlint" 2>/dev/null || true)}
 if [ -n "$RMLINT" ]; then scripts/test-rmlint.sh target/release/examples/plant target/release/tidydrive "$RMLINT"; else echo "rmlint: NOT RUN (not installed)"; fi

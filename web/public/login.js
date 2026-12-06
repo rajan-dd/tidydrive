@@ -9,7 +9,10 @@ form.addEventListener("submit", async (event) => {
     const answer = await fetch("/api/login", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-TidyDrive": "1" },
-      body: JSON.stringify({ password: document.getElementById("password").value }),
+      body: JSON.stringify({
+        name: document.getElementById("name").value,
+        password: document.getElementById("password").value,
+      }),
     });
     if (answer.ok) {
       location.replace("/");

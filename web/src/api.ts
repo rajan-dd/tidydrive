@@ -397,6 +397,139 @@ export interface ExportJob {
   message: string | null;
 }
 
+export interface Me {
+  owner: boolean;
+  name: string;
+  ownerName: string;
+  folders: string[];
+  snapshots: boolean;
+  retention: number[];
+  defaultRetention: number;
+}
+
+export interface SafetyLine {
+  text: string;
+  items: number;
+  files: number;
+  bytes: number;
+  only_copies: number;
+  held: number;
+  keepers_missing: number;
+  next_purge: number | null;
+  on_disk_items: number;
+  on_disk_files: number;
+}
+
+export interface SafeItem {
+  batch: string;
+  n: number;
+  kind: "file" | "folder";
+  path: string;
+  size: number;
+  modified: number;
+  files: number;
+  bytes: number;
+  onlyCopy: boolean;
+  retentionDays: number;
+  state: "in_bin" | "put_back" | "purged";
+  movedAt: number | null;
+  purgeAfter: number | null;
+  putBackAt: number | null;
+  putBackTo: string | null;
+  purgedAt: number | null;
+  held: string | null;
+  changedInBin: boolean;
+  batchCreated: number;
+  by: string;
+  keeper: string | null;
+}
+
+export interface SafeBinPage {
+  line: SafetyLine | null;
+  items: SafeItem[];
+  total: number;
+  page: number;
+  perPage: number;
+}
+
+/** What to ask the engine to plan. */
+export type Ask =
+  | { kind: "sure" }
+  | { kind: "probably" }
+  | { kind: "groups"; groups: number[] }
+  | { kind: "members"; members: [number, number][] }
+  | { kind: "only_copy"; item_kind: "file" | "folder"; item: number };
+
+export interface MovePlan {
+  id: string;
+  expires: number;
+  text: string;
+  files: number;
+  bytes: number;
+  folders: number;
+  groups: number;
+  retentionDays: number;
+  onlyCopy: boolean;
+  needsDialog: boolean;
+  button: string;
+  leftOut: string[];
+  leftOutCount: number;
+  items: { group: number; kind: "file" | "folder"; path: string; files: number; bytes: number; confidence: string; keep: string | null }[];
+}
+
+export interface MoveOutcome {
+  batch: string | null;
+  moved_items: number;
+  moved_files: number;
+  bytes: number;
+  skipped: string[];
+  stopped: string | null;
+  restore_point: string | null;
+  text: string;
+}
+
+export interface PutBackOutcome {
+  back: { n: number; path: string; now_at: string | null; changed_in_bin: boolean }[];
+  files: number;
+  not_back: string[];
+  text: string;
+  batch_state: string;
+}
+
+export interface HistoryLine {
+  seq: number;
+  at: number;
+  who: string;
+  kind: string;
+  batch: string;
+  text: string;
+  detail: unknown;
+}
+
+export interface RestorePoint {
+  name: string;
+  created: number;
+  used: number | null;
+  kept: boolean;
+  expires: number | null;
+  batches: number;
+  files: number;
+  bytes: number;
+  text: string;
+}
+
+export interface PointEntry {
+  name: string;
+  kind: string;
+  size: number;
+  modified: number;
+}
+
+/** Raw bytes of a path as hex, for paths in a restore point. */
+export function hexOf(text: string): string {
+  return Array.from(new TextEncoder().encode(text), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 async function answer<T>(response: Response): Promise<T> {
   if (response.status === 401) {
     location.replace("/login");

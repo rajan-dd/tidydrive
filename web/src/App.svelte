@@ -1,5 +1,8 @@
 <script lang="ts">
-  import { get, problemText, send, type Progress } from "./api";
+  import { get, problemText, send, type Me, type Progress, type SafetyLine } from "./api";
+  import History from "./pages/History.svelte";
+  import RestorePoints from "./pages/RestorePoints.svelte";
+  import SafeBin from "./pages/SafeBin.svelte";
   import Advanced from "./pages/Advanced.svelte";
   import ByFolder from "./pages/ByFolder.svelte";
   import Findings from "./pages/Findings.svelte";
@@ -18,14 +21,23 @@
   import TrustTest from "./pages/TrustTest.svelte";
   import { onKey } from "./keys";
 
-  const tabs: { at: string; name: string; icon: IconName }[] = [
+  const OWNER_TABS: { at: string; name: string; icon: IconName }[] = [
     { at: "", name: "Overview", icon: "sparkle" },
     { at: "findings", name: "Findings", icon: "copies" },
     { at: "panels", name: "Two panels", icon: "both" },
     { at: "homes", name: "Homes", icon: "home" },
     { at: "plan", name: "Plan", icon: "plan" },
+    { at: "safebin", name: "Safe Bin", icon: "bin" },
     { at: "more", name: "More", icon: "more" },
   ];
+  // A family member sees only the Safe Bin with what is in their folders, and their History.
+  const FAMILY_TABS: { at: string; name: string; icon: IconName }[] = [
+    { at: "safebin", name: "Safe Bin", icon: "bin" },
+    { at: "history", name: "History", icon: "clock" },
+  ];
+  let me = $state<Me | null>(null);
+  let line = $state<SafetyLine | null>(null);
+  const tabs = $derived(me && !me.owner ? FAMILY_TABS : OWNER_TABS);
 
   let hash = $state(location.hash.slice(2));
   let progress = $state<Progress | null>(null);
@@ -37,11 +49,15 @@
     trust: "Trust test",
     protected: "Protected",
     "leave-alone": "Leave alone",
+    history: "History",
+    "restore-points": "Restore points",
     "spot-check": "Spot-check",
     folders: "By folder",
     advanced: "Advanced",
   };
-  const tab = $derived(parts[0] === "finding" ? "findings" : MORE[parts[0] ?? ""] ? "more" : (parts[0] ?? ""));
+  const tab = $derived(
+    parts[0] === "finding" ? "findings" : MORE[parts[0] ?? ""] && !(me && !me.owner && parts[0] === "history") ? "more" : (parts[0] ?? ""),
+  );
   const name = $derived(MORE[parts[0] ?? ""] ?? tabs.find((t) => t.at === tab)?.name ?? "Overview");
   const pill = $derived.by(() => {
     if (progress?.state !== "running") return progress?.userPaused ? "Paused" : "";
@@ -56,6 +72,24 @@
       offline = problemText(e);
     }
   }
+
+  $effect(() => {
+    get<Me>("/api/me").then((m) => {
+      me = m;
+      if (!m.owner && !["safebin", "history"].includes(parts[0] ?? "")) location.hash = "#/safebin";
+    });
+  });
+
+  // The safety line, always in sight: on every page change and once a minute.
+  $effect(() => {
+    void parts[0];
+    const look = () => get<SafetyLine>("/api/safety-line").then((l) => (line = l), () => null);
+    void look();
+    const timer = setInterval(() => {
+      if (!document.hidden) void look();
+    }, 60_000);
+    return () => clearInterval(timer);
+  });
 
   $effect(() => {
     void refresh();
@@ -105,6 +139,10 @@
   <button class="quiet small" data-key="Alt+Q" onclick={logOut}><Icon name="out" /><span class="wide-only">Log out</span><span class="offscreen narrow-only">Log out</span></button>
 </header>
 
+{#if line && line.items > 0}
+  <a class={["safety", line.keepers_missing || line.held ? "bad" : "good"]} href="#/safebin"><Icon name="shield" /><span>{line.text}</span></a>
+{/if}
+
 <main bind:this={main} tabindex="-1">
   {#if offline}<Notice text={offline} again={refresh} />{/if}
   {#if progress?.incomplete}
@@ -115,7 +153,7 @@
       {#if parts[0] === "findings"}
         <Findings {hash} />
       {:else if parts[0] === "finding"}
-        <One id={Number(parts[1])} />
+        <One id={Number(parts[1])} {me} />
       {:else if parts[0] === "folders"}
         <ByFolder dir={parts[1] ? Number(parts[1]) || 0 : null} />
       {:else if parts[0] === "panels"}
@@ -123,7 +161,13 @@
       {:else if parts[0] === "homes"}
         <Homes />
       {:else if parts[0] === "plan"}
-        <Plan {hash} />
+        <Plan {hash} {me} />
+      {:else if parts[0] === "safebin"}
+        {#if me}<SafeBin {me} />{/if}
+      {:else if parts[0] === "history"}
+        <History />
+      {:else if parts[0] === "restore-points"}
+        <RestorePoints />
       {:else if parts[0] === "more"}
         <More />
       {:else if parts[0] === "trust" && parts[1]}

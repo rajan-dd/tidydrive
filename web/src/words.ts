@@ -182,3 +182,13 @@ export const STATUS: Record<string, string> = {
   no_permission: "Cannot be read now",
   error: "Cannot be read now",
 };
+
+/** "for 30 days", "until you delete it". */
+export function keptFor(days: number): string {
+  return days < 0 ? "until you delete it" : `for ${days} days`;
+}
+
+export function day(seconds: number | null): string {
+  if (seconds === null) return "";
+  return new Date(seconds * 1000).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
+}

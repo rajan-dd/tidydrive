@@ -32,6 +32,15 @@ check of 50 groups that was planned first.
 
 ## Phase 2: import and Safe Bin
 
+**Built (the safety engine):** the Safe Bin by same-disk rename that never replaces; a manifest per batch, on the
+disk before each step, so Put back works without the index and a crash at any point is finished or undone at the next
+start; Put back of a batch or one item, with "(restored)" on a clash; the keep-a-copy check in the engine, again on
+the disk just before each move (hard links are one copy; a copy in the Safe Bin or on a removable drive does not
+count); time in the Safe Bin chosen at the move (30, 90, 180, 365 days or until deleted), with the kept copy read
+again before anything goes; append-only History with a hash chain; one restore point (ZFS snapshot) a day through a
+root helper; family logins limited to their folders. Rehearsed on a throwaway ZFS pool: 13 drills, two seeds.
+**Still to come here:** old drives (import, SMART, "safe to wipe"), the Inbox, a viewer role, the Advanced options.
+
 **Safe Bin**
 - A cleanup is an atomic rename into a hidden folder on the same file system, so times, permissions, ACLs and
   extended attributes stay. A move across file systems is refused by default; an admin setting may allow

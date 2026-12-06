@@ -1,0 +1,91 @@
+#!/bin/sh
+# tidydrive-snap: takes and removes TidyDrive's restore points (ZFS snapshots) of one dataset.
+# Runs as root on the machine that has the pool. TidyDrive may call it (through sudo or a
+# forced-command SSH key) with one of these words and nothing else:
+#   take              one snapshot for today; a second call the same day gives the same name
+#   list              TidyDrive's snapshots: name, creation (seconds), space only it holds
+#   remove NAME       remove one (refused while it is kept)
+#   keep NAME         keep it: no expiry, no removal, until unkeep
+#   unkeep NAME
+#   expire            remove TidyDrive's snapshots older than keep_days that are not kept
+# The dataset comes from this helper's own config, never from the caller. Names must look
+# like tidydrive-YYYYMMDD-HHMMSS; anything else is refused before zfs is called. Snapshots
+# without the tidydrive- prefix are never touched.
+#
+# Config (root-owned, 0644), /etc/tidydrive-snap.conf:
+#   dataset=pool/data
+#   tz=Asia/Kolkata        # optional: the day for "one snapshot per day"
+#   keep_days=14           # optional
+set -eu
+# sudo gives a safe PATH; without one, the usual places.
+PATH=${PATH:-/usr/sbin:/usr/bin:/sbin:/bin}
+conf=/etc/tidydrive-snap.conf
+# Another config only for a test run without root; as root (the real use) never. (A caller
+# without root who could run this with zfs delegation could run zfs itself just as well.)
+if [ "$(id -u)" != 0 ] && [ -n "${TIDYDRIVE_SNAP_CONF:-}" ]; then conf=$TIDYDRIVE_SNAP_CONF; fi
+die() { echo "tidydrive-snap: $*" >&2; exit 2; }
+[ -r "$conf" ] || die "no config at $conf"
+ds=$(sed -n 's/^dataset=//p' "$conf" | head -1)
+tz=$(sed -n 's/^tz=//p' "$conf" | head -1)
+keep_days=$(sed -n 's/^keep_days=//p' "$conf" | head -1)
+keep_days=${keep_days:-14}
+case "$ds" in ''|-*|*[!A-Za-z0-9_./:-]*|/*|*@*) die "the dataset in $conf is not usable" ;; esac
+case "$keep_days" in ''|*[!0-9]*) die "keep_days must be a number" ;; esac
+if [ -n "$tz" ]; then
+  case "$tz" in *[!A-Za-z0-9_/+-]*) die "tz is not usable" ;; esac
+  export TZ="$tz"
+fi
+# Only for the rehearsal: a config that says so may move "now" for expire.
+now=$(date +%s)
+if grep -qx 'allow_test_clock=yes' "$conf" && [ -n "${TIDYDRIVE_SNAP_NOW:-}" ]; then
+  case "$TIDYDRIVE_SNAP_NOW" in *[!0-9]*) die "bad test clock" ;; esac
+  now=$TIDYDRIVE_SNAP_NOW
+fi
+
+valid() {
+  case "$1" in
+    tidydrive-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]) ;;
+    *) die "bad name" ;;
+  esac
+}
+ours() { zfs list -H -p -t snapshot -o name,creation -d 1 "$ds"; }
+
+verb=${1:-}
+[ $# -ge 1 ] && shift
+case "$verb" in
+  take)
+    [ $# = 0 ] || die "no arguments"
+    today=$(date +%Y%m%d)
+    have=$(ours | cut -f1 | sed -n "s|^$ds@\(tidydrive-$today-[0-9]\{6\}\)\$|\1|p" | head -1)
+    if [ -n "$have" ]; then echo "$have"; exit 0; fi
+    n="tidydrive-$(date +%Y%m%d-%H%M%S)"
+    zfs snapshot "$ds@$n"
+    echo "$n" ;;
+  list)
+    [ $# = 0 ] || die "no arguments"
+    zfs list -H -p -t snapshot -o name,creation,used -d 1 "$ds" | grep "^$ds@tidydrive-" || true ;;
+  remove)
+    [ $# = 1 ] || die "one name"; valid "$1"
+    zfs destroy "$ds@$1" ;;
+  keep)
+    [ $# = 1 ] || die "one name"; valid "$1"
+    zfs hold tidydrive "$ds@$1" ;;
+  unkeep)
+    [ $# = 1 ] || die "one name"; valid "$1"
+    zfs release tidydrive "$ds@$1" ;;
+  expire)
+    [ $# = 0 ] || die "no arguments"
+    cut=$(( now - keep_days * 86400 ))
+    ours | while IFS="$(printf '\t')" read -r name t rest; do
+      s=${name#"$ds@"}
+      case "$s" in
+        tidydrive-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]) ;;
+        *) continue ;;
+      esac
+      case "$t" in ''|*[!0-9]*) continue ;; esac
+      if [ "$t" -lt "$cut" ]; then
+        zfs destroy "$name" 2>/dev/null || echo "kept: $s"
+      fi
+    done ;;
+  *) die "unknown word; use take, list, remove, keep, unkeep or expire" ;;
+esac
