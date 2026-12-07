@@ -744,32 +744,34 @@ def drill9(base):
 
 
 def drill10(base):
-    """Disk full half-way: the clean-up stops cleanly and everything moved can be put back."""
-    groups = sure_groups()[:400]
-    result = None
+    """Disk full half-way: the clean-up stops cleanly and everything moved can be put back.
+    ZFS counts a quota a little late, so the room and the size of the batch are both varied
+    until a clean-up really stops half-way; every try ends with the checks."""
+    all_groups = sure_groups()
     tries = 0
-    for room in range(64 << 10, 4 << 20, 64 << 10):
-        tries += 1
-        used = int(subprocess.run(["zfs", "get", "-Hp", "-o", "value", "used", DATASET], capture_output=True, text=True).stdout)
-        subprocess.run(["zfs", "set", f"quota={used + room}", DATASET], check=True)
-        b, text = run_groups(groups, refusal_ok=True)
-        subprocess.run(["zfs", "set", "quota=none", DATASET], check=True)
-        tidy("safebin", "recover")
-        safebin_check()
-        moved = text.split(" moved ")[1].split(" file")[0].replace(",", "") if " moved " in text else "0"
-        if moved == "0":
-            continue  # stopped before the first move: nothing to put back; a little more room
-        tree_check(base)
-        stopped = "stopped early" in text
-        all_back()
-        exactly_as_before(base)
-        if stopped:
-            result = (f"{tries} tries; with {room >> 10} KiB of room the clean-up stopped after {moved} files "
-                      f"({text.split('stopped early: ')[1].split('.')[0]}); tree check passed, all put back")
-            break
-        need(False, f"with {room >> 10} KiB of room everything moved; no half-way stop was seen")
-    need(result is not None, "no quota made the clean-up stop half-way")
-    return result
+    for count in (400, 1500, len(all_groups)):
+        groups = all_groups[:count]
+        for room in range(0, 4 << 20, 32 << 10):
+            tries += 1
+            need(tries <= 60, "no quota made the clean-up stop half-way in 60 tries")
+            used = int(subprocess.run(["zfs", "get", "-Hp", "-o", "value", "used", DATASET], capture_output=True, text=True).stdout)
+            subprocess.run(["zfs", "set", f"quota={used + room}", DATASET], check=True)
+            b, text = run_groups(groups, refusal_ok=True)
+            subprocess.run(["zfs", "set", "quota=none", DATASET], check=True)
+            tidy("safebin", "recover")
+            safebin_check()
+            moved = text.split(" moved ")[1].split(" file")[0].replace(",", "") if " moved " in text else "0"
+            if moved == "0":
+                continue  # stopped before the first move: nothing to put back; a little more room
+            tree_check(base)
+            stopped = "stopped early" in text
+            all_back()
+            exactly_as_before(base)
+            if stopped:
+                return (f"{tries} tries; with {room >> 10} KiB of room and {count} groups the clean-up stopped after {moved} files "
+                        f"({text.split('stopped early: ')[1].split('.')[0]}); tree check passed, all put back")
+            break  # all moved with this batch size: a bigger batch next
+    raise Failed("no quota made the clean-up stop half-way")
 
 
 def drill11(base):
