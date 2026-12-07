@@ -1406,3 +1406,31 @@ fn a_stopped_removal_of_a_changed_file_is_held_not_finished() {
     assert_eq!(engine.safety_line().unwrap().held, 1);
     let _ = config;
 }
+
+#[test]
+fn a_clean_up_that_cannot_begin_is_a_plain_refusal() {
+    let (place, config) = setup("");
+    place.put("a/x.bin", &noise(990, 3000));
+    place.put("b/x.bin", &noise(990, 3000));
+    let conn = place.scan(&config);
+    let before = tree(&place);
+    let (engine, _) = engine(&config);
+    let b = member(&conn, &config, "file", "b/x.bin");
+    // A Safe Bin that takes no new batch, as a full disk would.
+    let bin = place.root().join(".tidydrive-safebin");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let plan = engine.plan(&conn, &Who::Owner, &members(&[b]), 30).unwrap();
+    let r = refusal(
+        engine
+            .run(&conn, &Who::Owner, &plan.id, &plan.body.button)
+            .unwrap_err(),
+    );
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        r.text.contains("could not begin") && r.text.contains("nothing was moved"),
+        "{}",
+        r.text
+    );
+    tree_check(&place, &before, &[]);
+}

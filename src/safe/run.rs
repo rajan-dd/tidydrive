@@ -133,9 +133,21 @@ impl Engine {
                 return Err(e);
             }
         };
-        let bin = self
-            .bin(&root, true)?
-            .ok_or_else(|| anyhow!("the Safe Bin cannot be made"))?;
+        // Making the Safe Bin and the batch: when that fails (a full disk), nothing has moved.
+        let not_begun = |e: anyhow::Error| -> Result<RunOutcome> {
+            conn.execute(
+                "UPDATE cleanup_plans SET state='refused' WHERE id=?1",
+                [plan_id],
+            )?;
+            refuse(format!(
+                "The clean-up could not begin ({e:#}), so nothing was moved."
+            ))
+        };
+        let bin = match self.bin(&root, true) {
+            Ok(Some(b)) => b,
+            Ok(None) => return not_begun(anyhow!("the Safe Bin cannot be made")),
+            Err(e) => return not_begun(e),
+        };
         if bin.stat_self().map_err(|e| anyhow!("{e}"))?.dev != root_dev {
             conn.execute(
                 "UPDATE cleanup_plans SET state='refused' WHERE id=?1",
@@ -148,13 +160,22 @@ impl Engine {
 
         // The batch and its manifest, on the disk before the first rename.
         let id = manifest::batch_name(self.now());
-        bin.make_folder(id.as_bytes(), 0o700)
-            .map_err(|e| anyhow!("cannot make a batch in the Safe Bin: {e}"))?;
-        let dir = bin
-            .open(id.as_bytes())
-            .map_err(|e| anyhow!("cannot open the new batch: {e}"))?;
-        dir.make_folder(manifest::ITEMS, 0o700)
-            .map_err(|e| anyhow!("cannot make the batch's items folder: {e}"))?;
+        let made = bin
+            .make_folder(id.as_bytes(), 0o700)
+            .map_err(|e| anyhow!("cannot make a batch in the Safe Bin: {e}"))
+            .and_then(|_| {
+                bin.open(id.as_bytes())
+                    .map_err(|e| anyhow!("cannot open the new batch: {e}"))
+            })
+            .and_then(|dir| {
+                dir.make_folder(manifest::ITEMS, 0o700)
+                    .map_err(|e| anyhow!("cannot make the batch's items folder: {e}"))
+                    .map(|_| dir)
+            });
+        let dir = match made {
+            Ok(d) => d,
+            Err(e) => return not_begun(e),
+        };
         bin.sync().ok();
         let mut bd = BatchDir {
             dir,
