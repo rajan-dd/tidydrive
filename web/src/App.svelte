@@ -288,7 +288,7 @@
       {:else if parts[0] === "overview"}
         <Home {progress} changed={refresh} />
       {:else if me}
-        <Folders dir={parts[0] === "folders" && parts[1] ? Number(parts[1]) || null : null} {me} />
+        <Folders dir={parts[0] === "folders" && parts[1] ? Number(parts[1]) || null : null} placeId={parts[0] === "folders" && parts[1]?.startsWith("drive:") ? parts[1] : null} rel={parts[0] === "folders" && parts[1]?.startsWith("drive:") && /^([0-9a-f]{2})*$/.test(parts[2] ?? "") ? (parts[2] ?? "") : ""} {me} />
       {/if}
     </div>
   {/key}

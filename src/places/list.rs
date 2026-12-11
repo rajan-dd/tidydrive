@@ -1,0 +1,540 @@
+//! Listing a place: its folders read live, the Safe Bin by old paths, a tree, and the list of
+//! places itself.
+
+use super::*;
+
+// ---- Order ----
+
+/// What a list is sorted by. Folders always come first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum By {
+    Name,
+    Size,
+    Modified,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Order {
+    pub by: By,
+    pub desc: bool,
+}
+
+impl Order {
+    /// From `sort` and `desc` of a request; None when no order was asked (each list keeps its
+    /// own then).
+    pub fn parse(sort: &str, desc: &str) -> Result<Option<Order>, Refusal> {
+        let by = match sort {
+            "" => return Ok(None),
+            "name" => By::Name,
+            "size" => By::Size,
+            "modified" => By::Modified,
+            _ => {
+                return Err(Refusal::new(
+                    "A list can be sorted by name, size or modified time.",
+                ));
+            }
+        };
+        Ok(Some(Order {
+            by,
+            desc: desc == "1" || desc == "true",
+        }))
+    }
+
+    /// Compares two rows of the same kind: (name, size, modified).
+    pub fn cmp(&self, a: (&[u8], i64, i64), b: (&[u8], i64, i64)) -> Ordering {
+        let by_name = || name_order(a.0, b.0);
+        let o = match self.by {
+            By::Name => by_name(),
+            By::Size => a.1.cmp(&b.1).then_with(by_name),
+            By::Modified => a.2.cmp(&b.2).then_with(by_name),
+        };
+        if self.desc { o.reverse() } else { o }
+    }
+}
+
+/// Names in the order people expect: letters of either case together, then the raw bytes.
+pub fn name_order(a: &[u8], b: &[u8]) -> Ordering {
+    String::from_utf8_lossy(a)
+        .to_lowercase()
+        .cmp(&String::from_utf8_lossy(b).to_lowercase())
+        .then_with(|| a.cmp(b))
+}
+
+// ---- Lists ----
+
+/// What a listing asks for.
+#[derive(Default)]
+pub struct ListAsk {
+    pub offset: usize,
+    pub limit: usize,
+    /// Only names holding this, in small letters.
+    pub name: String,
+    pub order: Option<Order>,
+}
+
+/// One row of a live listing.
+struct Row {
+    name: Vec<u8>,
+    kind: Kind,
+    size: i64,
+    modified: i64,
+}
+
+fn kind_word(kind: Kind) -> &'static str {
+    match kind {
+        Kind::File => "file",
+        Kind::Folder => "folder",
+        Kind::Symlink => "link",
+        Kind::Special => "other",
+    }
+}
+
+fn hex_path(names: &[Vec<u8>], name: &[u8]) -> String {
+    let mut all = names.to_vec();
+    all.push(name.to_vec());
+    hex::encode(all.join(&b'/'))
+}
+
+/// Sorts rows: folders first, then the rest, each by the order asked (by name otherwise).
+fn sort_rows(rows: &mut [Row], order: Option<Order>) {
+    let cmp = row_order(order);
+    rows.sort_by(|a, b| cmp(a, b));
+}
+
+/// How rows are sorted: folders first, then by the order asked (by name otherwise).
+fn row_order(order: Option<Order>) -> impl Fn(&Row, &Row) -> Ordering {
+    let order = order.unwrap_or(Order {
+        by: By::Name,
+        desc: false,
+    });
+    move |a: &Row, b: &Row| {
+        (a.kind != Kind::Folder)
+            .cmp(&(b.kind != Kind::Folder))
+            .then_with(|| order.cmp((&a.name, a.size, a.modified), (&b.name, b.size, b.modified)))
+    }
+}
+
+/// The names of a folder, read live, without TidyDrive's own names; refused when there are
+/// more than `MOST_NAMES`.
+fn live_names(dir: &fsread::Folder) -> Result<Vec<(Vec<u8>, Option<Kind>)>> {
+    let names = dir
+        .names_up_to(MOST_NAMES)
+        .map_err(read_refusal)?
+        .ok_or_else(|| refused(TOO_MANY))?;
+    Ok(names.into_iter().filter(|(n, _)| !ours(n)).collect())
+}
+
+fn stat_row(dir: &fsread::Folder, name: Vec<u8>) -> Option<Row> {
+    let f = dir.stat(&name).ok()?;
+    Some(Row {
+        name,
+        kind: f.kind,
+        size: if f.kind == Kind::File { f.size } else { 0 },
+        modified: f.mtime_ns.div_euclid(1_000_000_000),
+    })
+}
+
+/// A folder of a drive, or inside a binned folder, read live: one slice of its rows, folders
+/// first. Drive files also say what a scan of the drive found out about them: "in the Archive"
+/// or "new", and where in the Archive, when the person may see that folder.
+pub fn list(cx: &Ctx, r: &Ref, ask: &ListAsk) -> Result<Value> {
+    if matches!(r, Ref::Binned { .. }) {
+        return list_binned(cx, r, ask);
+    }
+    if let Ref::Rel {
+        place: Place::Bin,
+        names,
+    } = r
+    {
+        if !names.is_empty() {
+            return Err(refused("Open an item of the Safe Bin to look inside it."));
+        }
+        return list_bin(cx, ask);
+    }
+    if matches!(r.place(), Place::Archive) {
+        return Err(refused("The Archive is listed from its index."));
+    }
+    let open = resolve(cx, r, Need::See)?;
+    let Thing::Folder(dir) = &open.thing else {
+        return Err(refused("That is a file, not a folder."));
+    };
+    let fs = open.fs_kind;
+    let mut all = live_names(dir)?;
+    let fits = |n: &[u8]| {
+        ask.name.is_empty()
+            || String::from_utf8_lossy(n)
+                .to_lowercase()
+                .contains(&ask.name)
+    };
+    all.retain(|(n, _)| fits(n));
+    let total = all.len();
+    let limit = ask.limit.clamp(1, MOST_ROWS);
+    // By name, only the kind is needed to sort, and the folder tells it; the other orders
+    // need every name looked at.
+    let by_name = ask.order.is_none_or(|o| o.by == By::Name);
+    let mut rows: Vec<Row> = if by_name {
+        let mut light: Vec<Row> = all
+            .into_iter()
+            .filter_map(|(name, kind)| {
+                let kind = match kind {
+                    Some(k) => k,
+                    None => dir.stat(&name).ok()?.kind,
+                };
+                Some(Row {
+                    name,
+                    kind,
+                    size: 0,
+                    modified: 0,
+                })
+            })
+            .collect();
+        sort_rows(&mut light, ask.order);
+        light
+            .into_iter()
+            .skip(ask.offset)
+            .take(limit)
+            .filter_map(|r| stat_row(dir, r.name))
+            .collect()
+    } else {
+        let mut full: Vec<Row> = all
+            .into_iter()
+            .filter_map(|(name, _)| stat_row(dir, name))
+            .collect();
+        sort_rows(&mut full, ask.order);
+        full.into_iter().skip(ask.offset).take(limit).collect()
+    };
+    if by_name {
+        // A name may have changed kind between the two looks; keep folders first all the same.
+        rows.sort_by_key(|r| r.kind != Kind::Folder);
+    }
+    let notes = match &open.place {
+        Place::Drive(key) => drive_notes(cx, key, &open.names)?,
+        _ => Default::default(),
+    };
+    let out_rows: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            let mut v = json!({
+                "kind": kind_word(row.kind), "name": db::lossy(&row.name),
+                "rel": hex_path(&open.names, &row.name),
+                "size": row.size, "modified": row.modified,
+            });
+            if let Some((note, at)) = notes.get(&row.name) {
+                v["note"] = json!(note);
+                if let Some(at) = at {
+                    v["where"] = json!(db::lossy(at));
+                }
+            }
+            v
+        })
+        .collect();
+    let (place_name, _) = place_name(cx, &open.place)?;
+    Ok(json!({
+        "place": open.place.word(), "rel": hex::encode(open.names.join(&b'/')),
+        "shown": open.shown, "crumbs": crumbs(&place_name, &open.names),
+        "rows": out_rows, "total": total, "offset": ask.offset, "writable": open.writable,
+        "readOnly": !open.writable, "fsKind": if fs.windows() { "windows" } else { "unix" },
+    }))
+}
+
+fn crumbs(place_name: &str, names: &[Vec<u8>]) -> Value {
+    let mut out = vec![json!({"rel": "", "name": place_name})];
+    for i in 0..names.len() {
+        out.push(
+            json!({"rel": hex::encode(names[..=i].join(&b'/')), "name": db::lossy(&names[i])}),
+        );
+    }
+    json!(out)
+}
+
+/// What a person sees as a place's name, and the drive's part when it is a drive.
+fn place_name(cx: &Ctx, place: &Place) -> Result<(String, Option<Part>)> {
+    Ok(match place {
+        Place::Archive => (cx.config.root.name.clone(), None),
+        Place::Bin => ("Safe Bin".into(), None),
+        Place::Drive(key) | Place::DriveBin(key) => {
+            let part = find_part(cx.conn, cx.config, key)?;
+            (drives::shown_name(&part.info), Some(part))
+        }
+    })
+}
+
+/// For the drive files in one folder: what the drive's last finished scan says ("in the
+/// Archive" or "new") and the Archive path of a copy, when this person may see that folder.
+fn drive_notes(
+    cx: &Ctx,
+    key: &str,
+    names: &[Vec<u8>],
+) -> Result<std::collections::HashMap<Vec<u8>, (&'static str, Option<Vec<u8>>)>> {
+    let mut out = std::collections::HashMap::new();
+    let scan: Option<i64> = cx
+        .conn
+        .query_row(
+            "SELECT id FROM drive_scans WHERE drive=?1 AND state='done' ORDER BY id DESC LIMIT 1",
+            [key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(scan) = scan else { return Ok(out) };
+    let shows = ArchivePaths::of(cx.conn, &cx.seen.who)?;
+    let prefix: Vec<u8> = if names.is_empty() {
+        Vec::new()
+    } else {
+        let mut p = names.join(&b'/');
+        p.push(b'/');
+        p
+    };
+    let mut stmt = cx.conn.prepare(
+        "SELECT rel,state,archive FROM drive_files WHERE scan=?1 AND substr(rel,1,?2)=?3",
+    )?;
+    let mut rows = stmt.query(params![scan, prefix.len() as i64, prefix])?;
+    while let Some(r) = rows.next()? {
+        let rel: Vec<u8> = r.get(0)?;
+        let rest = &rel[prefix.len()..];
+        if rest.contains(&b'/') {
+            continue;
+        }
+        let state: String = r.get(1)?;
+        let note = match state.as_str() {
+            "have" | "copied" => "in the Archive",
+            "new" | "reserved" => "new",
+            _ => continue,
+        };
+        let archive: Option<Vec<u8>> = r.get(2)?;
+        let at = archive.filter(|a| note == "in the Archive" && shows.shows(a));
+        out.insert(rest.to_vec(), (note, at));
+    }
+    Ok(out)
+}
+
+/// Days left before an item may be removed for good, or None when it waits until the owner
+/// deletes it.
+fn days_left(purge_after: Option<i64>) -> Option<i64> {
+    purge_after.map(|t| ((t - db::now()).max(0) + 86_399) / 86_400)
+}
+
+/// The Archive's Safe Bin as a place: what is in it now, each item by the path it came from,
+/// filtered for the person exactly as the Safe Bin page filters it.
+fn list_bin(cx: &Ctx, ask: &ListAsk) -> Result<Value> {
+    let mut items: Vec<(Row, Value)> = bin_items_seen(cx)?
+        .into_iter()
+        .filter(|(row, _)| {
+            ask.name.is_empty() || db::lossy(&row.name).to_lowercase().contains(&ask.name)
+        })
+        .collect();
+    let cmp = row_order(ask.order);
+    items.sort_by(|(a, _), (b, _)| cmp(a, b));
+    let total = items.len();
+    let limit = ask.limit.clamp(1, MOST_ROWS);
+    let rows: Vec<Value> = items
+        .into_iter()
+        .skip(ask.offset)
+        .take(limit)
+        .map(|(row, binned)| {
+            json!({
+                "kind": kind_word(row.kind), "name": db::lossy(&row.name), "rel": "",
+                "size": row.size, "modified": row.modified, "binned": binned,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "place": "bin", "rel": "", "shown": "", "crumbs": [{"rel": "", "name": "Safe Bin"}],
+        "rows": rows, "total": total, "offset": ask.offset, "writable": false, "readOnly": true,
+        "fsKind": "unix",
+    }))
+}
+
+/// The items in the Safe Bin now that this person may look at (`Seen::sees_binned`), each as a
+/// row named by its old path. The Safe Bin place and the count in the place picker both come
+/// from here, so they can never differ.
+fn bin_items_seen(cx: &Ctx) -> Result<Vec<(Row, Value)>> {
+    let mut stmt = cx.conn.prepare(
+        "SELECT batch,n,kind,path,size,mtime_ns,files,bytes,purge_after,only_copy FROM bin_items
+          WHERE state='in_bin'",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut items = Vec::new();
+    while let Some(r) = rows.next()? {
+        let path: Vec<u8> = r.get(3)?;
+        if !cx.seen.sees_binned(&path) {
+            continue;
+        }
+        let kind: String = r.get(2)?;
+        let folder = kind == "folder";
+        let size: i64 = if folder { r.get(7)? } else { r.get(4)? };
+        let modified = r.get::<_, i64>(5)?.div_euclid(1_000_000_000);
+        items.push((
+            Row {
+                name: path,
+                kind: if folder { Kind::Folder } else { Kind::File },
+                size,
+                modified,
+            },
+            json!({
+                "batch": r.get::<_, String>(0)?, "n": r.get::<_, i64>(1)?,
+                "daysLeft": days_left(r.get(8)?), "onlyCopy": r.get::<_, bool>(9)?,
+                "files": r.get::<_, i64>(6)?, "bytes": r.get::<_, i64>(7)?,
+            }),
+        ));
+    }
+    Ok(items)
+}
+
+/// Inside a binned folder: the same listing, with crumbs that start at the Safe Bin.
+fn list_binned(cx: &Ctx, r: &Ref, ask: &ListAsk) -> Result<Value> {
+    let Ref::Binned {
+        batch, n, names, ..
+    } = r
+    else {
+        return Err(refused(NOT_HERE));
+    };
+    let open = resolve(cx, r, Need::See)?;
+    let Thing::Folder(dir) = &open.thing else {
+        return Err(refused("That is a file, not a folder."));
+    };
+    let item = bin_item(cx, batch, *n)?;
+    let mut all = live_names(dir)?;
+    // Inside a binned folder, a name below a hidden prefix stays the owner's.
+    let here = names
+        .iter()
+        .fold(item.path.clone(), |p, n| crate::paths::join(&p, n));
+    all.retain(|(n, _)| cx.seen.sees_binned(&crate::paths::join(&here, n)));
+    if !ask.name.is_empty() {
+        all.retain(|(n, _)| {
+            String::from_utf8_lossy(n)
+                .to_lowercase()
+                .contains(&ask.name)
+        });
+    }
+    let total = all.len();
+    let mut rows: Vec<Row> = all
+        .into_iter()
+        .filter_map(|(name, _)| stat_row(dir, name))
+        .collect();
+    sort_rows(&mut rows, ask.order);
+    let limit = ask.limit.clamp(1, MOST_ROWS);
+    let out_rows: Vec<Value> = rows
+        .into_iter()
+        .skip(ask.offset)
+        .take(limit)
+        .map(|row| {
+            json!({
+                "kind": kind_word(row.kind), "name": db::lossy(&row.name),
+                "rel": hex_path(names, &row.name), "size": row.size, "modified": row.modified,
+                "binned": {"batch": batch, "n": n},
+            })
+        })
+        .collect();
+    let mut crumbs = vec![
+        json!({"rel": "", "name": "Safe Bin"}),
+        json!({"rel": "", "name": db::lossy(&item.path), "batch": batch, "n": n}),
+    ];
+    for i in 0..names.len() {
+        crumbs.push(json!({"rel": hex::encode(names[..=i].join(&b'/')), "name": db::lossy(&names[i]), "batch": batch, "n": n}));
+    }
+    Ok(json!({
+        "place": "bin", "rel": hex::encode(names.join(&b'/')), "batch": batch, "n": n,
+        "shown": open.shown, "crumbs": crumbs, "rows": out_rows, "total": total,
+        "offset": ask.offset, "writable": false, "readOnly": true, "fsKind": "unix",
+    }))
+}
+
+/// The folders in one folder of a drive or a binned folder, for a tree: each with whether it
+/// holds folders itself.
+pub fn tree(cx: &Ctx, r: &Ref) -> Result<Value> {
+    if matches!(r.place(), Place::Archive | Place::Bin) && !matches!(r, Ref::Binned { .. }) {
+        return Err(refused("The Archive's tree comes from its index."));
+    }
+    let open = resolve(cx, r, Need::See)?;
+    let Thing::Folder(dir) = &open.thing else {
+        return Err(refused("That is a file, not a folder."));
+    };
+    let mut folders: Vec<Vec<u8>> = live_names(dir)?
+        .into_iter()
+        .filter_map(|(name, kind)| {
+            let kind = match kind {
+                Some(k) => k,
+                None => dir.stat(&name).ok()?.kind,
+            };
+            (kind == Kind::Folder).then_some(name)
+        })
+        .collect();
+    folders.sort_by(|a, b| name_order(a, b));
+    if open.place == Place::Bin {
+        // Inside a binned folder: what is below a hidden prefix stays the owner's.
+        folders.retain(|name| cx.seen.sees_binned(&crate::paths::join(&open.path, name)));
+    }
+    let children: Vec<Value> = folders
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let more = i >= MOST_PROBED
+                || dir
+                    .open_folder(name)
+                    .and_then(|f| f.holds_folder(PROBE_NAMES, ours))
+                    .unwrap_or(true);
+            json!({"name": db::lossy(name), "rel": hex_path(&open.names, name), "more": more})
+        })
+        .collect();
+    Ok(
+        json!({"place": open.place.word(), "rel": hex::encode(open.names.join(&b'/')), "children": children}),
+    )
+}
+
+/// Every place this person may know of: the Archive, each drive the helper lists (greyed when it
+/// is not open, or for a viewer), and the Safe Bin with what of it the person may see.
+pub fn all(cx: &Ctx) -> Result<Value> {
+    let seen = cx.seen;
+    let archive_open = fsread::Folder::open_path(&cx.config.root.path).ok();
+    let archive_writable = archive_open
+        .as_ref()
+        .and_then(|f| f.is_read_only().ok())
+        .is_some_and(|ro| !ro);
+    let mut places = vec![json!({
+        "id": "archive", "name": cx.config.root.name, "kind": "archive", "state": "open",
+        "open": true, "writable": archive_writable && !matches!(seen.access, Access::Viewer { .. }),
+    })];
+    let list = drives::fresh_list(cx.conn, cx.config)?;
+    let away = list["away"] == Value::Bool(true);
+    for drive in list["drives"].as_array().into_iter().flatten() {
+        for part in drive["parts"].as_array().into_iter().flatten() {
+            let key = drives::part_key(part);
+            if !key_ok(&key) {
+                continue;
+            }
+            let state = part["state"].as_str().unwrap_or("");
+            let path = part["path"].as_str().unwrap_or("");
+            let mounted = (state == "mounted-ro" || state == "mounted-rw")
+                && drives::under(&cx.config.drives.root, path);
+            let may = role_allows(seen.access, &Place::Drive(key.clone()), Act::Look);
+            let message = if !may {
+                VIEWERS.to_string()
+            } else {
+                part["message"].as_str().unwrap_or("").to_string()
+            };
+            places.push(json!({
+                "id": format!("drive:{key}"), "name": drives::shown_name(part), "kind": "drive",
+                "state": state, "message": message, "open": mounted && may,
+                "writable": state == "mounted-rw" && seen.is_owner(),
+                "free": part["free"], "size": part["size"], "fstype": part["fstype"],
+                "canAllowChanges": part["can_allow_changes"],
+            }));
+        }
+    }
+    let (items, bytes) = bin_totals(cx)?;
+    places.push(json!({
+        "id": "bin", "name": "Safe Bin · Archive", "kind": "bin", "state": "open", "open": true,
+        "writable": false, "items": items, "binBytes": bytes,
+    }));
+    Ok(json!({"places": places, "away": away}))
+}
+
+/// How many items of the Safe Bin this person sees, and their bytes.
+fn bin_totals(cx: &Ctx) -> Result<(i64, i64)> {
+    let items = bin_items_seen(cx)?;
+    let bytes = items
+        .iter()
+        .map(|(_, b)| b["bytes"].as_i64().unwrap_or(0))
+        .sum();
+    Ok((items.len() as i64, bytes))
+}

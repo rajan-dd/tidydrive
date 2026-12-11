@@ -59,6 +59,12 @@ pub fn family_may_use(path: &str) -> bool {
                 | "/api/drives/copy"
                 | "/api/drives/inside"
                 | "/api/drives/eject"
+                // Places (12 G: family may look at drives too); the role check per place is
+                // `places::query_allows`.
+                | "/api/places"
+                | "/api/place/list"
+                | "/api/place/tree"
+                | "/api/view"
         )
         || path.starts_with("/api/history/kept/")
         || path.starts_with("/api/tree/")
@@ -77,6 +83,11 @@ pub fn viewer_may_use(path: &str, get: bool, everything: bool) -> bool {
     }
     if !get {
         return false;
+    }
+    // The routes of places, on purpose: what a viewer may use of them (the Archive, the Safe
+    // Bin's list; never a drive) is decided by `places::query_allows` for every role.
+    if crate::places::ROUTES.contains(&path) {
+        return true;
     }
     // Of the drives, a viewer sees the list only.
     if path.starts_with("/api/drives/") {
@@ -170,7 +181,7 @@ async fn safebin(
         let seen = crate::web_folders::seen(conn, caller, access)?;
         let who = &seen.who;
         // The safety line counts on the disk, so only the first page has it.
-        let line = if q.page == 0 { Some(app.engine.safety_line().map_err(answer)?) } else { None };
+        let line = if q.page == 0 { Some(line_of(app, &seen)?) } else { None };
         let per = 200;
         let mut stmt = conn.prepare(
             "SELECT i.batch,i.n,i.kind,i.path,i.size,i.mtime_ns,i.files,i.bytes,i.only_copy,i.retention_days,i.state,
@@ -187,9 +198,12 @@ async fn safebin(
         let mut total = 0;
         while let Some(r) = rows.next()? {
             let path: Vec<u8> = r.get(3)?;
-            if !who.may_touch(&path) {
+            // Ruling 2a-I: rows go by what the person may see (the rule of the line above
+            // them); acting goes by `may_touch`, and viewers never act.
+            if !seen.sees_binned(&path) {
                 continue;
             }
+            let can_act = who.may_touch(&path) && !matches!(access, Access::Viewer { .. });
             total += 1;
             if skipped < q.page * per {
                 skipped += 1;
@@ -210,6 +224,7 @@ async fn safebin(
                 "purgedAt": r.get::<_, Option<i64>>(15)?, "held": r.get::<_, Option<String>>(16)?,
                 "changedInBin": r.get::<_, bool>(17)?, "batchCreated": r.get::<_, i64>(19)?, "by": r.get::<_, String>(20)?,
                 "keeper": keeper.map(|k| seen.path_words(&k)),
+                "canAct": can_act,
             }));
         }
         Ok(Json(json!({"line": line, "items": items, "total": total, "page": q.page, "perPage": per})))
@@ -217,11 +232,32 @@ async fn safebin(
     .await
 }
 
-async fn safety_line(State(app): Shared) -> Answer {
-    with_db(&app, |_, app| {
-        Ok(Json(json!(app.engine.safety_line().map_err(answer)?)))
+async fn safety_line(
+    State(app): Shared,
+    Extension(caller): Extension<Caller>,
+    Extension(access): Extension<Access>,
+) -> Answer {
+    with_db(&app, move |conn, app| {
+        let seen = crate::web_folders::seen(conn, caller, access)?;
+        Ok(Json(json!(line_of(app, &seen)?)))
     })
     .await
+}
+
+/// Ruling 2a-2 and I: the safety line counts what this person may see, by the one Safe Bin
+/// rule (`Seen::sees_binned`), so it always equals the rows below it. Only the owner takes the
+/// whole Safe Bin at once: a viewer of everything still does not see hidden prefixes.
+pub(crate) fn line_of(
+    app: &App,
+    seen: &crate::access::Seen,
+) -> Result<crate::safe::back::SafetyLine, Problem> {
+    let line = if seen.is_owner() {
+        app.engine.safety_line()
+    } else {
+        app.engine
+            .safety_line_of(Some(&|p: &[u8]| seen.sees_binned(p)))
+    };
+    line.map_err(answer)
 }
 
 #[derive(Deserialize)]
@@ -479,9 +515,22 @@ fn still_open(conn: &Connection, line: &history::Line) -> Result<bool, Problem> 
 async fn kept_one(
     State(app): Shared,
     Extension(caller): Extension<Caller>,
+    Extension(access): Extension<Access>,
     Path((batch, n)): Path<(String, u32)>,
 ) -> Answer {
     with_db(&app, move |conn, app| {
+        // Ruling I: a viewer looks at Safe Bin rows and acts on none; "Show me the kept one"
+        // belongs with Put back. Said as it is, not as "not in your folders", which is untrue for
+        // a viewer of everything.
+        if matches!(access, Access::Viewer { .. }) {
+            return Err(problem(
+                StatusCode::FORBIDDEN,
+                &format!(
+                    "Viewers look at the Safe Bin; opening the kept copy goes with putting back. Ask {}.",
+                    app.engine.owner()
+                ),
+            ));
+        }
         let who = who(conn, caller)?;
         Ok(Json(json!(
             app.engine.kept_one(conn, &who, &batch, n).map_err(answer)?

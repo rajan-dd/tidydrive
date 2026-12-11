@@ -61,6 +61,12 @@ struct PanelAsk {
     /// "d12" for a folder, "f34" for a file.
     #[serde(default)]
     find: String,
+    /// "name", "size" or "modified"; "" keeps the order by name.
+    #[serde(default)]
+    sort: String,
+    /// "1": the other way round.
+    #[serde(default)]
+    desc: String,
 }
 fn sixty() -> usize {
     60
@@ -69,7 +75,10 @@ fn sixty() -> usize {
 async fn panel(State(app): Shared, Path(dir): Path<i64>, Query(q): Query<PanelAsk>) -> Answer {
     with_db(&app, move |conn, app| {
         let name = q.name.trim().to_lowercase();
+        let order = crate::places::Order::parse(&q.sort, &q.desc)
+            .map_err(|r| problem(StatusCode::BAD_REQUEST, &r.text))?;
         let ask = Ask {
+            order,
             offset: q.offset,
             limit: q.limit,
             name: &name,

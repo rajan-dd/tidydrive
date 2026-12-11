@@ -38,6 +38,20 @@ pub fn in_folders<'a>(folders: impl IntoIterator<Item = &'a [u8]>, path: &[u8], 
     })
 }
 
+/// `a` and `b` joined with one slash; an empty side gives the other.
+pub fn join(a: &[u8], b: &[u8]) -> Vec<u8> {
+    if a.is_empty() {
+        return b.to_vec();
+    }
+    if b.is_empty() {
+        return a.to_vec();
+    }
+    let mut out = a.to_vec();
+    out.push(b'/');
+    out.extend_from_slice(b);
+    out
+}
+
 /// `path` with the folder `from` (or `path` itself) replaced by `to`; None when `path` is not
 /// at or below `from`.
 pub fn rename_path(path: &[u8], from: &[u8], to: &[u8]) -> Option<Vec<u8>> {

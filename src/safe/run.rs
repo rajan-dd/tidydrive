@@ -140,17 +140,17 @@ impl Engine {
         if quick != "ok" {
             return refuse("The index is damaged, so nothing can be moved. Put back still works.");
         }
-        let Spot { root, .. } = self.spot(&Place::Archive)?;
+        let Spot {
+            root,
+            dev: root_dev,
+            ..
+        } = self.spot(&Place::Archive)?;
         if root.is_read_only().unwrap_or(true) {
             return refuse(format!(
                 "{} is mounted read-only, so nothing can be moved. Changes have to be allowed on the server first.",
                 self.config.root.name
             ));
         }
-        let root_dev = root
-            .stat_self()
-            .map_err(|e| anyhow!("cannot look at the root: {e}"))?
-            .dev;
         conn.execute(
             "UPDATE cleanup_plans SET state='running' WHERE id=?1 AND state='open'",
             [plan_id],

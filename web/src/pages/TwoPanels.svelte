@@ -51,6 +51,7 @@
     { name: "Show as a tree", key: "Alt+T", run: () => mode("tree") },
     { name: "Show the details of the other side", key: "Alt+I", run: () => mode("details") },
     { name: "Show every copy of the row opposite", key: "Alt+C", run: () => mode("copies") },
+    { name: "Preview the file opposite", key: "F3", run: () => mode("preview") },
     { name: "Swap sides", key: "Alt+S", run: () => { p.swap(); flash("[data-panel]", "swapped"); } },
     { name: "Same folder both sides", key: "Alt+B", run: () => { p.sameFolder(); flash("[data-panel]:not([data-active])", "swapped"); } },
     {
@@ -74,7 +75,7 @@
 
   const help = byFolder
     ? "Each file has one badge: KEEP, EXTRA, ONLY COPY, PLEASE CHECK or BOTH. A hollow badge means probably."
-    : "One badge for each row, and a grey word for where else it is. A diamond before a folder: everything inside is an only copy. Space marks, Tab goes to the other side, typing a name shows only rows with it. It only reads.";
+    : "One badge for each row, and a grey word for where else it is. A diamond before a folder: everything inside is an only copy. The picker at the top of a panel opens the Archive, a drive or the Safe Bin. Space marks, Tab goes to the other side, typing a name shows only rows with it, F3 previews the file opposite. It only reads.";
 
   function found(f: Found) {
     if (f.kind === "folder") p.open(p.active, f.id, "", true);

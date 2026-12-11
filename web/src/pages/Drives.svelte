@@ -2,6 +2,7 @@
   import { get, problemText, send, type Me } from "../api";
   import { tick } from "svelte";
   import { count, plural, size, when } from "../words";
+  import Crumbs from "./Crumbs.svelte";
   import Icon from "./Icon.svelte";
 
   let { me }: { me: Me } = $props();
@@ -198,12 +199,17 @@
     }
     lastScanState = s;
   });
+  /** The copy pressed here, until the page sees it: a late answer about the copy before it is
+   *  never taken for this one (Stage 1 UI review #6). */
+  let pressedId: number | null = null;
   $effect(() => {
     const c = copy ? `${copy.id}:${copy.state}` : "";
+    if (pressedId !== null && copy?.id !== pressedId) return;
     if (lastCopyState && c !== lastCopyState && copy && ["done", "failed", "stopped"].includes(copy.state)) {
       say(copy.message, copy.state === "failed");
       window.dispatchEvent(new CustomEvent("td:changed"));
     }
+    pressedId = null;
     lastCopyState = c;
   });
 
@@ -352,6 +358,7 @@
       await send("/api/drives/copy", { id: plan.id });
       // A copy pressed here: its end is said even when it ends before the page first sees it run.
       lastCopyState = "pressed";
+      pressedId = plan.id;
       say(plan.scanned ? `Copying ${plural(plan.files, "file", "files")} into ${plan.target}.` : `Copying into ${plan.target}. Each file is read once.`);
       plan = null;
       await load();
@@ -670,13 +677,16 @@
           </div>
         {:else if looking}
           <div class="box inside">
-            <nav class="crumbs" aria-label="Folders on the drive">
-              <button class="c" onclick={() => look("")}><Icon name="drive" />{name(drive, part)}</button>
-              {#each crumbs as c, k (k)}
-                <Icon name="next" />
-                <button class="c" onclick={() => look(crumbs.slice(0, k + 1).join("/"))} aria-current={k === crumbs.length - 1 ? "page" : undefined}>{c}</button>
-              {/each}
-            </nav>
+            <Crumbs class="crumbs" label="Folders on the drive" title={[name(drive, part), ...crumbs].join(" › ")} items={["", ...crumbs]} name={(c, k) => (k === 0 ? name(drive, part) : c)} go={(_, k) => look(crumbs.slice(0, k).join("/"))}>
+              {#snippet sep()}<Icon name="next" />{/snippet}
+              {#snippet crumb(c, k, last)}
+                {#if k === 0}
+                  <button class="c" onclick={() => look("")} aria-current={last ? "page" : undefined}><Icon name="drive" /><span class="t">{name(drive, part)}</span></button>
+                {:else}
+                  <button class="c" title={c} onclick={() => look(crumbs.slice(0, k).join("/"))} aria-current={last ? "page" : undefined}><span class="t">{c}</span></button>
+                {/if}
+              {/snippet}
+            </Crumbs>
             {#if insideProblem}<p class="bad">{insideProblem}</p>{/if}
             {#if inside}
               <ul class="files">
@@ -862,10 +872,15 @@
   @keyframes popin { from { opacity: 0; transform: translateY(4px); } }
   .inside { background: var(--card); border: 1px solid var(--line); padding: 0; gap: 0; overflow: hidden; }
   .inside > p { padding: 0.5rem 0.9rem; }
-  .crumbs { display: flex; align-items: center; gap: 0.15rem; padding: 0.35rem 0.6rem; border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none; white-space: nowrap; color: var(--muted); }
-  .crumbs .c { display: inline-flex; align-items: center; gap: 0.3rem; min-height: 1.9rem; padding: 0 0.45rem; border: 0; border-radius: 7px; background: none; color: var(--accent); font-weight: 650; }
-  .crumbs .c:hover { background: var(--accent-soft); filter: none; }
-  .crumbs .c[aria-current="page"] { color: var(--ink); font-weight: 800; }
+  /* One line that never shrinks: the box is a flex column of limited height, and a row that
+     scrolls or wraps would be squeezed under a long list and cut in half. The folders between
+     the first and the last give way first, with an ellipsis; the whole path is the tooltip. */
+  .inside :global(nav.crumbs) { gap: 0.15rem; margin: 0; padding: 0.35rem 0.6rem; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 1rem; overflow-wrap: normal; }
+  .c { display: inline-flex; align-items: center; gap: 0.3rem; min-width: 0; min-height: 1.9rem; padding: 0 0.45rem; border: 0; border-radius: 7px; background: none; color: var(--accent); font-weight: 650; }
+  .c :global(.icon) { flex: none; }
+  .c .t { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .c:hover { background: var(--accent-soft); filter: none; }
+  .c[aria-current="page"] { color: var(--ink); font-weight: 800; }
   .files { list-style: none; margin: 0; padding: 0; max-height: 26rem; overflow: auto; }
   .files li { padding: 0 !important; border: 0 !important; }
   .frow { display: flex; align-items: center; gap: 0.55rem; width: 100%; min-height: 2.3rem; padding: 0 0.9rem; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: none; color: var(--ink); font: inherit; text-align: left; }

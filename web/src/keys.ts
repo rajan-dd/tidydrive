@@ -47,6 +47,9 @@ export function onKey(event: KeyboardEvent) {
   const name = keyName(event);
   // Digits alone never interrupt typing.
   if (!name || (/^[0-9]$/.test(name) && target.matches(TYPING))) return;
+  // F3 is Preview on the file screens: the browser's own Find never opens there, even when the
+  // button cannot be pressed.
+  if (name === "F3" && document.querySelector("[data-panel]")) event.preventDefault();
   const hits = [...scope.querySelectorAll<HTMLButtonElement>("button[data-key]")].filter(
     (b) => b.dataset.key === name && !b.disabled && seen(b),
   );

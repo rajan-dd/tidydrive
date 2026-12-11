@@ -24,7 +24,7 @@ use super::verify::split;
 use super::{Engine, Refusal, Who, count, lossy, refuse, size_words};
 use crate::db::{self, Paths};
 use crate::gate::{Gate, Stopped};
-use crate::paths::{rename_path, with_tag, within};
+use crate::paths::{join, rename_path, with_tag, within};
 use crate::rollup::{self, Scope};
 use crate::shield::Shield;
 use anyhow::{Result, anyhow};
@@ -37,7 +37,7 @@ mod merge;
 mod plan;
 mod run;
 
-pub(in crate::safe) use merge::leftovers;
+use crate::safe::leftovers::leftovers;
 
 /// A Plan is good for an hour, like a clean-up Plan.
 const PLAN_LIFE: i64 = 3600;
@@ -47,19 +47,6 @@ const RECENT_NS: i64 = 10 * 60 * 1_000_000_000;
 const DAY_NS: i64 = 24 * 3600 * 1_000_000_000;
 /// Copying stops when less than this would be left on the disk.
 const KEEP_FREE: i64 = 1 << 30;
-
-fn join(a: &[u8], b: &[u8]) -> Vec<u8> {
-    if a.is_empty() {
-        return b.to_vec();
-    }
-    if b.is_empty() {
-        return a.to_vec();
-    }
-    let mut out = a.to_vec();
-    out.push(b'/');
-    out.extend_from_slice(b);
-    out
-}
 
 fn last_name(path: &[u8]) -> Vec<u8> {
     path.rsplit(|b| *b == b'/').next().unwrap_or(b"").to_vec()

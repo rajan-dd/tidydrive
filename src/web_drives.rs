@@ -11,8 +11,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
@@ -28,25 +28,19 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/drives/eject", post(eject))
 }
 
-/// The helper's list is asked at most once a second, however many pages look.
-static LAST: Mutex<Option<(Instant, Value)>> = Mutex::new(None);
+/// How long Eject and Read-only wait for the previews and downloads of a drive to close.
+const STREAMS_CLOSE: Duration = Duration::from_secs(2);
+
+/// Said when a preview or download of the drive did not stop in time.
+const STILL_OPEN: &str =
+    "A file of this drive is still being shown or downloaded. Close it and try again.";
 
 fn fresh_list(conn: &rusqlite::Connection, app: &App) -> anyhow::Result<Value> {
-    {
-        let last = LAST.lock().unwrap();
-        if let Some((at, v)) = last.as_ref()
-            && at.elapsed() < Duration::from_secs(1)
-        {
-            return Ok(v.clone());
-        }
-    }
-    let v = drives::list(conn, &app.config)?;
-    *LAST.lock().unwrap() = Some((Instant::now(), v.clone()));
-    Ok(v)
+    drives::fresh_list(conn, &app.config)
 }
 
 fn forget_list() {
-    *LAST.lock().unwrap() = None;
+    drives::forget_list();
 }
 
 async fn list(State(app): Shared) -> Answer {
@@ -198,8 +192,17 @@ async fn switch(app: Arc<App>, key: String, op: &'static str) -> Answer {
         {
             return Err(problem(StatusCode::CONFLICT, &why));
         }
+        let keys = [drives::part_key(&part)];
+        // An open preview or download of the drive is cut first (04 G). One that does not
+        // close in time stops the switch: the drive is still in use.
+        if op == "read_only" && !app.streams.cut(&keys, STREAMS_CLOSE) {
+            app.streams.reopen(&keys);
+            return Err(problem(StatusCode::CONFLICT, STILL_OPEN));
+        }
         let id = part["id"].as_str().unwrap_or("").to_string();
-        drives::ask(&app.config, &json!({"op": op, "part": id})).map_err(answer)?;
+        let asked = drives::ask(&app.config, &json!({"op": op, "part": id}));
+        app.streams.reopen(&keys);
+        asked.map_err(answer)?;
         forget_list();
         let name = drives::shown_name(&part);
         let text = if op == "allow_changes" {
@@ -254,7 +257,13 @@ async fn eject(
         if let Some(why) = drives::busy_on(conn, &keys)? {
             return Err(problem(StatusCode::CONFLICT, &why));
         }
-        drives::ask(&app.config, &json!({"op": "eject", "disk": form.disk})).map_err(answer)?;
+        if !app.streams.cut(&keys, STREAMS_CLOSE) {
+            app.streams.reopen(&keys);
+            return Err(problem(StatusCode::CONFLICT, STILL_OPEN));
+        }
+        let asked = drives::ask(&app.config, &json!({"op": "eject", "disk": form.disk}));
+        app.streams.reopen(&keys);
+        asked.map_err(answer)?;
         forget_list();
         let name = drive["parts"]
             .as_array()

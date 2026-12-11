@@ -294,6 +294,10 @@ export interface PanelRow extends FolderRow {
   where: Where;
   /** How many copies there are in all; 0 when it is nowhere else. */
   copies: number;
+  /** Rows of a drive or the Safe Bin: the live row, and how to open or show it. */
+  live?: PlaceRow;
+  /** What to ask the view route for this row's bytes (files only). */
+  view?: ViewRef;
 }
 
 export interface PanelSlice {
@@ -456,6 +460,8 @@ export interface SafeItem {
   batchCreated: number;
   by: string;
   keeper: string | null;
+  /** This person may put it back (and the owner delete it); otherwise it is only shown. */
+  canAct: boolean;
 }
 
 export interface SafeBinPage {
@@ -836,4 +842,102 @@ export interface MainChoice {
   id: number;
   path: string;
   name: string;
+}
+
+// ---- Places: the Archive, each drive, the Safe Bin ----
+
+export interface PlaceInfo {
+  /** "archive", "drive:<key>", "bin". */
+  id: string;
+  name: string;
+  kind: "archive" | "drive" | "bin" | "drivebin";
+  /** The helper's state for a drive: "mounted-ro", "mounted-rw", "locked"… */
+  state: string;
+  message?: string;
+  /** This person may open it now. */
+  open: boolean;
+  writable: boolean;
+  free?: number;
+  size?: number;
+  fstype?: string;
+  canAllowChanges?: boolean;
+  items?: number;
+  binBytes?: number;
+}
+
+export interface PlacesAnswer {
+  places: PlaceInfo[];
+  /** The drive helper could not be reached. */
+  away: boolean;
+}
+
+/** Inside a Safe Bin: which item. */
+export interface BinItem {
+  batch: string;
+  n: number;
+}
+
+export interface PlaceRow {
+  kind: "file" | "folder" | "link" | "other";
+  name: string;
+  /** Hex of the path below the place's top (or below a Safe Bin item). */
+  rel: string;
+  size: number;
+  modified: number;
+  /** On a drive, after a scan: "in the Archive" or "new". */
+  note?: string;
+  /** Where in the Archive the copy is, when the person may see that folder. */
+  where?: string;
+  binned?: BinItem & { daysLeft?: number | null; onlyCopy?: boolean; files?: number };
+}
+
+export interface PlaceList {
+  place: string;
+  rel: string;
+  batch?: string;
+  n?: number;
+  shown: string;
+  crumbs: { rel: string; name: string; batch?: string; n?: number }[];
+  rows: PlaceRow[];
+  total: number;
+  offset: number;
+  writable: boolean;
+  readOnly: boolean;
+}
+
+export interface PlaceTree {
+  children: { name: string; rel: string; more: boolean }[];
+}
+
+/** A file to show or download: an Archive file by id, or a place and a path, or a Safe Bin item. */
+export interface ViewRef {
+  place: string;
+  id?: string;
+  rel?: string;
+  bin?: BinItem | null;
+}
+
+export interface ViewWhat {
+  kind: "image" | "pdf" | "video" | "audio" | "text" | null;
+  type: string | null;
+  name: string;
+  size: number;
+  modified: number;
+}
+
+/** The query that names a thing in a place. */
+export function placeQuery(place: string, rel: string, bin?: BinItem | null): URLSearchParams {
+  const q = new URLSearchParams({ place, rel });
+  if (bin) {
+    q.set("batch", bin.batch);
+    q.set("n", String(bin.n));
+  }
+  return q;
+}
+
+/** The address of a file's bytes; `download` sends it as an attachment, `what` only says what it is. */
+export function viewUrl(ref: ViewRef, how: "" | "download" | "what" = ""): string {
+  const q = ref.id ? new URLSearchParams({ place: ref.place, id: ref.id }) : placeQuery(ref.place, ref.rel ?? "", ref.bin);
+  if (how) q.set(how, "1");
+  return `/api/view?${q}`;
 }

@@ -186,6 +186,123 @@ impl Folder {
         Ok(facts_of(&st))
     }
 
+    /// Opens a folder by a path the config gives (the Archive's root, the drives' place).
+    pub fn open_path(path: &Path) -> Result<Folder, ReadError> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        Ok(Folder {
+            fd: rustix::fs::openat(CWD, path, flags, Mode::empty())?,
+        })
+    }
+
+    /// Opens the one named folder inside this one, never through a symlink: a link, a file or
+    /// anything else answers `Moved`. The way a drive's mount folder is opened, and every
+    /// folder below it.
+    pub fn open_folder(&self, name: &[u8]) -> Result<Folder, ReadError> {
+        Ok(Folder {
+            fd: open_quietly(&self.fd, &c_name(name)?, OFlags::RDONLY | OFlags::DIRECTORY)?,
+        })
+    }
+
+    /// True when the folder is on a mount that refuses every write.
+    pub fn is_read_only(&self) -> Result<bool, ReadError> {
+        let st = rustix::fs::fstatvfs(&self.fd)?;
+        Ok(st.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY))
+    }
+
+    /// The names in the folder with the kind the folder itself tells (None when it does not
+    /// say), unsorted; None when it holds more than `most` names.
+    pub fn names_up_to(
+        &self,
+        most: usize,
+    ) -> Result<Option<Vec<(Vec<u8>, Option<Kind>)>>, ReadError> {
+        let mut out = Vec::new();
+        for entry in Dir::read_from(&self.fd)? {
+            let entry = entry?;
+            let name = entry.file_name().to_bytes();
+            if name == b"." || name == b".." {
+                continue;
+            }
+            if out.len() == most {
+                return Ok(None);
+            }
+            let kind = match entry.file_type() {
+                FileType::RegularFile => Some(Kind::File),
+                FileType::Directory => Some(Kind::Folder),
+                FileType::Symlink => Some(Kind::Symlink),
+                FileType::Unknown => None,
+                _ => Some(Kind::Special),
+            };
+            out.push((name.to_vec(), kind));
+        }
+        Ok(Some(out))
+    }
+
+    /// Whether the folder holds a folder, or a name whose kind the folder does not tell. It
+    /// stops at the first one, and after `most` names it says yes without reading on: a tree
+    /// only needs to know whether to offer an arrow. Names `skip` says are passed by.
+    pub fn holds_folder(
+        &self,
+        most: usize,
+        skip: impl Fn(&[u8]) -> bool,
+    ) -> Result<bool, ReadError> {
+        let mut seen = 0;
+        for entry in Dir::read_from(&self.fd)? {
+            let entry = entry?;
+            let name = entry.file_name().to_bytes();
+            if name == b"." || name == b".." || skip(name) {
+                continue;
+            }
+            if matches!(entry.file_type(), FileType::Directory | FileType::Unknown) {
+                return Ok(true);
+            }
+            seen += 1;
+            if seen >= most {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Opens one regular file to show or send it: read only, never through a symlink, never
+    /// waiting on a pipe, without touching its access time where that is allowed. Anything
+    /// that is not a regular file is refused before it is opened, and again by its handle.
+    ///
+    /// The name is first opened as a path only (`O_PATH`), which opens no device driver and no
+    /// pipe; only when that handle is a regular file is it opened to read, through the handle
+    /// itself, so a name swapped for a device node in between is never opened (safety review
+    /// #3). The handle read from must be the very file the path handle saw.
+    pub fn open_for_view(&self, name: &[u8]) -> Result<View, ReadError> {
+        let only_path = rustix::fs::openat(
+            &self.fd,
+            &*c_name(name)?,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let seen = facts_of(&rustix::fs::fstat(&only_path)?);
+        if seen.kind != Kind::File {
+            return Err(ReadError::Moved);
+        }
+        let through = format!(
+            "/proc/self/fd/{}",
+            rustix::fd::AsRawFd::as_raw_fd(&only_path)
+        );
+        let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let fd = match rustix::fs::openat(
+            CWD,
+            through.as_str(),
+            flags | OFlags::NOATIME,
+            Mode::empty(),
+        ) {
+            Err(Errno::PERM) => rustix::fs::openat(CWD, through.as_str(), flags, Mode::empty())?,
+            other => other?,
+        };
+        let facts = facts_of(&rustix::fs::fstat(&fd)?);
+        if facts.kind != Kind::File || (facts.dev, facts.ino) != (seen.dev, seen.ino) {
+            return Err(ReadError::Moved);
+        }
+        Ok(View { fd, facts })
+    }
+
     fn open_file(&self, name: &[u8]) -> Result<OwnedFd, ReadError> {
         // NONBLOCK so that a file swapped for a pipe cannot hold us up.
         Ok(open_quietly(
@@ -193,6 +310,26 @@ impl Folder {
             &c_name(name)?,
             OFlags::RDONLY | OFlags::NONBLOCK,
         )?)
+    }
+}
+
+/// One file open to be shown or sent. Reads go straight to the disk: a person is waiting, so
+/// the scan's rate limits do not apply.
+pub struct View {
+    fd: OwnedFd,
+    /// The file as it was when it was opened.
+    pub facts: Facts,
+}
+
+impl View {
+    /// Reads up to `buf.len()` bytes at `offset`; 0 at the end of the file.
+    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError> {
+        loop {
+            match rustix::io::pread(&self.fd, &mut *buf, offset) {
+                Err(Errno::INTR) => continue,
+                other => return Ok(other?),
+            }
+        }
     }
 }
 

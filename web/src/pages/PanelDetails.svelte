@@ -14,7 +14,7 @@
     const r = row;
     facts = null;
     problem = "";
-    if (!r || r.kind !== "file") return;
+    if (!r || r.kind !== "file" || r.live) return;
     let late = false;
     get<FileFacts>(`/api/file/${r.id}`).then(
       (f) => {
@@ -36,9 +36,9 @@
   <div class="details">
     <p class="details-name"><b class="path">{row.name}</b></p>
     {#if row.badge}<p><Badge word={row.badge} hollow={row.hollow} /></p>{/if}
-    {#if row.text}<p class="quiet-line path">{row.text}</p>{/if}
+    {#if row.text && !row.live}<p class="quiet-line path">{row.text}</p>{/if}
     <dl class="facts">
-      <dt>Size</dt><dd>{size(row.size)}{row.kind === "folder" ? `, ${plural(row.files, "file", "files")}` : ""}</dd>
+      {#if !(row.live && row.kind === "folder" && !row.live.binned)}<dt>Size</dt><dd>{size(row.size)}{row.kind === "folder" ? `, ${plural(row.files, "file", "files")}` : ""}</dd>{/if}
       {#if facts}
         <dt>In</dt><dd class="path">{place(facts.path.split("/").slice(0, -1).join("/") || "the top folder")}</dd>
         <dt>Modified</dt><dd>{when(facts.modified ?? null)}</dd>
@@ -49,9 +49,16 @@
         {#if facts.links > 1}<dt>Names</dt><dd>{facts.links} names of one physical file</dd>{/if}
         <dt>Content</dt><dd class="hash">{facts.hash ?? "not read: no other file has its size"}</dd>
       {/if}
-      <dt>Copies</dt><dd>{row.copies > 1 ? plural(row.copies, "copy", "copies") + " in all" : row.where || "none known"}</dd>
+      {#if row.live}
+        {#if row.live.kind === "file" || row.live.binned}<dt>Modified</dt><dd>{when(row.modified ?? null)}</dd>{/if}
+        {#if row.live.binned && row.live.binned.daysLeft !== undefined}<dt>Safe Bin</dt><dd>{row.live.binned.daysLeft === null ? "Kept until you delete it" : `${row.live.binned.daysLeft} days left`}</dd>{/if}
+        {#if row.live.note}<dt>Archive</dt><dd class="path">{row.live.note === "new" ? "Not in the Archive (as of the drive's last scan)" : row.live.where ? `In the Archive: ${place(row.live.where)}` : "In the Archive"}</dd>{/if}
+        {#if row.text && (row.live.kind === "link" || row.live.kind === "other")}<dt>What it is</dt><dd>{row.text}</dd>{/if}
+      {:else}
+        <dt>Copies</dt><dd>{row.copies > 1 ? plural(row.copies, "copy", "copies") + " in all" : row.where || "none known"}</dd>
+      {/if}
     </dl>
     {#if problem}<p class="muted">{problem}</p>{/if}
-    <p class="muted">Pictures come in a later version.</p>
+    {#if row.kind === "file" && row.view}<p class="muted">Preview (F3) shows it.</p>{/if}
   </div>
 {/if}

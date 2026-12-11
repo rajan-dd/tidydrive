@@ -46,6 +46,11 @@ choices follow from that:
   "Show where this copy lives" opens the copy on the other side. Marking rows shows what they would free in the Plan.
   Keys as in Windows Explorer (arrows, Space marks, Enter, Backspace, Tab, typing filters by name); Ctrl+K for every
   command and file name. By folder is the same engine with a tree on one side
+- Places: each panel, and the Folders screen, opens the Archive, any plugged-in USB drive (read live, one folder at a
+  time) or the Safe Bin. Lists sort by name, size or time, folders first. A drive row says "in the Archive" or "new"
+  after a scan of the drive, and where the copy is when you may see that folder
+- Preview and download: pictures, PDFs, videos, sounds and plain text show in a Preview pane (F3 in Two panels); any
+  file downloads. See Security for how this route is kept safe
 - A By folder view with one badge for each file, and a Plan that shows what would move to the Safe Bin
 - **The Safe Bin.** The Plan's button (it says what it does: "Move 2,314 files to the Safe Bin") moves the extra
   copies into a hidden `.tidydrive-safebin` folder on the same disk. Before each move the file and its kept copy are
@@ -210,6 +215,17 @@ One command runs everything, and a change is not done until it passes:
 - The index holds file names. It is mode 0600 in a 0700 folder, and logs hold no paths of the tree.
 - `protect-marks.json` holds the names of what you protected. It is mode 0600 in the same folder; back it up too.
 - Findings that touch the hidden folders are not shown or exported; only their number is shown.
+- One route sends the bytes of a file, for preview and download (`/api/view`, `src/view.rs`). The browser names a
+  file by an index number or by the hex of its path in a place; the server opens it one name at a time from the
+  place's own top, never through a link, never by path into the Safe Bin's or the program's own folders, and only
+  where that person may look. Safe Bin items are reached only by their batch and number, by the people who may see
+  them. Hidden folders (`hidden_prefixes`) are the owner's everywhere: in the Archive, in the Safe Bin and beside a
+  drive's files. A file shows in the page only when its name and its first bytes agree on a fixed list of types;
+  anything else is sent only as an attachment. Every answer forbids scripts, sandboxes the file and may only be framed
+  by TidyDrive itself. At most four files stream at once (one kept for the owner), two per login; Eject cuts a
+  drive's streams first.
+- Family may look into drives, preview and download; changes on drives are the owner's. Viewers see the drives'
+  names only. A preview or download whose reader takes nothing for a minute stops.
 - An export is a moment in time. **Re-verify before you delete.**
 - `TIDYDRIVE_TEST_ABORT_AFTER_BATCHES=N` ends the program after N commits. Only for tests.
 - The test clock (`TIDYDRIVE_FAKE_NOW_FILE`) and the failpoints (`TIDYDRIVE_FAILPOINT`) exist only in a build made with
@@ -244,7 +260,8 @@ TidyDrive will not become a backup program. Good ones exist; it will sit beside 
 | `src/homes.rs`, `src/leave.rs`, `src/marks.rs`, `src/trust.rs` | What the owner decides, and the files it is kept in |
 | `src/findings.rs`, `src/explore.rs`, `src/preview.rs`, `src/export.rs` | What the pages show, the Plan, the export |
 | `src/safe/` | The safety engine: the Plan, moves, put back, removal, History, restore points. `safe/disk.rs` is the only file that changes the tree |
-| `src/web.rs`, `src/web_safe.rs`, `src/auth.rs` | HTTP, the Safe Bin's JSON, logins |
+| `src/places/`, `src/view.rs` | Places (Archive, drives, Safe Bin), naming a thing in one, preview and download; both only read |
+| `src/web.rs`, `src/web_safe.rs`, `src/web_files.rs`, `src/auth.rs` | HTTP, the Safe Bin's JSON, places and the view route, logins |
 | `web/` | The Svelte pages |
 | `deploy/`, `scripts/` | Example config, service, firewall; checks |
 

@@ -142,7 +142,7 @@
       <section class="card batch">
         <header>
           <h2>{when(b.created)}</h2>
-          {#if b.items.some((i) => i.state === "in_bin")}
+          {#if b.items.some((i) => i.state === "in_bin" && i.canAct)}
             <button class="quiet small" onclick={() => putBack(b.id)}><Icon name="undo" />Put back all of these</button>
           {/if}
         </header>
@@ -161,9 +161,9 @@
               </div>
               {#if it.state === "in_bin"}
                 <div class="buttons">
-                  <button class="quiet small" title="Put back where it was" onclick={() => putBack(it.batch, it.n)}><Icon name="undo" /><span class="word">Put back</span></button>
-                  {#if it.keeper}<button class="quiet small" title="Show me the kept one" onclick={() => kept(it)}><Icon name="look" /><span class="word">Show me the kept one</span></button>{/if}
-                  {#if me.owner}<button class="quiet small danger apart" title="Delete now, for good. It asks you to type a confirmation." onclick={() => askDelete(it)}><Icon name="bin" /><span class="word">Delete now</span></button>{/if}
+                  {#if it.canAct}<button class="quiet small" title="Put back where it was" onclick={() => putBack(it.batch, it.n)}><Icon name="undo" /><span class="word">Put back</span></button>{/if}
+                  {#if it.keeper && it.canAct}<button class="quiet small" title="Show me the kept one" onclick={() => kept(it)}><Icon name="look" /><span class="word">Show me the kept one</span></button>{/if}
+                  {#if me.owner && it.canAct}<button class="quiet small danger apart" title="Delete now, for good. It asks you to type a confirmation." onclick={() => askDelete(it)}><Icon name="bin" /><span class="word">Delete now</span></button>{/if}
                 </div>
               {/if}
             </li>

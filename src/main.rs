@@ -146,6 +146,7 @@ fn serve(config: Config) -> Result<()> {
             root_id,
             password_turn: tokio::sync::Semaphore::new(1),
             engine,
+            streams: Default::default(),
         });
         let router = web::router(app);
         let (stop, stopped) = tokio::sync::watch::channel(false);

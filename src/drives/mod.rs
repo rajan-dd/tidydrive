@@ -26,7 +26,10 @@ mod scan;
 pub(crate) use browse::ArchivePaths;
 pub use browse::browse;
 pub(crate) use helper::folder_name;
-pub use helper::{Away, ask, busy_on, call, copy_by_id, find_part, list, part_key, shown_name};
+pub use helper::{
+    Away, ask, busy_on, call, copy_by_id, find_part, forget_list, fresh_list, list, listed_part,
+    part_key, shown_name,
+};
 pub(crate) use scan::list_into;
 pub use scan::{new_scan, run_scan, stop, unfinished};
 
@@ -88,6 +91,11 @@ CREATE TABLE IF NOT EXISTS drive_copies(
   part_name BLOB, part_dev INTEGER, part_ino INTEGER, who_key TEXT NOT NULL DEFAULT '');
 ";
 
+/// Said by the places when a drive's mount folder is a link: it is not followed (the words of
+/// `places::LINK`).
+pub const MOUNT_LINK: &str =
+    "The drive's folder is a shortcut (link). TidyDrive does not follow links.";
+
 pub(crate) fn under(root: &Path, path: &str) -> bool {
     let p = Path::new(path);
     p.is_absolute()
@@ -138,6 +146,8 @@ pub(crate) fn open_drive(config: &Config, path: &str) -> Result<Folder> {
         };
         let name = name.as_bytes();
         if at.stat(name).is_ok_and(|st| st.kind == Kind::Symlink) {
+            // Scan and Copy to Archive keep their words (an earlier stage's test pins them) until
+            // the one drive opening of 2b (design review F3) gives both the words of MOUNT_LINK.
             return refuse("The drive's folder is a symlink, so it is not read.");
         }
         at = at.open(name).map_err(|_| gone())?;
@@ -153,7 +163,7 @@ pub(crate) fn open_drive(config: &Config, path: &str) -> Result<Folder> {
 
 /// A test build may be told that one folder is a mount of its own (TIDYDRIVE_FAKE_MOUNT), as
 /// the test drives are plain folders on the same disk as the place for drives.
-fn fake_mount(path: &str) -> bool {
+pub(crate) fn fake_mount(path: &str) -> bool {
     #[cfg(feature = "testing")]
     if std::env::var("TIDYDRIVE_FAKE_MOUNT").is_ok_and(|p| p == path) {
         return true;

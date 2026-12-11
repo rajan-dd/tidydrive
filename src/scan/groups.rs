@@ -482,11 +482,7 @@ pub fn find_hidden(conn: &Connection, root_id: i64, hidden: &[String]) -> Result
          DELETE FROM hidden_dirs; DELETE FROM hidden_files; DELETE FROM hidden_parents;",
     )?;
     for prefix in hidden {
-        let wanted: Vec<String> = prefix
-            .split('/')
-            .filter(|p| !p.is_empty())
-            .map(str::to_lowercase)
-            .collect();
+        let wanted = db::prefix_keys(prefix);
         if wanted.is_empty() {
             continue;
         }

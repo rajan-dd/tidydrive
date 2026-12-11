@@ -1,18 +1,22 @@
 <script lang="ts">
-  import { get, problemText, send, type CopyJob, type CopyPlanAnswer, type MainPreview, type MainSet, type MarkWord, type Me, type MoveOutcome, type PersonNote, type Proof, type Roll, type TreeAnswer, type TreeFile, type TreeNode, type TreeRow, type TreeRows } from "../api";
+  import { get, placeQuery, problemText, send, type PlaceList, type PlaceRow, type PlaceTree, type CopyJob, type CopyPlanAnswer, type MainPreview, type MainSet, type MarkWord, type Me, type MoveOutcome, type PersonNote, type Proof, type Roll, type TreeAnswer, type TreeFile, type TreeNode, type TreeRow, type TreeRows } from "../api";
   import { light } from "../live";
   import { count, dateWords, folderSaid, markName, place, plural, said, size } from "../words";
   import { copying, ended, pickUp, STEP_WORDS } from "../copyjob.svelte";
   import CopyPlan from "./CopyPlan.svelte";
+  import Crumbs from "./Crumbs.svelte";
   import FolderPlan from "./FolderPlan.svelte";
   import Icon from "./Icon.svelte";
   import Mark, { MARK_WORDS, type MarkName } from "./Mark.svelte";
   import Palette from "./Palette.svelte";
+  import Preview from "./Preview.svelte";
+  import { leftWords, places, stateWords } from "../places.svelte";
 
   // The first screen: the tree with one mark for each folder on the left, what is in the folder
   // in the middle, and the proof on the right. One line at the bottom says what just happened
   // and holds the one action of the moment.
-  let { dir, me }: { dir: number | null; me: Me } = $props();
+  // `placeId` and `rel`: a drive and the hex of a folder's path on it, instead of an Archive folder.
+  let { dir, me, placeId = null, rel = "" }: { dir: number | null; me: Me; placeId?: string | null; rel?: string } = $props();
 
   type Filter = "all" | "decide" | "copies" | "only";
   const FILTERS: { f: Filter; name: string }[] = [
@@ -403,6 +407,123 @@
     }
   }
 
+  // ---- Drives: read live, one folder at a time ----
+
+  $effect(() => places.use());
+  const drives = $derived(places.list.filter((x) => x.kind === "drive"));
+  const onDrive = $derived(placeId !== null);
+  const drive = $derived(placeId ? places.find(placeId) : undefined);
+  let driveList = $state<PlaceList | null>(null);
+  let driveRows = $state<PlaceRow[]>([]);
+  let driveProblem = $state("");
+  let driveFile = $state<PlaceRow | null>(null);
+  let driveOpen = $state<Record<string, boolean>>({});
+  let driveKids = $state<Record<string, PlaceTree["children"]>>({});
+  let driveName = $state("");
+  $effect(() => {
+    if (drive) driveName = drive.name;
+  });
+
+  const PER = 150;
+  async function driveSlice(offset: number) {
+    if (!placeId) return;
+    const q = placeQuery(placeId, rel);
+    q.set("offset", String(offset));
+    q.set("limit", String(PER));
+    const want = `${placeId}|${rel}`;
+    try {
+      const l = await get<PlaceList>(`/api/place/list?${q}`, true);
+      if (want !== `${placeId}|${rel}`) return;
+      driveList = l;
+      driveRows = offset === 0 ? l.rows : [...driveRows, ...l.rows];
+      driveProblem = "";
+    } catch (e) {
+      driveProblem = problemText(e);
+    }
+  }
+
+  async function driveKidsOf(at: string, folder: string) {
+    try {
+      const t = await get<PlaceTree>(`/api/place/tree?${placeQuery(at, folder)}`, true);
+      driveKids[`${at}|${folder}`] = t.children;
+    } catch (e) {
+      driveProblem = problemText(e);
+    }
+  }
+
+  function toggleDrive(at: string, folder: string, event?: Event) {
+    event?.stopPropagation();
+    const k = `${at}|${folder}`;
+    driveOpen[k] = !driveOpen[k];
+    if (driveOpen[k] && !driveKids[k]) void driveKidsOf(at, folder);
+  }
+
+  function goDrive(at: string, folder = "") {
+    location.hash = `#/folders/${at}${folder ? `/${folder}` : ""}`;
+  }
+
+  // The folder of a drive on show: its rows, and its way down opened in the tree.
+  $effect(() => {
+    const at = placeId;
+    const folder = rel;
+    driveFile = null;
+    driveList = null;
+    driveRows = [];
+    driveProblem = "";
+    if (!at) return;
+    void driveSlice(0);
+    // Every folder above, as hex of its path: each is a prefix of the names.
+    const names = (folder.match(/../g) ?? []).map((h) => parseInt(h, 16));
+    const ups = [""];
+    names.forEach((b, n) => {
+      if (b === 0x2f) ups.push(folder.slice(0, n * 2));
+    });
+    for (const up of ups) {
+      const k = `${at}|${up}`;
+      if (!driveOpen[k]) {
+        driveOpen[k] = true;
+        if (!driveKids[k]) void driveKidsOf(at, up);
+      }
+    }
+  });
+
+  // A drive pulled out while it is on show: back to the Archive, with one sentence.
+  $effect(() => {
+    if (!placeId || !places.loaded || drive?.open) return;
+    const name = driveName || drive?.name || "The drive";
+    say(leftWords(drive, name), true);
+    location.hash = "#/folders";
+  });
+
+  interface DriveLine {
+    place: string;
+    name: string;
+    rel: string;
+    more: boolean;
+    depth: number;
+  }
+  /** The folders of a drive opened in the tree, as lines. */
+  function driveLines(d: string): DriveLine[] {
+    const out: DriveLine[] = [];
+    const walk = (folder: string, depth: number) => {
+      if (depth > 30 || !driveOpen[`${d}|${folder}`]) return;
+      for (const c of driveKids[`${d}|${folder}`] ?? []) {
+        out.push({ place: d, name: c.name, rel: c.rel, more: c.more, depth });
+        if (c.more) walk(c.rel, depth + 1);
+      }
+    };
+    walk("", 1);
+    return out;
+  }
+
+  /** A drive row's quiet words. */
+  function driveWords(r: PlaceRow): string {
+    if (r.kind === "link") return "a shortcut (link): not followed";
+    if (r.kind === "other") return "not a file TidyDrive opens";
+    if (r.note === "in the Archive") return r.where ? `in the Archive: ${said(r.where)}` : "in the Archive";
+    return r.note ?? "";
+  }
+
   // ---- Words ----
 
   const cur = $derived(current?.folder ?? null);
@@ -490,7 +611,7 @@
   </div>
 {/each}
 
-<div class={["fold-page", dir === null ? "at-tree" : "at-folder"]}>
+<div class={["fold-page", dir === null && !onDrive ? "at-tree" : "at-folder"]}>
   <section class="pane tree-pane" aria-label="Folders">
     <div class="ph">
       <div class="seg" role="group" aria-label="Show">
@@ -510,6 +631,9 @@
       </div>
     {/if}
     <div class="tree-scroll" role="tree" aria-label="Folders">
+      <a class={["tr", "place-row", !onDrive && dir === null && "sel"]} href="#/folders" data-row style:padding-left="0.4rem">
+        <span class="cv"></span><span class="mk"><Icon name="home" /></span><span class="nm">{places.name("archive")}</span><span class="w"></span>
+      </a>
       {#if rootId === null && !problem}
         <p class="muted pad">Reading the folders…</p>
       {/if}
@@ -549,6 +673,53 @@
       {#if rootId !== null && lines.length === 0}
         <p class="muted pad">{filter === "all" ? "No folders to show." : "No folder like that among the ones that are open."}</p>
       {/if}
+      {#each drives as d (d.id)}
+        {@const k = `${d.id}|`}
+        <div
+          class={["tr", "place-row", placeId === d.id && rel === "" && "sel", !d.open && "shut"]}
+          role="treeitem"
+          aria-selected={placeId === d.id && rel === ""}
+          aria-expanded={d.open ? !!driveOpen[k] : undefined}
+          aria-disabled={!d.open}
+          tabindex="0"
+          data-row
+          title={d.open ? `${d.name}${d.writable ? "" : " · read-only"}` : stateWords(d) || "It cannot be opened now."}
+          style:padding-left="0.4rem"
+          onclick={() => d.open && goDrive(d.id)}
+          onkeydown={(e) => { if (e.key === "Enter" && d.open) goDrive(d.id); else if ((e.key === "ArrowRight" && !driveOpen[k]) || (e.key === "ArrowLeft" && driveOpen[k])) { if (d.open) toggleDrive(d.id, ""); e.preventDefault(); } }}
+        >
+          <button class="cv" tabindex="-1" aria-label={driveOpen[k] ? "Close" : "Open"} disabled={!d.open} onclick={(e) => toggleDrive(d.id, "", e)}>
+            {#if d.open}<svg viewBox="0 0 24 24" aria-hidden="true"><path d={driveOpen[k] ? "M6 9l6 6 6-6" : "M9 6l6 6-6 6"} /></svg>{/if}
+          </button>
+          <span class="mk"><Icon name="drive" /></span>
+          <span class="nm">{d.name}</span>
+          <span class="w">{d.open ? "" : !me.owner && me.role === "viewer" ? "for the owner and family" : stateWords(d)}</span>
+          {#if d.open && !d.writable}<span class="pip" title="Read-only: TidyDrive only reads this drive"><Icon name="lock" /><span class="offscreen">Read-only</span></span>{/if}
+        </div>
+        {#if d.open}
+          {#each driveLines(d.id) as l (l.rel)}
+            {@const lk = `${d.id}|${l.rel}`}
+            <div
+              class={["tr", placeId === d.id && rel === l.rel && "sel"]}
+              role="treeitem"
+              aria-selected={placeId === d.id && rel === l.rel}
+              aria-expanded={l.more ? !!driveOpen[lk] : undefined}
+              tabindex="0"
+              data-row
+              style:padding-left={`${0.4 + l.depth * 1.35}rem`}
+              onclick={() => { if (l.more && !driveOpen[lk]) toggleDrive(d.id, l.rel); goDrive(d.id, l.rel); }}
+              onkeydown={(e) => { if (e.key === "Enter") goDrive(d.id, l.rel); else if (l.more && ((e.key === "ArrowRight" && !driveOpen[lk]) || (e.key === "ArrowLeft" && driveOpen[lk]))) { toggleDrive(d.id, l.rel); e.preventDefault(); } }}
+            >
+              <button class="cv" tabindex="-1" aria-label={driveOpen[lk] ? "Close" : "Open"} disabled={!l.more} onclick={(e) => toggleDrive(d.id, l.rel, e)}>
+                {#if l.more}<svg viewBox="0 0 24 24" aria-hidden="true"><path d={driveOpen[lk] ? "M6 9l6 6 6-6" : "M9 6l6 6-6 6"} /></svg>{/if}
+              </button>
+              <span class="mk"><Icon name="folder" /></span>
+              <span class="nm">{l.name}</span>
+              <span class="w"></span>
+            </div>
+          {/each}
+        {/if}
+      {/each}
     </div>
     <div class="leg" aria-label="What the marks mean">
       {#each legend as m (m)}<span><Mark name={m} small />{MARK_WORDS[m]}</span>{/each}
@@ -556,19 +727,66 @@
   </section>
 
   <section class="pane mid" aria-label="In this folder">
-    {#if current}
-      <nav class="cr" aria-label="Where">
-        {#each current.crumbs as c, i (c.id)}
-          {#if i > 0}<svg class="sep" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6" /></svg>{/if}
-          {#if i === current.crumbs.length - 1}
-            <span class="c last">{#if i > 0}<Mark name={markName(c.mark)} small />{/if}{c.name}</span>
+    {#if onDrive}
+      <Crumbs class="cr" label="Where" title={(driveList?.crumbs ?? []).map((c) => c.name).join(" › ")} items={driveList?.crumbs ?? [{ rel: "", name: driveName || places.name(placeId ?? "") }]} name={(c) => c.name} go={(c) => (location.hash = `#/folders/${placeId}${c.rel ? `/${c.rel}` : ""}`)} tailEnd>
+        {#snippet sep()}<svg class="sep" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6" /></svg>{/snippet}
+        {#snippet crumb(c, i, last)}
+          {#if driveList && !last}
+            <a class="c" href={`#/folders/${placeId}${c.rel ? `/${c.rel}` : ""}`} title={c.name}>{#if i === 0}<Icon name="drive" />{/if}<span class="t">{c.name}</span></a>
           {:else}
-            <a class={["c", c.id === crumbTop && "top"]} href={`#/folders/${c.id}`}>{#if i > 0}<Mark name={markName(c.mark)} small />{/if}{c.name}</a>
+            <span class="c last">{#if i === 0}<Icon name="drive" />{/if}<span class="t">{c.name}</span></span>
+          {/if}
+        {/snippet}
+        {#snippet tail()}
+          {#if driveList}<span class="g">{plural(driveList.total, "thing", "things")}{driveList.writable ? "" : " · read-only"}</span>{/if}
+        {/snippet}
+      </Crumbs>
+      <div class="rows">
+        {#each driveRows as r (r.rel)}
+          {#if r.kind === "folder"}
+            <a class="row" href={`#/folders/${placeId}/${r.rel}`} data-row>
+              <span class="fi"><Icon name="folder" /></span>
+              <span class="n">{r.name}</span>
+              <span class="w"></span>
+              <span class="g">{dateWords(r.modified)}</span>
+              <span class="g sz"></span>
+            </a>
+          {:else}
+            <div class={["row q", driveFile?.rel === r.rel && "sel", r.kind !== "file" && "gone"]} role="button" data-row tabindex="0" onclick={() => (driveFile = r)} onkeydown={(e) => e.key === "Enter" && (driveFile = r)}>
+              <span class="fi"><Icon name={r.kind === "link" ? "link" : r.kind === "other" ? "warn" : "file"} /></span>
+              <span class="n">{r.name}</span>
+              <span class="w">{driveWords(r)}</span>
+              <span class="g">{dateWords(r.modified)}</span>
+              <span class="g sz">{r.kind === "file" ? size(r.size) : ""}</span>
+            </div>
           {/if}
         {/each}
-        <span class="sp"></span>
-        <span class="g">{#if filesOf(current.folder.roll) === 0 && current.folder.roll.binned > 0}{plural(current.folder.roll.binned, "file", "files")} in the Safe Bin · {size(current.folder.roll.binnedBytes)}{:else}{plural(filesOf(current.folder.roll), "file", "files")} · {size(current.folder.roll.bytes)}{/if}</span>
-      </nav>
+        {#if driveList && driveRows.length < driveList.total}
+          <button class="show-more" onclick={() => driveSlice(driveRows.length)}><Icon name="next" />Show more · {count(driveList.total - driveRows.length)} left</button>
+        {/if}
+        {#if driveList && driveList.total === 0}
+          <p class="muted pad">This folder is empty.</p>
+        {/if}
+        {#if driveProblem}
+          <p class="notice" role="alert">{driveProblem}</p>
+        {:else if !driveList}
+          <p class="muted pad">Reading the drive…</p>
+        {/if}
+      </div>
+    {:else if current}
+      <Crumbs class="cr" label="Where" title={current.crumbs.map((c) => c.name).join(" › ")} items={current.crumbs} name={(c) => c.name} go={(c) => (location.hash = `#/folders/${c.id}`)} tailEnd>
+        {#snippet sep()}<svg class="sep" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6" /></svg>{/snippet}
+        {#snippet crumb(c, i, last)}
+          {#if last}
+            <span class="c last">{#if i > 0}<Mark name={markName(c.mark)} small />{/if}<span class="t">{c.name}</span></span>
+          {:else}
+            <a class={["c", c.id === crumbTop && "top"]} href={`#/folders/${c.id}`} title={c.name}>{#if i > 0}<Mark name={markName(c.mark)} small />{/if}<span class="t">{c.name}</span></a>
+          {/if}
+        {/snippet}
+        {#snippet tail()}
+          <span class="g">{#if filesOf(current.folder.roll) === 0 && current.folder.roll.binned > 0}{plural(current.folder.roll.binned, "file", "files")} in the Safe Bin · {size(current.folder.roll.binnedBytes)}{:else}{plural(filesOf(current.folder.roll), "file", "files")} · {size(current.folder.roll.bytes)}{/if}</span>
+        {/snippet}
+      </Crumbs>
       {@const r = current.folder.roll}
       {#if r.mark === "whole" && proof}
         <div class="ban">
@@ -694,7 +912,35 @@
   </section>
 
   <aside class="pane proof-pane" aria-label="Why">
-    {#if pair && cur}
+    {#if onDrive && driveFile}
+      {@const f = driveFile}
+      <div class="ph"><b class="ell">{f.name}</b><span class="sp"></span><button class="ib q sm" aria-label="Close" onclick={() => (driveFile = null)}><Icon name="close" /></button></div>
+      <div class="pscroll">
+        {#if f.kind === "file"}
+          <div class="card">{#key f.rel}<Preview target={{ place: placeId ?? "", rel: f.rel }} name={f.name} />{/key}</div>
+        {/if}
+        <div class="card">
+          <dl class="facts">
+            {#if f.kind === "file"}<dt>Size</dt><dd>{size(f.size)}</dd>{/if}
+            <dt>Changed</dt><dd>{dateWords(f.modified)}</dd>
+            {#if f.kind !== "file"}<dt>What it is</dt><dd>{driveWords(f)}</dd>{/if}
+            {#if f.note}<dt>Archive</dt><dd>{f.note === "new" ? "Not in the Archive, as of the drive's last scan." : f.where ? `In the Archive: ${said(f.where)}` : "In the Archive."}</dd>{/if}
+          </dl>
+        </div>
+      </div>
+    {:else if onDrive}
+      <div class="ph"><b class="ell">{driveName || "Drive"}</b></div>
+      <div class="pscroll">
+        <div class="card">
+          <dl class="facts">
+            {#if drive?.fstype}<dt>Format</dt><dd>{String(drive.fstype).toUpperCase()}</dd>{/if}
+            {#if drive?.size}<dt>Size</dt><dd>{size(drive.size)}{drive.free != null ? ` · ${size(drive.free)} free` : ""}</dd>{/if}
+            <dt>Changes</dt><dd>{drive?.writable ? "Allowed by the owner." : "None: TidyDrive only reads this drive."}</dd>
+          </dl>
+          <p class="muted fine">Press a file to see it here. To bring what the Archive lacks into it, use Copy to Archive on the <a href="#/drives">Drives</a> page.</p>
+        </div>
+      </div>
+    {:else if pair && cur}
       <div class="ph"><b class="ell">Two folders</b><span class="sp"></span><button class="ib q sm" aria-label="Close" onclick={() => (pair = null)}><Icon name="close" /></button></div>
       <div class="pscroll">
         <div class="card pair-card">
@@ -732,6 +978,7 @@
     {:else if file}
       <div class="ph"><b class="ell">{file.name}</b><span class="sp"></span><button class="ib q sm" aria-label="Close" onclick={() => (file = null)}><Icon name="close" /></button></div>
       <div class="pscroll">
+        {#if file.state !== "binned"}<div class="card">{#key file.id}<Preview target={{ place: "archive", id: `f${file.id}` }} name={file.name} />{/key}</div>{/if}
         <div class="card">
           <dl class="facts">
             <dt>Size</dt><dd>{size(file.size)}</dd>
@@ -816,13 +1063,13 @@
 </div>
 
 <div class="st">
-  {#if summary?.next && !viewer}
+  {#if summary?.next && !viewer && !onDrive}
     <button class="ib next" onclick={() => go(summary.next!.id)}>Next: decide {summary.next.name}{summary.next.bytes ? ` · up to ${size(summary.next.bytes)}` : ""}<Icon name="next" /></button>
   {/if}
-  <p class={["msg", messageBad && "bad", !message && !picking && !(target && currentId !== target.id) && !viewer && "none"]} role="status" aria-live="polite">
+  <p class={["msg", messageBad && "bad", !message && !picking && !(target && currentId !== target.id) && !viewer && !onDrive && "none"]} role="status" aria-live="polite">
     {#key message}
       <span class="pop-in">
-        {#if picking && cur}Press the folder to merge with <b>{cur.name}</b>. Esc stops.{:else if message}{message}{:else if target && currentId !== target.id}The whole copy starts at <b>{target.said}</b>. Handle it there, in one step.{:else if viewer}You can look; changes are for {me.ownerName}.{:else if !summary?.next}<span class="muted">{cur ? "The mark of each folder is explained on the right." : "Press a folder to see why it has its mark."}</span>{/if}
+        {#if onDrive && !message}<span class="muted">{drive?.writable ? `Changes are allowed on ${driveName}.` : `TidyDrive only reads ${driveName || "this drive"}.`}{driveFile ? "" : " Press a file to see it."}</span>{:else if picking && cur}Press the folder to merge with <b>{cur.name}</b>. Esc stops.{:else if message}{message}{:else if target && currentId !== target.id}The whole copy starts at <b>{target.said}</b>. Handle it there, in one step.{:else if viewer}You can look; changes are for {me.ownerName}.{:else if !summary?.next}<span class="muted">{cur ? "The mark of each folder is explained on the right." : "Press a folder to see why it has its mark."}</span>{/if}
       </span>
     {/key}
   </p>
@@ -911,6 +1158,12 @@
   .join { display: grid; gap: 0.2rem; justify-items: start; }
   .join button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
   .tr.cov .nm { font-weight: 500; }
+  .place-row { color: var(--ink); text-decoration: none; border-top: 1px solid var(--line); }
+  .place-row .mk { color: var(--accent); }
+  .place-row .nm { font-weight: 800; }
+  .tr.shut { cursor: default; opacity: 0.6; }
+  a.row { color: var(--ink); text-decoration: none; }
+  .c :global(.icon) { width: 1rem; height: 1rem; }
   .tr.lit { animation: litrow 2.4s ease-out; }
   .tr.ring { box-shadow: inset 0 0 0 1.5px var(--extra-solid); border-radius: 8px; background: color-mix(in srgb, var(--extra-soft) 55%, transparent); }
   .tr.deciding { background: var(--accent-soft); box-shadow: inset 0 0 0 1.5px var(--accent); border-radius: 8px; }
@@ -931,11 +1184,14 @@
   .gain.dq { border: 1.5px dashed var(--extra-solid); border-radius: 7px; padding: 2px 5px; width: auto; color: var(--extra-solid); }
   .leg { display: flex; flex-wrap: wrap; gap: 0.2rem 0.9rem; padding: 0.45rem 0.75rem; border-top: 1px solid var(--line); font-size: 0.78rem; color: var(--muted); }
   .leg span { display: inline-flex; align-items: center; gap: 0.3rem; }
-  .cr { display: flex; align-items: center; gap: 0.2rem; padding: 0.35rem 0.7rem; border-bottom: 1px solid var(--line); font-size: 0.9rem; white-space: nowrap; min-height: 2.9rem; overflow-x: auto; scrollbar-width: none; }
-  .cr .c { display: inline-flex; align-items: center; gap: 0.3rem; padding: 0.15rem 0.4rem; border-radius: 7px; color: var(--accent); font-weight: 600; text-decoration: none; }
-  .cr a.c:hover { background: var(--accent-soft); }
-  .cr .c.top { background: var(--extra-soft); color: var(--extra-solid); font-weight: 800; box-shadow: inset 0 0 0 1.5px var(--extra-solid); }
-  .cr .c.last { color: var(--ink); font-weight: 800; }
+  /* The crumb row (Crumbs.svelte) is one line that never shrinks under the list below it; the
+     folders between the first and the current one fold into "…" when it does not fit. */
+  .mid :global(nav.cr) { gap: 0.2rem; padding: 0.35rem 0.7rem; border-bottom: 1px solid var(--line); font-size: 0.9rem; min-height: 2.9rem; }
+  .c { display: inline-flex; align-items: center; gap: 0.3rem; min-width: 0; overflow: hidden; padding: 0.15rem 0.4rem; border-radius: 7px; color: var(--accent); font-weight: 600; text-decoration: none; }
+  .c .t { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  a.c:hover { background: var(--accent-soft); }
+  .c.top { background: var(--extra-soft); color: var(--extra-solid); font-weight: 800; box-shadow: inset 0 0 0 1.5px var(--extra-solid); }
+  .c.last { color: var(--ink); font-weight: 800; }
   .sep { width: 14px; height: 14px; fill: none; stroke: var(--muted); stroke-width: 2; flex: none; }
   .g { color: var(--muted); font-size: 0.82rem; white-space: nowrap; font-variant-numeric: tabular-nums; }
   .ban { display: flex; gap: 0.75rem; padding: 0.75rem 0.9rem; background: var(--extra-soft); border-bottom: 1px solid color-mix(in srgb, var(--extra-solid) 40%, transparent); }

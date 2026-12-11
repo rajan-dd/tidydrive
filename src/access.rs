@@ -2,7 +2,7 @@
 //! person's view of the Archive, as the Folders screen, the Safe Bin and Copy use it.
 
 use crate::paths::{Top, in_folders, within};
-use crate::rollup::{Scope, shared_folders};
+use crate::rollup::{Scope, own_folders, scope_from, shared_list};
 use crate::safe::Who;
 use crate::web::Problem;
 use crate::web_safe::{Access, Caller, who};
@@ -15,6 +15,8 @@ pub struct Seen {
     pub access: Access,
     pub own: Vec<Vec<u8>>,
     pub shared: Vec<Vec<u8>>,
+    /// The hidden prefixes, as the scanner matches them (`db::hidden_keys`): the owner's only.
+    pub hidden: Vec<Vec<String>>,
 }
 
 /// Said instead of a path outside what the person may see.
@@ -22,47 +24,52 @@ pub const OUTSIDE: &str = "outside your folders";
 
 pub fn seen(conn: &Connection, caller: Caller, access: Access) -> Result<Seen, Problem> {
     let who = who(conn, caller)?;
-    let shared: Vec<Vec<u8>> = shared_folders(conn)?
-        .into_iter()
-        .map(|s| s.trim_matches('/').as_bytes().to_vec())
-        .collect();
-    let own: Vec<Vec<u8>> = match &who {
-        Who::Family { folders, .. } => folders
-            .iter()
-            .map(|f| {
-                String::from_utf8_lossy(f)
-                    .trim_matches('/')
-                    .as_bytes()
-                    .to_vec()
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
+    let shared = shared_list(conn)?;
+    let own = own_folders(&who);
     let scope = match access {
         Access::Owner | Access::Viewer { everything: true } => Scope(None),
-        _ => {
-            let mut all = own.clone();
-            all.extend(shared.iter().cloned());
-            all.sort();
-            all.dedup();
-            Scope(Some(all))
-        }
+        _ => scope_from(&own, &shared),
     };
+    let hidden = crate::db::hidden_keys(conn)?;
     Ok(Seen {
         scope,
         who,
         access,
         own,
         shared,
+        hidden,
     })
 }
 
 impl Seen {
+    /// At or below a hidden prefix, for anyone but the owner (03 section 10, ruling I: hidden
+    /// prefixes are the owner's everywhere, the Safe Bin and drives included).
+    pub fn hidden_for_me(&self, path: &[u8]) -> bool {
+        !self.is_owner() && crate::db::under_prefix(path, &self.hidden)
+    }
+
+    /// THE rule for the Safe Bin: whether this person may look at an item that came from
+    /// `path` (its row, its count in the line, its preview, what is inside it). Ruling 2a-I:
+    /// inside what they are shown (`inside`), and never below a hidden prefix unless they are
+    /// the owner. The Safe Bin page, its line, the Safe Bin place and the place picker's count
+    /// all ask this one function.
+    pub fn sees_binned(&self, path: &[u8]) -> bool {
+        self.inside(path) && !self.hidden_for_me(path)
+    }
+
     /// May this folder be shown: inside the scope, or on the way to it.
     pub(crate) fn may_see(&self, path: &[u8]) -> bool {
         match &self.scope.0 {
             None => true,
             Some(list) => list.iter().any(|f| within(path, f) || within(f, path)),
+        }
+    }
+    /// The whole Archive is in scope (the owner, a viewer of everything, or a list holding
+    /// the top folder).
+    pub fn sees_everything(&self) -> bool {
+        match &self.scope.0 {
+            None => true,
+            Some(list) => list.iter().any(|f| f.is_empty()),
         }
     }
     /// Inside the scope itself, not only on the way to it.
@@ -78,7 +85,7 @@ impl Seen {
     }
     /// A path as the person may see it: the path inside their scope, otherwise only where it is.
     pub fn path_words(&self, path: &[u8]) -> String {
-        if self.inside(path) {
+        if self.inside(path) && !self.hidden_for_me(path) {
             String::from_utf8_lossy(path).into_owned()
         } else {
             OUTSIDE.into()

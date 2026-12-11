@@ -549,27 +549,43 @@ pub fn shared_folders(conn: &Connection) -> rusqlite::Result<Vec<String>> {
 /// shared ones.
 pub fn scope_of(conn: &Connection, who: &crate::safe::Who) -> rusqlite::Result<Scope> {
     match who {
-        crate::safe::Who::Family { folders, .. } => {
-            let mut all: Vec<Vec<u8>> = folders
-                .iter()
-                .map(|f| {
-                    String::from_utf8_lossy(f)
-                        .trim_matches('/')
-                        .as_bytes()
-                        .to_vec()
-                })
-                .collect();
-            all.extend(
-                shared_folders(conn)?
-                    .into_iter()
-                    .map(|s| s.trim_matches('/').as_bytes().to_vec()),
-            );
-            all.sort();
-            all.dedup();
-            Ok(Scope(Some(all)))
-        }
+        crate::safe::Who::Family { .. } => Ok(scope_from(&own_folders(who), &shared_list(conn)?)),
         _ => Ok(Scope(None)),
     }
+}
+
+/// A person's own folders, without slashes at either end; none for anyone else. The one place
+/// this list is made (the roll-up's scope and `access::Seen` both use it).
+pub fn own_folders(who: &crate::safe::Who) -> Vec<Vec<u8>> {
+    match who {
+        crate::safe::Who::Family { folders, .. } => folders
+            .iter()
+            .map(|f| {
+                String::from_utf8_lossy(f)
+                    .trim_matches('/')
+                    .as_bytes()
+                    .to_vec()
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The shared folders, without slashes at either end.
+pub fn shared_list(conn: &Connection) -> rusqlite::Result<Vec<Vec<u8>>> {
+    Ok(shared_folders(conn)?
+        .into_iter()
+        .map(|s| s.trim_matches('/').as_bytes().to_vec())
+        .collect())
+}
+
+/// What someone with these own folders sees: their own and the shared ones.
+pub fn scope_from(own: &[Vec<u8>], shared: &[Vec<u8>]) -> Scope {
+    let mut all = own.to_vec();
+    all.extend(shared.iter().cloned());
+    all.sort();
+    all.dedup();
+    Scope(Some(all))
 }
 
 /// The Main folders the owner chose.

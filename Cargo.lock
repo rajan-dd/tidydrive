@@ -1092,6 +1092,7 @@ dependencies = [
  "blake3",
  "chrono",
  "csv",
+ "futures-core",
  "hex",
  "ipnet",
  "libc",

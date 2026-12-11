@@ -475,6 +475,13 @@ impl Engine {
 
     /// The safety line, from a direct count of the Safe Bin on the disk and the manifests.
     pub fn safety_line(&self) -> Result<SafetyLine> {
+        self.safety_line_of(None)
+    }
+
+    /// The safety line of what one person may see (ruling 2a-2): with `sees`, only items whose
+    /// path it keeps are counted, on the disk too; None counts the whole Safe Bin.
+    pub fn safety_line_of(&self, sees: Option<&dyn Fn(&[u8]) -> bool>) -> Result<SafetyLine> {
+        let sees_path = |p: &[u8]| sees.is_none_or(|f| f(p));
         let Spot { root, .. } = self.spot(&Place::Archive)?;
         let mut line = SafetyLine::default();
         let Some(bin) = self.bin(&root, false)? else {
@@ -484,12 +491,22 @@ impl Engine {
         for bd in all_batches(&bin)? {
             if let Ok(items) = bd.dir.open(manifest::ITEMS) {
                 for name in items.names().unwrap_or_default() {
+                    // An item on the disk counts for this person when its record shows a path
+                    // they may see; one with no record only in the whole line.
+                    let shown = std::str::from_utf8(&name)
+                        .ok()
+                        .and_then(|n| n.parse::<u32>().ok())
+                        .and_then(|n| bd.batch.items.get(&n))
+                        .map(|s| sees_path(&s.item.path_bytes()));
+                    if !shown.unwrap_or(sees.is_none()) {
+                        continue;
+                    }
                     line.on_disk_items += 1;
                     line.on_disk_files += count_files(&items, &name);
                 }
             }
             for s in bd.batch.items.values() {
-                if s.state != State::Moved {
+                if s.state != State::Moved || !sees_path(&s.item.path_bytes()) {
                     continue;
                 }
                 line.items += 1;

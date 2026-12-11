@@ -1,15 +1,20 @@
 <script lang="ts">
   import { tick } from "svelte";
-  import { get, problemText, type CopiesOf, type PanelRow, type PanelSlice } from "../api";
-  import type { Mode, Panels } from "../panels.svelte";
+  import { get, placeQuery, problemText, type CopiesOf, type PanelRow, type PanelSlice, type PlaceList, type PlaceRow } from "../api";
+  import { flash } from "../live";
+  import type { Mode, Panels, SortBy } from "../panels.svelte";
+  import { leftWords, places, stateWords } from "../places.svelte";
   import { LABELS, place, plural, size, when } from "../words";
   import Badge from "./Badge.svelte";
   import Chip from "./Chip.svelte";
+  import Crumbs from "./Crumbs.svelte";
   import Copies from "./PanelCopies.svelte";
   import Details from "./PanelDetails.svelte";
+  import Empty from "./Empty.svelte";
   import FolderTree from "./FolderTree.svelte";
   import Icon, { type IconName } from "./Icon.svelte";
   import LabelButtons from "./LabelButtons.svelte";
+  import Preview from "./Preview.svelte";
 
   let { p, i, counts = false, labels = false }: {
     p: Panels;
@@ -28,6 +33,12 @@
     { mode: "tree", name: "Tree", icon: "tree", key: "Alt+T" },
     { mode: "details", name: "Details", icon: "file", key: "Alt+I" },
     { mode: "copies", name: "Copies", icon: "both", key: "Alt+C" },
+    { mode: "preview", name: "Preview", icon: "look", key: "F3" },
+  ];
+  const SORTS: { by: SortBy; name: string }[] = [
+    { by: "name", name: "Name" },
+    { by: "size", name: "Size" },
+    { by: "modified", name: "Modified" },
   ];
 
   const me = $derived(p.sides[i]);
@@ -36,6 +47,10 @@
 
   let rows = $state<Record<number, PanelRow>>({});
   let head = $state<PanelSlice | null>(null);
+  /** The first slice of a drive's or the Safe Bin's folder: its crumbs and whether it takes changes. */
+  let live = $state<PlaceList | null>(null);
+  /** A sentence that stays a while: a drive that was pulled out. */
+  let note = $state("");
   let total = $state(0);
   let cursor = $state(0);
   let problem = $state("");
@@ -45,16 +60,59 @@
   let asked = new Set<number>();
   let version = 0;
 
+  const archive = $derived(me.place === "archive");
   // What the rows depend on; a change starts the folder again.
-  const vs = $derived(them.mode === "list" ? them.dir : null);
-  const key = $derived(`${me.dir}|${me.name}|${me.only}|${vs}|${me.mode}|${me.find}`);
+  const vs = $derived(them.mode === "list" && archive && them.place === "archive" ? them.dir : null);
+  const key = $derived(
+    `${me.place}|${me.dir}|${me.rel}|${me.bin?.batch}/${me.bin?.n}|${me.sort?.by}${me.sort?.desc}|${me.name}|${me.only}|${vs}|${me.mode}|${me.find}`,
+  );
 
   function url(offset: number, find: string): string {
-    const q = new URLSearchParams({ offset: String(offset), limit: String(SLICE), name: me.name, only: me.only ? "1" : "" });
+    const q = archive ? new URLSearchParams() : placeQuery(me.place, me.rel, me.bin);
+    q.set("offset", String(offset));
+    q.set("limit", String(SLICE));
+    q.set("name", me.name);
+    if (me.sort) {
+      q.set("sort", me.sort.by);
+      if (me.sort.desc) q.set("desc", "1");
+    }
+    if (!archive) return `/api/place/list?${q}`;
+    q.set("only", me.only ? "1" : "");
     if (vs !== null) q.set("vs", String(vs));
     if (counts) q.set("counts", "1");
     if (find) q.set("find", find);
     return `/api/panel/${me.dir}?${q}`;
+  }
+
+  /** What a live row says beside its name, in the quiet grey. */
+  function liveWords(r: PlaceRow): string {
+    if (r.kind === "link") return "a shortcut (link): TidyDrive does not follow it";
+    if (r.kind === "other") return "not a file TidyDrive opens";
+    if (r.binned && !me.bin) return r.binned.daysLeft == null ? "until you delete it" : r.binned.daysLeft === 1 ? "1 day left" : `${r.binned.daysLeft} days left`;
+    if (r.note === "in the Archive" && r.where) return `in the Archive: ${place(r.where)}`;
+    return r.note ?? "";
+  }
+
+  /** A row of a drive or the Safe Bin, in the shape of the Archive's rows, so the list is one. */
+  function fromLive(r: PlaceRow, n: number): PanelRow {
+    const folder = r.kind === "folder";
+    const bin = r.binned ? { batch: r.binned.batch, n: r.binned.n } : me.bin;
+    return {
+      kind: folder ? "folder" : "file",
+      id: n,
+      name: r.name,
+      files: r.binned?.files ?? 0,
+      size: r.size,
+      modified: r.modified,
+      badge: null,
+      hollow: false,
+      text: liveWords(r),
+      group: null,
+      where: "",
+      copies: 0,
+      live: r,
+      view: r.kind === "file" ? { place: me.place, rel: r.rel, bin } : undefined,
+    };
   }
 
   async function slice(offset: number, find = "") {
@@ -63,7 +121,16 @@
     asked.add(start);
     const mine = version;
     try {
-      const got = await get<PanelSlice>(url(start, find));
+      let got: PanelSlice;
+      if (archive) {
+        got = await get<PanelSlice>(url(start, find));
+        for (const r of got.rows) if (r.kind === "file") r.view = { place: "archive", id: `f${r.id}` };
+      } else {
+        const l = await get<PlaceList>(url(start, find));
+        if (mine !== version) return;
+        if (start === 0) live = l;
+        got = { id: 0, rows: l.rows.map((r, n) => fromLive(r, start + n)), offset: l.offset, total: l.total };
+      }
       if (mine !== version) return;
       got.rows.forEach((r, n) => (rows[start + n] = r));
       total = got.total;
@@ -89,6 +156,7 @@
     rows = {};
     asked = new Set();
     head = null;
+    live = null;
     total = 0;
     cursor = 0;
     if (list) list.scrollTop = 0;
@@ -122,17 +190,73 @@
   }
 
   function up() {
+    if (!archive) {
+      const crumbs = live?.crumbs ?? [];
+      if (crumbs.length >= 2) goCrumb(crumbs.length - 2);
+      return;
+    }
     const crumbs = head?.crumbs ?? [];
     if (crumbs.length < 2) return;
     const here = me.dir;
     p.open(i, crumbs.length === 2 ? 0 : crumbs[crumbs.length - 2]!.id, `d${here}`);
   }
 
+  /** One of the crumbs of a drive's or the Safe Bin's folder. */
+  function goCrumb(n: number) {
+    const c = live?.crumbs[n];
+    if (!c) return;
+    p.openPlace(i, me.place, c.rel, c.batch !== undefined && c.n !== undefined ? { batch: c.batch, n: c.n } : null);
+  }
+
   function enter(row: PanelRow | undefined) {
     if (!row) return;
-    if (row.kind === "folder") p.open(i, row.id);
+    if (row.live) {
+      const b = row.live.binned;
+      if (row.kind !== "folder") return;
+      if (b && !me.bin) p.openPlace(i, "bin", "", { batch: b.batch, n: b.n });
+      else p.openPlace(i, me.place, row.live.rel, me.bin);
+    } else if (row.kind === "folder") p.open(i, row.id);
     else if (row.copies > 0) void showWhere(row);
   }
+
+  // ---- The place on show ----
+
+  $effect(() => places.use());
+
+  /** The places in the picker: the Archive and the drives, then the Safe Bins. */
+  const picked = $derived(places.list.filter((x) => x.kind === "archive" || x.kind === "drive"));
+  const bins = $derived(places.list.filter((x) => x.kind === "bin" || x.kind === "drivebin"));
+  const here = $derived(places.find(me.place));
+  let lastName = $state("");
+  $effect(() => {
+    if (here) lastName = here.name;
+  });
+
+  // A drive that was pulled out, or cannot be opened any more: back to the Archive's top.
+  $effect(() => {
+    if (!places.loaded || me.place === "archive" || me.place === "bin") return;
+    if (here?.open) return;
+    const name = lastName || "The drive";
+    if (p.leave(me.place)) {
+      note = leftWords(here, name);
+      setTimeout(() => (note = ""), 6000);
+    }
+  });
+
+  function choose(id: string) {
+    if (id === me.place) return;
+    if (id === "archive") p.open(i, 0, "", true);
+    else p.openPlace(i, id, "", null, true);
+  }
+
+  /** Ruling J: in 2a drives and the Safe Bin are look-only places, so only Archive rows mark. */
+  function toggle(row: PanelRow) {
+    if (row.live) return;
+    if (p.toggle(i, row)) flash(".action-bar", "swapped");
+  }
+
+  /** The order shown on the column heads: by name when none was asked. */
+  const sorted = $derived(me.sort ?? { by: "name" as SortBy, desc: false });
 
   /** The other panel opens the folder that holds a copy, with the copy lit up. */
   async function showWhere(row: PanelRow) {
@@ -202,7 +326,7 @@
         return;
       case " ":
         done();
-        if (rows[cursor]) p.toggle(rows[cursor]!);
+        if (rows[cursor]) toggle(rows[cursor]!);
         return move(cursor + 1);
       case "Tab": {
         done();
@@ -230,11 +354,34 @@
   }
 </script>
 
+<style>
+  .sort-heads { display: flex; align-items: center; gap: 0.2rem; padding: 0 0.1rem; }
+  .sort-heads button[aria-pressed="true"] { color: var(--accent); font-weight: 700; }
+  .arrow { font-weight: 800; }
+  .place-pick select { width: auto; max-width: 12rem; text-overflow: ellipsis; }
+  .panel-head + .notice { margin: 0.4rem 0.5rem 0; }
+  .scroller.look { padding: 0.75rem 0.9rem; }
+  /* One line that never wraps or shrinks (Crumbs.svelte folds the middle folders); one long
+     name gives way with an ellipsis. */
+  :global(.small-crumbs) a, :global(.small-crumbs) b { overflow: hidden; text-overflow: ellipsis; }
+  @media (max-width: 760px) {
+    .sort-heads button, .place-pick select { min-height: 2.75rem; }
+  }
+  /* On a phone a drive row keeps "new" / "in the Archive" and a Safe Bin row its days: they
+     are the row's one fact there. */
+  @container (max-width: 34rem) {
+    .quiet-line.keep { display: block; flex: 0 1 auto; }
+  }
+  /* A Safe Bin row's days are short and always whole, at every width; a long old path gives
+     way with an ellipsis instead. */
+  .quiet-line.keep.days { flex: none; }
+</style>
+
 <section
   class={["panel", active && "active"]}
   data-panel
   data-active={active ? "" : undefined}
-  aria-label={`Panel ${i + 1}${head?.path ? `: ${place(head.path)}` : ""}`}
+  aria-label={`Panel ${i + 1}: ${archive ? (head?.path ? place(head.path) : "Archive") : places.name(me.place)}`}
   onfocusin={() => (p.active = i)}
   onpointerdown={() => (p.active = i)}
 >
@@ -247,53 +394,84 @@
           </button>
         {/each}
       </div>
+      <label class="place-pick">
+        <span class="offscreen">Place</span>
+        <select value={me.place} onchange={(e) => choose(e.currentTarget.value)} title="Which place this panel shows">
+          {#if !places.loaded}<option value={me.place}>{places.name(me.place)}</option>{/if}
+          {#each picked as x (x.id)}
+            <option value={x.id} disabled={!x.open}>{x.name}{x.open ? "" : ` · ${stateWords(x) || "cannot be opened"}`}</option>
+          {/each}
+          {#if bins.length}
+            <optgroup label="Safe Bin">
+              {#each bins as x (x.id)}<option value={x.id} disabled={!x.open}>{x.name}</option>{/each}
+            </optgroup>
+          {/if}
+        </select>
+      </label>
       {#if me.mode === "list"}
-        <label class="place-pick">
-          <span class="offscreen">Place</span>
-          <select>
-            <option>Archive</option>
-            <option disabled>Incoming (coming later)</option>
-            <option disabled>Safe Bin (coming later)</option>
-            <option disabled>Drives (coming later)</option>
-          </select>
-        </label>
         <span class="grow"></span>
         {#if me.back.length}
           <button class="small quiet tool" title="Back to where this panel was · Alt+R" aria-label="Back" data-key="Alt+R" onclick={() => p.goBack(i)}><Icon name="back" /></button>
         {/if}
-        {#if me.step && me.step.list.length > 1}
+        {#if archive && me.step && me.step.list.length > 1}
           <span class="stepper">copy {me.step.at + 1} of {me.step.list.length}</span>
           <button class="small quiet tool" title="Next copy · Alt+N" aria-label="Next copy" data-key="Alt+N" onclick={next}><Icon name="next" /></button>
         {/if}
-        <button class={["chip-button", "tool", me.only && "on"]} aria-pressed={me.only} title="Only what exists only here · Alt+M" aria-label="Only what exists only here" data-key="Alt+M" onclick={() => { me.only = !me.only; p.save(); }}>
-          <Icon name="one" /><span class="mode-name">Only here</span>
-        </button>
+        {#if archive}
+          <button class={["chip-button", "tool", me.only && "on"]} aria-pressed={me.only} title="Only what exists only here · Alt+M" aria-label="Only what exists only here" data-key="Alt+M" onclick={() => { me.only = !me.only; p.save(); }}>
+            <Icon name="one" /><span class="mode-name">Only here</span>
+          </button>
+        {/if}
       {/if}
     </div>
     {#if me.mode === "list"}
-      <nav class="crumbs small-crumbs" aria-label="The folders above">
-        {#each head?.crumbs ?? [] as c, n (c.id)}
-          {#if n > 0}<span class="muted" aria-hidden="true">›</span>{/if}
-          {#if n < (head?.crumbs?.length ?? 0) - 1}
-            <a href={`#/panels`} onclick={(e) => { e.preventDefault(); p.open(i, n === 0 ? 0 : c.id, `d${me.dir}`); }}>{c.name}</a>
-          {:else}<b>{c.name}</b>{/if}
-        {/each}
-        {#if head?.label}
-          <Chip icon={LABELS[head.label].icon} tone={LABELS[head.label].tone} text={LABELS[head.label].name} />
-        {:else if head && !head.top}
-          <Chip icon="look" tone="" text="Not decided yet" />
-        {/if}
-        {#if head?.leave}<Chip icon="leave" tone="leave" text={`Leave: ${head.leave}`} />{/if}
+      {#if archive}
+        <Crumbs class="crumbs small-crumbs" label="The folders above" title={(head?.crumbs ?? []).map((c, n) => (n === 0 ? places.name("archive") : c.name)).join(" › ")} items={head?.crumbs ?? []} name={(c, n) => (n === 0 ? places.name("archive") : c.name)} go={(c, n) => p.open(i, n === 0 ? 0 : c.id, `d${me.dir}`)} tail={panelTail}>
+          {#snippet sep()}<span class="muted" aria-hidden="true">›</span>{/snippet}
+          {#snippet crumb(c, n, last)}
+            {#if !last}
+              <a href={`#/panels`} onclick={(e) => { e.preventDefault(); p.open(i, n === 0 ? 0 : c.id, `d${me.dir}`); }}>{n === 0 ? places.name("archive") : c.name}</a>
+            {:else}<b>{n === 0 ? places.name("archive") : c.name}</b>{/if}
+          {/snippet}
+        </Crumbs>
+      {:else}
+        <Crumbs class="crumbs small-crumbs" label="The folders above" title={(live?.crumbs ?? []).map((c) => c.name).join(" › ")} items={live?.crumbs ?? [{ rel: "", name: places.name(me.place) }]} name={(c) => c.name} go={(_, n) => goCrumb(n)} tail={panelTail}>
+          {#snippet sep()}<span class="muted" aria-hidden="true">›</span>{/snippet}
+          {#snippet crumb(c, n, last)}
+            {#if live && !last}
+              <a href={`#/panels`} onclick={(e) => { e.preventDefault(); goCrumb(n); }}>{c.name}</a>
+            {:else}<b>{c.name}</b>{/if}
+          {/snippet}
+        </Crumbs>
+      {/if}
+      {#snippet panelTail()}
+        {#if archive}
+          {#if head?.label}
+            <Chip icon={LABELS[head.label].icon} tone={LABELS[head.label].tone} text={LABELS[head.label].name} />
+          {:else if head && !head.top}
+            <Chip icon="look" tone="" text="Not decided yet" />
+          {/if}
+          {#if head?.leave}<Chip icon="leave" tone="leave" text={`Leave: ${head.leave}`} />{/if}
+        {:else if live && here?.kind === "drive" && !live.writable}<Chip icon="lock" tone="" text="Read-only" />{/if}
         {#if me.name}
           <span class="typed"><Icon name="search" />Names with “{me.name}” <button class="bare-x" aria-label="Show all names" onclick={() => (me.name = "")}>×</button></span>
         {/if}
-      </nav>
-      {#if labels && head && !head.top}
+      {/snippet}
+      <div class="sort-heads" role="group" aria-label="Sort by, folders first">
+        {#each SORTS as o (o.by)}
+          {@const on = sorted.by === o.by}
+          <button class="small quiet" aria-pressed={on} title={on ? `Sorted by ${o.name.toLowerCase()}, folders first; press to reverse` : `Sort by ${o.name.toLowerCase()}, folders first`} onclick={() => p.sortBy(i, o.by)}>
+            {o.name}{#if on}<span class="arrow" aria-label={sorted.desc ? "high to low" : "low to high"}>{sorted.desc ? "↓" : "↑"}</span>{/if}
+          </button>
+        {/each}
+      </div>
+      {#if archive && labels && head && !head.top}
         {#key head.id}<LabelButtons dir={head.id} path={head.path ?? ""} now={head.own ?? (head.label ? null : "undecided")} done={() => p.open(i, me.dir)} />{/key}
       {/if}
     {/if}
   </div>
 
+  {#if note}<p class="notice" role="status">{note}</p>{/if}
   {#if problem}<p class="notice" role="alert">{problem}</p>{/if}
 
   {#if me.mode === "list"}
@@ -304,13 +482,13 @@
       onscroll={() => (top = list?.scrollTop ?? 0)}
       role="listbox"
       aria-multiselectable="true"
-      aria-label={head?.path ? `In ${place(head.path)}` : "Rows"}
+      aria-label={archive ? (head?.path ? `In ${place(head.path)}` : "Rows") : `In ${places.name(me.place)}`}
       aria-activedescendant={rows[cursor] ? `p${i}-${cursor}` : undefined}
       tabindex="0"
       {onkeydown}
     >
       {#if head && total === 0}
-        <p class="empty-line muted">{me.name || me.only ? "Nothing here with these filters." : "Nothing is in this folder."}</p>
+        <p class="empty-line muted">{me.name || me.only ? "Nothing here with these filters." : me.place === "bin" && !me.bin ? "Nothing is in the Safe Bin that you may see." : "Nothing is in this folder."}</p>
       {/if}
       <div class="spacer" style:height={`${total * ROW}px`} style:--row={`${ROW}px`}>
         {#each { length: last - first } as _, n (first + n)}
@@ -318,10 +496,10 @@
           {@const row = rows[at]}
           <div
             id={`p${i}-${at}`}
-            class={["prow", at === cursor && "cursor", row && p.isMarked(row) && "marked", row && me.find === `${row.kind[0]}${row.id}` && "lit"]}
+            class={["prow", at === cursor && "cursor", row && p.isMarked(i, row) && "marked", row && archive && me.find === `${row.kind[0]}${row.id}` && "lit"]}
             style:top={`${at * ROW}px`}
             role="option"
-            aria-selected={row ? p.isMarked(row) : false}
+            aria-selected={row ? p.isMarked(i, row) : false}
             tabindex="-1"
             data-cursor={at === cursor && active ? "" : undefined}
             onclick={() => { move(at); list?.focus({ preventScroll: true }); }}
@@ -329,17 +507,17 @@
             onkeydown={() => {}}
           >
             {#if row}
-              <input type="checkbox" tabindex="-1" checked={p.isMarked(row)} aria-label={`Mark ${row.name}`} onclick={(e) => { e.stopPropagation(); p.toggle(row); }} />
+              {#if row.live}<span></span>{:else}<input type="checkbox" tabindex="-1" checked={p.isMarked(i, row)} aria-label={`Mark ${row.name}`} onclick={(e) => { e.stopPropagation(); toggle(row); }} />{/if}
               <span class="pname" title={where(row)}>
-                <Icon name={row.kind} />
+                <Icon name={row.live?.kind === "link" ? "link" : row.live?.kind === "other" ? "warn" : row.kind} />
                 {#if row.only}<span class="only-mark" title="Everything inside is an only copy"><Icon name="one" /><span class="offscreen">Everything inside is an only copy.</span></span>{/if}
                 <b class="path">{row.name}</b>
-                <span class="quiet-line">{where(row)}</span>
+                <span class={["quiet-line", row.live && "keep", row.live?.binned && !me.bin && "days"]}>{where(row)}</span>
               </span>
               <span class="pbadge">{#if row.badge}<Badge word={row.badge} hollow={row.hollow} />{/if}</span>
               <span class="pfacts">
-                {size(row.size)}
-                <span class="muted">{row.kind === "folder" ? plural(row.files, "file", "files") : when(row.modified ?? null)}</span>
+                {(row.kind === "folder" && !archive && !row.live?.binned) || row.live?.kind === "link" || row.live?.kind === "other" ? "" : size(row.size)}
+                <span class="muted">{row.kind === "folder" && (archive || row.live?.binned) ? plural(row.files, "file", "files") : when(row.modified ?? null)}</span>
               </span>
               <span class="pacts">
                 {#if row.copies > 1}
@@ -356,11 +534,27 @@
     </div>
   {:else if me.mode === "tree"}
     <div class="scroller tree-box">
-      <FolderTree current={them.dir} go={(dir) => p.open(p.other(i), dir)} />
+      <FolderTree current={them.place === "archive" ? them.dir : 0} go={(dir) => p.open(p.other(i), dir)} withPlaces goPlace={(id, rel) => p.openPlace(p.other(i), id, rel)} />
     </div>
   {:else if me.mode === "details"}
     <div class="scroller"><Details row={them.current} /></div>
+  {:else if me.mode === "preview"}
+    <div class="scroller look">
+      {#if !them.current}
+        <Empty icon="look" title="Preview follows the other panel">Move the cursor there; the file under it shows here.</Empty>
+      {:else if them.current.kind === "folder"}
+        <Details row={them.current} />
+      {:else}
+        <Preview target={them.current.view ?? null} name={them.current.name} fill />
+      {/if}
+    </div>
   {:else}
-    <div class="scroller"><Copies row={them.current} open={(dir, find) => p.open(i, dir, find, true)} /></div>
+    <div class="scroller">
+      {#if them.current?.live}
+        <Empty icon="both" title="Copies are counted in the Archive only">{them.current.live.note === "in the Archive" && them.current.live.where ? `This file is in the Archive at ${place(them.current.live.where)}.` : "Open an Archive folder on the other side to see its copies."}</Empty>
+      {:else}
+        <Copies row={them.current} open={(dir, find) => p.open(i, dir, find, true)} />
+      {/if}
+    </div>
   {/if}
 </section>

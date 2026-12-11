@@ -1,16 +1,44 @@
 <script lang="ts">
   import { tick } from "svelte";
-  import { get, problemText, type Folder, type FolderNode } from "../api";
+  import { get, placeQuery, problemText, type Folder, type FolderNode, type PlaceTree } from "../api";
+  import { places } from "../places.svelte";
   import { LABELS } from "../words";
   import Icon from "./Icon.svelte";
 
   // With `pick` the folders are choices; without it they are links to the folder view.
-  let { current = 0, pick, go }: {
+  let { current = 0, pick, go, withPlaces = false, goPlace }: {
     current?: number;
     pick?: (dir: number, path: string) => void;
     /** Instead of a link: what choosing a folder does. */
     go?: (dir: number) => void;
+    /** The places are the top nodes: the Archive, then each drive that can be opened. */
+    withPlaces?: boolean;
+    /** What choosing a drive's folder does: the place and the hex of the folder's path. */
+    goPlace?: (place: string, rel: string) => void;
   } = $props();
+
+  // The folders of drives, read live as they are opened: by place, then by the folder's rel.
+  let driveBelow = $state<Record<string, PlaceTree["children"]>>({});
+  let driveOpen = $state<Record<string, boolean>>({});
+  let archiveOpen = $state(true);
+  const drives = $derived(withPlaces ? places.list.filter((p) => p.kind === "drive" && p.open) : []);
+  $effect(() => (withPlaces ? places.use() : undefined));
+
+  async function loadDrive(place: string, rel: string) {
+    const k = `${place}|${rel}`;
+    if (driveBelow[k]) return;
+    try {
+      const t = await get<PlaceTree>(`/api/place/tree?${placeQuery(place, rel)}`);
+      driveBelow[k] = t.children;
+    } catch (e) {
+      problem = problemText(e);
+    }
+  }
+
+  function toggleDrive(place: string, rel: string, now: boolean) {
+    driveOpen[`${place}|${rel}`] = now;
+    if (now) void loadDrive(place, rel);
+  }
 
   let below = $state<Record<number, FolderNode[]>>({});
   let open = $state<Record<number, boolean>>({});
@@ -87,7 +115,55 @@
   </ul>
 {/snippet}
 
+{#snippet driveLevel(place: string, rel: string)}
+  <ul class="plain level">
+    {#each driveBelow[`${place}|${rel}`] ?? [] as node (node.rel)}
+      <li>
+        {#if node.more}
+          <details open={driveOpen[`${place}|${node.rel}`] ?? false} ontoggle={(e) => toggleDrive(place, node.rel, e.currentTarget.open)}>
+            <summary aria-label={`Folders in ${node.name}`}><Icon name="next" /></summary>
+            {#if driveOpen[`${place}|${node.rel}`]}{@render driveLevel(place, node.rel)}{/if}
+          </details>
+        {:else}
+          <span class="leaf"></span>
+        {/if}
+        <span class="line"><button class="node bare" onclick={() => goPlace?.(place, node.rel)}><span class="only-slot"></span><span class="name" title={node.name}>{node.name}</span></button></span>
+      </li>
+    {/each}
+  </ul>
+{/snippet}
+
 <div class="tree" bind:this={box}>
   {#if problem}<p class="muted">{problem}</p>{/if}
-  {@render level(0, "")}
+  {#if withPlaces}
+    <ul class="plain level">
+      <li>
+        <details open={archiveOpen} ontoggle={(e) => (archiveOpen = e.currentTarget.open)}>
+          <summary aria-label="Folders in the Archive"><Icon name="next" /></summary>
+          {@render level(0, "")}
+        </details>
+        <span class="line"><a class="node top" href="#/panels" onclick={(e) => { e.preventDefault(); go?.(0); }}><Icon name="home" /><span class="name">{places.name("archive")}</span></a></span>
+      </li>
+      {#each drives as d (d.id)}
+        <li>
+          <details open={driveOpen[`${d.id}|`] ?? false} ontoggle={(e) => toggleDrive(d.id, "", e.currentTarget.open)}>
+            <summary aria-label={`Folders on ${d.name}`}><Icon name="next" /></summary>
+            {#if driveOpen[`${d.id}|`]}{@render driveLevel(d.id, "")}{/if}
+          </details>
+          <span class="line">
+            <button class="node bare top" onclick={() => goPlace?.(d.id, "")}><Icon name="drive" /><span class="name" title={d.name}>{d.name}</span></button>
+            {#if !d.writable}<span class="dot" title="Read-only: TidyDrive only reads this drive"><Icon name="lock" /><span class="offscreen">Read-only</span></span>{/if}
+          </span>
+        </li>
+      {/each}
+    </ul>
+  {:else}
+    {@render level(0, "")}
+  {/if}
 </div>
+
+<style>
+  .bare { border: 0; background: none; min-height: 0; font: inherit; text-align: left; }
+  .top { font-weight: 700; }
+  .top :global(.icon) { color: var(--accent); flex: none; }
+</style>

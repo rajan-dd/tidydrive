@@ -34,6 +34,8 @@ pub struct Ask<'a> {
     pub counts: bool,
     /// A row to find: a folder (true) or a file, by its id. Its place comes back as `found`.
     pub find: Option<(bool, i64)>,
+    /// The order asked for; by name otherwise. Folders always come first.
+    pub order: Option<crate::places::Order>,
 }
 
 /// Where else a row is: the grey word beside its badge.
@@ -150,6 +152,18 @@ impl View<'_> {
                 }
             }
             folders = keep;
+        }
+        if let Some(order) = ask.order {
+            let mtimes: HashMap<i64, i64> = self
+                .conn
+                .prepare_cached("SELECT id,mtime_ns FROM dirs WHERE parent_id=?1")?
+                .query_map([dir], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            let when = |id: &i64| mtimes.get(id).copied().unwrap_or(0);
+            folders.sort_by(|a, b| order.cmp((&a.1, a.3, when(&a.0)), (&b.1, b.3, when(&b.0))));
+            files.sort_by(|(a, _), (b, _)| {
+                order.cmp((&a.name, a.size, a.mtime_ns), (&b.name, b.size, b.mtime_ns))
+            });
         }
         let opposite = match ask.vs {
             Some(vs) if vs != dir => self

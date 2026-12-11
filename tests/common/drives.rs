@@ -116,3 +116,62 @@ pub fn wait_copy(server: &Server, cookie: &str, id: i64) -> Value {
     }
     panic!("Copy to Archive did not end");
 }
+
+/// One part of a drive as the helper lists it, with the made-up names of the tests.
+pub fn test_part(path: &Path, state: &str, fstype: &str) -> Value {
+    json!({
+        "id": "sdb1", "uuid": "7E57D71E", "label": "Test Drive", "fstype": fstype,
+        "size": 64_000_000_000i64, "free": 60_000_000_000i64, "used": 4_000_000_000i64,
+        "state": state, "message": "", "path": path.display().to_string(),
+        "can_allow_changes": state == "mounted-ro",
+    })
+}
+
+/// A stand-in for the helper that lists whatever `drives` holds now, so a test can change a
+/// part's state; Allow changes, Read-only and Eject only say yes and are recorded.
+pub struct FakeDrives {
+    pub drives: Arc<Mutex<Value>>,
+    pub asked: Arc<Mutex<Vec<Value>>>,
+}
+
+pub fn fake_drives(socket: &Path, parts: Vec<Value>) -> FakeDrives {
+    let listener = UnixListener::bind(socket).unwrap();
+    let drives = Arc::new(Mutex::new(json!([{
+        "id": "usb-Test_Model_TESTSERIAL01", "model": "Test Model", "vendor": "Test",
+        "size": 64_000_000_000i64, "health": {"state": "good", "text": "Healthy"},
+        "can_eject": true, "parts": parts,
+    }])));
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let (list, log) = (drives.clone(), asked.clone());
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { continue };
+            let mut line = String::new();
+            if BufReader::new(&conn).read_line(&mut line).is_err() {
+                continue;
+            }
+            let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                continue;
+            };
+            log.lock().unwrap().push(req.clone());
+            let answer = match req["op"].as_str() {
+                Some("list") => json!({"ok": true, "drives": list.lock().unwrap().clone()}),
+                Some("allow_changes" | "read_only" | "eject") => json!({"ok": true}),
+                _ => json!({"ok": false, "error": "unknown", "message": "No such thing."}),
+            };
+            let mut text = answer.to_string();
+            text.push('\n');
+            let _ = conn.write_all(text.as_bytes());
+        }
+    });
+    FakeDrives { drives, asked }
+}
+
+impl FakeDrives {
+    /// Changes one field of the first part, and waits until the program's copy of the list
+    /// (at most a second old, `drives::fresh_list`) has gone stale.
+    pub fn set(&self, field: &str, value: Value) {
+        self.drives.lock().unwrap()[0]["parts"][0][field] = value;
+        std::thread::sleep(Duration::from_millis(1100));
+    }
+}

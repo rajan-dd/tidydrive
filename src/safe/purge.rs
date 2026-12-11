@@ -172,7 +172,13 @@ impl Engine {
             // An empty folder a merge left holds nothing, so no copy of it is needed. (Its own
             // content was read again and found unchanged before this is asked.) Only an item
             // with no kept copy written at all: a kept copy that cannot be read is held.
-            if s.item.keeper.is_none() && holds_nothing(s) {
+            // Ruling 2a-1: only a folder a merge left, with the place of its twins written.
+            // Anything else with no kept copy is held as the only copy.
+            if s.item.keeper.is_none()
+                && s.item.is_folder()
+                && s.item.twins_at.is_some()
+                && holds_nothing(s)
+            {
                 return empty_twins_there(root, s, items, key);
             }
             return Err("it is the only copy".into());
@@ -376,7 +382,7 @@ fn empty_twins_there(
     key: &[u8],
 ) -> Result<(), String> {
     let Some(at) = &s.item.twins_at else {
-        return Ok(());
+        return Err("it is the only copy".into());
     };
     let Ok(at) = hex::decode(at) else {
         return Err(
@@ -384,7 +390,8 @@ fn empty_twins_there(
         );
     };
     let mut below = Vec::new();
-    match super::copy::leftovers(root, items, key, &s.item.path_bytes(), &at, &[], &mut below) {
+    match super::leftovers::leftovers(root, items, key, &s.item.path_bytes(), &at, &[], &mut below)
+    {
         Ok(0) => Ok(()),
         Ok(_) => Err(format!(
             "an empty file in it has no empty twin in {} any more, so it is the last of its name",

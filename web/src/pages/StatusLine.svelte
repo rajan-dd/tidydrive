@@ -1,6 +1,7 @@
 <script lang="ts">
   import { get, type Compared } from "../api";
   import type { Panels } from "../panels.svelte";
+  import { places } from "../places.svelte";
   import { count, place } from "../words";
   import Icon from "./Icon.svelte";
 
@@ -10,12 +11,14 @@
   let compared = $state<Compared | null>(null);
   let open = $state(false);
   const both = $derived(p.sides[0].mode === "list" && p.sides[1].mode === "list");
+  // Two Archive folders are compared; a drive or the Safe Bin on either side is only named.
+  const archives = $derived(p.sides[0].place === "archive" && p.sides[1].place === "archive");
   const from = $derived(p.sides[p.active]);
 
   $effect(() => {
     const [a, b] = [p.sides[0].dir, p.sides[1].dir];
     compared = null;
-    if (!both) return;
+    if (!both || !archives) return;
     let late = false;
     const timer = setTimeout(() => {
       get<Compared>(`/api/compare/${a}/${b}`).then(
@@ -34,6 +37,10 @@
   /** One sentence that names both folders. */
   const sentence = $derived.by(() => {
     if (!both) return from.mode === "list" ? "" : "One side follows the other.";
+    if (!archives) {
+      const [a, b] = [p.sides[0], p.sides[1]].map((x) => places.name(x.place));
+      return a === b ? `Both sides show ${a}.` : `${a} on the left, ${b} on the right.`;
+    }
     const c = compared;
     if (!c) return "";
     const [a, b] = [place(c.a), place(c.b)];

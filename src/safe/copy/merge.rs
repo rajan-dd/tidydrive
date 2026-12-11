@@ -409,62 +409,6 @@ impl Engine {
     }
 }
 
-/// Looks below `name` (at `path`) for what holds nothing: empty folders, and empty files with
-/// an empty file of the same name at the same place in `keep`. Returns how many other things
-/// stay; 0 means all of `name` holds nothing, and the caller takes it whole. Otherwise the
-/// topmost things that hold nothing are added to `out`.
-pub(in crate::safe) fn leftovers(
-    root: &Folder,
-    parent: &Folder,
-    name: &[u8],
-    path: &[u8],
-    keep: &[u8],
-    rel: &[Vec<u8>],
-    out: &mut Vec<crate::safe::run::Leftover>,
-) -> Result<i64> {
-    let st = parent.stat(name).map_err(|e| anyhow!("{e}"))?;
-    if st.kind != Kind::Folder {
-        if st.kind == Kind::File && st.size == 0 {
-            let twin = rel.iter().fold(keep.to_vec(), |p, r| join(&p, r));
-            if crate::safe::verify::find(root, &twin)
-                .is_ok_and(|f| f.stat.kind == Kind::File && f.stat.size == 0)
-            {
-                return Ok(0);
-            }
-        }
-        return Ok(1);
-    }
-    let sub = parent.open(name).map_err(|e| anyhow!("{e}"))?;
-    let mut left = 0;
-    let mut empty = Vec::new();
-    for child in sub.names().map_err(|e| anyhow!("{e}"))? {
-        let mut r = rel.to_vec();
-        r.push(child.clone());
-        let child_path = join(path, &child);
-        let here = leftovers(root, &sub, &child, &child_path, keep, &r, out)?;
-        if here == 0 {
-            let folder = sub.stat(&child).is_ok_and(|c| c.kind == Kind::Folder);
-            let same_place = r.iter().fold(keep.to_vec(), |p, x| join(&p, x));
-            let (twin, keep_at) = if folder {
-                (None, Some(same_place))
-            } else {
-                (Some(same_place), None)
-            };
-            empty.push(crate::safe::run::Leftover {
-                path: child_path,
-                folder,
-                twin,
-                keep: keep_at,
-            });
-        }
-        left += here;
-    }
-    if left > 0 {
-        out.extend(empty);
-    }
-    Ok(left)
-}
-
 /// After a rename: the index, Main folders, protection, leave-alone marks and people's folders
 /// follow the new name.
 pub(super) fn rename_everywhere(

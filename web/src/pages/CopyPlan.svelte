@@ -324,7 +324,7 @@
 
         {#if plan?.typed}
           <label class="typed">
-            <span>{merge ? plan.typedWhy : "This is a big one."} Type <b>MOVE</b> to go ahead.</span>
+            <span>{plan.typedWhy} Type <b>MOVE</b> to go ahead.</span>
             <input bind:value={typed} autocomplete="off" spellcheck="false" placeholder="MOVE" aria-label="Type MOVE" class={[typed && !typedOk && "wrong"]} />
           </label>
         {/if}

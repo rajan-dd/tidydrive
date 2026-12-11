@@ -12,7 +12,7 @@
   let counting = $state(false);
 
   $effect(() => {
-    const marked = [...p.marked];
+    const marked = [...p.archiveMarks];
     problem = "";
     if (marked.length === 0) {
       said = null;
@@ -44,10 +44,10 @@
   });
 </script>
 
-{#if p.marked.length}
+{#if p.archiveMarks.length}
   <div class="action-bar" role="region" aria-label="Marked rows">
     <p role="status">
-      <b class="act-count">{plural(p.marked.length, "row", "rows")} marked</b>
+      <b class="act-count">{plural(p.archiveMarks.length, "row", "rows")} marked</b>
       {#if said}
         <span class={["counted", counting && "counting"]}>· {plural(said.files, "file", "files")} · would free {size(said.frees)}
         · {#if said.without === 0}<span class="ok-word"><Icon name="shield" />every file still has a copy kept</span>{:else}<span class="bad-word"><Icon name="warn" />{plural(said.without, "file has", "files have")} no other copy</span>{/if}

@@ -27,11 +27,21 @@ impl Drop for Server {
 }
 
 pub fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    // Each call in this test program gets a port no other call got, below the range the system
+    // hands out for port 0 (32768 and up on Linux, which another test's client may be using):
+    // the highest is 20000 + 49 * 200 + 2899 = 32699. A port is only given out
+    // when it can be bound at that moment. Two tests running at once can no longer get the same
+    // port between the look and the server's own bind.
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let base = 20_000 + (std::process::id() % 50) as u16 * 200;
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let port = base + n % 2_900;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 /// A config file on disk, with its own data folder.
@@ -223,4 +233,90 @@ impl Server {
         self.get(&format!("/api/exports/{}/json", jobs[0]["id"]), cookie)
             .json()
     }
+}
+
+impl Server {
+    /// Adds a person with a role and folders, and logs them in; gives their cookie.
+    pub fn person(&self, owner: &str, name: &str, role: &str, folders: &[&str]) -> String {
+        let added = self.post(
+            "/api/people/save",
+            owner,
+            &serde_json::json!({"name": name, "role": role, "folders": folders}).to_string(),
+        );
+        assert_eq!(added.code, 200, "{}", String::from_utf8_lossy(&added.body));
+        let id = added.json()["id"].as_i64().unwrap();
+        let link = self
+            .post(
+                "/api/people/invite",
+                owner,
+                &serde_json::json!({"id": id}).to_string(),
+            )
+            .json();
+        let token = link["link"]
+            .as_str()
+            .unwrap()
+            .split("invite=")
+            .nth(1)
+            .unwrap()
+            .to_string();
+        let used = self.post(
+            "/api/invite/use",
+            "",
+            &serde_json::json!({"token": token, "password": format!("{name}'s long password")})
+                .to_string(),
+        );
+        assert_eq!(used.code, 200);
+        used.header("set-cookie")
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string()
+    }
+
+    /// A GET with more headers (a Range, for one).
+    pub fn get_with(&self, path: &str, cookie: &str, more: &[(&str, &str)]) -> Reply {
+        let host = self.host();
+        let mut headers = vec![("Host", host.as_str()), ("Cookie", cookie)];
+        headers.extend_from_slice(more);
+        self.raw("GET", path, &headers, "")
+    }
+}
+
+/// Hex of a path's raw bytes, as the pages send it.
+pub fn hex_of(path: &[u8]) -> String {
+    path.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A server whose config has more lines in its `[root]` table (hidden prefixes, for one).
+pub fn serve_root(
+    place: &Place,
+    root_lines: &str,
+    extra: &str,
+    env: &[(&str, String)],
+) -> (Server, Config) {
+    let port = free_port();
+    let text = place
+        .config_text(extra)
+        .replace("[root]\n", &format!("[root]\n{root_lines}\n"));
+    let text = format!("bind=['127.0.0.1:{port}']\n{text}");
+    let path = place.dir.path().join("data.toml");
+    std::fs::write(&path, &text).unwrap();
+    let config = Config::load(&path).unwrap();
+    config.prepare_data_dir().unwrap();
+    let conn = db::create(&config.db_path()).unwrap();
+    if !auth::has_password(&conn).unwrap() {
+        auth::set_password(&conn, PASSWORD).unwrap();
+    }
+    let server = launch(&path, port, env);
+    let end = Instant::now() + Duration::from_secs(20);
+    while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(
+            Instant::now() < end,
+            "{}",
+            std::fs::read_to_string(&server.log).unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    (server, config)
 }

@@ -1,22 +1,12 @@
 //! A spot: one place that has a Safe Bin of its own, at the top of its root folder. For now the
 //! Archive is the only spot; drives become spots later, each with its own bin on the drive.
+//! Where a spot is and its kind of file system are the places' own types (`places/`), so the
+//! program has one `Place`.
 
 use super::Engine;
 use super::disk::Folder;
+pub use crate::places::{FsKind, Place};
 use anyhow::{Result, anyhow};
-
-/// Where a spot is.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Place {
-    Archive,
-}
-
-/// The kind of file system a spot is on. The Archive is a Unix file system, where device and
-/// inode numbers say which file is which.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FsKind {
-    Unix,
-}
 
 /// One spot, open: its root folder and what the Safe Bin there needs to know of it.
 pub struct Spot {
@@ -50,6 +40,8 @@ impl Engine {
                     key: None,
                 })
             }
+            // No other place has a Safe Bin of its own in this version.
+            other => Err(anyhow!("{} has no Safe Bin of its own", other.word())),
         }
     }
 }

@@ -1,5 +1,6 @@
 //! The web server: who may connect, login, the JSON for the pages, and the built-in pages.
-//! It never serves anything out of the scanned tree.
+//! Only one route serves anything out of a place: preview and download (`web_files.rs`,
+//! `view.rs`), with its own strict headers.
 
 use crate::config::Config;
 use crate::findings::{Choice, View};
@@ -30,6 +31,8 @@ pub struct App {
     pub password_turn: tokio::sync::Semaphore,
     /// The only part that moves files.
     pub engine: Arc<crate::safe::Engine>,
+    /// The file streams of preview and download that are open now.
+    pub streams: Arc<crate::view::Streams>,
 }
 
 pub type Shared = State<Arc<App>>;
@@ -101,6 +104,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(crate::web_people::routes())
         .merge(crate::web_copy::routes())
         .merge(crate::web_drives::routes())
+        .merge(crate::web_files::routes())
         .merge(crate::web_safe::routes())
         .route("/api/spotcheck", get(spot_checks))
         .route("/api/spotcheck/new", post(new_spot_checks))
@@ -151,6 +155,12 @@ pub(crate) fn cookie(headers: &HeaderMap) -> Option<String> {
         .map(|(_, value)| value.to_string())
 }
 
+/// The policy of the pages themselves. Media and frames may come only from this server: the
+/// preview of a file (`/api/view`).
+pub const PAGE_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; \
+     media-src 'self'; frame-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; \
+     frame-ancestors 'none'";
+
 /// Every request passes here first, and every answer gets the safety headers.
 async fn guard(
     State(app): Shared,
@@ -163,14 +173,14 @@ async fn guard(
         Ok(response) | Err(response) => response,
     };
     let headers = response.headers_mut();
+    // A header the handler set itself stays (the view route sends a file with its own); every
+    // other answer gets the strict ones.
     let mut set = |name: header::HeaderName, value: &'static str| {
-        headers.insert(name, HeaderValue::from_static(value));
+        headers
+            .entry(name)
+            .or_insert_with(|| HeaderValue::from_static(value));
     };
-    set(
-        header::CONTENT_SECURITY_POLICY,
-        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; \
-         form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-    );
+    set(header::CONTENT_SECURITY_POLICY, PAGE_POLICY);
     set(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
     set(header::X_FRAME_OPTIONS, "DENY");
     set(header::REFERRER_POLICY, "no-referrer");
@@ -276,13 +286,20 @@ async fn checked(
     };
     if let Some((who, role)) = who {
         let get = request.method() == Method::GET;
+        let access = match role {
+            None => crate::web_safe::Access::Owner,
+            Some((auth::Role::Family, _)) => crate::web_safe::Access::Family,
+            Some((auth::Role::Viewer, everything)) => {
+                crate::web_safe::Access::Viewer { everything }
+            }
+        };
         let allowed = match role {
             None => true,
             Some((auth::Role::Family, _)) => crate::web_safe::family_may_use(&path),
             Some((auth::Role::Viewer, everything)) => {
                 crate::web_safe::viewer_may_use(&path, get, everything)
             }
-        };
+        } && crate::places::query_allows(access, &path, request.uri().query());
         if !allowed {
             let owner = &app.config.safety.owner_name;
             let text = if matches!(role, Some((auth::Role::Viewer, _))) {
@@ -296,13 +313,7 @@ async fn checked(
         request
             .extensions_mut()
             .insert(crate::web_safe::Caller(who));
-        request.extensions_mut().insert(match role {
-            None => crate::web_safe::Access::Owner,
-            Some((auth::Role::Family, _)) => crate::web_safe::Access::Family,
-            Some((auth::Role::Viewer, everything)) => {
-                crate::web_safe::Access::Viewer { everything }
-            }
-        });
+        request.extensions_mut().insert(access);
         Ok(next.run(request).await)
     } else if path.starts_with("/api/") {
         Err(refuse(StatusCode::UNAUTHORIZED, "Please log in."))

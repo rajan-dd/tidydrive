@@ -6,22 +6,38 @@ use super::*;
 /// Where in the Archive a person may be told a drive file's copy is: the owner anywhere, a
 /// family member only inside their own and the shared folders. Elsewhere they hear only "in
 /// the Archive", so a drive cannot be used to find out what private folders hold.
-pub(crate) struct ArchivePaths(crate::rollup::Scope);
+pub(crate) struct ArchivePaths {
+    scope: crate::rollup::Scope,
+    /// The hidden prefixes, for anyone but the owner (ruling I: hidden prefixes are the owner's
+    /// everywhere, drives included); none for the owner.
+    keys: Vec<Vec<String>>,
+}
 
 impl ArchivePaths {
     pub(crate) fn of(conn: &Connection, who: &Who) -> Result<ArchivePaths> {
-        Ok(ArchivePaths(crate::rollup::scope_of(conn, who)?))
+        Ok(ArchivePaths {
+            scope: crate::rollup::scope_of(conn, who)?,
+            keys: if who.is_owner() {
+                Vec::new()
+            } else {
+                db::hidden_keys(conn)?
+            },
+        })
     }
 
     /// No path at all, for a person who is not known any more.
     pub(crate) fn none() -> ArchivePaths {
-        ArchivePaths(crate::rollup::Scope(Some(Vec::new())))
+        ArchivePaths {
+            scope: crate::rollup::Scope(Some(Vec::new())),
+            keys: Vec::new(),
+        }
     }
 
     /// An empty folder name shows nothing here, unlike on the Folders screen (`Top::Nothing`):
-    /// a slip must not tell where private copies are.
+    /// a slip must not tell where private copies are. Below a hidden prefix nothing is shown
+    /// either, except to the owner.
     pub(crate) fn shows(&self, path: &[u8]) -> bool {
-        self.0.holds(path, crate::paths::Top::Nothing)
+        self.scope.holds(path, crate::paths::Top::Nothing) && !db::under_prefix(path, &self.keys)
     }
 }
 

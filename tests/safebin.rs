@@ -1495,11 +1495,13 @@ fn a_folder_partly_in_the_safe_bin_is_left_out_of_a_new_plan() {
 fn an_empty_folder_left_by_a_merge_leaves_the_safe_bin_on_its_day() {
     let (place, config) = setup("");
     place.put("Old/blank.txt", b"");
+    // Its empty twin, at the same place in the folder that stays (ruling 2a-1).
+    place.put("Keep/blank.txt", b"");
     std::fs::create_dir_all(place.root().join("Old/Empty/Inner")).unwrap();
     let _conn = place.scan(&config);
     let (engine, clock) = engine(&config);
     let planted = plant_binned(&place, &[b"Old"], &[None], 30, T0);
-    // As a merge writes it: no kept copy, and not an only copy.
+    // As a merge writes it: no kept copy, not an only copy, and where the twins are.
     let manifest = place
         .root()
         .join(".tidydrive-safebin")
@@ -1509,7 +1511,13 @@ fn an_empty_folder_left_by_a_merge_leaves_the_safe_bin_on_its_day() {
     assert_eq!(text.matches("\"only_copy\":true").count(), 1, "{text}");
     std::fs::write(
         &manifest,
-        text.replace("\"only_copy\":true", "\"only_copy\":false"),
+        text.replace(
+            "\"only_copy\":true",
+            &format!(
+                "\"only_copy\":false,\"twins_at\":\"{}\"",
+                hex::encode(b"Keep")
+            ),
+        ),
     )
     .unwrap();
     days(&engine, &clock, 1, 29);
@@ -1645,4 +1653,131 @@ fn a_merge_leftover_folder_is_held_at_purge_when_an_empty_twin_is_gone() {
         "{:?}",
         history_texts(&config)
     );
+}
+
+/// Stage 2a ruling 1: removing for good with no kept copy is only for a folder a merge left,
+/// with the place of its empty files' twins written. An empty folder or an empty file with no
+/// kept copy that came into the Safe Bin any other way is held as the only copy, as before
+/// Stage 1.
+#[test]
+fn an_empty_thing_with_no_kept_copy_and_no_twins_place_is_held_as_the_only_copy() {
+    let (place, config) = setup("");
+    place.put("Lone/blank.txt", b"");
+    std::fs::create_dir_all(place.root().join("Bare/Inner")).unwrap();
+    let _conn = place.scan(&config);
+    let (engine, clock) = engine(&config);
+    let planted = plant_binned(&place, &[b"Lone/blank.txt", b"Bare"], &[None, None], 30, T0);
+    // Not an only copy, and no kept copy: the shape the purge shortcut looked for.
+    let manifest = place
+        .root()
+        .join(".tidydrive-safebin")
+        .join(&planted.batch)
+        .join("manifest.jsonl");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    assert_eq!(text.matches("\"only_copy\":true").count(), 2, "{text}");
+    std::fs::write(
+        &manifest,
+        text.replace("\"only_copy\":true", "\"only_copy\":false"),
+    )
+    .unwrap();
+    days(&engine, &clock, 1, 40);
+    let line = engine.safety_line().unwrap();
+    assert_eq!((line.items, line.held), (2, 2), "{line:?}");
+    let bin = place
+        .root()
+        .join(".tidydrive-safebin")
+        .join(&planted.batch)
+        .join("items");
+    assert!(bin.join("0").exists() && bin.join("1").exists());
+}
+
+/// Stage 1 carry (design r2 #2): the kept answer of which index rows are in the Safe Bin is
+/// worked out again after a folder is renamed in the index (as a merge's rename does), so a
+/// binned path never stays tied to the folder that had the name before.
+#[test]
+fn the_binned_ids_follow_a_folder_renamed_in_the_index() {
+    let (place, config) = setup("");
+    place.put("A/x.jpg", b"one");
+    place.put("B/x.jpg", b"two");
+    let conn = place.scan(&config);
+    let root = tidydrive::scan::root_id(&conn, &config).unwrap();
+    let (a, b) = (dir_id(&conn, &config, "A"), dir_id(&conn, &config, "B"));
+    let (ax, bx) = (
+        file_id(&conn, &config, "A/x.jpg"),
+        file_id(&conn, &config, "B/x.jpg"),
+    );
+    conn.execute(
+        "INSERT INTO bin_items(batch,n,kind,path,size,mtime_ns,ino,hash,files,bytes,grp,only_copy,retention_days,state)
+         VALUES('t',0,'file',?1,3,0,0,'',1,3,1,0,30,'in_bin')",
+        [b"A/x.jpg".to_vec()],
+    )
+    .unwrap();
+    let (_, files) = tidydrive::safe::mirror::in_bin_ids(&conn, root).unwrap();
+    assert!(files.contains(&ax) && !files.contains(&bx), "{files:?}");
+    // Asked again with nothing changed: the same answer.
+    let (_, again) = tidydrive::safe::mirror::in_bin_ids(&conn, root).unwrap();
+    assert_eq!(files, again);
+    // A becomes "A old" and B takes the name A, in the index only, as a merge renames.
+    conn.execute(
+        "UPDATE dirs SET name=?2 WHERE id=?1",
+        rusqlite::params![a, b"A old".to_vec()],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE dirs SET name=?2 WHERE id=?1",
+        rusqlite::params![b, b"A".to_vec()],
+    )
+    .unwrap();
+    tidydrive::safe::mirror::index_renamed();
+    let (_, files) = tidydrive::safe::mirror::in_bin_ids(&conn, root).unwrap();
+    assert!(files.contains(&bx) && !files.contains(&ax), "{files:?}");
+}
+
+/// Stage 1 carry (design r2 #2), ruling M1: the `_locked` variants run under a lock the caller
+/// already holds and never take it again, while the public calls wait for it.
+#[test]
+fn the_locked_variants_run_under_a_held_lock_and_the_public_calls_wait_for_it() {
+    let (place, config) = setup("");
+    place.put("Keep/a.jpg", b"keep me");
+    place.put("Spare/x.jpg", b"keep me");
+    let _conn = place.scan(&config);
+    let (engine, _clock) = engine(&config);
+    let planted = plant_binned(&place, &[b"Spare/x.jpg"], &[Some(b"Keep/a.jpg")], 30, T0);
+    {
+        let lock = engine.lock().unwrap();
+        // Each runs to its end under the held lock (a second take would wait for ever).
+        let e = &engine;
+        std::thread::scope(|s| {
+            let h = s.spawn(|| {
+                e.recover_locked(&lock).unwrap();
+                e.purge_due_locked(&lock).unwrap();
+                e.put_back_locked(&lock, &Who::Owner, Target::Batch(&planted.batch))
+                    .unwrap();
+            });
+            let start = std::time::Instant::now();
+            while !h.is_finished() && start.elapsed() < std::time::Duration::from_secs(20) {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(h.is_finished(), "a _locked variant took the lock again");
+        });
+        assert!(place.root().join("Spare/x.jpg").exists(), "put back ran");
+        // The public call, from another engine, waits while the lock is held.
+        let config2 = config.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (other, _) = fix::engine(&config2);
+            let _ = other.purge_due();
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(500))
+                .is_err(),
+            "the public call did not wait for the lock"
+        );
+        drop(lock);
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(20)).is_ok(),
+            "the public call never got the lock"
+        );
+    }
 }

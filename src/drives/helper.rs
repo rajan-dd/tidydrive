@@ -94,6 +94,46 @@ pub fn list(conn: &Connection, config: &Config) -> Result<Value> {
     Ok(answer)
 }
 
+/// The helper's list is asked at most once a second, however many pages and routes look (the
+/// Drives page, the list of places, every listing and preview of a drive).
+static LAST: std::sync::Mutex<Option<(std::time::Instant, Value)>> = std::sync::Mutex::new(None);
+
+/// The helper's list as `list` gives it, at most one second old.
+pub fn fresh_list(conn: &Connection, config: &Config) -> Result<Value> {
+    {
+        let last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((at, v)) = last.as_ref()
+            && at.elapsed() < Duration::from_secs(1)
+        {
+            return Ok(v.clone());
+        }
+    }
+    let v = list(conn, config)?;
+    *LAST.lock().unwrap_or_else(|p| p.into_inner()) = Some((std::time::Instant::now(), v.clone()));
+    Ok(v)
+}
+
+/// After a change (Scan, Eject, Allow changes): the next look asks the helper again.
+pub fn forget_list() {
+    *LAST.lock().unwrap_or_else(|p| p.into_inner()) = None;
+}
+
+/// The part with this key in the fresh list (`fresh_list`).
+pub fn listed_part(conn: &Connection, config: &Config, key: &str) -> Result<Value> {
+    let answer = fresh_list(conn, config)?;
+    if answer["away"] == Value::Bool(true) {
+        return refuse("The drive helper is not running on the server.");
+    }
+    for drive in answer["drives"].as_array().into_iter().flatten() {
+        for part in drive["parts"].as_array().into_iter().flatten() {
+            if part_key(part) == key {
+                return Ok(part.clone());
+            }
+        }
+    }
+    refuse("That drive is not connected any more.")
+}
+
 /// Asks the helper to change something. A refusal from it comes back as a plain answer.
 pub fn ask(config: &Config, request: &Value) -> Result<Value> {
     let answer = call(&config.drives.socket, request, Duration::from_secs(180)).map_err(|e| {

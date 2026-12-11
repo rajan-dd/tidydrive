@@ -5,6 +5,7 @@
 use crate::db::{self, Paths};
 use crate::homes::{self, Change};
 use crate::keeper::Label;
+use crate::places::Order;
 use crate::rollup::{self, Mark, Rollup};
 use crate::safe::{count, mirror, size_words};
 use crate::shield::{Shield, folder_word};
@@ -248,6 +249,46 @@ fn shield_upwards(path: &[u8]) -> impl Iterator<Item = &[u8]> {
 struct TreeAsk {
     #[serde(default)]
     page: usize,
+    /// "name", "size" or "modified"; "" keeps the screen's own order.
+    #[serde(default)]
+    sort: String,
+    /// "1": the other way round.
+    #[serde(default)]
+    desc: String,
+}
+
+impl TreeAsk {
+    fn order(&self) -> Result<Option<Order>, Problem> {
+        Order::parse(&self.sort, &self.desc).map_err(|r| problem(StatusCode::BAD_REQUEST, &r.text))
+    }
+}
+
+/// Sorts folder rows (tree nodes) by the order asked. A folder's size is its whole size.
+/// The modified times come from one query for the whole folder (`parent`), not one per row.
+fn sort_folders(
+    conn: &Connection,
+    parent: i64,
+    rows: &mut [Value],
+    order: Order,
+) -> anyhow::Result<()> {
+    let when: HashMap<i64, i64> = conn
+        .prepare_cached("SELECT id,mtime_ns FROM dirs WHERE parent_id=?1")?
+        .query_map([parent], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let key = |v: &Value| {
+        (
+            v["name"].as_str().unwrap_or("").as_bytes().to_vec(),
+            v["roll"]["size"].as_i64().unwrap_or(0),
+            when.get(&v["id"].as_i64().unwrap_or(0))
+                .copied()
+                .unwrap_or(0),
+        )
+    };
+    rows.sort_by(|a, b| {
+        let (a, b) = (key(a), key(b));
+        order.cmp((&a.0, a.1, a.2), (&b.0, b.1, b.2))
+    });
+    Ok(())
 }
 
 async fn tree(
@@ -255,8 +296,10 @@ async fn tree(
     Extension(caller): Extension<Caller>,
     Extension(access): Extension<Access>,
     Path(dir): Path<i64>,
+    Query(q): Query<TreeAsk>,
 ) -> Answer {
     with_db(&app, move |conn, app| {
+        let order = q.order()?;
         let seen = seen(conn, caller, access)?;
         let mut c = Ctx::new(conn, app, seen)?;
         let (id, path) = c.open(dir)?.ok_or_else(no_folder)?;
@@ -266,7 +309,10 @@ async fn tree(
         if path.is_empty() {
             me["name"] = json!(app.config.root.name);
         }
-        let children = c.children(id, &path)?;
+        let mut children = c.children(id, &path)?;
+        if let Some(order) = order {
+            sort_folders(conn, id, &mut children, order)?;
+        }
         let top_of_copy = c.roll.top_of_copy(id);
         let top = match top_of_copy {
             Some(t) if t != id => {
@@ -335,8 +381,12 @@ async fn rows(
     with_db(&app, move |conn, app| {
         let seen = seen(conn, caller, access)?;
         let mut c = Ctx::new(conn, app, seen)?;
+        let order = q.order()?;
         let (id, path) = c.open(dir)?.ok_or_else(no_folder)?;
-        let folders = c.children(id, &path)?;
+        let mut folders = c.children(id, &path)?;
+        if let Some(order) = order {
+            sort_folders(conn, id, &mut folders, order)?;
+        }
         let inside = c.seen.inside(&path);
         let in_bin = mirror::in_bin_paths(conn)?;
         // The files in this folder, the ones that exist only here first.
@@ -395,7 +445,22 @@ async fn rows(
                 }),
             ));
         }
-        files.sort_by_key(|f| f.0);
+        match order {
+            // As asked: by name, size or modified time.
+            Some(order) => files.sort_by(|a, b| {
+                let key = |v: &Value| {
+                    (
+                        v["name"].as_str().unwrap_or("").as_bytes().to_vec(),
+                        v["size"].as_i64().unwrap_or(0),
+                        v["modified"].as_i64().unwrap_or(0),
+                    )
+                };
+                let (a, b) = (key(&a.1), key(&b.1));
+                order.cmp((&a.0, a.1, a.2), (&b.0, b.1, b.2))
+            }),
+            // The screen's own order: what exists only here first.
+            None => files.sort_by_key(|f| f.0),
+        }
         let only_here = files.iter().filter(|f| f.1["state"] == "only").count();
         let copies_here = files.iter().filter(|f| f.0 == 2).count();
         let all: Vec<Value> = folders

@@ -1050,3 +1050,336 @@ fn put_back_from_a_folder_proof_returns_only_that_folder() {
     );
     assert_eq!(r.code, 404, "{}", String::from_utf8_lossy(&r.body));
 }
+
+/// Stage 2a ruling 2: the safety line counts what each person may see. The owner and a viewer
+/// of everything get the whole Safe Bin; a family member and a viewer of some folders get only
+/// the items inside their folders, by the rule the proof of a folder uses.
+#[test]
+fn the_safety_line_counts_what_each_person_may_see() {
+    let (place, server, config, owner) = album_twins();
+    place.put("Kids/Ravi/diary/salary.xlsx", &noise(4300, 3000));
+    place.put("Kids/Ravi/diary/b.xlsx", &noise(4100, 3000));
+    {
+        let conn = tidydrive::db::open(&config.db_path()).unwrap();
+        tidydrive::auth::set_person(
+            &conn,
+            "Joel",
+            tidydrive::auth::Role::Viewer,
+            &[],
+            Some("joel's own password"),
+        )
+        .unwrap();
+    }
+    server.scan(&owner);
+    for main in ["Owner/Private", "Kids/Asha"] {
+        let r = server.post(
+            "/api/main/set",
+            &owner,
+            &json!({"dir": dir_id(&config, main), "main": true}).to_string(),
+        );
+        assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    }
+    // The owner bins 2 files outside Asha's folders.
+    let plan = server
+        .post(
+            "/api/cleanup/plan",
+            &owner,
+            &json!({"ask": {"kind": "folder", "dir": dir_id(&config, "Kids/Ravi/diary")}, "days": 30})
+                .to_string(),
+        )
+        .json();
+    let run = server.post(
+        "/api/cleanup/run",
+        &owner,
+        &json!({"plan": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
+    );
+    assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));
+    // Asha bins her own copy: 1 file of 3,000 bytes.
+    let mine = pairs(&place, &owner, &server, "Kids/Asha/holiday.jpg");
+    let asha = family_login(&server, "Asha", "asha's own password");
+    let plan = server
+        .post(
+            "/api/cleanup/plan",
+            &asha,
+            &json!({"ask": {"kind": "members", "members": mine}}).to_string(),
+        )
+        .json();
+    let run = server.post(
+        "/api/cleanup/run",
+        &asha,
+        &json!({"plan": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
+    );
+    assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));
+    let neha = family_login(&server, "Neha", "neha's own password");
+    let joel = family_login(&server, "Joel", "joel's own password");
+    let line = |cookie: &str| {
+        let a = server.get("/api/safety-line", cookie);
+        assert_eq!(a.code, 200, "{}", String::from_utf8_lossy(&a.body));
+        let a = a.json();
+        let b = server.get("/api/safebin", cookie).json()["line"].clone();
+        assert_eq!(a, b, "both answers give the same line");
+        (
+            a["items"].as_i64().unwrap(),
+            a["files"].as_i64().unwrap(),
+            a["bytes"].as_i64().unwrap(),
+            a["on_disk_items"].as_i64().unwrap(),
+            a["next_purge"].is_null(),
+        )
+    };
+    assert_eq!(
+        line(&owner),
+        (3, 3, 9000, 3, false),
+        "the owner sees everything"
+    );
+    assert_eq!(
+        line(&joel),
+        (3, 3, 9000, 3, false),
+        "a viewer of everything too"
+    );
+    assert_eq!(
+        line(&asha),
+        (1, 1, 3000, 1, false),
+        "Asha sees only her own"
+    );
+    assert_eq!(
+        line(&neha),
+        (1, 1, 3000, 1, false),
+        "a viewer of Kids/Asha only that"
+    );
+}
+
+/// Stage 1 carry (security r2 #2): the proof's Safe Bin list for a shared folder and for a
+/// viewer of everything. Everyone who may see the shared folder sees its batch; the viewer of
+/// everything sees every batch, as the owner does. Pins `Seen::inside` here, not `may_touch`.
+#[test]
+fn the_proof_lists_shared_folder_batches_to_everyone_and_all_batches_to_a_viewer_of_everything() {
+    let (place, server, config, owner) = album_twins();
+    place.put("Shared/s.jpg", &noise(4000, 3000));
+    place.put("Kids/Ravi/diary/salary.xlsx", &noise(4300, 3000));
+    {
+        let conn = tidydrive::db::open(&config.db_path()).unwrap();
+        tidydrive::db::set_setting(&conn, "shared_folders", r#"["Shared"]"#).unwrap();
+        tidydrive::auth::set_person(
+            &conn,
+            "Joel",
+            tidydrive::auth::Role::Viewer,
+            &[],
+            Some("joel's own password"),
+        )
+        .unwrap();
+    }
+    server.scan(&owner);
+    let r = server.post(
+        "/api/main/set",
+        &owner,
+        &json!({"dir": dir_id(&config, "Owner/Private"), "main": true}).to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    let mut members = pairs(&place, &owner, &server, "Shared/s.jpg");
+    members.extend(pairs(
+        &place,
+        &owner,
+        &server,
+        "Kids/Ravi/diary/salary.xlsx",
+    ));
+    assert_eq!(members.len(), 2, "{members:?}");
+    let plan = server
+        .post(
+            "/api/cleanup/plan",
+            &owner,
+            &json!({"ask": {"kind": "members", "members": members}}).to_string(),
+        )
+        .json();
+    let run = server.post(
+        "/api/cleanup/run",
+        &owner,
+        &json!({"plan": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
+    );
+    assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));
+    let asha = family_login(&server, "Asha", "asha's own password");
+    let neha = family_login(&server, "Neha", "neha's own password");
+    let joel = family_login(&server, "Joel", "joel's own password");
+    let files_in = |cookie: &str, folder: &str| -> i64 {
+        let d = dir_id(&config, folder);
+        let p = server.get(&format!("/api/tree/{d}/proof"), cookie);
+        if p.code == 404 {
+            return -1;
+        }
+        assert_eq!(p.code, 200, "{}", String::from_utf8_lossy(&p.body));
+        p.json()["bin"]
+            .as_array()
+            .map(|rows| rows.iter().map(|r| r["files"].as_i64().unwrap()).sum())
+            .unwrap_or(0)
+    };
+    for (who, cookie) in [
+        ("owner", &owner),
+        ("Asha", &asha),
+        ("Neha", &neha),
+        ("Joel", &joel),
+    ] {
+        assert_eq!(
+            files_in(cookie, "Shared"),
+            1,
+            "{who}: the shared folder's batch"
+        );
+    }
+    assert_eq!(
+        files_in(&owner, "Kids"),
+        1,
+        "the owner sees the batch below Kids"
+    );
+    assert_eq!(files_in(&joel, "Kids"), 1, "so does a viewer of everything");
+    assert_eq!(files_in(&asha, "Kids"), 0, "Asha does not see Ravi's");
+    assert_eq!(files_in(&neha, "Kids"), 0, "nor does a viewer of Kids/Asha");
+}
+
+/// Planning ruling 2a-I: Safe Bin rows go by what the person may see, the rule of the line
+/// above them, so the rows always add up to the line; acting goes by the person's own folders,
+/// and viewers never act.
+#[test]
+fn safe_bin_rows_add_up_to_the_line_and_only_own_rows_can_be_acted_on() {
+    let (place, server, config, owner) = album_twins();
+    place.put("Shared/s.jpg", &noise(4000, 3000));
+    place.put("Kids/Ravi/diary/salary.xlsx", &noise(4300, 3000));
+    {
+        let conn = tidydrive::db::open(&config.db_path()).unwrap();
+        tidydrive::db::set_setting(&conn, "shared_folders", r#"["Shared"]"#).unwrap();
+        tidydrive::auth::set_person(
+            &conn,
+            "Joel",
+            tidydrive::auth::Role::Viewer,
+            &[],
+            Some("joel's own password"),
+        )
+        .unwrap();
+    }
+    server.scan(&owner);
+    for main in ["Owner/Private", "Kids/Asha"] {
+        let r = server.post(
+            "/api/main/set",
+            &owner,
+            &json!({"dir": dir_id(&config, main), "main": true}).to_string(),
+        );
+        assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    }
+    // The owner bins one file in the shared folder and one of Ravi's.
+    let mut members = pairs(&place, &owner, &server, "Shared/s.jpg");
+    members.extend(pairs(
+        &place,
+        &owner,
+        &server,
+        "Kids/Ravi/diary/salary.xlsx",
+    ));
+    let plan = server
+        .post(
+            "/api/cleanup/plan",
+            &owner,
+            &json!({"ask": {"kind": "members", "members": members}}).to_string(),
+        )
+        .json();
+    let run = server.post(
+        "/api/cleanup/run",
+        &owner,
+        &json!({"plan": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
+    );
+    assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));
+    // Asha bins her own copy.
+    let mine = pairs(&place, &owner, &server, "Kids/Asha/holiday.jpg");
+    let asha = family_login(&server, "Asha", "asha's own password");
+    let plan = server
+        .post(
+            "/api/cleanup/plan",
+            &asha,
+            &json!({"ask": {"kind": "members", "members": mine}}).to_string(),
+        )
+        .json();
+    let run = server.post(
+        "/api/cleanup/run",
+        &asha,
+        &json!({"plan": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
+    );
+    assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));
+    let neha = family_login(&server, "Neha", "neha's own password");
+    let joel = family_login(&server, "Joel", "joel's own password");
+    // (rows, rows one may act on, sorted paths) and the rows add up to the line.
+    let rows = |cookie: &str| {
+        let page = server.get("/api/safebin?only=in_bin", cookie);
+        assert_eq!(page.code, 200, "{}", String::from_utf8_lossy(&page.body));
+        let page = page.json();
+        let items = page["items"].as_array().unwrap().clone();
+        let line = &page["line"];
+        let files: i64 = items.iter().map(|i| i["files"].as_i64().unwrap()).sum();
+        let bytes: i64 = items.iter().map(|i| i["bytes"].as_i64().unwrap()).sum();
+        assert_eq!(
+            items.len() as i64,
+            line["items"].as_i64().unwrap(),
+            "{page}"
+        );
+        assert_eq!(files, line["files"].as_i64().unwrap(), "{page}");
+        assert_eq!(bytes, line["bytes"].as_i64().unwrap(), "{page}");
+        let mut paths: Vec<String> = items
+            .iter()
+            .map(|i| i["path"].as_str().unwrap().to_string())
+            .collect();
+        paths.sort();
+        let acts: Vec<String> = items
+            .iter()
+            .filter(|i| i["canAct"] == true)
+            .map(|i| i["path"].as_str().unwrap().to_string())
+            .collect();
+        (paths, acts)
+    };
+    let all = vec![
+        "Kids/Asha/holiday.jpg".to_string(),
+        "Kids/Ravi/diary/salary.xlsx".to_string(),
+        "Shared/s.jpg".to_string(),
+    ];
+    let (seen, acts) = rows(&owner);
+    assert_eq!(
+        (seen, acts.len()),
+        (all.clone(), 3),
+        "the owner sees and acts on all"
+    );
+    let (seen, acts) = rows(&joel);
+    assert_eq!(
+        (seen, acts.len()),
+        (all.clone(), 0),
+        "a viewer of everything only looks"
+    );
+    let theirs = vec![
+        "Kids/Asha/holiday.jpg".to_string(),
+        "Shared/s.jpg".to_string(),
+    ];
+    let (seen, acts) = rows(&asha);
+    assert_eq!(
+        seen, theirs,
+        "Asha sees her own and the shared one, not Ravi's"
+    );
+    assert_eq!(acts, ["Kids/Asha/holiday.jpg"], "Asha acts only on her own");
+    let (seen, acts) = rows(&neha);
+    assert_eq!(
+        (seen, acts.len()),
+        (theirs, 0),
+        "a viewer of some folders only looks"
+    );
+    // The server refuses an act on a row that is only shown.
+    let shared_row = server.get("/api/safebin?only=in_bin", &asha).json()["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["path"] == "Shared/s.jpg")
+        .unwrap()
+        .clone();
+    let r = server.post(
+        "/api/safebin/put-back",
+        &asha,
+        &json!({"batch": shared_row["batch"], "n": shared_row["n"]}).to_string(),
+    );
+    assert!(
+        r.code >= 400,
+        "{} {}",
+        r.code,
+        String::from_utf8_lossy(&r.body)
+    );
+    assert!(!place.root().join("Shared/s.jpg").exists());
+}

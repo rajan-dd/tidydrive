@@ -262,14 +262,60 @@ pub fn holders_of(conn: &Connection, root_id: i64, path: &[String]) -> Result<Ve
     Ok(out)
 }
 
-/// The rows below one folder with this name; `want` is in small letters.
+/// A name as the hidden-folder rule compares it: Unicode small letters, so capital letters
+/// never matter, in any alphabet. The scanner and the places use this one rule.
+pub fn name_key(name: &[u8]) -> String {
+    String::from_utf8_lossy(name).to_lowercase()
+}
+
+/// The names of a hidden prefix ("Photos/Private"), each as `name_key` makes it.
+pub fn prefix_keys(prefix: &str) -> Vec<String> {
+    prefix
+        .split('/')
+        .filter(|p| !p.is_empty())
+        .map(|p| name_key(p.as_bytes()))
+        .collect()
+}
+
+/// Whether a path below the root is at or below one of these prefixes (each from `prefix_keys`).
+pub fn under_prefix(path: &[u8], prefixes: &[Vec<String>]) -> bool {
+    let names: Vec<String> = path
+        .split(|b| *b == b'/')
+        .filter(|n| !n.is_empty())
+        .map(name_key)
+        .collect();
+    prefixes.iter().any(|want| {
+        !want.is_empty() && names.len() >= want.len() && names[..want.len()] == want[..]
+    })
+}
+
+/// The hidden prefixes as the scanner keeps them (`roots.hidden_prefixes`, written at start and
+/// at each scan), of every root the index knows: more hidden is the safe side.
+pub fn hidden_keys(conn: &Connection) -> Result<Vec<Vec<String>>> {
+    let mut out = Vec::new();
+    let lists: Vec<String> = conn
+        .prepare("SELECT hidden_prefixes FROM roots")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for list in lists {
+        for prefix in serde_json::from_str::<Vec<String>>(&list)? {
+            let keys = prefix_keys(&prefix);
+            if !keys.is_empty() {
+                out.push(keys);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The rows below one folder with this name; `want` is a `name_key`.
 pub fn named(conn: &Connection, sql: &str, parent: i64, want: &str) -> Result<Vec<i64>> {
     let mut stmt = conn.prepare_cached(sql)?;
     let mut rows = stmt.query([parent])?;
     let mut hits = Vec::new();
     while let Some(r) = rows.next()? {
         let name: Vec<u8> = r.get(1)?;
-        if String::from_utf8_lossy(&name).to_lowercase() == want {
+        if name_key(&name) == want {
             hits.push(r.get(0)?);
         }
     }
@@ -349,4 +395,36 @@ impl Paths {
 /// A path fit for a page: bytes that are not valid text show as a question mark sign.
 pub fn lossy(path: &[u8]) -> String {
     String::from_utf8_lossy(path).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_prefixes_match_in_any_letter_case_in_any_alphabet() {
+        let keys = vec![prefix_keys("Privé"), prefix_keys("/Kids/Asha/Diary/")];
+        for hidden in [
+            &b"Priv\xc3\xa9"[..],
+            "privé/a.txt".as_bytes(),
+            "PRIVÉ".as_bytes(),
+            "PRIVÉ/x/y.jpg".as_bytes(),
+            b"kids/ASHA/diary",
+            b"Kids/Asha/Diary/2019/a.txt",
+        ] {
+            assert!(under_prefix(hidden, &keys), "{}", lossy(hidden));
+        }
+        for shown in [
+            &b"Prive"[..],
+            b"Private",
+            b"Kids/Asha",
+            b"Kids/Asha/Diary2",
+            b"x/Priv\xc3\xa9",
+            b"",
+        ] {
+            assert!(!under_prefix(shown, &keys), "{}", lossy(shown));
+        }
+        // The scanner's own compare is the same function.
+        assert_eq!(name_key("PRIVÉ".as_bytes()), prefix_keys("Privé")[0]);
+    }
 }
