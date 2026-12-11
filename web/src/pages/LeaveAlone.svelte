@@ -81,58 +81,52 @@
 {#if problem}<Notice text={problem} again={load} />{/if}
 <p class="said" role="status">{said}</p>
 
-<form class="card" onsubmit={add}>
-  <h2>Leave a folder alone</h2>
-  {#key trees}<FolderTree pick={(dir, path) => (chosen = { dir, path })} />{/key}
-  <div class="filters short">
-    <label>
-      Label
-      <input required maxlength="40" placeholder="program data" bind:value={label} />
-    </label>
-  </div>
-  <div class="buttons">
-    <button data-key="Enter" disabled={busy || !chosen}>
-      <Icon name="leave" /><span class="path">{chosen ? `Leave ${place(chosen.path)} alone` : "Choose a folder above"}</span>
-    </button>
-  </div>
-  {#if formProblem}<Notice text={formProblem} />{/if}
-</form>
-
-{#if data}
-  <section>
-    <h2>Chosen here</h2>
-    {#if data.rows.length === 0}<Empty icon="leave" title="No folder is chosen yet">Choose one above.</Empty>{/if}
-    <ul class="plain marks">
-      {#each data.rows as r (r.id)}
-        <li class="card mark leave" data-row tabindex="-1">
-          <span class="badge leave"><Icon name="leave" /></span>
-          <div class="what">
-            <p class="chips">
-              <Chip icon="leave" tone="leave" text={`Leave: ${r.label}`} />
+<div class="fill two-cols">
+  <form class="card stack" onsubmit={add}>
+    <h2>Leave a folder alone <span class="muted">choose it, name why, press the button</span></h2>
+    <div class="scroll pick-tree">{#key trees}<FolderTree pick={(dir, path) => (chosen = { dir, path })} />{/key}</div>
+    {#if formProblem}<Notice text={formProblem} />{/if}
+    <div class="toolbar foot-form">
+      <label class="inline">Why <input required maxlength="40" placeholder="program data" bind:value={label} /></label>
+      <button class="small grow" data-key="Enter" disabled={busy || !chosen}>
+        <Icon name="leave" /><span class="path">{chosen ? `Leave ${place(chosen.path)} alone` : "Choose a folder above"}</span>
+      </button>
+    </div>
+  </form>
+  <div class="col">
+    <section class="card stack grow">
+      <h2>Chosen here</h2>
+      {#if data}
+        <ul class="plain scroll rows">
+          {#each data.rows as r (r.id)}
+            <li class="line-row" data-row tabindex="-1" title={`Set by ${r.setBy}, ${when(r.created)}`}>
+              <Chip icon="leave" tone="leave" text={r.label} />
               {#if !r.there}<Chip icon="warn" tone="bad" text="Not found any more" />{/if}
-            </p>
-            <p class="path"><b>{place(r.path)}</b></p>
-            <p class="muted">{plural(r.files, "file", "files")}, {size(r.bytes)}. Set by {r.setBy}, {when(r.created)}</p>
-          </div>
-          <button class="quiet small danger" data-key="Alt+R" onclick={() => ask(r)}><Icon name="unlock" />Remove</button>
-        </li>
-      {/each}
-    </ul>
-  </section>
-
-  <section class="card">
-    <h2>Always left alone</h2>
-    <p class="muted">Set in the config file, so it cannot be removed here.</p>
-    {#if data.rules.length === 0}<p>No rules are set.</p>{/if}
-    <ul class="plain">
-      {#each data.rules as r, n (n)}
-        <li class="rule"><Chip icon="leave" tone="leave" text={`Leave: ${r.label}`} /> <span class="path">{ruleWords(r)}</span></li>
-      {/each}
-    </ul>
-  </section>
-{:else if !problem}
-  <Loading rows={3} />
-{/if}
+              <span class="name"><b class="path">{place(r.path)}</b> <span class="muted">{plural(r.files, "file", "files")}, {size(r.bytes)} · set by {r.setBy}, {when(r.created)}</span></span>
+              <span class="tools">
+                <button class="quiet small danger" data-key="Alt+R" title="No longer leave it alone. It asks first; no file is changed." onclick={() => ask(r)}><Icon name="unlock" /><span class="word">Remove</span></button>
+              </span>
+            </li>
+          {/each}
+          {#if data.rows.length === 0}<li><Empty icon="leave" title="No folder is chosen yet">Choose one at the left.</Empty></li>{/if}
+        </ul>
+      {:else if !problem}
+        <Loading rows={3} />
+      {/if}
+    </section>
+    {#if data}
+      <section class="card stack rules">
+        <h2>Always left alone <span class="muted">set in the config file, so it cannot be removed here</span></h2>
+        <ul class="plain scroll rows">
+          {#each data.rules as r, n (n)}
+            <li class="line-row"><Chip icon="leave" tone="leave" text={r.label} /><span class="name path" title={ruleWords(r)}>{ruleWords(r)}</span></li>
+          {/each}
+          {#if data.rules.length === 0}<li class="line-row muted">No rules are set.</li>{/if}
+        </ul>
+      </section>
+    {/if}
+  </div>
+</div>
 
 <dialog bind:this={dialog} closedby="any" aria-labelledby="leave-title" onclose={() => (leaving = null)}>
   <form method="dialog">

@@ -7,7 +7,7 @@ use argon2::Argon2;
 use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -92,6 +92,31 @@ fn hash_password(password: &str) -> Result<String> {
         .to_string())
 }
 
+/// What a person other than the owner may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// Tidies copies in their own folders, with Put back.
+    Family,
+    /// Sees, and changes nothing.
+    Viewer,
+}
+
+impl Role {
+    pub fn word(self) -> &'static str {
+        match self {
+            Role::Family => "family",
+            Role::Viewer => "viewer",
+        }
+    }
+    pub fn from_word(word: &str) -> Option<Role> {
+        match word {
+            "family" => Some(Role::Family),
+            "viewer" => Some(Role::Viewer),
+            _ => None,
+        }
+    }
+}
+
 /// Adds a family member, or gives one a new password and folders (which ends their sessions).
 pub fn set_family(
     conn: &Connection,
@@ -99,16 +124,93 @@ pub fn set_family(
     folders: &[String],
     password: &str,
 ) -> Result<i64> {
-    let hash = hash_password(password)?;
+    set_person(conn, name, Role::Family, folders, Some(password))
+}
+
+/// Adds a person or changes one. Without a password the person gets none yet (they choose
+/// it with a one-time link); a new password, role or folders ends their sessions.
+pub fn set_person(
+    conn: &Connection,
+    name: &str,
+    role: Role,
+    folders: &[String],
+    password: Option<&str>,
+) -> Result<i64> {
+    let hash = match password {
+        Some(p) => hash_password(p)?,
+        None => String::new(),
+    };
     let folders = serde_json::to_string(folders)?;
     conn.execute(
-        "INSERT INTO people(name,password,folders,created) VALUES(?1,?2,?3,?4)
-         ON CONFLICT(name) DO UPDATE SET password=?2, folders=?3",
-        params![name, hash, folders, db::now()],
+        "INSERT INTO people(name,password,folders,created,role) VALUES(?1,?2,?3,?4,?5)
+         ON CONFLICT(name) DO UPDATE SET password=CASE WHEN ?2='' THEN password ELSE ?2 END, folders=?3, role=?5",
+        params![name, hash, folders, db::now(), role.word()],
     )?;
     let id: i64 = conn.query_row("SELECT id FROM people WHERE name=?1", [name], |r| r.get(0))?;
     conn.execute("DELETE FROM sessions WHERE who=?1", [id])?;
     Ok(id)
+}
+
+/// A one-time link for a person to choose their own password: the token, valid for a day.
+/// Only its hash is kept.
+pub fn new_invite(conn: &Connection, id: i64) -> Result<String> {
+    let mut secret = [0u8; 24];
+    rand::fill(&mut secret);
+    let token = hex::encode(secret);
+    let until = db::now() + 86_400;
+    let mut stored = token_hash(&token);
+    stored.extend_from_slice(&until.to_le_bytes());
+    conn.execute(
+        "UPDATE people SET invite=?2 WHERE id=?1",
+        params![id, stored],
+    )?;
+    Ok(token)
+}
+
+/// Uses a one-time link: sets the password and ends the link. The person's name when it worked.
+pub fn use_invite(conn: &Connection, token: &str, password: &str) -> Result<Option<(i64, String)>> {
+    let hash = hash_password(password)?;
+    let want = token_hash(token);
+    let rows: Vec<(i64, String, Vec<u8>)> = conn
+        .prepare("SELECT id,name,invite FROM people WHERE invite IS NOT NULL")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    for (id, name, stored) in rows {
+        if stored.len() == 40 && stored[..32] == want[..] {
+            let until = i64::from_le_bytes(stored[32..].try_into().unwrap());
+            if until < db::now() {
+                return Ok(None);
+            }
+            conn.execute(
+                "UPDATE people SET password=?2, invite=NULL WHERE id=?1",
+                params![id, hash],
+            )?;
+            conn.execute("DELETE FROM sessions WHERE who=?1", [id])?;
+            return Ok(Some((id, name)));
+        }
+    }
+    Ok(None)
+}
+
+/// The name a one-time link is for, while it can be used.
+pub fn invite_name(conn: &Connection, token: &str) -> Result<Option<String>> {
+    let want = token_hash(token);
+    let rows: Vec<(String, Vec<u8>)> = conn
+        .prepare("SELECT name,invite FROM people WHERE invite IS NOT NULL")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    Ok(rows.into_iter().find_map(|(name, stored)| {
+        (stored.len() == 40
+            && stored[..32] == want[..]
+            && i64::from_le_bytes(stored[32..].try_into().unwrap()) >= db::now())
+        .then_some(name)
+    }))
+}
+
+/// Removes a person: their sessions end at once. What they moved stays in the Safe Bin.
+pub fn remove_person(conn: &Connection, id: i64) -> Result<bool> {
+    conn.execute("DELETE FROM sessions WHERE who=?1", [id])?;
+    Ok(conn.execute("DELETE FROM people WHERE id=?1", [id])? > 0)
 }
 
 /// The family member's id when the name and password are right.
@@ -126,6 +228,9 @@ pub fn family_login(conn: &Connection, name: &str, password: &str) -> Result<Opt
     let Some((id, stored)) = row else {
         return Ok(None);
     };
+    if stored.is_empty() {
+        return Ok(None);
+    }
     let hash = PasswordHash::new(&stored).map_err(|e| anyhow!("stored password: {e}"))?;
     Ok(Argon2::default()
         .verify_password(password.as_bytes(), &hash)
@@ -135,13 +240,24 @@ pub fn family_login(conn: &Connection, name: &str, password: &str) -> Result<Opt
 
 /// A family member's name and folders.
 pub fn family(conn: &Connection, id: i64) -> Result<Option<(String, Vec<String>)>> {
-    let row: Option<(String, String)> = conn
-        .query_row("SELECT name,folders FROM people WHERE id=?1", [id], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
+    Ok(person(conn, id)?.map(|(name, folders, _)| (name, folders)))
+}
+
+/// A person's name, folders and role.
+pub fn person(conn: &Connection, id: i64) -> Result<Option<(String, Vec<String>, Role)>> {
+    let row: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT name,folders,role FROM people WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
         .optional()?;
     Ok(match row {
-        Some((name, folders)) => Some((name, serde_json::from_str(&folders)?)),
+        Some((name, folders, role)) => Some((
+            name,
+            serde_json::from_str(&folders)?,
+            Role::from_word(&role).unwrap_or(Role::Viewer),
+        )),
         None => None,
     })
 }
@@ -211,11 +327,34 @@ struct Tries {
     last: Instant,
 }
 
-/// Counts wrong passwords per address, and for everybody together.
+/// One name (the owner's is "") stops after this many times `max_failures` wrong tries from
+/// all addresses together; everybody together after `EVERYBODY` times. Both are far above what
+/// a family types, so a few machines guessing cannot lock the owner out (security finding 8).
+const ONE_NAME: u32 = 20;
+const EVERYBODY: u32 = 60;
+/// Address and name pairs that logged in, remembered at most this many.
+const KNOWN: usize = 1024;
+
+/// The key of a name, the same however it is typed; an invite link has its own.
+pub const INVITE: &str = "\u{1}invite";
+
+#[derive(Default)]
+struct Counts {
+    /// Wrong tries per address and name.
+    tries: HashMap<(IpAddr, String), Tries>,
+    /// An address where this name logged in: others guessing that name do not lock it here.
+    known: HashSet<(IpAddr, String)>,
+}
+
+/// Counts wrong passwords per address, per name, and for everybody together.
 pub struct Guard {
     max_failures: u32,
     lockout: Duration,
-    by_peer: Mutex<HashMap<IpAddr, Tries>>,
+    counts: Mutex<Counts>,
+}
+
+fn name_key(name: &str) -> String {
+    name.trim().to_lowercase().chars().take(64).collect()
 }
 
 impl Guard {
@@ -223,22 +362,36 @@ impl Guard {
         Guard {
             max_failures: login.max_failures,
             lockout: Duration::from_secs(login.lockout_minutes * 60),
-            by_peer: Mutex::new(HashMap::new()),
+            counts: Mutex::new(Counts::default()),
         }
     }
 
-    /// None when this address, or everybody, has guessed wrong too often. Counts the try as
-    /// failed at once, so that many tries at the same moment cannot slip through.
-    /// The answer is how many tries failed before this one.
-    pub fn start_try(&self, peer: IpAddr) -> Option<u32> {
-        let mut map = self.by_peer.lock().unwrap();
-        map.retain(|_, t| t.last.elapsed() < self.lockout);
-        let everybody: u32 = map.values().map(|t| t.failures).sum();
-        let own = map.get(&peer).map_or(0, |t| t.failures);
-        if own >= self.max_failures || everybody >= self.max_failures * 6 {
+    /// None when this address has guessed wrong too often, or this name or everybody far too
+    /// often. Counts the try as failed at once, so that many tries at the same moment cannot
+    /// slip through. The answer is how many tries from this address failed before this one.
+    pub fn start_try(&self, peer: IpAddr, name: &str) -> Option<u32> {
+        let name = name_key(name);
+        let mut counts = self.counts.lock().unwrap();
+        counts.tries.retain(|_, t| t.last.elapsed() < self.lockout);
+        let (mut own, mut by_name, mut everybody) = (0, 0, 0);
+        for ((p, n), t) in &counts.tries {
+            everybody += t.failures;
+            if *p == peer {
+                own += t.failures;
+            }
+            if *n == name {
+                by_name += t.failures;
+            }
+        }
+        let known = counts.known.contains(&(peer, name.clone()));
+        if own >= self.max_failures
+            || (!known
+                && (by_name >= self.max_failures * ONE_NAME
+                    || everybody >= self.max_failures * EVERYBODY))
+        {
             return None;
         }
-        let tries = map.entry(peer).or_insert(Tries {
+        let tries = counts.tries.entry((peer, name)).or_insert(Tries {
             failures: 0,
             last: Instant::now(),
         });
@@ -247,8 +400,14 @@ impl Guard {
         Some(own)
     }
 
-    pub fn succeeded(&self, peer: IpAddr) {
-        self.by_peer.lock().unwrap().remove(&peer);
+    pub fn succeeded(&self, peer: IpAddr, name: &str) {
+        let key = (peer, name_key(name));
+        let mut counts = self.counts.lock().unwrap();
+        counts.tries.remove(&key);
+        if counts.known.len() >= KNOWN {
+            counts.known.clear();
+        }
+        counts.known.insert(key);
     }
 }
 
@@ -302,22 +461,60 @@ mod tests {
         let guard = Guard::new(&LoginConfig::default());
         let peer: IpAddr = "192.0.2.5".parse().unwrap();
         for n in 0..5 {
-            assert_eq!(guard.start_try(peer), Some(n));
+            assert_eq!(guard.start_try(peer, ""), Some(n));
         }
-        assert_eq!(guard.start_try(peer), None);
+        assert_eq!(guard.start_try(peer, ""), None);
         let other: IpAddr = "192.0.2.6".parse().unwrap();
-        assert_eq!(guard.start_try(other), Some(0));
-        guard.succeeded(other);
-        assert_eq!(guard.start_try(other), Some(0));
+        assert_eq!(guard.start_try(other, ""), Some(0));
+        guard.succeeded(other, "");
+        assert_eq!(guard.start_try(other, ""), Some(0));
     }
 
     #[test]
-    fn many_addresses_lock_everybody() {
+    fn wrong_tries_from_other_addresses_do_not_lock_out_the_owner() {
         let guard = Guard::new(&LoginConfig::default());
-        for i in 0..30u8 {
-            let peer: IpAddr = format!("192.0.2.{i}").parse().unwrap();
-            assert!(guard.start_try(peer).is_some());
+        for i in 30..36u8 {
+            let peer: IpAddr = format!("127.0.0.{i}").parse().unwrap();
+            for _ in 0..5 {
+                assert!(guard.start_try(peer, "").is_some());
+            }
         }
-        assert!(guard.start_try("192.0.2.99".parse().unwrap()).is_none());
+        assert!(guard.start_try("127.0.0.99".parse().unwrap(), "").is_some());
+    }
+
+    #[test]
+    fn many_addresses_lock_a_name_and_then_everybody() {
+        let guard = Guard::new(&LoginConfig::default());
+        let home: IpAddr = "192.0.2.200".parse().unwrap();
+        assert_eq!(guard.start_try(home, ""), Some(0));
+        guard.succeeded(home, "");
+        // 100 wrong tries at the owner's name, 5 from each of 20 addresses.
+        for i in 0..100u32 {
+            let peer: IpAddr = format!("192.0.2.{}", i / 5).parse().unwrap();
+            assert!(guard.start_try(peer, "").is_some(), "try {i}");
+        }
+        assert!(guard.start_try("192.0.2.99".parse().unwrap(), "").is_none());
+        assert!(
+            guard
+                .start_try("192.0.2.99".parse().unwrap(), "Asha")
+                .is_some()
+        );
+        assert!(
+            guard.start_try(home, "").is_some(),
+            "where the owner logged in before"
+        );
+        // Everybody together: 300 wrong tries over many names and addresses (102 so far).
+        for i in 0..198u32 {
+            let peer: IpAddr = format!("198.51.100.{}", i / 5).parse().unwrap();
+            assert!(
+                guard.start_try(peer, &format!("name {i}")).is_some(),
+                "try {i}"
+            );
+        }
+        assert!(
+            guard
+                .start_try("203.0.113.1".parse().unwrap(), "Neha")
+                .is_none()
+        );
     }
 }

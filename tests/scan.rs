@@ -552,3 +552,25 @@ fn small_files_do_not_pay_for_a_whole_chunk() {
     // 200 kB at 10 MB/s; paying a chunk each would take 21 s.
     assert!(start.elapsed() < Duration::from_secs(3));
 }
+
+#[test]
+fn the_reader_opens_only_plain_names_inside_its_folder() {
+    let place = Place::new();
+    place.put("inside/a.txt", b"inside");
+    place.put("outside.txt", b"outside");
+    let tree = tidydrive::fsread::Tree::open(&place.root().join("inside")).unwrap();
+    let top = tree.folder(&[]).unwrap();
+    assert!(top.stat(b"a.txt").is_ok());
+    for bad in [
+        &b""[..],
+        b".",
+        b"..",
+        b"../outside.txt",
+        b"a/b",
+        b"/etc",
+        b"a\0b",
+    ] {
+        assert!(top.stat(bad).is_err(), "stat {bad:?}");
+        assert!(tree.folder(&[bad.to_vec()]).is_err(), "folder {bad:?}");
+    }
+}

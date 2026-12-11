@@ -1,3 +1,4 @@
+import { acted, noteProblem, watched } from "./live";
 export interface Progress {
   state: "never" | "running" | "done" | "failed";
   phase: string | null;
@@ -62,6 +63,8 @@ export interface Copy {
   role: "keep" | "extra" | "link" | "in_extra" | "in_kept" | "protected" | "leave" | "check" | "both";
   hash?: string | null;
   inode?: number;
+  /** Set while the copy, or a folder above it, waits in the Safe Bin. */
+  bin?: { batch: string; n: number; purgeAfter: number | null; onlyCopy: boolean };
 }
 
 export interface Home {
@@ -136,6 +139,8 @@ export interface FolderNode {
   bytes: number;
   label: Label | null;
   leave: string | null;
+  /** Every file in it, however deep, is an only copy. */
+  only: boolean;
   /** It has folders in it. */
   more: boolean;
 }
@@ -165,6 +170,8 @@ export interface FolderRow {
   hollow: boolean;
   text: string;
   group: number | null;
+  /** A folder where every file, however deep, is an only copy. */
+  only?: boolean;
 }
 
 export interface ByFolder extends Folder {
@@ -231,6 +238,8 @@ export interface PlanRow {
 export interface Plan {
   scanned: boolean;
   files: number;
+  /** Extra copies of this kind that wait in the Safe Bin already. */
+  binned: number;
   bytes: number;
   folders: number;
   more: { files: number; bytes: number } | null;
@@ -399,6 +408,9 @@ export interface ExportJob {
 
 export interface Me {
   owner: boolean;
+  role: "owner" | "family" | "viewer";
+  /** Sees the whole tree (the owner, or a viewer of everything). */
+  everything: boolean;
   name: string;
   ownerName: string;
   folders: string[];
@@ -458,7 +470,8 @@ export type Ask =
   | { kind: "probably" }
   | { kind: "groups"; groups: number[] }
   | { kind: "members"; members: [number, number][] }
-  | { kind: "only_copy"; item_kind: "file" | "folder"; item: number };
+  | { kind: "only_copy"; item_kind: "file" | "folder"; item: number }
+  | { kind: "folder"; dir: number };
 
 export interface MovePlan {
   id: string;
@@ -472,6 +485,11 @@ export interface MovePlan {
   onlyCopy: boolean;
   needsDialog: boolean;
   button: string;
+  /** The word MOVE must be typed too. */
+  typed?: boolean;
+  keptIn?: string[];
+  folder?: string | null;
+  ask?: string;
   leftOut: string[];
   leftOutCount: number;
   items: { group: number; kind: "file" | "folder"; path: string; files: number; bytes: number; confidence: string; keep: string | null }[];
@@ -504,6 +522,8 @@ export interface HistoryLine {
   batch: string;
   text: string;
   detail: unknown;
+  /** The line's button (Put back, Undo merge) still has something to do. */
+  open: boolean;
 }
 
 export interface RestorePoint {
@@ -540,20 +560,274 @@ async function answer<T>(response: Response): Promise<T> {
   return body as T;
 }
 
-export async function get<T>(path: string): Promise<T> {
-  return answer<T>(await fetch(path));
+/** `quiet`: asked by the page on its own (every few seconds), so nobody is waiting for it. */
+export async function get<T>(path: string, quiet = false): Promise<T> {
+  const work = reach(path).then((r) => answer<T>(r));
+  return quiet ? work : watched(work);
 }
 
-export async function send<T = { ok: boolean }>(path: string, body: unknown = {}): Promise<T> {
-  return answer<T>(
-    await fetch(path, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-TidyDrive": "1" },
-      body: JSON.stringify(body),
-    }),
-  );
+/** `asks`: a question with a long body that changes nothing, so no button works and no figure is asked for again. */
+export async function send<T = { ok: boolean }>(path: string, body: unknown = {}, asks = false): Promise<T> {
+  const work = async () =>
+    answer<T>(
+      await reach(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-TidyDrive": "1" },
+        body: JSON.stringify(body),
+      }),
+    );
+  return asks ? work() : acted(work);
+}
+
+/** The request itself. When the server cannot be reached at all, the whole page is told. */
+async function reach(path: string, how?: RequestInit): Promise<Response> {
+  try {
+    const response = await fetch(path, how);
+    window.dispatchEvent(new CustomEvent("td:reached", { detail: true }));
+    return response;
+  } catch {
+    window.dispatchEvent(new CustomEvent("td:reached", { detail: false }));
+    throw new Error("The server did not answer. Nothing was changed.");
+  }
 }
 
 export function problemText(e: unknown): string {
-  return e instanceof Error ? e.message : "Something went wrong.";
+  return noteProblem(e instanceof Error ? e.message : "Something went wrong.");
+}
+
+// ---- The Folders screen ----
+
+export type MarkWord = "main" | "in_main" | "holds_main" | "whole" | "partly" | "only" | "copies" | "unchecked" | "binned" | "empty";
+
+export interface Roll {
+  mark: MarkWord;
+  files: number;
+  bytes: number;
+  size: number;
+  only: number;
+  onlyBytes: number;
+  copies: number;
+  copyBytes: number;
+  inMain: number;
+  inMainBytes: number;
+  unchecked: number;
+  /** Empty files, not counted in `files`. */
+  empty: number;
+  binned: number;
+  binnedBytes: number;
+  mainsCount: number;
+  wholeOf: string | null;
+  chiefMain: string | null;
+  chiefMainDir: number | null;
+  mainOf: string | null;
+  partOfCopy: boolean;
+}
+
+export interface TreeNode {
+  id: number;
+  name: string;
+  path: string;
+  more: boolean;
+  leave: string | null;
+  protected: string | null;
+  suggested: boolean;
+  twin: string | null;
+  own: string | null;
+  person: string | null;
+  shared: boolean;
+  inside: boolean;
+  /** The person may decide about it: the owner anywhere, family in their own folders. */
+  mine: boolean;
+  roll: Roll;
+}
+
+export interface TreeAnswer {
+  folder: TreeNode;
+  top: boolean;
+  crumbs: { id: number; name: string; mark: MarkWord }[];
+  children: TreeNode[];
+  topOfCopy: { id: number; path: string; name: string } | null;
+  summary: { total: number; toDecide: number; done: number; next: { id: number; name: string; bytes: number } | null } | null;
+  root: string;
+}
+
+export interface TreeFile {
+  kind: "file";
+  id: number;
+  name: string;
+  size: number;
+  modified: number;
+  state: "only" | "main" | "copy" | "unchecked" | "empty" | "binned";
+  where: string | null;
+  whereDir: number | null;
+}
+
+export type TreeRow = (TreeNode & { kind: "folder" }) | TreeFile;
+
+export interface TreeRows {
+  rows: TreeRow[];
+  total: number;
+  page: number;
+  pages: number;
+  onlyHere: number;
+  copiesHere: number;
+}
+
+export interface Proof {
+  id: number;
+  path: string;
+  said: string;
+  roll: Roll;
+  scanAt: number | null;
+  retention: number;
+  leave: string | null;
+  protected: string | null;
+  own: string | null;
+  suggested: boolean;
+  twin: string | null;
+  why?: string | null;
+  counterpart?: { id: number; path: string; said: string; files: number; bytes: number; identical: number; onlyThere: number };
+  topOfCopy?: { id: number; said: string; files: number; bytes: number };
+  bin?: { batch: string; files: number; bytes: number; purgeAfter: number | null }[];
+  canMove: boolean;
+  words: string;
+}
+
+export interface MainChange {
+  id: number;
+  said: string;
+  name: string;
+  before: MarkWord;
+  after: MarkWord;
+  inMainBefore: number;
+  inMainAfter: number;
+  files: number;
+  bytes: number;
+}
+
+export interface MainPreview {
+  id: number;
+  path: string;
+  changes: MainChange[];
+  twin: string | null;
+  files: number;
+}
+
+export interface MainSet {
+  ok: boolean;
+  id: number;
+  name: string;
+  was: string;
+  changes: MainChange[];
+  text: string;
+  twin: string | null;
+}
+
+// ---- People ----
+
+export interface Person {
+  id: number;
+  name: string;
+  folders: string[];
+  role: "family" | "viewer";
+  hasPassword: boolean;
+  /** A one-time link is open. */
+  invite: boolean;
+  created: number;
+  lastSeen: number | null;
+}
+
+/** Two family members whose folders hold the same files. Only the owner sees these. */
+export interface CrossPair {
+  a: number;
+  aName: string;
+  b: number;
+  bName: string;
+  files: number;
+  bytes: number;
+  aFolder: string;
+  bFolder: string;
+}
+
+export interface PeoplePage {
+  people: Person[];
+  shared: string[];
+  pairs: CrossPair[];
+}
+
+export interface PersonNote {
+  id: number;
+  path: string;
+  other: string;
+  files: number;
+  bytes: number;
+  text: string;
+}
+
+// ---- Copy into a Main folder, and Merge ----
+export interface CopyPlanAnswer {
+  id: number;
+  kind: "gather" | "merge";
+  source: string;
+  target: string;
+  dest: string;
+  sourceName: string;
+  targetName: string;
+  files: number;
+  bytes: number;
+  free: number;
+  already: number;
+  /** Of `already`, the files only twice in the folder that goes. */
+  twins: number;
+  empty: number;
+  hidden: number;
+  renamed: string[];
+  recent: string[];
+  recentCount: number;
+  /** Merge: files of the folder that goes changed in the last day; the Safe Bin leaves them. */
+  fresh: number;
+  sourceFiles: number;
+  targetFiles: number;
+  after: number;
+  newName: string | null;
+  names: string[];
+  retention: number;
+  button: string;
+  typed: boolean;
+  lines: string[];
+  sample: { from: string; to: string; size: number }[];
+}
+
+export type CopyStep = "snapshot" | "copy" | "check" | "scan" | "bin" | "tidy" | "rename" | "end";
+
+export interface CopyJob {
+  id: number;
+  kind: "gather" | "merge";
+  by: string;
+  state: "planned" | "waiting" | "running" | "done" | "failed";
+  step: CopyStep;
+  source: string;
+  target: string;
+  dest: string;
+  sourceName: string;
+  targetName: string;
+  newName: string | null;
+  files: number;
+  bytes: number;
+  doneFiles: number;
+  doneBytes: number;
+  clonedBytes: number;
+  created: number;
+  started: number | null;
+  finished: number | null;
+  message: string;
+  batch: string | null;
+  undone: boolean;
+  renamed: string | null;
+}
+
+export interface MainChoice {
+  id: number;
+  path: string;
+  name: string;
 }

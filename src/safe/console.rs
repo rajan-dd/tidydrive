@@ -14,7 +14,8 @@ pub const USAGE: &str = "Usage:
   tidydrive safebin put-back BATCH [ITEM] [--config FILE]
   tidydrive clean-up sure|probably|groups G,G|members G:I,G:I|only file:ID|only folder:ID
                      [--days 30|90|180|365|never] [--confirm \"Move N files to the Safe Bin\"] [--config FILE]
-  tidydrive add-family NAME FOLDER [FOLDER...] [--config FILE]   (the password comes on standard input)";
+  tidydrive add-family NAME FOLDER [FOLDER...] [--config FILE]   (the password comes on standard input)
+  tidydrive add-viewer NAME [FOLDER...] [--config FILE]   (looks only; no folder = sees everything; password on standard input)";
 
 fn engine(config: &Config) -> Engine {
     Engine::new(config, clock::from_env())
@@ -304,8 +305,18 @@ pub fn clean_up(config: &Config, args: &[String]) -> Result<ExitCode> {
 }
 
 pub fn add_family(config: &Config, args: &[String]) -> Result<ExitCode> {
+    add_person(config, args, crate::auth::Role::Family)
+}
+
+/// A person who can look at everything (or at the folders named) and change nothing.
+pub fn add_viewer(config: &Config, args: &[String]) -> Result<ExitCode> {
+    add_person(config, args, crate::auth::Role::Viewer)
+}
+
+fn add_person(config: &Config, args: &[String], role: crate::auth::Role) -> Result<ExitCode> {
     let (name, folders) = args.split_first().context(USAGE)?;
-    if folders.is_empty() || name.trim().is_empty() || name.chars().count() > 40 {
+    let family = role == crate::auth::Role::Family;
+    if (family && folders.is_empty()) || name.trim().is_empty() || name.chars().count() > 40 {
         bail!("{USAGE}");
     }
     for f in folders {
@@ -318,11 +329,19 @@ pub fn add_family(config: &Config, args: &[String]) -> Result<ExitCode> {
     let password = password.trim_end_matches(['\r', '\n']);
     config.prepare_data_dir()?;
     let conn = crate::db::create(&config.db_path())?;
-    crate::auth::set_family(&conn, name.trim(), folders, password)?;
-    println!(
-        "{} can log in now, for {}.",
-        name.trim(),
+    crate::auth::set_person(&conn, name.trim(), role, folders, Some(password))?;
+    let what = if folders.is_empty() {
+        "everything".to_string()
+    } else {
         folders.join(", ")
-    );
+    };
+    if family {
+        println!("{} can log in now, for {what}.", name.trim());
+    } else {
+        println!(
+            "{} can log in now and look at {what}. Nothing can be changed.",
+            name.trim()
+        );
+    }
     Ok(ExitCode::SUCCESS)
 }

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { get, problemText, type Copy, type Run, type Skipped } from "../api";
   import { count, plural, REASONS, size, when } from "../words";
+  import Icon from "./Icon.svelte";
   import Notice from "./Notice.svelte";
 
   let runs = $state<Run[]>([]);
@@ -39,62 +40,80 @@
 </script>
 
 <h1>Advanced</h1>
+<p class="lead">The scans that ran, the hashes behind one finding, and every file or folder that was not compared, with the reason.</p>
 {#if problem}<Notice text={problem} />{/if}
 
-<section class="card">
-  <h2>Scans</h2>
-  {#if runs.length === 0}<p>No scan has run yet.</p>{/if}
-  <ul class="plain">
-    {#each runs as r (r.id)}
-      <li>
-        <b>{when(r.started)}</b>
-        {r.state === "running" ? `running, step ${r.phase}` : `${r.state} ${when(r.finished)}`}:
-        {plural(r.files, "file", "files")}, {plural(r.dirs, "folder", "folders")}, {size(r.bytes)} read
-        {#if r.message}<span class="tag bad">{r.message}</span>{/if}
-      </li>
-    {/each}
-  </ul>
-</section>
-
-<section class="card">
-  <h2>Hashes of one finding</h2>
-  <form class="filters short" onsubmit={showHashes}>
-    <label>Finding number (from its address) <input type="number" min="1" required bind:value={wanted} /></label>
-    <button data-key="Enter">Show</button>
-  </form>
-  {#if hashes}
-    <p class="hash">{hashes.kind === "file" ? "BLAKE3" : "Folder fingerprint"}: {hashes.hash}</p>
-    <ul>
-      {#each hashes.list as c, n (n)}
-        <li class="path">{c.fullPath}{hashes.kind === "file" ? ` (inode ${c.inode})` : ""}</li>
-      {/each}
-    </ul>
-  {/if}
-</section>
-
-<section class="card">
-  <h2>Not compared</h2>
-  {#if skipped}
-    <label>
-      Reason
-      <select bind:value={reason} onchange={() => (page = 0)}>
-        <option value="">All reasons</option>
-        {#each Object.entries(skipped.counts) as [key, n] (key)}
-          <option value={key}>{REASONS[key] ?? key} ({count(n)})</option>
+<div class="fill two-cols">
+  <div class="col">
+    <section class="card stack grow">
+      <h2>Scans <span class="muted">the newest first</span></h2>
+      <ul class="plain scroll rows">
+        {#each runs as r (r.id)}
+          <li class="line-row" data-row tabindex="-1" title={r.message ?? undefined}>
+            <span class={["chip", r.state === "running" ? "warning" : r.message ? "bad" : "keep"]}>{r.state === "running" ? `running, step ${r.phase}` : r.state}</span>
+            <span class="name"><b>{when(r.started)}</b> <span class="muted">{r.state === "running" ? "" : `ended ${when(r.finished)} · `}{plural(r.files, "file", "files")}, {plural(r.dirs, "folder", "folders")}, {size(r.bytes)} read{r.message ? ` · ${r.message}` : ""}</span></span>
+          </li>
         {/each}
-      </select>
-    </label>
-    {#if skipped.hidden}<p class="muted">{plural(skipped.hidden, "entry is", "entries are")} hidden (private folders).</p>{/if}
-    <ul>
-      {#each skipped.rows as row, n (n)}
-        <li><span class="path">{row.path}</span> <span class="tag">{REASONS[row.reason] ?? row.reason}</span></li>
-      {/each}
-    </ul>
-    <div class="pager">
-      {#if page > 0}<button class="quiet small" data-key="Alt+B" onclick={() => (page -= 1)}>Back</button>{/if}
-      {#if (page + 1) * skipped.pageSize < shown}
-        <button class="quiet small" data-key="Alt+N" onclick={() => (page += 1)}>Next</button>
+        {#if runs.length === 0}<li class="line-row muted">No scan has run yet.</li>{/if}
+      </ul>
+    </section>
+    <section class="card stack hashes">
+      <form class="toolbar" onsubmit={showHashes}>
+        <b>Hashes of one finding</b>
+        <label class="inline">Number <input type="number" min="1" required placeholder="from its address" bind:value={wanted} /></label>
+        <button class="small" data-key="Enter">Show</button>
+      </form>
+      {#if hashes}
+        <div class="scroll shown">
+          <p class="hash">{hashes.kind === "file" ? "BLAKE3" : "Folder fingerprint"}: {hashes.hash}</p>
+          <ul class="plain">
+            {#each hashes.list as c, n (n)}
+              <li class="path">{c.fullPath}{hashes.kind === "file" ? ` (inode ${c.inode})` : ""}</li>
+            {/each}
+          </ul>
+        </div>
+      {/if}
+    </section>
+  </div>
+  <section class="card stack">
+    <div class="toolbar">
+      <b>Not compared</b>
+      {#if skipped}
+        <label class="offscreen" for="skip-reason">Reason</label>
+        <select id="skip-reason" class="grow" bind:value={reason} onchange={() => (page = 0)}>
+          <option value="">All reasons ({count(Object.values(skipped.counts).reduce((a, b) => a + b, 0))})</option>
+          {#each Object.entries(skipped.counts) as [key, n] (key)}
+            <option value={key}>{REASONS[key] ?? key} ({count(n)})</option>
+          {/each}
+        </select>
       {/if}
     </div>
-  {/if}
-</section>
+    {#if skipped}
+      <ul class="plain scroll rows">
+        {#each skipped.rows as row, n (n)}
+          <li class="line-row"><span class="name path" title={row.path}>{row.path}</span><span class="tag">{REASONS[row.reason] ?? row.reason}</span></li>
+        {/each}
+        {#if skipped.rows.length === 0}<li class="line-row muted">Nothing was left out.</li>{/if}
+      </ul>
+      <p class="foot muted">
+        <span>{count(shown)} in all{skipped.hidden ? ` · ${plural(skipped.hidden, "entry is", "entries are")} hidden (private folders)` : ""}</span>
+        <span class="pager">
+          {#if page > 0}<button class="quiet small" data-key="Alt+B" onclick={() => (page -= 1)}><Icon name="back" />Back</button>{/if}
+          <span>Page {page + 1} of {Math.max(1, Math.ceil(shown / skipped.pageSize))}</span>
+          {#if (page + 1) * skipped.pageSize < shown}
+            <button class="quiet small" data-key="Alt+N" onclick={() => (page += 1)}>Next<Icon name="next" /></button>
+          {/if}
+        </span>
+      </p>
+    {/if}
+  </section>
+</div>
+
+<style>
+  .hashes { flex: 0 1 auto; max-height: 45%; }
+  .shown { padding: 0.4rem 0.75rem; }
+  .shown p, .shown ul { margin: 0; }
+  .shown li { font-size: 0.92rem; }
+  .line-row .tag { flex: none; }
+  .toolbar .inline input[type="number"] { width: 10rem; }
+</style>

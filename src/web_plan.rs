@@ -208,7 +208,7 @@ async fn set_label(State(app): Shared, Json(s): Json<SetLabel>) -> Answer {
             }
             Change::Twin(_) => Err(problem(
                 StatusCode::CONFLICT,
-                "Another Home is nearly the same. Only one of them can be Home.",
+                "Another Main folder is nearly the same. Only one of them can be a Main folder.",
             )),
             Change::Same => Err(problem(
                 StatusCode::CONFLICT,

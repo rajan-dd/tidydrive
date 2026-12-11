@@ -18,6 +18,12 @@ pub struct Place {
     pub dir: tempfile::TempDir,
 }
 
+impl Default for Place {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Place {
     pub fn new() -> Place {
         let place = Place {

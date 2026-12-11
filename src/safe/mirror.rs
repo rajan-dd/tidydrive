@@ -119,6 +119,53 @@ fn insert(conn: &Connection, batch: &str, by: &str, s: &ItemState) -> Result<()>
     Ok(())
 }
 
+/// The index ids of what is now in the Safe Bin: whole folders, and single files. The index
+/// still lists them until the next scan ends, so the pages leave these out.
+pub fn in_bin_ids(
+    conn: &Connection,
+    root_id: i64,
+) -> Result<(
+    std::collections::HashSet<i64>,
+    std::collections::HashSet<i64>,
+)> {
+    let mut dirs = std::collections::HashSet::new();
+    let mut files = std::collections::HashSet::new();
+    // Many binned files share a folder: each folder is looked up once.
+    let mut folder: std::collections::HashMap<Vec<u8>, Option<i64>> =
+        std::collections::HashMap::new();
+    for path in in_bin_paths(conn)? {
+        let (above, name) = match path.iter().rposition(|b| *b == b'/') {
+            Some(cut) => (&path[..cut], &path[cut + 1..]),
+            None => (&b""[..], &path[..]),
+        };
+        let up = match folder.get(above) {
+            Some(d) => *d,
+            None => {
+                let d = crate::db::dir_at(conn, root_id, above)?;
+                folder.insert(above.to_vec(), d);
+                d
+            }
+        };
+        let Some(up) = up else { continue };
+        if let Some(d) = conn
+            .prepare_cached("SELECT id FROM dirs WHERE root_id=?1 AND parent_id=?2 AND name=?3")?
+            .query_row(params![root_id, up, name], |r| r.get::<_, i64>(0))
+            .optional()?
+        {
+            dirs.insert(d);
+            continue;
+        }
+        if let Some(f) = conn
+            .prepare_cached("SELECT id FROM files WHERE dir_id=?1 AND name=?2")?
+            .query_row(params![up, name], |r| r.get::<_, i64>(0))
+            .optional()?
+        {
+            files.insert(f);
+        }
+    }
+    Ok((dirs, files))
+}
+
 /// Paths now in the Safe Bin, so a new Plan leaves them out.
 pub fn in_bin_paths(conn: &Connection) -> Result<std::collections::HashSet<Vec<u8>>> {
     let mut stmt = conn.prepare(&format!(

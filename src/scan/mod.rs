@@ -40,12 +40,18 @@ pub struct Scan<'a> {
     last_commit: Instant,
 }
 
-/// Ends the program after so many commits. Only for the resume test.
+/// Ends the program after so many commits. Only for the resume test, and only in a test build.
+#[cfg(feature = "testing")]
 fn test_abort_after() -> Option<u64> {
     std::env::var("TIDYDRIVE_TEST_ABORT_AFTER_BATCHES")
         .ok()?
         .parse()
         .ok()
+}
+
+#[cfg(not(feature = "testing"))]
+fn test_abort_after() -> Option<u64> {
+    None
 }
 
 pub fn root_id(conn: &Connection, config: &Config) -> Result<i64> {

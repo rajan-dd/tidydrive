@@ -7,6 +7,6 @@
 </script>
 
 <!-- One for each row, never two. Hollow means probably. -->
-<span class={["verdict", word, hollow && "hollow"]}>
-  <Icon name={BADGES[word].icon} />{BADGES[word].text}{#if hollow}<span class="offscreen">, probably</span>{/if}
+<span class={["verdict", word, hollow && "hollow"]} title={BADGES[word].text}>
+  <Icon name={BADGES[word].icon} /><span class="word">{BADGES[word].text}</span>{#if hollow}<span class="offscreen">, probably</span>{/if}
 </span>

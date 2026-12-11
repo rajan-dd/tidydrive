@@ -6,11 +6,12 @@
   import Sureness from "./Sureness.svelte";
   import PathText from "./PathText.svelte";
 
-  let { finding }: { finding: Finding } = $props();
+  // With `pick`, choosing a row shows it beside the list instead of leaving the list.
+  let { finding, pick, on = false }: { finding: Finding; pick?: (id: number) => boolean; on?: boolean } = $props();
 </script>
 
-<li class="finding">
-  <a href={`#/finding/${finding.id}`}>
+<li class={["finding", on && "on"]}>
+  <a href={`#/finding/${finding.id}`} aria-current={on ? "true" : undefined} onclick={(e) => { if (pick?.(finding.id)) e.preventDefault(); }}>
     <span class={["badge", finding.kind]}><Icon name={finding.kind} /></span>
     <span class="what">
       <span class="lines">

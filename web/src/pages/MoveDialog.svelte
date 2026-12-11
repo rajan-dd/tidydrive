@@ -1,6 +1,6 @@
 <script lang="ts">
   import { problemText, send, type Ask, type Me, type MoveOutcome, type MovePlan } from "../api";
-  import { keptFor, plural, size } from "../words";
+  import { plural, size } from "../words";
   import Icon from "./Icon.svelte";
 
   let { ask, me, done, close }: {
@@ -16,6 +16,7 @@
   let plan = $state<MovePlan | null>(null);
   let problem = $state("");
   let busy = $state(false);
+  let making = $state(true);
   let outcome = $state<MoveOutcome | null>(null);
 
   $effect(() => {
@@ -26,14 +27,22 @@
   $effect(() => {
     const want = days;
     let late = false;
-    plan = null;
+    // The Plan shown stays in place, dimmed, until the new one is here: nothing jumps.
+    making = true;
     problem = "";
     send<MovePlan>("/api/cleanup/plan", { ask, days: want }).then(
       (p) => {
-        if (!late) plan = p;
+        if (!late) {
+          plan = p;
+          making = false;
+        }
       },
       (e) => {
-        if (!late) problem = problemText(e);
+        if (!late) {
+          plan = null;
+          making = false;
+          problem = problemText(e);
+        }
       },
     );
     return () => {
@@ -75,55 +84,61 @@
         <button type="button" data-key="Esc" onclick={() => dialog?.close()}>Close</button>
       </div>
     {:else}
-      <p>Moving to the Safe Bin is a rename on the same disk: nothing is deleted, and everything can be put back.</p>
+      {#if plan}
+        <div class={["plan", making && "making"]}>
+          <p class="lead-in"><b>{plan.text}</b></p>
+          {#if plan.onlyCopy}
+            <p class="proof bad" role="alert"><Icon name="warn" /><span><b>This is the only copy.</b> It stays in the Safe Bin until you delete it by hand.</span></p>
+          {/if}
+          <ul class="plain small-list">
+            {#each plan.items.slice(0, 12) as it, i (i)}
+              <li>
+                <span class="path">{it.path}</span>
+                <span class="muted">{it.kind === "folder" ? plural(it.files, "file", "files") + ", " : ""}{size(it.bytes)}{it.keep ? ` · kept: ${it.keep}` : ""}</span>
+              </li>
+            {/each}
+            {#if plan.items.length > 12 || plan.groups > plan.items.length}<li class="muted">and more</li>{/if}
+          </ul>
+          {#if plan.leftOutCount > 0}
+            <details>
+              <summary>{plural(plan.leftOutCount, "thing is", "things are")} left out</summary>
+              <ul class="plain small-list">{#each plan.leftOut as s, i (i)}<li class="path">{s}</li>{/each}</ul>
+            </details>
+          {/if}
+        </div>
+      {:else if !problem}
+        <p class="muted" role="status">Making the Plan…</p>
+      {/if}
       {#if !plan?.onlyCopy}
-        <label class="field">
-          Keep in the Safe Bin
+        <label class="field inline">
+          Keep in the Safe Bin for
           <select bind:value={days}>
             {#each choices as c (c.d)}<option value={c.d}>{c.text}</option>{/each}
           </select>
         </label>
       {/if}
-      {#if plan}
-        <p class="lead-in"><b>{plan.text}</b></p>
-        {#if plan.onlyCopy}
-          <p class="proof bad" role="alert"><Icon name="warn" /><span><b>This is the only copy.</b> It stays in the Safe Bin until you delete it by hand.</span></p>
-        {/if}
-        <ul class="plain small-list">
-          {#each plan.items.slice(0, 12) as it, i (i)}
-            <li>
-              <span class="path">{it.path}</span>
-              <span class="muted">{it.kind === "folder" ? plural(it.files, "file", "files") + ", " : ""}{size(it.bytes)}{it.keep ? ` · kept: ${it.keep}` : ""}</span>
-            </li>
-          {/each}
-          {#if plan.items.length > 12 || plan.groups > plan.items.length}<li class="muted">and more</li>{/if}
-        </ul>
-        {#if plan.leftOutCount > 0}
-          <details>
-            <summary>{plural(plan.leftOutCount, "thing is", "things are")} left out</summary>
-            <ul class="plain small-list">{#each plan.leftOut as s, i (i)}<li class="path">{s}</li>{/each}</ul>
-          </details>
-        {/if}
-        <p class="muted">
-          Each file is read again just before it moves, and moves only when its kept copy is still there and the same.
-          {#if me.snapshots}A restore point is taken first, once a day.{/if}
-          Kept {keptFor(plan.retentionDays)}.
-        </p>
-      {:else if !problem}
-        <p class="muted">Making the Plan…</p>
-      {/if}
+      <p class="muted fine">
+        A move is a rename on the same disk: nothing is deleted, and everything can be put back. Each file is read again
+        just before it moves, and moves only when its kept copy is still there and the same.
+        {#if me.snapshots}A restore point is taken first, once a day.{/if}
+      </p>
       {#if problem}<p class="notice" role="alert">{problem}</p>{/if}
       <div class="buttons end">
         <button type="button" class="quiet" data-key="Esc" onclick={() => dialog?.close()}>Cancel</button>
-        <button data-key="Enter" disabled={busy || !plan}><Icon name="bin" />{busy ? "Moving…" : (plan?.button ?? "Move to the Safe Bin")}</button>
+        <button disabled={busy || making || !plan}><Icon name="bin" />{busy ? "Moving…" : (plan?.button ?? "Move to the Safe Bin")}</button>
       </div>
     {/if}
   </form>
 </dialog>
 
 <style>
-  .small-list { margin: 0.5rem 0; display: grid; gap: 0.3rem; max-height: 14rem; overflow: auto; }
-  .small-list li { display: grid; }
-  .lead-in { margin: 0.75rem 0 0.25rem; }
-  .button-link { align-self: center; margin-right: auto; }
+  dialog { width: min(40rem, calc(100vw - 2rem)); }
+  .plan { transition: opacity 160ms; }
+  .plan.making { opacity: 0.45; }
+  .small-list { margin: 0.4rem 0; display: grid; gap: 0; max-height: min(16rem, 34dvh); overflow: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--sunk); }
+  .small-list li { display: grid; padding: 0.25rem 0.6rem !important; border-bottom: 1px solid var(--line); font-size: 0.92rem; }
+  .small-list li:last-child { border-bottom: 0; }
+  .small-list .muted { font-size: 0.82rem; }
+  .lead-in { margin: 0.4rem 0 0.25rem; font-size: 1.02rem; }
+  .button-link { align-self: center; }
 </style>

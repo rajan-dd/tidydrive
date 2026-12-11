@@ -34,6 +34,30 @@ pub struct Config {
     pub login: LoginConfig,
     #[serde(default)]
     pub safety: SafetyConfig,
+    #[serde(default)]
+    pub drives: DrivesConfig,
+}
+
+/// USB drives, opened on the host by the drive helper and seen here below `root`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DrivesConfig {
+    /// The helper's socket.
+    pub socket: PathBuf,
+    /// Where the open drives are, one folder each.
+    pub root: PathBuf,
+    /// The folder below the Archive's root that Copy to Archive copies into.
+    pub folder: String,
+}
+
+impl Default for DrivesConfig {
+    fn default() -> Self {
+        DrivesConfig {
+            socket: "/srv/drives-ctl/drives.sock".into(),
+            root: "/srv/drives".into(),
+            folder: "Drives".into(),
+        }
+    }
 }
 
 /// Moving to the Safe Bin, putting back, and restore points.
@@ -378,6 +402,23 @@ impl Config {
         if safety.snapshot_dir.starts_with('/') || safety.snapshot_dir.split('/').any(|p| p == "..")
         {
             bail!("safety.snapshot_dir must be a path below the root");
+        }
+        let folder = &self.drives.folder;
+        if folder.trim().is_empty()
+            || folder.starts_with('/')
+            || folder
+                .split('/')
+                .any(|p| p == ".." || p == "." || p.is_empty())
+        {
+            bail!("drives.folder must be a path below the root, like \"Drives\"");
+        }
+        if !self.drives.root.is_absolute() || !self.drives.socket.is_absolute() {
+            bail!("drives.root and drives.socket must be full paths starting with /");
+        }
+        if self.drives.root.starts_with(&self.root.path)
+            || self.root.path.starts_with(&self.drives.root)
+        {
+            bail!("drives.root must be outside the scanned root");
         }
         if self.scan.batch_rows == 0 {
             bail!("scan.batch_rows must be at least 1");

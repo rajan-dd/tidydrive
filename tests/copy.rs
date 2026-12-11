@@ -1,0 +1,1151 @@
+//! Copying what is not in a Main folder yet into one, and merging two folders: only new files
+//! are made, each checked by content; the one folder that goes, goes through the Safe Bin; a
+//! merge can be undone, name first.
+
+mod common;
+#[path = "common/server.rs"]
+mod running;
+
+use common::*;
+use running::*;
+use serde_json::{Value, json};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::time::Duration;
+
+fn child<'v>(tree: &'v Value, name: &str) -> &'v Value {
+    tree["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == name)
+        .unwrap_or_else(|| panic!("no {name} in {tree}"))
+}
+
+fn id_of(server: &Server, cookie: &str, path: &str) -> i64 {
+    let mut tree = server.get("/api/tree/0", cookie).json();
+    let mut id = 0;
+    for name in path.split('/') {
+        id = child(&tree, name)["id"].as_i64().unwrap();
+        tree = server.get(&format!("/api/tree/{id}"), cookie).json();
+    }
+    id
+}
+
+fn wait_job(server: &Server, cookie: &str, id: i64) -> Value {
+    for _ in 0..600 {
+        let j = server.get(&format!("/api/copy/jobs/{id}"), cookie).json();
+        if matches!(j["state"].as_str(), Some("done" | "failed")) {
+            return j;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("the copy did not end");
+}
+
+fn history(server: &Server, cookie: &str) -> String {
+    server.get("/api/history", cookie).json().to_string()
+}
+
+#[test]
+fn files_not_in_a_main_folder_are_copied_in_and_the_folder_becomes_a_whole_copy() {
+    let place = Place::new();
+    for i in 0..3u64 {
+        place.put(&format!("Main/Docs/{i}.pdf"), &noise(10 + i, 3000));
+        place.put(&format!("Old PC/Docs/{i}.pdf"), &noise(10 + i, 3000));
+    }
+    place.put("Old PC/Letters/to bank.txt", &noise(20, 2500));
+    place.put("Old PC/Letters/deep/er/note.txt", &noise(21, 1800));
+    place.put("Old PC/.hidden-settings", &noise(22, 900));
+    // The same content twice inside: one copy is enough.
+    place.put("Old PC/Twice/a.bin", &noise(23, 1200));
+    place.put("Old PC/Twice/b.bin", &noise(23, 1200));
+    place.put("Old PC/empty.txt", b"");
+    std::fs::set_permissions(
+        place.root().join("Old PC/Letters/to bank.txt"),
+        std::fs::Permissions::from_mode(0o640),
+    )
+    .unwrap();
+    let (server, _config) = serve(
+        &place,
+        "data",
+        "",
+        "[safety]\nsnapshots='off'\nowner_name='Sam'\n",
+    );
+    let owner = server.login();
+    server.scan(&owner);
+    let main = id_of(&server, &owner, "Main");
+    let old = id_of(&server, &owner, "Old PC");
+    assert_eq!(
+        server
+            .post(
+                "/api/main/set",
+                &owner,
+                &json!({"dir": main, "main": true}).to_string()
+            )
+            .code,
+        200
+    );
+
+    // Not into a folder that is not a Main folder, and not into itself.
+    let r = server.post(
+        "/api/copy/plan",
+        &owner,
+        &json!({"kind": "gather", "dir": main, "other": old}).to_string(),
+    );
+    assert_eq!(r.code, 409, "{}", String::from_utf8_lossy(&r.body));
+
+    let plan = server.post(
+        "/api/copy/plan",
+        &owner,
+        &json!({"kind": "gather", "dir": old, "other": main}).to_string(),
+    );
+    assert_eq!(plan.code, 200, "{}", String::from_utf8_lossy(&plan.body));
+    let plan = plan.json();
+    assert_eq!(plan["files"], 4, "{plan}");
+    assert_eq!(plan["already"], 4, "three in Main, one twin");
+    assert_eq!(plan["empty"], 1);
+    assert_eq!(plan["hidden"], 1);
+    assert_eq!(plan["dest"], "Main/From Old PC");
+    assert_eq!(plan["button"], "Copy 4 files into Main");
+
+    // Only the Plan's own button starts it; a viewer or another word does nothing.
+    assert_eq!(
+        server
+            .post(
+                "/api/copy/run",
+                &owner,
+                &json!({"id": plan["id"], "confirm": "Go"}).to_string()
+            )
+            .code,
+        409
+    );
+    let run = server.post(
+        "/api/copy/run",
+        &owner,
+        &json!({"id": plan["id"], "confirm": plan["button"]}).to_string(),
+    );
+    assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));
+    let job = wait_job(&server, &owner, plan["id"].as_i64().unwrap());
+    assert_eq!(job["state"], "done", "{job}");
+    assert_eq!(job["doneFiles"], 4);
+    // A second press of the same Plan does nothing.
+    assert_eq!(
+        server
+            .post(
+                "/api/copy/run",
+                &owner,
+                &json!({"id": plan["id"], "confirm": plan["button"]}).to_string()
+            )
+            .code,
+        409
+    );
+
+    // The copies, with their layout, content, dates and permissions; the originals untouched.
+    let root = place.root();
+    for (from, to) in [
+        (
+            "Old PC/Letters/to bank.txt",
+            "Main/From Old PC/Letters/to bank.txt",
+        ),
+        (
+            "Old PC/Letters/deep/er/note.txt",
+            "Main/From Old PC/Letters/deep/er/note.txt",
+        ),
+        (
+            "Old PC/.hidden-settings",
+            "Main/From Old PC/.hidden-settings",
+        ),
+    ] {
+        let (a, b) = (root.join(from), root.join(to));
+        assert_eq!(
+            std::fs::read(&a).unwrap(),
+            std::fs::read(&b).unwrap(),
+            "{to}"
+        );
+        let (ma, mb) = (a.metadata().unwrap(), b.metadata().unwrap());
+        assert_eq!(ma.mtime(), mb.mtime());
+        assert_eq!(ma.mtime_nsec(), mb.mtime_nsec());
+        assert_eq!(ma.mode() & 0o7777, mb.mode() & 0o7777);
+    }
+    let twins = ["a.bin", "b.bin"]
+        .iter()
+        .filter(|n| root.join(format!("Main/From Old PC/Twice/{n}")).exists())
+        .count();
+    assert_eq!(twins, 1);
+    assert!(!root.join("Main/From Old PC/empty.txt").exists());
+    assert!(
+        !root.join("Main/From Old PC/Docs").exists(),
+        "files in Main already are not copied"
+    );
+    assert!(root.join("Old PC/Letters/to bank.txt").exists());
+
+    // The scan after it saw the copies: Old PC is a whole copy now, and goes in one step.
+    let top = server.get("/api/tree/0", &owner).json();
+    assert_eq!(child(&top, "Old PC")["roll"]["mark"], "whole", "{top}");
+    let bin = server.post(
+        "/api/cleanup/plan",
+        &owner,
+        &json!({"ask": {"kind": "folder", "dir": id_of(&server, &owner, "Old PC")}, "days": 30})
+            .to_string(),
+    );
+    assert_eq!(bin.code, 200, "{}", String::from_utf8_lossy(&bin.body));
+    assert!(
+        history(&server, &owner)
+            .contains("Sam copied 4 files from Old PC into Main › From Old PC.")
+    );
+}
+
+#[test]
+fn two_folders_merge_into_one_with_a_new_name_and_the_merge_can_be_undone() {
+    let place = Place::new();
+    // The big one has most; the small one a few of its own, one clash and the same files elsewhere.
+    for i in 0..6u64 {
+        place.put(
+            &format!("Phones/Pooja 2021/DCIM/{i}.jpg"),
+            &noise(30 + i, 4000),
+        );
+    }
+    for i in 0..3u64 {
+        place.put(
+            &format!("Phones/Pooja 2023/Camera/{i}.jpg"),
+            &noise(30 + i, 4000),
+        );
+    }
+    place.put("Phones/Pooja 2023/Camera/new.jpg", &noise(40, 3500));
+    place.put("Phones/Pooja 2023/WhatsApp/voice.opus", &noise(41, 2200));
+    place.put("Phones/Pooja 2023/.nomedia", &noise(42, 100));
+    place.put("Phones/Pooja 2021/notes.txt", &noise(43, 1000));
+    place.put("Phones/Pooja 2023/notes.txt", &noise(44, 1100));
+    place.put("Phones/Pooja 2023/empty.txt", b"");
+    let (server, _config) = serve(
+        &place,
+        "data",
+        "",
+        "[safety]\nsnapshots='off'\nowner_name='Sam'\n",
+    );
+    let owner = server.login();
+    server.scan(&owner);
+    let big = id_of(&server, &owner, "Phones/Pooja 2021");
+    let small = id_of(&server, &owner, "Phones/Pooja 2023");
+
+    // Nested folders cannot be merged.
+    let phones = id_of(&server, &owner, "Phones");
+    assert_eq!(
+        server
+            .post(
+                "/api/copy/plan",
+                &owner,
+                &json!({"kind": "merge", "dir": phones, "other": small}).to_string()
+            )
+            .code,
+        409
+    );
+
+    let plan = server.post(
+        "/api/copy/plan",
+        &owner,
+        &json!({"kind": "merge", "dir": big, "other": small, "name": "Pooja 2021-2023", "days": 30}).to_string(),
+    );
+    assert_eq!(plan.code, 200, "{}", String::from_utf8_lossy(&plan.body));
+    let plan = plan.json();
+    assert_eq!(
+        plan["files"], 4,
+        "new.jpg, voice.opus, .nomedia, notes.txt: {plan}"
+    );
+    assert_eq!(plan["already"], 3);
+    assert_eq!(plan["renamed"].as_array().unwrap().len(), 1);
+    assert!(
+        plan["names"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("Pooja 2021-2023"))
+    );
+    assert_eq!(plan["typed"], true);
+    assert_eq!(plan["button"], "Merge Pooja 2023 into Pooja 2021-2023");
+    assert_eq!(plan["sourceFiles"], 8);
+    assert_eq!(plan["targetFiles"], 7);
+    assert!(plan["lines"].to_string().contains("none missing"), "{plan}");
+
+    // Without MOVE typed, nothing starts.
+    assert_eq!(
+        server
+            .post(
+                "/api/copy/run",
+                &owner,
+                &json!({"id": plan["id"], "confirm": plan["button"]}).to_string()
+            )
+            .code,
+        409
+    );
+    let run = server.post(
+        "/api/copy/run",
+        &owner,
+        &json!({"id": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
+    );
+    assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));
+    let job = wait_job(&server, &owner, plan["id"].as_i64().unwrap());
+    assert_eq!(job["state"], "done", "{job}");
+    assert_eq!(job["renamed"], "Phones/Pooja 2021-2023");
+    let batch = job["batch"].as_str().unwrap().to_string();
+
+    let root = place.root();
+    let merged = root.join("Phones/Pooja 2021-2023");
+    assert!(!root.join("Phones/Pooja 2021").exists());
+    assert!(
+        !root.join("Phones/Pooja 2023").exists(),
+        "empty folders left behind are gone"
+    );
+    for i in 0..6 {
+        assert_eq!(
+            std::fs::read(merged.join(format!("DCIM/{i}.jpg"))).unwrap(),
+            noise(30 + i, 4000)
+        );
+    }
+    assert_eq!(
+        std::fs::read(merged.join("Camera/new.jpg")).unwrap(),
+        noise(40, 3500)
+    );
+    assert_eq!(
+        std::fs::read(merged.join("WhatsApp/voice.opus")).unwrap(),
+        noise(41, 2200)
+    );
+    assert_eq!(
+        std::fs::read(merged.join(".nomedia")).unwrap(),
+        noise(42, 100)
+    );
+    assert_eq!(
+        std::fs::read(merged.join("notes.txt")).unwrap(),
+        noise(43, 1000),
+        "the one that stays keeps its file"
+    );
+    assert_eq!(
+        std::fs::read(merged.join("notes (from Pooja 2023).txt")).unwrap(),
+        noise(44, 1100),
+        "both kept"
+    );
+    assert!(merged.join("empty.txt").exists());
+    assert!(
+        !merged.join("Camera/0.jpg").exists(),
+        "files in both are not copied again"
+    );
+    let h = history(&server, &owner);
+    assert!(
+        h.contains("Sam merged Phones › Pooja 2023 into Phones › Pooja 2021-2023"),
+        "{h}"
+    );
+    assert!(h.contains("None missing."), "{h}");
+    // The kept copies of the folder that went are under the new name: none counts as lost.
+    let line = server.get("/api/safety-line", &owner).json();
+    assert_eq!(line["keepers_missing"], 0, "{line}");
+
+    // History offers Undo merge while the merge is not undone.
+    let merged_open = |server: &Server| {
+        server.get("/api/history", &owner).json()["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["kind"] == "merged")
+            .unwrap()["open"]
+            .clone()
+    };
+    assert_eq!(merged_open(&server), true);
+
+    // A Put back of that batch would pour into the renamed folder: Undo merge does it in order.
+    let back = server.post(
+        "/api/safebin/put-back",
+        &owner,
+        &json!({"batch": batch}).to_string(),
+    );
+    assert_eq!(back.code, 409, "{}", String::from_utf8_lossy(&back.body));
+    let undo = server.post(
+        "/api/copy/undo",
+        &owner,
+        &json!({"id": plan["id"]}).to_string(),
+    );
+    assert_eq!(undo.code, 200, "{}", String::from_utf8_lossy(&undo.body));
+    assert!(root.join("Phones/Pooja 2021/DCIM/0.jpg").exists());
+    assert!(!root.join("Phones/Pooja 2021-2023").exists());
+    for i in 0..3 {
+        assert_eq!(
+            std::fs::read(root.join(format!("Phones/Pooja 2023/Camera/{i}.jpg"))).unwrap(),
+            noise(30 + i, 4000)
+        );
+    }
+    assert_eq!(
+        std::fs::read(root.join("Phones/Pooja 2023/notes.txt")).unwrap(),
+        noise(44, 1100)
+    );
+    assert_eq!(
+        server
+            .post(
+                "/api/copy/undo",
+                &owner,
+                &json!({"id": plan["id"]}).to_string()
+            )
+            .code,
+        409,
+        "once only"
+    );
+    assert_eq!(merged_open(&server), false, "History offers no second undo");
+}
+
+#[test]
+fn a_file_changed_after_the_plan_stops_the_merge_and_nothing_goes() {
+    let place = Place::new();
+    place.put("A/one.txt", &noise(1, 2000));
+    place.put("B/two.txt", &noise(2, 2000));
+    place.put("B/three.txt", &noise(3, 2000));
+    let (server, _config) = serve(
+        &place,
+        "data",
+        "",
+        "[safety]\nsnapshots='off'\nowner_name='Sam'\n",
+    );
+    let owner = server.login();
+    server.scan(&owner);
+    let a = id_of(&server, &owner, "A");
+    let b = id_of(&server, &owner, "B");
+    let plan = server
+        .post(
+            "/api/copy/plan",
+            &owner,
+            &json!({"kind": "merge", "dir": a, "other": b, "days": 30}).to_string(),
+        )
+        .json();
+    // Someone works on a file in between.
+    std::thread::sleep(Duration::from_millis(20));
+    place.put("B/three.txt", &noise(4, 2100));
+    let run = server.post(
+        "/api/copy/run",
+        &owner,
+        &json!({"id": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
+    );
+    assert_eq!(run.code, 200);
+    let job = wait_job(&server, &owner, plan["id"].as_i64().unwrap());
+    assert_eq!(job["state"], "failed", "{job}");
+    assert!(
+        job["message"]
+            .as_str()
+            .unwrap()
+            .contains("changed after the Plan was made"),
+        "{job}"
+    );
+    assert!(
+        job["message"]
+            .as_str()
+            .unwrap()
+            .contains("Nothing was removed")
+    );
+    assert!(place.root().join("B/two.txt").exists());
+    assert_eq!(
+        std::fs::read(place.root().join("B/three.txt")).unwrap(),
+        noise(4, 2100)
+    );
+    assert!(job["batch"].is_null());
+}
+
+#[test]
+fn protected_folders_are_not_merged_and_family_stays_in_their_folders() {
+    let place = Place::new();
+    place.put("Kids/Asha/a.txt", &noise(1, 2000));
+    place.put("Kids/Asha old/b.txt", &noise(2, 2000));
+    place.put("Work/c.txt", &noise(3, 2000));
+    let (server, config) = serve(
+        &place,
+        "data",
+        "",
+        "[safety]\nsnapshots='off'\nowner_name='Sam'\n",
+    );
+    {
+        let conn = tidydrive::db::open(&config.db_path()).unwrap();
+        tidydrive::auth::set_person(
+            &conn,
+            "Asha",
+            tidydrive::auth::Role::Family,
+            &["Kids/Asha".into(), "Kids/Asha old".into()],
+            Some("asha's password!"),
+        )
+        .unwrap();
+    }
+    let owner = server.login();
+    server.scan(&owner);
+    let asha = server.post(
+        "/api/login",
+        "",
+        &json!({"name": "Asha", "password": "asha's password!"}).to_string(),
+    );
+    let asha = asha
+        .header("set-cookie")
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let a = id_of(&server, &owner, "Kids/Asha");
+    let old = id_of(&server, &owner, "Kids/Asha old");
+    let work = id_of(&server, &owner, "Work");
+    let r = server.post(
+        "/api/copy/plan",
+        &asha,
+        &json!({"kind": "merge", "dir": a, "other": work, "days": 30}).to_string(),
+    );
+    assert_eq!(r.code, 403, "{}", String::from_utf8_lossy(&r.body));
+    let r = server.post(
+        "/api/copy/plan",
+        &asha,
+        &json!({"kind": "merge", "dir": a, "other": old, "days": 30}).to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+
+    // Protect the old folder: no merge that would send it to the Safe Bin.
+    let p = server.post(
+        "/api/protect",
+        &owner,
+        &json!({"kind": "tree", "path": "Kids/Asha old"}).to_string(),
+    );
+    assert_eq!(p.code, 200, "{}", String::from_utf8_lossy(&p.body));
+    let r = server.post(
+        "/api/copy/plan",
+        &owner,
+        &json!({"kind": "merge", "dir": a, "other": old, "days": 30}).to_string(),
+    );
+    assert_eq!(r.code, 409, "{}", String::from_utf8_lossy(&r.body));
+    assert!(r.json()["error"].as_str().unwrap().contains("protected"));
+    // The other way round it may stay, as the folder that stays.
+    let r = server.post(
+        "/api/copy/plan",
+        &owner,
+        &json!({"kind": "merge", "dir": old, "other": a, "days": 30}).to_string(),
+    );
+    assert_eq!(
+        r.code,
+        409,
+        "a protected folder is not merged either way: {}",
+        String::from_utf8_lossy(&r.body)
+    );
+}
+
+fn up(server: &Server) {
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while std::net::TcpStream::connect(("127.0.0.1", server.port)).is_err() {
+        assert!(
+            std::time::Instant::now() < end,
+            "{}",
+            std::fs::read_to_string(&server.log).unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_merge_cut_off_half_way_goes_on_at_the_next_start_and_ends_whole() {
+    for point in ["copy_new_file:3", "copy_half_made:3"] {
+        cut_off_at(point);
+    }
+}
+
+fn cut_off_at(point: &str) {
+    let place = Place::new();
+    place.put("Keep/x.txt", &noise(1, 1000));
+    for i in 0..6u64 {
+        place.put(
+            &format!("Other/f{i}.bin"),
+            &noise(100 + i, 2000 + i as usize),
+        );
+    }
+    let port = free_port();
+    let (path, _config) = config_file(
+        &place,
+        "data",
+        port,
+        "",
+        "[safety]\nsnapshots='off'\nowner_name='Sam'\n",
+    );
+    // The program stops dead (as kill -9) when it is about to make the third copy.
+    let mut server = launch(&path, port, &[("TIDYDRIVE_FAILPOINT", point.into())]);
+    up(&server);
+    let owner = server.login();
+    server.scan(&owner);
+    let keep = id_of(&server, &owner, "Keep");
+    let other = id_of(&server, &owner, "Other");
+    let plan = server
+        .post(
+            "/api/copy/plan",
+            &owner,
+            &json!({"kind": "merge", "dir": keep, "other": other, "name": "Both", "days": 30})
+                .to_string(),
+        )
+        .json();
+    let run = server.post(
+        "/api/copy/run",
+        &owner,
+        &json!({"id": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
+    );
+    assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while server.child.try_wait().unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < end,
+            "the failpoint was not reached"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Two copies made, the originals all there, nothing in the Safe Bin.
+    for i in 0..6u64 {
+        assert!(place.root().join(format!("Other/f{i}.bin")).exists());
+    }
+    drop(server);
+
+    let server = launch(&path, port, &[]);
+    up(&server);
+    let owner = server.login();
+    let job = wait_job(&server, &owner, plan["id"].as_i64().unwrap());
+    assert_eq!(job["state"], "done", "{job}");
+    let both = place.root().join("Both");
+    for i in 0..6u64 {
+        assert_eq!(
+            std::fs::read(both.join(format!("f{i}.bin"))).unwrap(),
+            noise(100 + i, 2000 + i as usize)
+        );
+    }
+    assert!(!place.root().join("Other").exists());
+    assert!(!place.root().join("Keep").exists());
+}
+
+#[test]
+fn a_file_changed_today_stays_behind_and_the_merge_says_so() {
+    let place = Place::new();
+    for i in 0..3 {
+        place.put(&format!("Old/{i}.jpg"), &noise(60 + i, 3000));
+        place.put(&format!("New/{i}.jpg"), &noise(60 + i, 3000));
+    }
+    place.put("Old/extra.jpg", &noise(70, 2500));
+    place.put("New/more.jpg", &noise(71, 2600));
+    // Changed just now: the Safe Bin never takes a file this new.
+    let fresh = place.root().join("Old/0.jpg");
+    std::fs::File::options()
+        .write(true)
+        .open(&fresh)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now())
+        .unwrap();
+    let (server, _config) = serve(
+        &place,
+        "data",
+        "",
+        "[safety]\nsnapshots='off'\nowner_name='Sam'\n",
+    );
+    let owner = server.login();
+    server.scan(&owner);
+    let keep = id_of(&server, &owner, "New");
+    let other = id_of(&server, &owner, "Old");
+    let plan = server
+        .post(
+            "/api/copy/plan",
+            &owner,
+            &json!({"kind": "merge", "dir": keep, "other": other}).to_string(),
+        )
+        .json();
+    assert_eq!(plan["fresh"], 1, "{plan}");
+    assert_eq!(plan["files"], 1, "extra.jpg: {plan}");
+    let run = server.post(
+        "/api/copy/run",
+        &owner,
+        &json!({"id": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
+    );
+    assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));
+    let job = wait_job(&server, &owner, plan["id"].as_i64().unwrap());
+    assert_eq!(job["state"], "done", "{job}");
+    let text = job["message"].as_str().unwrap();
+    assert!(
+        text.contains("3 files of Old went to the Safe Bin"),
+        "{text}"
+    );
+    assert!(text.contains("1 thing stayed in Old"), "{text}");
+    assert!(text.contains("changed in the last 24 hours"), "{text}");
+    let root = place.root();
+    assert!(
+        root.join("Old/0.jpg").exists(),
+        "the new file stays where it is"
+    );
+    assert_eq!(
+        std::fs::read(root.join("New/extra.jpg")).unwrap(),
+        noise(70, 2500)
+    );
+    assert!(!root.join("Old/extra.jpg").exists());
+}
+
+/// A merge of Other into Keep (new name "Both") that the program stopped dead at `point`, with
+/// the program down. `relaunch` starts it again without the failpoint.
+struct StoppedMerge {
+    place: Place,
+    path: std::path::PathBuf,
+    port: u16,
+    job: i64,
+}
+
+impl StoppedMerge {
+    fn relaunch(&self) -> (Server, String) {
+        let server = launch(&self.path, self.port, &[]);
+        up(&server);
+        let owner = server.login();
+        (server, owner)
+    }
+}
+
+fn merge_stopped_at(point: &str, keep_is_main: bool) -> StoppedMerge {
+    let place = Place::new();
+    place.put("Keep/x.txt", &noise(1, 1000));
+    for i in 0..6u64 {
+        place.put(
+            &format!("Other/f{i}.bin"),
+            &noise(100 + i, 2000 + i as usize),
+        );
+    }
+    let port = free_port();
+    let (path, _config) = config_file(
+        &place,
+        "data",
+        port,
+        "",
+        "[safety]\nsnapshots='off'\nowner_name='Sam'\n",
+    );
+    let mut server = launch(&path, port, &[("TIDYDRIVE_FAILPOINT", point.into())]);
+    up(&server);
+    let owner = server.login();
+    server.scan(&owner);
+    let keep = id_of(&server, &owner, "Keep");
+    let other = id_of(&server, &owner, "Other");
+    if keep_is_main {
+        let r = server.post(
+            "/api/main/set",
+            &owner,
+            &json!({"dir": keep, "main": true}).to_string(),
+        );
+        assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    }
+    let plan = server
+        .post(
+            "/api/copy/plan",
+            &owner,
+            &json!({"kind": "merge", "dir": keep, "other": other, "name": "Both", "days": 30})
+                .to_string(),
+        )
+        .json();
+    let run = server.post(
+        "/api/copy/run",
+        &owner,
+        &json!({"id": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
+    );
+    assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));
+    let end = std::time::Instant::now() + Duration::from_secs(30);
+    while server.child.try_wait().unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < end,
+            "the failpoint {point} was not reached"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(server);
+    StoppedMerge {
+        place,
+        path,
+        port,
+        job: plan["id"].as_i64().unwrap(),
+    }
+}
+
+/// Every name below `dir` that starts like a part-file.
+fn part_files(dir: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with(".tidydrive-part-") {
+            out.push(name);
+        }
+        if e.file_type().unwrap().is_dir() {
+            out.extend(part_files(&e.path()));
+        }
+    }
+    out
+}
+
+#[test]
+fn a_file_saved_at_the_copy_name_while_the_merge_was_stopped_is_never_removed() {
+    // Stopped before the third copy was begun; then someone saves a file under its name.
+    let stopped = merge_stopped_at("copy_new_file:3", false);
+    let root = stopped.place.root();
+    assert!(!root.join("Keep/f2.bin").exists());
+    stopped
+        .place
+        .put("Keep/f2.bin", b"Asha's own notes - only copy");
+    let (server, owner) = stopped.relaunch();
+    let job = wait_job(&server, &owner, stopped.job);
+    assert_eq!(job["state"], "failed", "{job}");
+    assert!(
+        job["message"]
+            .as_str()
+            .unwrap()
+            .contains("appeared while copying"),
+        "{job}"
+    );
+    assert_eq!(
+        std::fs::read(root.join("Keep/f2.bin")).unwrap(),
+        b"Asha's own notes - only copy",
+        "the person's file stays as it was"
+    );
+    assert!(part_files(&root).is_empty(), "{:?}", part_files(&root));
+    for i in 0..6u64 {
+        assert!(root.join(format!("Other/f{i}.bin")).exists());
+    }
+}
+
+#[test]
+fn a_part_file_is_taken_away_after_a_stop_only_when_the_journal_names_it() {
+    // Stopped half way into the third copy: its part-file is written down, so it goes.
+    let stopped = merge_stopped_at("copy_half_made:3", false);
+    let root = stopped.place.root();
+    assert_eq!(
+        part_files(&root).len(),
+        1,
+        "the half-made copy is a part-file"
+    );
+    assert!(
+        !root.join("Keep/f2.bin").exists(),
+        "never at the final name"
+    );
+    let (server, owner) = stopped.relaunch();
+    let job = wait_job(&server, &owner, stopped.job);
+    assert_eq!(job["state"], "done", "{job}");
+    assert!(part_files(&root).is_empty(), "{:?}", part_files(&root));
+    for i in 0..6u64 {
+        assert_eq!(
+            std::fs::read(root.join(format!("Both/f{i}.bin"))).unwrap(),
+            noise(100 + i, 2000 + i as usize)
+        );
+    }
+    drop(server);
+
+    // Stopped after the part-file was made but before the journal had it: nothing proves it is
+    // ours, so it stays (empty and hidden), and the copy is made under another part name.
+    let stopped = merge_stopped_at("copy_part_made:3", false);
+    let root = stopped.place.root();
+    let left = part_files(&root);
+    assert_eq!(left.len(), 1, "{left:?}");
+    let (server, owner) = stopped.relaunch();
+    let job = wait_job(&server, &owner, stopped.job);
+    assert_eq!(job["state"], "done", "{job}");
+    assert_eq!(
+        part_files(&root),
+        left,
+        "a part-file not in the journal stays"
+    );
+    assert_eq!(
+        std::fs::read(root.join("Both/f2.bin")).unwrap(),
+        noise(102, 2002)
+    );
+}
+
+#[test]
+fn put_back_of_a_merge_batch_works_once_the_old_name_is_taken_again() {
+    let place = Place::new();
+    place.put("Keep/x.txt", &noise(1, 1000));
+    for i in 0..3u64 {
+        place.put(&format!("Other/f{i}.bin"), &noise(100 + i, 2000));
+    }
+    let (server, _config) = serve(
+        &place,
+        "data",
+        "",
+        "[safety]\nsnapshots='off'\nowner_name='Sam'\n",
+    );
+    let owner = server.login();
+    server.scan(&owner);
+    let keep = id_of(&server, &owner, "Keep");
+    let other = id_of(&server, &owner, "Other");
+    let plan = server
+        .post(
+            "/api/copy/plan",
+            &owner,
+            &json!({"kind": "merge", "dir": keep, "other": other, "name": "Both", "days": 30})
+                .to_string(),
+        )
+        .json();
+    let run = server.post(
+        "/api/copy/run",
+        &owner,
+        &json!({"id": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
+    );
+    assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));
+    let job = wait_job(&server, &owner, plan["id"].as_i64().unwrap());
+    assert_eq!(job["state"], "done", "{job}");
+    let batch = job["batch"].as_str().unwrap().to_string();
+    let root = place.root();
+
+    // A phone sync makes "Keep" again: Undo merge cannot rename back, and says what can.
+    std::fs::create_dir(root.join("Keep")).unwrap();
+    let undo = server.post(
+        "/api/copy/undo",
+        &owner,
+        &json!({"id": plan["id"]}).to_string(),
+    );
+    assert_eq!(undo.code, 409, "{}", String::from_utf8_lossy(&undo.body));
+    assert!(
+        undo.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("Put back in the Safe Bin brings Other back"),
+        "{}",
+        String::from_utf8_lossy(&undo.body)
+    );
+    // So Put back is not held any more: Other comes back where it was, Both stays as it is.
+    let back = server.post(
+        "/api/safebin/put-back",
+        &owner,
+        &json!({"batch": batch}).to_string(),
+    );
+    assert_eq!(back.code, 200, "{}", String::from_utf8_lossy(&back.body));
+    for i in 0..3u64 {
+        assert_eq!(
+            std::fs::read(root.join(format!("Other/f{i}.bin"))).unwrap(),
+            noise(100 + i, 2000)
+        );
+        assert!(root.join(format!("Both/f{i}.bin")).exists());
+    }
+}
+
+#[test]
+fn a_merge_stopped_while_its_folder_goes_to_the_safe_bin_keeps_its_batch_and_can_be_undone() {
+    // Stopped after every file of Other is in the Safe Bin, before the merge wrote its batch.
+    let stopped = merge_stopped_at("db_commit:1", false);
+    let root = stopped.place.root();
+    assert!(!root.join("Other/f0.bin").exists(), "moved before the stop");
+    let (server, owner) = stopped.relaunch();
+    let job = wait_job(&server, &owner, stopped.job);
+    assert_eq!(job["state"], "done", "{job}");
+    assert!(job["batch"].is_string(), "the merge knows its batch: {job}");
+    assert!(
+        job["message"]
+            .as_str()
+            .unwrap()
+            .contains("then 6 files of Other went to the Safe Bin"),
+        "{job}"
+    );
+    let undo = server.post(
+        "/api/copy/undo",
+        &owner,
+        &json!({"id": stopped.job}).to_string(),
+    );
+    assert_eq!(undo.code, 200, "{}", String::from_utf8_lossy(&undo.body));
+    assert!(root.join("Keep/x.txt").exists());
+    for i in 0..6u64 {
+        assert_eq!(
+            std::fs::read(root.join(format!("Other/f{i}.bin"))).unwrap(),
+            noise(100 + i, 2000 + i as usize)
+        );
+    }
+}
+
+#[test]
+fn a_merge_stopped_just_after_its_rename_finishes_what_follows_and_can_be_undone() {
+    // Stopped just before the rename; the rename itself is then made by hand, as if the stop
+    // had come a moment later, right after it.
+    let stopped = merge_stopped_at("merge_rename:1", true);
+    let root = stopped.place.root();
+    std::fs::rename(root.join("Keep"), root.join("Both")).unwrap();
+    let (server, owner) = stopped.relaunch();
+    let job = wait_job(&server, &owner, stopped.job);
+    assert_eq!(job["state"], "done", "{job}");
+    assert_eq!(job["renamed"], "Both", "{job}");
+    // The Main folder label went with the folder.
+    let mains = server.get("/api/copy/mains", &owner).json();
+    let paths: Vec<&str> = mains
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, ["Both"], "{mains}");
+    // Undo merge can rename back and put back.
+    let undo = server.post(
+        "/api/copy/undo",
+        &owner,
+        &json!({"id": stopped.job}).to_string(),
+    );
+    assert_eq!(undo.code, 200, "{}", String::from_utf8_lossy(&undo.body));
+    assert!(root.join("Keep/x.txt").exists());
+    assert!(!root.join("Both").exists());
+    for i in 0..6u64 {
+        assert!(root.join(format!("Other/f{i}.bin")).exists());
+    }
+}
+
+#[test]
+fn a_main_folder_gone_since_the_plan_stops_the_copy_and_is_not_made_again() {
+    let place = Place::new();
+    place.put("Main/a.txt", &noise(1, 1000));
+    place.put("Old PC/b.txt", &noise(2, 1500));
+    let (server, _config) = serve(
+        &place,
+        "data",
+        "",
+        "[safety]\nsnapshots='off'\nowner_name='Sam'\n",
+    );
+    let owner = server.login();
+    server.scan(&owner);
+    let main = id_of(&server, &owner, "Main");
+    let old = id_of(&server, &owner, "Old PC");
+    let set = server.post(
+        "/api/main/set",
+        &owner,
+        &json!({"dir": main, "main": true}).to_string(),
+    );
+    assert_eq!(set.code, 200);
+    let plan = server
+        .post(
+            "/api/copy/plan",
+            &owner,
+            &json!({"kind": "gather", "dir": old, "other": main}).to_string(),
+        )
+        .json();
+    // Someone renames the Main folder (Samba) before the copy runs.
+    let root = place.root();
+    std::fs::rename(root.join("Main"), root.join("Main moved")).unwrap();
+    let run = server.post(
+        "/api/copy/run",
+        &owner,
+        &json!({"id": plan["id"], "confirm": plan["button"]}).to_string(),
+    );
+    assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));
+    let job = wait_job(&server, &owner, plan["id"].as_i64().unwrap());
+    assert_eq!(job["state"], "failed", "{job}");
+    assert!(
+        job["message"]
+            .as_str()
+            .unwrap()
+            .contains("Main is not there any more"),
+        "{job}"
+    );
+    assert!(!root.join("Main").exists(), "no empty Main made again");
+    assert!(!root.join("Main moved/From Old PC").exists());
+}
+
+/// Hunt-ui 9: two copies inside the folder that goes are not "in both". The Merge plan says so
+/// in its own words, and agrees with the Two panels line that the folders share nothing.
+#[test]
+fn a_merge_plan_does_not_call_twins_in_the_folder_that_goes_in_both() {
+    let place = Place::new();
+    for i in 0..3u64 {
+        place.put(&format!("Drills/d5/keep/{i}.bin"), &noise(70 + i, 3000));
+        place.put(&format!("Drills/d5/extra/{i}.bin"), &noise(70 + i, 3000));
+        place.put(&format!("Drills/d6/keep/{i}.bin"), &noise(80 + i, 3000));
+        place.put(&format!("Drills/d6/extra/{i}.bin"), &noise(80 + i, 3000));
+    }
+    place.put("Drills/d6/both.bin", &noise(90, 3000));
+    place.put("Drills/d5/both.bin", &noise(90, 3000));
+    let (server, _config) = serve(
+        &place,
+        "data",
+        "",
+        "[safety]\nsnapshots='off'\nowner_name='Sam'\n",
+    );
+    let owner = server.login();
+    server.scan(&owner);
+    let (d5, d6) = (
+        id_of(&server, &owner, "Drills/d5"),
+        id_of(&server, &owner, "Drills/d6"),
+    );
+    let compared = server
+        .get(&format!("/api/compare/{d5}/{d6}"), &owner)
+        .json();
+    assert_eq!(compared["shared"], 1, "{compared}");
+    let plan = server
+        .post(
+            "/api/copy/plan",
+            &owner,
+            &json!({"kind": "merge", "dir": d6, "other": d5}).to_string(),
+        )
+        .json();
+    assert_eq!(plan["already"], 4, "{plan}");
+    assert_eq!(plan["twins"], 3, "{plan}");
+    let lines = plan["lines"].to_string();
+    assert!(lines.contains("1 file is in both already"), "{lines}");
+    assert!(
+        lines.contains("3 files have the same content as another file in d5"),
+        "{lines}"
+    );
+}
+
+/// Panel finding (stage 0): a new folder made at the old name while the program was down must
+/// not turn a made rename into "skipped"; the Main folder label must follow the merged folder.
+#[test]
+fn a_merge_rename_made_before_a_stop_counts_even_when_the_old_name_is_taken_again() {
+    let stopped = merge_stopped_at("merge_rename:1", true);
+    let root = stopped.place.root();
+    std::fs::rename(root.join("Keep"), root.join("Both")).unwrap();
+    std::fs::create_dir(root.join("Keep")).unwrap();
+    let (server, owner) = stopped.relaunch();
+    let job = wait_job(&server, &owner, stopped.job);
+    assert_eq!(job["state"], "done", "{job}");
+    assert_eq!(job["renamed"], "Both", "{job}");
+    let mains = server.get("/api/copy/mains", &owner).json();
+    let paths: Vec<&str> = mains
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        ["Both"],
+        "the label went with the merged folder: {mains}"
+    );
+    assert!(root.join("Both/x.txt").exists());
+}
+
+/// Panel finding (stage 0, ruling M2): after a stop, the part-file named in the journal is
+/// taken away only while it is still the very file the job made. A file someone put at that
+/// name since (another inode) stays.
+#[test]
+fn a_file_put_at_a_journaled_part_name_during_a_stop_is_never_removed() {
+    let stopped = merge_stopped_at("copy_half_made:3", false);
+    let root = stopped.place.root();
+    fn find(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        for e in std::fs::read_dir(dir).ok()?.flatten() {
+            if e.file_name()
+                .to_string_lossy()
+                .starts_with(".tidydrive-part-")
+            {
+                return Some(e.path());
+            }
+            if e.file_type().ok()?.is_dir()
+                && let Some(p) = find(&e.path())
+            {
+                return Some(p);
+            }
+        }
+        None
+    }
+    let part = find(&root).expect("the half-made copy is a part-file");
+    // Written under another name while the part-file still exists, so it has another inode
+    // (a file made after a delete may get the freed inode back), then put at the part name.
+    let other = part.with_file_name("someone else's file");
+    std::fs::write(&other, b"someone else's file").unwrap();
+    std::fs::rename(&other, &part).unwrap();
+    let (server, owner) = stopped.relaunch();
+    let job = wait_job(&server, &owner, stopped.job);
+    assert_eq!(job["state"], "done", "{job}");
+    // The merge renamed Keep to Both, so the file is found under the new name.
+    let rel = part
+        .strip_prefix(root.join("Keep"))
+        .expect("the part-file was in Keep");
+    assert_eq!(
+        std::fs::read(root.join("Both").join(rel)).unwrap(),
+        b"someone else's file",
+        "a different file at the part name stays"
+    );
+    assert_eq!(
+        std::fs::read(root.join("Both/f2.bin")).unwrap(),
+        noise(102, 2002)
+    );
+}

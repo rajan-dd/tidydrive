@@ -76,61 +76,44 @@
 {#if problem}<Notice text={problem} again={load} />{/if}
 <p class="said" role="status">{said}</p>
 
-<form class="card" onsubmit={add}>
-  <h2>Protect a folder or a file</h2>
-  <div class="filters path-form">
-    <label class="wide">
-      Path
-      <input name="path" required placeholder="Photos/2019" autocapitalize="none" spellcheck="false" bind:value={path} />
-    </label>
-    <label>
-      What to protect
-      <select bind:value={kind}>
-        {#each KINDS as k (k)}<option value={k}>{MARKS[k].name}</option>{/each}
-      </select>
-    </label>
-    <button class="protect" data-key="Enter" disabled={busy}><Icon name="lock" />Protect</button>
-  </div>
-  <p class="muted">{MARKS[kind].help}</p>
-  {#if formProblem}<Notice text={formProblem} />{/if}
-</form>
-
-{#if data}
-  <section>
-    <h2>{data.rows.length ? plural(data.rows.length, "mark", "marks") : "Marks"}</h2>
-    {#if data.rows.length === 0}
-      <Empty icon="lock" title="Nothing is protected yet">
-        Protect a path above, or press Protect on any copy in a finding.
-      </Empty>
-    {/if}
-    <ul class="plain marks">
+<section class="card stack fill">
+  <form class="toolbar" onsubmit={add}>
+    <label class="offscreen" for="protect-path">Path to protect</label>
+    <input id="protect-path" class="grow" name="path" required placeholder="Path to protect, like Photos/2019" autocapitalize="none" spellcheck="false" bind:value={path} />
+    <label class="offscreen" for="protect-kind">What to protect</label>
+    <select id="protect-kind" bind:value={kind} title={MARKS[kind].help}>
+      {#each KINDS as k (k)}<option value={k}>{MARKS[k].name}</option>{/each}
+    </select>
+    <button class="small protect" data-key="Enter" disabled={busy}><Icon name="lock" />Protect</button>
+    <span class="hint muted">{MARKS[kind].help}</span>
+    {#if formProblem}<Notice text={formProblem} />{/if}
+  </form>
+  {#if data}
+    <ul class="plain scroll rows">
       {#each data.rows as m (m.id)}
-        <li class="card mark" data-row tabindex="-1">
-          <span class="badge protect"><Icon name="lock" /></span>
-          <div class="what">
-            <p class="chips">
-              <b>{MARKS[m.kind].name}</b>
-              {#if m.state === "gone"}<Chip icon="warn" tone="bad" text="Not found any more" />
-              {:else if m.state === "changed"}<Chip icon="warn" tone="warning" text="Changed" />
-              {:else if m.state === "fewer"}<Chip icon="warn" tone="warning" text="Some missing" />{/if}
-            </p>
-            <PathText path={m.path} />
-            <p class="muted">{markState(m)}</p>
-            <p class="muted">Set by {m.setBy}, {when(m.created)}</p>
-          </div>
-          <button class="quiet small danger" data-key="Alt+R" onclick={() => ask(m)}><Icon name="unlock" />Remove</button>
+        <li class="line-row" data-row tabindex="-1" title={`${markState(m)} Set by ${m.setBy}, ${when(m.created)}`}>
+          <span class="row-icon protect"><Icon name="lock" /></span>
+          {#if m.state === "gone"}<Chip icon="warn" tone="bad" text="Not found any more" />
+          {:else if m.state === "changed"}<Chip icon="warn" tone="warning" text="Changed" />
+          {:else if m.state === "fewer"}<Chip icon="warn" tone="warning" text="Some missing" />{/if}
+          <span class="name"><b class="path">{m.path}</b> <span class="muted">{MARKS[m.kind].name} · {markState(m).replace(/\.$/, "")} · set by {m.setBy}, {when(m.created)}</span></span>
+          <span class="tools">
+            <button class="quiet small danger" data-key="Alt+R" title="Remove this mark. It asks first; no file is changed." onclick={() => ask(m)}><Icon name="unlock" /><span class="word">Remove</span></button>
+          </span>
         </li>
       {/each}
+      {#if data.rows.length === 0}
+        <li><Empty icon="lock" title="Nothing is protected yet">Protect a path above, or press Protect on any copy in a finding.</Empty></li>
+      {/if}
     </ul>
-  </section>
-
-  <p class="muted aside">
-    <Icon name="leave" />
-    <span>Folders with version history and program data are on the <a href="#/leave-alone">Leave alone</a> page.</span>
-  </p>
-{:else if !problem}
-  <Loading rows={3} />
-{/if}
+    <p class="foot muted">
+      <span>{plural(data.rows.length, "mark", "marks")}</span>
+      <span>Folders with version history and program data are on the <a href="#/leave-alone">Leave alone</a> page.</span>
+    </p>
+  {:else if !problem}
+    <Loading rows={3} />
+  {/if}
+</section>
 
 <dialog bind:this={dialog} closedby="any" aria-labelledby="remove-title" onclose={() => (leaving = null)}>
   <form method="dialog">

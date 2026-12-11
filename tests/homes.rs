@@ -442,7 +442,7 @@ fn homes_are_proposed_previewed_and_set() {
     assert_eq!(badge(&server, &cookie, "Disk/Trip", "0.jpg"), "extra");
     let row = rows(&server, &cookie, "Disk/Trip")["0.jpg"].clone();
     assert_eq!(row["hollow"], false, "a Home is sure");
-    assert!(row["text"].as_str().unwrap().contains("(Home)"));
+    assert!(row["text"].as_str().unwrap().contains("(Main folder)"));
 
     // A second Home: nothing between them is decided.
     label(&server, &cookie, "Disk", "home");

@@ -114,8 +114,17 @@ fn open_quietly(parent: impl AsFd + Copy, name: &CStr, flags: OFlags) -> Result<
     }
 }
 
+/// One plain name inside a folder, never a way out of it: not "", ".", "..", and no "/" or NUL.
+/// The Safe Bin's disk.rs keeps the same rule by calling this.
+pub fn plain_name(name: &[u8]) -> Option<CString> {
+    if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
+        return None;
+    }
+    CString::new(name).ok()
+}
+
 fn c_name(name: &[u8]) -> Result<CString, ReadError> {
-    CString::new(name).map_err(|_| ReadError::Moved)
+    plain_name(name).ok_or(ReadError::Moved)
 }
 
 pub struct Tree {

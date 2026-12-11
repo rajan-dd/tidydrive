@@ -215,7 +215,7 @@ fn rp04_rp05_rp06_the_page_open_and_copy_back() {
     assert_eq!(points[0].name, name);
     assert_eq!(
         points[0].text,
-        "1 clean-up moved 1 file (3.0 kB) to the Safe Bin."
+        "1 clean-up moved 1 file (3.00 KB) to the Safe Bin."
     );
     assert!(points[0].expires.is_some() && !points[0].kept);
     // What ZFS shows in .zfs/snapshot, made by hand here.

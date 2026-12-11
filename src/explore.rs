@@ -117,6 +117,26 @@ impl View<'_> {
         Ok(out)
     }
 
+    /// True when a folder holds files and every one of them, however deep, is an only copy:
+    /// checked, and in no finding. Empty files say nothing either way. It stops at the first
+    /// file that is not, so only a folder that earns the mark is read to its end.
+    pub(crate) fn all_only(&self, dir: i64, done: i64) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "WITH RECURSIVE b(id) AS (SELECT ?1 UNION ALL
+               SELECT d.id FROM dirs d JOIN b ON d.parent_id=b.id WHERE d.generation>=?2)
+             SELECT EXISTS(SELECT 1 FROM b CROSS JOIN files f ON f.dir_id=b.id
+                            WHERE f.generation>=?2 AND f.status<>'gone' AND f.size>0)
+                AND NOT EXISTS(SELECT 1 FROM b CROSS JOIN files f ON f.dir_id=b.id
+                            WHERE f.generation>=?2 AND f.status<>'gone' AND f.size>0
+                              AND (f.status<>'ok' OR f.generation>?2 OR EXISTS(
+                                SELECT 1 FROM group_members m JOIN groups g ON g.id=m.group_id
+                                 WHERE m.item_id=f.id AND g.kind='file')))",
+            )?
+            .query_row([dir, done], |r| r.get(0))?)
+    }
+
     fn crumbs(&mut self, dir: i64) -> Result<Value> {
         let mut chain = self.paths.chain(self.conn, dir)?;
         chain.reverse();
@@ -168,6 +188,7 @@ impl View<'_> {
                 "id": id, "name": db::lossy(&name), "files": files, "bytes": bytes,
                 "label": label_word(labels.of(&below, false)),
                 "leave": self.shield.whole_folder(&below).leave.map(|r| r.label),
+                "only": self.all_only(id, done)?,
                 "more": self.conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM dirs WHERE parent_id=?1 AND generation>=?2)")?
                     .query_row([id, done], |r| r.get::<_, bool>(0))?,
             }));
@@ -366,9 +387,10 @@ impl View<'_> {
             )?
             .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
+        let done = self.last_done()?;
         let mut out = json!({
             "kind": "folder", "id": id, "name": db::lossy(name), "files": files, "size": bytes,
-            "badge": null, "hollow": false, "text": "", "group": null,
+            "badge": null, "hollow": false, "text": "", "group": null, "only": self.all_only(id, done)?,
         });
         match group {
             Some((group, false)) => {

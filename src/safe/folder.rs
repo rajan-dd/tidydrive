@@ -1,0 +1,292 @@
+//! A whole folder to the Safe Bin: every file in it has a checked copy in a Main folder. The
+//! engine picks the files itself, from the index, and each one keeps its own copy in a Main
+//! folder as the copy that stays; the run reads both again before each move, as for any Plan.
+
+use super::plan::{Ask, PlanAnswer, PlanGroup, Thing};
+use super::{Engine, Who, count, lossy, mirror, refuse};
+use crate::db::Paths;
+use crate::rollup::{self, Mark};
+use crate::scan::plan::Away;
+use crate::shield::Shield;
+use anyhow::Result;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::{HashMap, HashSet};
+
+/// Above this many files the word MOVE must be typed.
+pub const TYPED_FILES: i64 = 10_000;
+
+fn below_or_at(path: &[u8], folder: &[u8]) -> bool {
+    path == folder || (path.starts_with(folder) && path.get(folder.len()) == Some(&b'/'))
+}
+
+impl Engine {
+    pub(super) fn plan_folder(
+        &self,
+        conn: &Connection,
+        who: &Who,
+        dir: i64,
+        retention_days: i64,
+    ) -> Result<PlanAnswer> {
+        self.plan_folder_kept(conn, who, dir, None, retention_days)
+    }
+
+    /// For a merge: the folder goes when every file in it has a checked copy in `keep_in`, the
+    /// folder that stays, instead of in a Main folder.
+    pub fn plan_folder_into(
+        &self,
+        conn: &Connection,
+        who: &Who,
+        dir: i64,
+        keep_in: &[u8],
+        retention_days: i64,
+    ) -> Result<PlanAnswer> {
+        if !super::manifest::CHOICES.contains(&retention_days) {
+            return refuse(
+                "Keep in the Safe Bin for 30, 90, 180 or 365 days, or until you delete it.",
+            );
+        }
+        self.plan_folder_kept(conn, who, dir, Some(keep_in), retention_days)
+    }
+
+    fn plan_folder_kept(
+        &self,
+        conn: &Connection,
+        who: &Who,
+        dir: i64,
+        keep_in: Option<&[u8]>,
+        retention_days: i64,
+    ) -> Result<PlanAnswer> {
+        let root_id = crate::scan::root_id(conn, &self.config)?;
+        let row: Option<i64> = conn
+            .query_row(
+                "SELECT parent_id FROM dirs WHERE id=?1 AND root_id=?2",
+                params![dir, root_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match row {
+            None => return refuse("That folder is not in the index any more."),
+            Some(0) => return refuse("The top folder itself cannot go to the Safe Bin."),
+            Some(_) => {}
+        }
+        let mut paths = Paths::default();
+        let path = paths.bytes(conn, dir, None)?;
+        let shown = lossy(&path);
+        if !who.may_touch(&path) {
+            return Err(self.not_yours());
+        }
+        let shield = Shield::load(conn, &self.config.root)?;
+        if shield.whole_folder(&path).stays() {
+            return refuse(format!("{shown} is protected or left alone, so it stays."));
+        }
+        let away = Away::new(&self.config.root);
+        if away.uncounted_place(&path, true) && !self.config.safety.removable_allow_changes {
+            return refuse(format!(
+                "{shown} is on a removable drive that may not be changed."
+            ));
+        }
+        let shared: Vec<Vec<u8>> = rollup::shared_folders(conn)?
+            .into_iter()
+            .map(|s| s.trim_matches('/').as_bytes().to_vec())
+            .collect();
+        let scope = rollup::scope_of(conn, who)?;
+        let real_mains = rollup::main_paths(conn)?;
+        let mains = match keep_in {
+            None => real_mains,
+            Some(keep) => {
+                if real_mains
+                    .iter()
+                    .any(|m| below_or_at(m, &path) || below_or_at(&path, m))
+                {
+                    return refuse(format!(
+                        "{shown} is or holds a Main folder, so it is never moved as a copy. Keep it as the folder that stays."
+                    ));
+                }
+                if !who.may_touch(keep) {
+                    return Err(self.not_yours());
+                }
+                vec![keep.to_vec()]
+            }
+        };
+        let roll = rollup::get(conn, root_id, &mains, &scope)?;
+        let c = roll.count(dir);
+        match roll.mark(dir) {
+            Mark::Whole => {}
+            Mark::Main | Mark::InMain | Mark::HoldsMain => {
+                return refuse(format!(
+                    "{shown} is or holds a Main folder, so it is never moved as a copy."
+                ));
+            }
+            _ if c.unchecked > 0 => {
+                return refuse(format!(
+                    "{shown} is not a whole copy: {} were not checked yet.",
+                    count(c.unchecked, "file", "files")
+                ));
+            }
+            _ => {
+                let place = match keep_in {
+                    Some(k) => lossy(k),
+                    None => "a Main folder".to_string(),
+                };
+                return refuse(format!(
+                    "{shown} is not a whole copy: {} have no copy in {place}. Nothing was moved.",
+                    count(c.files - c.in_main, "file", "files")
+                ));
+            }
+        }
+        let in_bin = mirror::in_bin_paths(conn)?;
+        let done: i64 = conn.query_row(
+            "SELECT coalesce(max(generation),0) FROM runs WHERE state='done' AND root_id=?1",
+            [root_id],
+            |r| r.get(0),
+        )?;
+
+        // Every file in the folder, however deep.
+        let files: Vec<(i64, i64, Vec<u8>, i64, i64, i64, i64, Option<Vec<u8>>, String)> = conn
+            .prepare(
+                "WITH RECURSIVE b(id) AS (SELECT ?1 UNION ALL SELECT d.id FROM dirs d JOIN b ON d.parent_id=b.id WHERE d.generation>=?2)
+                 SELECT f.id,f.dir_id,f.name,f.size,f.mtime_ns,f.dev,f.ino,f.full_hash,f.status FROM b JOIN files f ON f.dir_id=b.id
+                  WHERE f.generation>=?2 AND f.status<>'gone' ORDER BY f.dir_id,f.name",
+            )?
+            .query_map(params![dir, done], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        let mut groups: Vec<PlanGroup> = Vec::new();
+        let mut left_out: Vec<String> = Vec::new();
+        let mut empty = 0;
+        let mut kept_in: HashMap<Vec<u8>, i64> = HashMap::new();
+        for (id, fdir, name, size, mtime_ns, dev, ino, hash, status) in files {
+            let fpath = paths.bytes(conn, fdir, Some(&name))?;
+            let fshown = lossy(&fpath);
+            if size == 0 {
+                empty += 1;
+                continue;
+            }
+            if in_bin.contains(&fpath) {
+                continue;
+            }
+            let Some(hash) = hash.filter(|_| status == "ok") else {
+                return refuse(format!(
+                    "{fshown} was not checked, so {shown} is not a whole copy any more. Nothing was moved."
+                ));
+            };
+            let group: Option<(i64, Vec<u8>)> = conn
+                .prepare_cached(
+                    "SELECT g.id,g.key_hash FROM group_members m JOIN groups g ON g.id=m.group_id
+                      WHERE m.item_id=?1 AND g.kind='file'",
+                )?
+                .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            let Some((gid, key)) = group.filter(|(_, k)| *k == hash) else {
+                return refuse(format!(
+                    "{fshown} has no copy any more, so {shown} is not a whole copy. Nothing was moved."
+                ));
+            };
+            if shield.file(&fpath, Some(&hash)).stays() {
+                left_out.push(format!("{fshown} is protected, so it stays."));
+                continue;
+            }
+            // The copies that may stay: in a Main folder, outside this folder, the same content,
+            // not another name of this very file.
+            let others: Vec<(i64, i64, Vec<u8>, i64, i64, i64, i64, Option<Vec<u8>>, String)> = conn
+                .prepare_cached(
+                    "SELECT f.id,f.dir_id,f.name,f.size,f.mtime_ns,f.dev,f.ino,f.full_hash,f.status FROM group_members m
+                       JOIN files f ON f.id=m.item_id WHERE m.group_id=?1 AND f.id<>?2",
+                )?
+                .query_map(params![gid, id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
+                })?
+                .collect::<Result<_, _>>()?;
+            let mut keepers = Vec::new();
+            for (_, odir, oname, osize, omtime, odev, oino, ohash, ostatus) in others {
+                if roll.main_index(odir).is_none() || !roll.visible(odir) {
+                    continue;
+                }
+                let opath = paths.bytes(conn, odir, Some(&oname))?;
+                if below_or_at(&opath, &path)
+                    || in_bin.contains(&opath)
+                    || ostatus != "ok"
+                    || ohash.as_deref() != Some(&key[..])
+                    || (odev, oino) == (dev, ino)
+                    || away.uncounted_place(&opath, false)
+                {
+                    continue;
+                }
+                keepers.push(Thing {
+                    path: hex::encode(&opath),
+                    kind: "file".into(),
+                    size: osize,
+                    mtime_ns: omtime,
+                    dev: odev,
+                    ino: oino,
+                    files: 1,
+                    bytes: osize,
+                    role: "keep".into(),
+                });
+            }
+            if keepers.is_empty() {
+                return refuse(format!(
+                    "{fshown} has no checked copy in a Main folder any more, so {shown} is not a whole copy. Nothing was moved."
+                ));
+            }
+            let first = keepers[0].path_bytes();
+            let main = mains
+                .iter()
+                .find(|m| below_or_at(&first, m))
+                .cloned()
+                .unwrap_or_default();
+            *kept_in.entry(main).or_default() += 1;
+            groups.push(PlanGroup {
+                group: gid,
+                kind: "file".into(),
+                hash: hex::encode(&key),
+                confidence: "sure".into(),
+                extras: vec![Thing {
+                    path: hex::encode(&fpath),
+                    kind: "file".into(),
+                    size,
+                    mtime_ns,
+                    dev,
+                    ino,
+                    files: 1,
+                    bytes: size,
+                    role: "extra".into(),
+                }],
+                keepers,
+            });
+        }
+        if groups.is_empty() {
+            return refuse(format!("There is nothing in {shown} to move."));
+        }
+        if empty > 0 {
+            left_out.push(format!(
+                "{} stay where they are: they hold nothing.",
+                count(empty, "empty file", "empty files")
+            ));
+        }
+        // No two items of the Plan may be the same file under two names.
+        let mut seen: HashSet<(i64, i64)> = HashSet::new();
+        groups.retain(|g| seen.insert((g.extras[0].dev, g.extras[0].ino)));
+        let ask = Ask::Folder { dir };
+        let mut body = self.finish_body(who, &ask, retention_days, false, groups, left_out);
+        body.needs_dialog = true;
+        body.button = format!(
+            "Move {} to the Safe Bin · {}",
+            shown.replace('/', " › "),
+            count(body.files, "file", "files")
+        );
+        let earlier: i64 = conn.query_row(
+            "SELECT count(*) FROM history WHERE kind='moved' AND who=?1",
+            [who.name(self.owner())],
+            |r| r.get(0),
+        )?;
+        body.typed =
+            earlier < 3 || body.files > TYPED_FILES || shared.iter().any(|s| below_or_at(&path, s));
+        body.folder = Some(hex::encode(&path));
+        let mut kept: Vec<(Vec<u8>, i64)> = kept_in.into_iter().collect();
+        kept.sort_by_key(|a| std::cmp::Reverse(a.1));
+        body.kept_in = kept.into_iter().map(|(m, _)| lossy(&m)).collect();
+        self.store_plan(conn, body)
+    }
+}

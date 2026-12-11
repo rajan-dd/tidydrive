@@ -50,6 +50,11 @@ pub fn start(tx: &Connection, config: &Config) -> Result<bool> {
     Ok(back > 0)
 }
 
+/// Writes the leave-alone file again from the index, after paths changed.
+pub fn save_leave(tx: &Connection, config: &Config) -> Result<()> {
+    save(tx, config)
+}
+
 fn save(tx: &Connection, config: &Config) -> Result<()> {
     let list: Vec<Saved> = tx
         .prepare("SELECT mark_key,path,label,set_by,created FROM leave_marks ORDER BY id")?

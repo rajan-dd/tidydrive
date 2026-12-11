@@ -16,20 +16,43 @@
 }
 * { box-sizing: border-box; }
 body { margin: 0; min-height: 100dvh; display: grid; place-items: center; background: radial-gradient(90% 60% at 50% 0%, light-dark(#d7ece9, #16302d), transparent); }
-main { width: min(24rem, 100%); padding: 1rem; }
-h1 { display: flex; align-items: center; justify-content: center; gap: 0.6rem; font-size: 1.6rem; letter-spacing: -0.02em; margin: 0 0 1.25rem; }
-h1 svg { width: 2.4rem; height: 2.4rem; fill: #0f5a54; }
+main { width: min(21rem, 100%); padding: 0.75rem; }
+h1 { display: flex; align-items: center; gap: 0.55rem; font-size: 1.3rem; letter-spacing: -0.02em; margin: 0 0 0.6rem; }
+h1 svg { width: 2rem; height: 2rem; fill: #0f5a54; }
 h1 .one { fill: none; stroke: #fff; stroke-width: 2.2; }
 h1 .two { fill: #fff; }
-form { display: grid; gap: 0.5rem; background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 1.5rem; box-shadow: 0 14px 34px light-dark(rgb(16 40 36 / 10%), rgb(0 0 0 / 34%)); }
-label { font-weight: 500; color: var(--muted); }
-input, button { font: inherit; padding: 0.7rem 0.85rem; border-radius: 10px; border: 1px solid var(--edge); }
-input { color: inherit; background: transparent; }
-button { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 600; margin-top: 0.5rem; cursor: pointer; transition: filter 160ms; }
+form { display: grid; gap: 0.3rem; background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 1.1rem; box-shadow: 0 14px 34px light-dark(rgb(16 40 36 / 10%), rgb(0 0 0 / 34%)); }
+label { font-size: 0.9rem; font-weight: 500; color: var(--muted); margin-top: 0.35rem; }
+.soft { font-weight: 400; font-size: 0.82rem; }
+input, button { font: inherit; min-height: 2.75rem; padding: 0.45rem 0.75rem; border-radius: 10px; border: 1px solid var(--edge); }
+input { width: 100%; color: inherit; background: transparent; }
+.row { position: relative; }
+.row input { padding-right: 3rem; }
+.eye { position: absolute; top: 0; right: 0; width: 2.75rem; margin: 0; padding: 0; display: grid; place-items: center; background: transparent; border-color: transparent; color: var(--muted); }
+.eye svg { width: 1.3rem; height: 1.3rem; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.eye[aria-pressed="true"] { color: var(--accent); }
+button { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 600; margin-top: 0.6rem; cursor: pointer; transition: filter 160ms; }
 kbd { font: 600 0.72rem/1 ui-monospace, monospace; padding: 0.22rem 0.36rem; margin-left: 0.4rem; border-radius: 5px; border: 1px solid color-mix(in srgb, currentColor 45%, transparent); }
 @media (hover: none) and (pointer: coarse) { kbd { display: none; } }
 button:hover { filter: brightness(1.08); }
+button.eye:hover { filter: none; color: var(--accent); }
 button:disabled { opacity: 0.6; }
 input:focus-visible, button:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
-#message { color: var(--danger); margin: 0; }
+#message, #caps { color: var(--danger); margin: 0; font-size: 0.9rem; }
+#caps { color: var(--muted); }
 #message:empty { display: none; }
+
+/* The page answers: the button works while the password is checked, a wrong one shakes the form. */
+@keyframes turn { to { transform: rotate(1turn); } }
+@keyframes wrong { 0%, 100% { transform: none; } 20%, 60% { transform: translateX(-6px); } 40%, 80% { transform: translateX(6px); } }
+#go[aria-busy="true"]::before { content: ""; display: inline-block; vertical-align: -0.15em; margin-right: 0.5em; width: 1em; height: 1em; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: turn 0.7s linear infinite; }
+#go:disabled { opacity: 0.8; cursor: progress; }
+form.wrong { animation: wrong 0.4s ease-in-out; }
+form.wrong #password { border-color: var(--danger); }
+form.right { opacity: 0.6; transition: opacity 200ms; }
+@media (prefers-reduced-motion: reduce) { form.wrong, #go[aria-busy="true"]::before { animation: none; } }
+
+/* A one-time link: the person is greeted by name and chooses a password. */
+#hello { margin: 0 0 0.2rem; font-size: 0.95rem; }
+#hello strong { display: block; font-size: 1.1rem; }
+[hidden] { display: none !important; }

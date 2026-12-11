@@ -81,9 +81,20 @@ pub fn launch(config: &PathBuf, port: u16, env: &[(&str, String)]) -> Server {
 }
 
 pub fn serve(place: &Place, data: &str, top: &str, extra: &str) -> (Server, Config) {
+    serve_env(place, data, top, extra, &[])
+}
+
+/// The same, with `env` given to the server.
+pub fn serve_env(
+    place: &Place,
+    data: &str,
+    top: &str,
+    extra: &str,
+    env: &[(&str, String)],
+) -> (Server, Config) {
     let port = free_port();
     let (path, config) = config_file(place, data, port, top, extra);
-    let server = launch(&path, port, &[]);
+    let server = launch(&path, port, env);
     let end = Instant::now() + Duration::from_secs(20);
     while TcpStream::connect(("127.0.0.1", port)).is_err() {
         assert!(

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { get, hexOf, problemText, send, type PointEntry, type RestorePoint } from "../api";
-  import { day, size, when } from "../words";
+  import { day, plural, size, when } from "../words";
   import Empty from "./Empty.svelte";
   import Icon from "./Icon.svelte";
   import Loading from "./Loading.svelte";
@@ -13,6 +13,7 @@
   let open = $state<{ name: string; path: string[]; entries: PointEntry[] } | null>(null);
   let removing = $state<string | null>(null);
   let typed = $state("");
+  let removeProblem = $state("");
   let dialog = $state<HTMLDialogElement>();
   const WORDS = "remove restore point";
 
@@ -64,7 +65,8 @@
       dialog?.close();
       tries += 1;
     } catch (e) {
-      said = problemText(e);
+      // Said inside the dialog: the page behind it cannot be seen.
+      removeProblem = problemText(e);
     }
   }
 </script>
@@ -81,48 +83,51 @@
 {:else if data && data.points.length === 0}
   <Empty icon="camera" title="No restore point yet">The first clean-up of a day takes one.</Empty>
 {:else if data}
-  <ul class="plain points">
-    {#each data.points as p (p.name)}
-      <li class="card point">
-        <span class="badge"><Icon name="camera" /></span>
-        <div>
-          <p><b>{when(p.created)}</b>{p.kept ? " · kept" : ` · goes after ${day(p.expires)}`}</p>
-          <p class="muted">{p.text}{p.used !== null ? ` Holds ${size(p.used)} only it has.` : ""}</p>
-        </div>
-        <div class="buttons">
-          <button class="quiet small" onclick={() => browse(p.name, [])}><Icon name="look" />Open</button>
-          <button class="quiet small" onclick={() => keep(p)}><Icon name={p.kept ? "unlock" : "lock"} />{p.kept ? "Let go" : "Keep"}</button>
-          <button class="quiet small danger" onclick={() => { removing = p.name; typed = ""; dialog?.showModal(); }}><Icon name="bin" />Remove now</button>
-        </div>
-      </li>
-    {/each}
-  </ul>
-  {#if open}
-    <section class="card panel" aria-label="Inside the restore point">
-      <header>
-        <h2 class="path">{open.path.length ? open.path.join("/") : "The top folder"}</h2>
-        <span class="muted">read-only</span>
-        <button class="quiet small" onclick={() => (open = null)}>Close</button>
-      </header>
-      {#if open.path.length}
-        <button class="quiet small" onclick={() => open && browse(open.name, open.path.slice(0, -1))}><Icon name="back" />Up</button>
-      {/if}
-      <ul class="plain">
-        {#each open.entries as e (e.name)}
-          <li class="entry">
-            <Icon name={e.kind === "folder" ? "folder" : "file"} />
-            {#if e.kind === "folder"}
-              <button class="link path" onclick={() => open && browse(open.name, [...open.path, e.name])}>{e.name}</button>
-            {:else}
-              <span class="path">{e.name}</span>
-              <span class="muted">{size(e.size)}, {day(e.modified)}</span>
-              {#if e.kind === "file"}<button class="quiet small" onclick={() => open && copyBack(open.name, [...open.path, e.name])}><Icon name="undo" />Copy back</button>{/if}
-            {/if}
+  <div class={["fill", open ? "two-cols" : "one-col"]}>
+    <section class="card stack">
+      <h2>{plural(data.points.length, "restore point", "restore points")} <span class="muted">each stays {data.keepDays} days unless you keep it</span></h2>
+      <ul class="plain scroll rows">
+        {#each data.points as p (p.name)}
+          <li class={["line-row", open?.name === p.name && "on"]} data-row tabindex="-1" title={p.text}>
+            <span class="row-icon"><Icon name="camera" /></span>
+            <span class="name"><b>{when(p.created)}</b> <span class="muted">{p.kept ? "kept" : `goes after ${day(p.expires)}`} · {p.text}{p.used !== null ? ` Holds ${size(p.used)} only it has.` : ""}</span></span>
+            <span class="tools">
+              <button class="quiet small" title="Open it and look inside. Opening only reads." onclick={() => browse(p.name, [])}><Icon name="look" /><span class="word">Open</span></button>
+              <button class="quiet small" aria-pressed={p.kept} title={p.kept ? "Let it go after its date" : "Keep it past its date"} onclick={() => keep(p)}><Icon name={p.kept ? "unlock" : "lock"} /><span class="word">{p.kept ? "Let go" : "Keep"}</span></button>
+              <button class="quiet small danger apart" title="Remove now. It asks you to type a confirmation." onclick={() => { removing = p.name; typed = removeProblem = ""; dialog?.showModal(); }}><Icon name="bin" /><span class="word">Remove now</span></button>
+            </span>
           </li>
         {/each}
       </ul>
     </section>
-  {/if}
+    {#if open}
+      <section class="card stack" aria-label="Inside the restore point">
+        <div class="heading inside">
+          <button class="quiet small tool" title="Up one folder" disabled={!open.path.length} onclick={() => open && browse(open.name, open.path.slice(0, -1))}><Icon name="back" /><span class="word">Up</span></button>
+          <h2 class="path">{open.path.length ? open.path.join("/") : "The top folder"}</h2>
+          <span class="chip">read-only</span>
+          <button class="quiet small tool" title="Close" onclick={() => (open = null)}><Icon name="close" /><span class="word">Close</span></button>
+        </div>
+        <ul class="plain scroll rows" data-nolit>
+          {#each open.entries as e (e.name)}
+            <li class="line-row" data-row tabindex="-1">
+              <span class="row-icon"><Icon name={e.kind === "folder" ? "folder" : "file"} /></span>
+              {#if e.kind === "folder"}
+                <button class="link name path" onclick={() => open && browse(open.name, [...open.path, e.name])}>{e.name}</button>
+              {:else}
+                <span class="name path" title={e.name}>{e.name}</span>
+                <span class="row-facts muted">{size(e.size)} · {day(e.modified)}</span>
+                <span class="tools">
+                  {#if e.kind === "file"}<button class="quiet small" title="Copy back beside today's files. It never replaces anything." onclick={() => open && copyBack(open.name, [...open.path, e.name])}><Icon name="undo" /><span class="word">Copy back</span></button>{/if}
+                </span>
+              {/if}
+            </li>
+          {/each}
+          {#if open.entries.length === 0}<li class="line-row muted">Nothing in this folder.</li>{/if}
+        </ul>
+      </section>
+    {/if}
+  </div>
 {:else if !problem}
   <Loading rows={3} />
 {/if}
@@ -131,7 +136,9 @@
   <form onsubmit={remove}>
     <h1 id="remove-title"><Icon name="warn" />Remove restore point</h1>
     <p class="proof bad"><Icon name="warn" /><span>Removing {removing} cannot be undone.</span></p>
-    <label class="field">To go on, type <b>{WORDS}</b><input bind:value={typed} autocomplete="off" spellcheck="false" /></label>
+    <label class="field">To go on, type <b>{WORDS}</b><input bind:value={typed} class:match={typed.trim() === WORDS} autocomplete="off" spellcheck="false" /></label>
+    <p class="typed-state" role="status">{typed.trim() === WORDS ? "The words match. The button is ready." : typed ? "Not the same words yet." : ""}</p>
+    {#if removeProblem}<Notice text={removeProblem} />{/if}
     <div class="buttons end">
       <button type="button" class="quiet" data-key="Esc" onclick={() => dialog?.close()}>Cancel</button>
       <button class="danger" disabled={typed.trim() !== WORDS}><Icon name="bin" />Remove now</button>
@@ -140,13 +147,7 @@
 </dialog>
 
 <style>
-  .points { display: grid; gap: 0.6rem; }
-  .point { display: grid; grid-template-columns: auto 1fr; gap: 0.5rem 0.75rem; padding: 0.8rem 1rem; }
-  .point p { margin: 0; }
-  .point .buttons { grid-column: 2; display: flex; flex-wrap: wrap; gap: 0.4rem; }
-  .panel { margin: 1rem 0; padding: 0.9rem 1rem; }
-  .panel header { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
-  .panel h2 { font-size: 1rem; margin: 0; overflow-wrap: anywhere; }
-  .entry { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; padding: 0.35rem 0; border-top: 1px solid var(--line); }
-  .link { background: none; border: 0; color: var(--accent); padding: 0; min-height: 0; font-weight: 600; text-align: left; }
+  .inside { display: flex; align-items: center; gap: 0.5rem; }
+  .inside h2 { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; direction: rtl; text-align: left; }
+  .link { background: none; border: 0; color: var(--accent); padding: 0; min-height: 0; font-weight: 600; text-align: left; justify-content: flex-start; }
 </style>

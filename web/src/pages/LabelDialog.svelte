@@ -68,7 +68,7 @@
     <p class="muted">{LABELS[label].help} No file is moved or changed.</p>
     {#if shown?.twin}
       <p class="notice">
-        <Icon name="both" /><span class="path"><b>{place(shown.twin)}</b> is nearly the same folder, and only one of them can be Home. If Home is
+        <Icon name="both" /><span class="path"><b>{place(shown.twin)}</b> is nearly the same folder, and only one of them can be the Main folder. If the Main folder is
         {place(path)}, then {place(shown.twin)} becomes not decided yet.</span>
       </p>
     {/if}

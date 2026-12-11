@@ -25,6 +25,8 @@ function step(scope: ParentNode, by: number): boolean {
 /** The name a key event has, as the buttons print it: "Alt+H", "Ctrl+K", "1". */
 export function keyName(event: KeyboardEvent): string | null {
   const letter = /^Key([A-Z])$/.exec(event.code)?.[1];
+  // F-keys, as in a two-panel file manager: Shift+F5 merges.
+  if (/^F[0-9]{1,2}$/.test(event.key) && !event.ctrlKey && !event.metaKey && !event.altKey) return event.shiftKey ? `Shift+${event.key}` : event.key;
   if (event.ctrlKey || event.metaKey) return letter ? `Ctrl+${letter}` : null;
   if (event.altKey) return letter ? `Alt+${letter}` : null;
   if (event.key.length === 1 && /[0-9]/.test(event.key)) return event.key;

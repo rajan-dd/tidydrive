@@ -7,6 +7,38 @@ use std::collections::BTreeMap;
 
 pub const NAME: &[u8] = b"manifest.jsonl";
 pub const ITEMS: &[u8] = b"items";
+/// Beside the batches: folders that were renamed after a batch was made (a merge renames the
+/// folder that stays). A kept copy recorded under the old name is found under the new one.
+/// Older versions skip this file, as its name is not a batch name.
+pub const RENAMES: &[u8] = b"renames.jsonl";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rename {
+    pub at: i64,
+    /// Paths below the root, as hex of the raw bytes.
+    pub from: String,
+    pub to: String,
+}
+
+/// The renames in a renames file; a line that cannot be read is left out.
+pub fn read_renames(text: &[u8]) -> Vec<Rename> {
+    text.split(|b| *b == b'\n')
+        .filter_map(|raw| serde_json::from_slice::<Rename>(raw).ok())
+        .collect()
+}
+
+/// `path` with the folder `from` (or `path` itself) replaced by `to`.
+fn moved_path(path: &[u8], from: &[u8], to: &[u8]) -> Option<Vec<u8>> {
+    if path == from {
+        return Some(to.to_vec());
+    }
+    if path.starts_with(from) && path.get(from.len()) == Some(&b'/') {
+        let mut out = to.to_vec();
+        out.extend_from_slice(&path[from.len()..]);
+        return Some(out);
+    }
+    None
+}
 pub const VERSION: u32 = 1;
 
 /// Days in the Safe Bin; `NEVER` stays until "Delete now".
@@ -194,6 +226,25 @@ pub struct Batch {
 }
 
 impl Batch {
+    /// Kept copies follow the folders renamed after this batch was made, in order.
+    pub fn follow_renames(&mut self, renames: &[Rename]) {
+        for r in renames {
+            if r.at < self.created {
+                continue;
+            }
+            let (Ok(from), Ok(to)) = (hex::decode(&r.from), hex::decode(&r.to)) else {
+                continue;
+            };
+            for s in self.items.values_mut() {
+                if let Some(k) = s.item.keeper_bytes()
+                    && let Some(n) = moved_path(&k, &from, &to)
+                {
+                    s.item.keeper = Some(hex::encode(n));
+                }
+            }
+        }
+    }
+
     /// Replays the manifest. A line that cannot be read is counted, not trusted.
     pub fn read(text: &[u8]) -> Option<Batch> {
         let mut batch: Option<Batch> = None;

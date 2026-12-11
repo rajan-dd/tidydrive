@@ -1,0 +1,1032 @@
+<script lang="ts">
+  import { get, problemText, send, type CopyJob, type CopyPlanAnswer, type MainPreview, type MainSet, type MarkWord, type Me, type MoveOutcome, type PersonNote, type Proof, type Roll, type TreeAnswer, type TreeFile, type TreeNode, type TreeRow, type TreeRows } from "../api";
+  import { light } from "../live";
+  import { count, dateWords, folderSaid, markName, place, plural, said, size } from "../words";
+  import { copying, ended, pickUp, STEP_WORDS } from "../copyjob.svelte";
+  import CopyPlan from "./CopyPlan.svelte";
+  import FolderPlan from "./FolderPlan.svelte";
+  import Icon from "./Icon.svelte";
+  import Mark, { MARK_WORDS, type MarkName } from "./Mark.svelte";
+  import Palette from "./Palette.svelte";
+
+  // The first screen: the tree with one mark for each folder on the left, what is in the folder
+  // in the middle, and the proof on the right. One line at the bottom says what just happened
+  // and holds the one action of the moment.
+  let { dir, me }: { dir: number | null; me: Me } = $props();
+
+  type Filter = "all" | "decide" | "copies" | "only";
+  const FILTERS: { f: Filter; name: string }[] = [
+    { f: "all", name: "All" },
+    { f: "decide", name: "To decide" },
+    { f: "copies", name: "Copies" },
+    { f: "only", name: "Only here" },
+  ];
+  const STORE = "tidydrive.folders";
+  const kept = (() => {
+    try {
+      return JSON.parse(localStorage.getItem(STORE) ?? "{}") as { open?: number[]; filter?: Filter; bySize?: boolean };
+    } catch {
+      return {};
+    }
+  })();
+
+  let trees = $state<Record<number, TreeAnswer>>({});
+  let rootId = $state<number | null>(null);
+  let open = $state<Set<number>>(new Set(kept.open ?? []));
+  let filter = $state<Filter>(kept.filter ?? "all");
+  let bySize = $state(kept.bySize ?? false);
+  let rows = $state<TreeRows | null>(null);
+  let shownRows = $state<TreeRow[]>([]);
+  let proof = $state<Proof | null>(null);
+  let file = $state<TreeFile | null>(null);
+  let problem = $state("");
+  let message = $state("");
+  let messageBad = $state(false);
+  let undo = $state<{ dir: number; was: string; name: string; main: boolean } | null>(null);
+  let putBack = $state<{ batch: string; name: string } | null>(null);
+  let decide = $state<{ node: TreeNode; top: number; left: number; preview: MainPreview | null; busy: boolean } | null>(null);
+  let planFor = $state<{ id: number; said: string } | null>(null);
+  let palette = $state(false);
+  // Copy into a Main folder, and Merge: the dialog, the second folder chosen, and its Plan.
+  let copyFor = $state<{ kind: "gather" | "merge"; dir: number; other: number | null; job: CopyJob | null } | null>(null);
+  let picking = $state(false);
+  let pair = $state<TreeNode | null>(null);
+  let pairPlan = $state<CopyPlanAnswer | null>(null);
+  let pairProblem = $state("");
+  let lit = $state<Set<number>>(new Set());
+
+  const viewer = $derived(me.role === "viewer");
+
+  // A note the owner left for a family member: copies they may want to look at. Saying no is silent.
+  let notes = $state<PersonNote[]>([]);
+  $effect(() => {
+    if (me.role === "family") void get<PersonNote[]>("/api/notes", true).then((n) => (notes = n), () => {});
+  });
+  async function answerNote(n: PersonNote, look: boolean) {
+    notes = notes.filter((x) => x.id !== n.id);
+    try {
+      await send("/api/notes/answer", { id: n.id }, true);
+    } catch {
+      // The note shows again next time; nothing else depends on it.
+    }
+    if (look) location.hash = "#/";
+  }
+  const current = $derived(dir === null ? (rootId !== null ? trees[rootId] : undefined) : trees[dir]);
+  const currentId = $derived(current?.folder.id ?? null);
+  const summary = $derived(rootId !== null ? trees[rootId]?.summary : null);
+  const would = $derived(new Map((decide?.preview?.changes ?? []).map((c) => [c.id, c.after] as [number, MarkWord])));
+
+  function save() {
+    try {
+      localStorage.setItem(STORE, JSON.stringify({ open: [...open], filter, bySize }));
+    } catch {
+      // A private window keeps nothing; the screen works all the same.
+    }
+  }
+
+  async function load(id: number): Promise<TreeAnswer | null> {
+    try {
+      const t = await get<TreeAnswer>(`/api/tree/${id}`, true);
+      trees[t.folder.id] = t;
+      if (t.top) rootId = t.folder.id;
+      return t;
+    } catch (e) {
+      problem = problemText(e);
+      return null;
+    }
+  }
+
+  // The tree from the top, and every folder that was open last time.
+  $effect(() => {
+    void (async () => {
+      const top = await load(0);
+      if (!top) return;
+      for (const id of [...open]) if (id !== top.folder.id) void load(id).then((t) => t || open.delete(id));
+    })();
+  });
+
+  // The folder on show: its place in the tree is opened, its contents and its proof are read.
+  $effect(() => {
+    const want = dir ?? 0;
+    file = null;
+    let late = false;
+    void (async () => {
+      const t = await load(want);
+      if (late || !t) return;
+      for (const c of t.crumbs.slice(0, -1)) {
+        if (!open.has(c.id)) {
+          open.add(c.id);
+          if (!trees[c.id]) void load(c.id);
+        }
+      }
+      open = new Set(open);
+      save();
+      await readFolder(t.folder.id);
+    })();
+    return () => {
+      late = true;
+    };
+  });
+
+  async function readFolder(id: number) {
+    // The contents first, the proof as soon as it is here: neither waits for the other.
+    const proofCame = get<Proof>(`/api/tree/${id}/proof`, true).then(
+      (p) => {
+        if (currentId === null || id === currentId) proof = p;
+      },
+      (e) => (problem = problemText(e)),
+    );
+    try {
+      const r = await get<TreeRows>(`/api/tree/${id}/rows`, true);
+      if (currentId !== null && id !== currentId) return;
+      rows = r;
+      shownRows = r.rows;
+      problem = "";
+    } catch (e) {
+      problem = problemText(e);
+    }
+    await proofCame;
+  }
+
+  async function more() {
+    if (!rows || currentId === null || rows.page + 1 >= rows.pages) return;
+    const next = await get<TreeRows>(`/api/tree/${currentId}/rows?page=${rows.page + 1}`);
+    rows = next;
+    shownRows = [...shownRows, ...next.rows];
+  }
+
+  /** After a change: every folder on screen is read again, and the ones that changed light up. */
+  async function again(changed: number[] = []) {
+    const ids = [...new Set([rootId ?? 0, ...open, ...(currentId !== null ? [currentId] : [])])];
+    await Promise.all(ids.map((id) => load(id)));
+    if (currentId !== null) await readFolder(currentId);
+    lit = new Set(changed);
+    setTimeout(() => (lit = new Set()), 2600);
+    for (const id of changed) light(`[data-node="${id}"]`);
+  }
+
+  function go(id: number) {
+    location.hash = `#/folders/${id}`;
+  }
+
+  // ---- Copy into a Main folder, and Merge ----
+
+  /** A second folder, chosen with Ctrl+click or after "Merge with another folder…". */
+  function choosePair(n: TreeNode) {
+    picking = false;
+    if (currentId === null || n.id === currentId) return;
+    pair = n;
+  }
+
+  function onRow(n: TreeNode, event: MouseEvent) {
+    if ((picking || event.ctrlKey || event.metaKey) && !viewer && currentId !== null && n.id !== currentId) {
+      event.preventDefault();
+      choosePair(n);
+      return;
+    }
+    pair = null;
+    if (n.more && !open.has(n.id)) toggle(n.id);
+    go(n.id);
+  }
+
+  /** Which of two folders stays at first: a Main folder, else the one with more files. */
+  function keepOf(a: TreeNode, b: TreeNode): TreeNode {
+    if (b.roll.mark === "main" && a.roll.mark !== "main") return b;
+    if (a.roll.mark === "main") return a;
+    return b.roll.files > a.roll.files ? b : a;
+  }
+
+  // The true result of merging the two, as the server would do it.
+  $effect(() => {
+    const two = pair;
+    const one = cur;
+    pairPlan = null;
+    pairProblem = "";
+    if (!two || !one || two.id === one.id) return;
+    const k = keepOf(one, two);
+    let late = false;
+    send<CopyPlanAnswer>("/api/copy/plan", { kind: "merge", dir: k.id, other: k === one ? two.id : one.id }, true).then(
+      (p) => {
+        if (!late) pairPlan = p;
+      },
+      (e) => {
+        if (!late) pairProblem = problemText(e);
+      },
+    );
+    return () => {
+      late = true;
+    };
+  });
+
+  // A copy or merge that was going on when the page opened.
+  $effect(() => {
+    if (!viewer) void pickUp(copyEnded);
+  });
+
+  async function copyEnded(j: CopyJob) {
+    say(j.state === "done" ? j.message : j.message || "The copy stopped. Nothing was removed.", j.state !== "done");
+    pair = null;
+    await again();
+  }
+
+  const running = $derived(copying.job && !ended(copying.job) ? copying.job : null);
+
+  /** Gather: copy what is only here into a Main folder; offered where it makes the folder a whole copy. */
+  const gather = $derived.by(() => {
+    if (viewer || !cur?.mine) return null;
+    const r = cur.roll;
+    if (r.mark === "main" || r.mark === "in_main" || r.mark === "holds_main" || r.mark === "whole" || r.mark === "binned") return null;
+    // Only where part is in a Main folder already: then the rest makes it a whole copy.
+    if (r.files === 0 || r.inMain === 0 || r.chiefMainDir === null || r.files - r.inMain - r.unchecked <= 0) return null;
+    return { id: cur.id, files: r.files - r.inMain - r.unchecked, into: r.chiefMain, intoDir: r.chiefMainDir };
+  });
+
+  function toggle(id: number, event?: Event) {
+    event?.stopPropagation();
+    if (open.has(id)) open.delete(id);
+    else {
+      open.add(id);
+      if (!trees[id]) void load(id);
+    }
+    open = new Set(open);
+    save();
+  }
+
+  // ---- The tree, flattened into rows ----
+
+  function matches(n: TreeNode): boolean {
+    const m = n.roll.mark;
+    switch (filter) {
+      case "decide":
+        return n.suggested || m === "copies";
+      case "copies":
+        return m === "whole" || m === "partly" || m === "copies";
+      case "only":
+        return m === "only" || n.roll.only > 0;
+      default:
+        return true;
+    }
+  }
+
+  function anyBelow(id: number, depth = 0): boolean {
+    const t = trees[id];
+    if (!t || depth > 12) return false;
+    return t.children.some((c) => matches(c) || (open.has(c.id) && anyBelow(c.id, depth + 1)));
+  }
+
+  interface Line {
+    node: TreeNode;
+    depth: number;
+    parentWhole: boolean;
+  }
+
+  const lines = $derived.by(() => {
+    const out: Line[] = [];
+    const walk = (id: number, depth: number, parentWhole: boolean) => {
+      const t = trees[id];
+      if (!t || depth > 30) return;
+      let kids = [...t.children];
+      if (bySize) kids.sort((a, b) => b.roll.copyBytes - a.roll.copyBytes || b.roll.size - a.roll.size);
+      for (const c of kids) {
+        if (filter !== "all" && !matches(c) && !(open.has(c.id) && anyBelow(c.id))) continue;
+        out.push({ node: c, depth, parentWhole });
+        if (open.has(c.id) && c.more) walk(c.id, depth + 1, c.roll.mark === "whole");
+      }
+    };
+    if (rootId !== null) walk(rootId, 0, false);
+    return out;
+  });
+
+  function onTreeKey(event: KeyboardEvent, n: TreeNode) {
+    if (event.key === "ArrowRight" && n.more && !open.has(n.id)) {
+      toggle(n.id);
+      event.preventDefault();
+    } else if (event.key === "ArrowLeft" && open.has(n.id)) {
+      toggle(n.id);
+      event.preventDefault();
+    }
+  }
+
+  // ---- Choosing a Main folder ----
+
+  async function askDecide(n: TreeNode, event: MouseEvent) {
+    event.stopPropagation();
+    const box = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    const top = Math.min(box.bottom + 8, innerHeight - 380);
+    decide = { node: n, top: Math.max(60, top), left: Math.max(8, Math.min(box.left, innerWidth - 440)), preview: null, busy: false };
+    try {
+      const p = await send<MainPreview>("/api/main/preview", { dir: n.id, main: true }, true);
+      if (decide?.node.id === n.id) decide.preview = p;
+    } catch (e) {
+      decide = null;
+      say(problemText(e), true);
+    }
+  }
+
+  function say(text: string, bad = false) {
+    message = text;
+    messageBad = bad;
+  }
+
+  async function makeMain(n: TreeNode) {
+    if (!decide) return;
+    decide.busy = true;
+    try {
+      const r = await send<MainSet>("/api/main/set", { dir: n.id, main: true });
+      decide = null;
+      undo = { dir: n.id, was: r.was, name: r.name, main: true };
+      putBack = null;
+      const changed = r.changes.length;
+      say(`${r.name} is now a Main folder. Nothing has moved.${changed ? ` ${plural(changed, "folder", "folders")} changed, lit on the left.` : ""}${r.twin ? ` ${said(r.twin)} is not one any more.` : ""}`);
+      await again([n.id, ...r.changes.map((c) => c.id)]);
+    } catch (e) {
+      if (decide) decide.busy = false;
+      say(problemText(e), true);
+    }
+  }
+
+  async function notMain(n: TreeNode) {
+    try {
+      const r = await send<MainSet>("/api/main/set", { dir: n.id, main: false });
+      undo = { dir: n.id, was: r.was, name: r.name, main: false };
+      putBack = null;
+      say(`${r.name} is not a Main folder any more. Nothing has moved.${r.changes.length ? ` ${plural(r.changes.length, "folder", "folders")} changed, lit on the left.` : ""}`);
+      await again([n.id, ...r.changes.map((c) => c.id)]);
+    } catch (e) {
+      say(problemText(e), true);
+    }
+  }
+
+  async function takeBack() {
+    if (!undo) return;
+    const u = undo;
+    try {
+      const r = await send<MainSet>("/api/main/set", { dir: u.dir, main: !u.main, back_to: u.was });
+      undo = null;
+      say(`Taken back: ${u.name} is as it was. Nothing has moved.`);
+      await again([u.dir, ...r.changes.map((c) => c.id)]);
+    } catch (e) {
+      say(problemText(e), true);
+    }
+  }
+
+  // ---- Moving a whole copy ----
+
+  const target = $derived.by(() => {
+    if (!proof?.canMove || viewer) return null;
+    const t = proof.topOfCopy;
+    return t ? { id: t.id, said: t.said, files: t.files, bytes: t.bytes } : null;
+  });
+
+  async function moved(o: MoveOutcome, days: number, what: string) {
+    planFor = null;
+    undo = null;
+    putBack = o.batch ? { batch: o.batch, name: what } : null;
+    say(
+      o.moved_files > 0
+        ? `Done. Nothing was deleted. ${what} rests in the Safe Bin${days > 0 ? ` for ${days} days` : " until you delete it"}.${o.skipped.length ? ` ${plural(o.skipped.length, "file stayed", "files stayed")}: each one is listed in History.` : ""}`
+        : `Nothing moved: ${o.skipped[0] ?? o.text}`,
+      o.moved_files === 0,
+    );
+    await again();
+  }
+
+  async function bringBack(batch: string, name: string) {
+    try {
+      await send("/api/safebin/put-back", { batch });
+      putBack = null;
+      say(`${name} is back in its place.`);
+      await again(currentId !== null ? [currentId] : []);
+    } catch (e) {
+      say(problemText(e), true);
+    }
+  }
+
+  // ---- Words ----
+
+  const cur = $derived(current?.folder ?? null);
+  const curSaid = $derived(cur ? folderSaid(cur, false) : null);
+  const onlyRows = $derived(shownRows.filter((r) => r.kind === "file" && r.state === "only"));
+  const otherFiles = $derived(shownRows.filter((r) => r.kind === "file" && r.state !== "only"));
+  const folderRows = $derived(shownRows.filter((r): r is TreeNode & { kind: "folder" } => r.kind === "folder"));
+  let showAllOnly = $state(false);
+
+  /** Every file, as the other screens count them: the roll-up keeps the empty ones apart. */
+  function filesOf(r: Roll): number {
+    return r.files + r.empty;
+  }
+
+  function sizeOf(n: TreeNode): { text: string; share: number; quiet: boolean } {
+    const r = n.roll;
+    if (r.mark === "whole" || r.mark === "partly") return { text: size(r.copyBytes), share: r.bytes ? r.copyBytes / r.bytes : 0, quiet: false };
+    return { text: r.size ? size(r.size) : "", share: 0, quiet: true };
+  }
+
+  function fileWords(f: TreeFile): string {
+    switch (f.state) {
+      case "main":
+        return f.where ? `kept in ${f.where}` : "kept in a Main folder";
+      case "copy":
+        return f.where ? `also in ${f.where}` : "has a copy";
+      case "unchecked":
+        return "not checked yet";
+      case "empty":
+        return "empty";
+      case "binned":
+        return "in the Safe Bin";
+      default:
+        return "";
+    }
+  }
+
+  const legend: MarkName[] = ["main", "main-q", "whole", "part", "only", "plain"];
+  const crumbTop = $derived(current?.topOfCopy?.id ?? null);
+
+  function sideBySide() {
+    if (!proof?.counterpart || currentId === null) return;
+    try {
+      const store = "tidydrive.panels";
+      const saved = JSON.parse(localStorage.getItem(store) ?? "null") ?? {};
+      saved.sides = [
+        { dir: currentId, mode: "list", only: false },
+        { dir: proof.counterpart.id, mode: "list", only: false },
+      ];
+      saved.active = 0;
+      localStorage.setItem(store, JSON.stringify(saved));
+    } catch {
+      // Nothing kept: Two panels opens where it was.
+    }
+    location.hash = "#/panels";
+  }
+
+  function onPageKey(event: KeyboardEvent) {
+    if (event.key === "Escape" && decide) {
+      decide = null;
+      event.preventDefault();
+    } else if (event.key === "Escape" && (picking || pair) && !copyFor) {
+      picking = false;
+      pair = null;
+      event.preventDefault();
+    }
+  }
+</script>
+
+<svelte:window onkeydown={onPageKey} />
+
+<h1 class="offscreen">Folders</h1>
+<p class="lead offscreen" data-help>
+  One mark for each folder, with its words beside it. A crown is a Main folder, where things are kept. Two folders: a whole copy, every
+  file is also in a Main folder. Half-filled: partly a copy. A shield with a 1: only here. Dashed means TidyDrive only suggests it.
+  Nothing moves without a Plan.
+</p>
+
+{#each notes as n (n.id)}
+  <div class="person-note" role="status">
+    <Icon name="info" />
+    <span>{me.ownerName} noticed that {plural(n.files, "file", "files")} in <b>{place(n.path)}</b> ({size(n.bytes)}) are also in <b>{place(n.other)}</b>. Only if you want: you can look at them.</span>
+    <button class="small" onclick={() => answerNote(n, true)}>Thanks, I will look</button>
+    <button class="small quiet" onclick={() => answerNote(n, false)}>No thanks</button>
+  </div>
+{/each}
+
+<div class={["fold-page", dir === null ? "at-tree" : "at-folder"]}>
+  <section class="pane tree-pane" aria-label="Folders">
+    <div class="ph">
+      <div class="seg" role="group" aria-label="Show">
+        {#each FILTERS as x (x.f)}
+          <button class={[filter === x.f && "on"]} aria-pressed={filter === x.f} onclick={() => { filter = x.f; save(); }}>{x.name}</button>
+        {/each}
+      </div>
+      <span class="sp"></span>
+      <button class="ib" aria-pressed={bySize} data-tip={bySize ? "Sorted by size of copies" : "Sorted by name"} aria-label={bySize ? "Sort by name" : "Sort by size of copies"} onclick={() => { bySize = !bySize; save(); }}><Icon name="tools" /></button>
+      {#if me.everything}<button class="ib" data-tip="Find a folder or file · Ctrl+K" aria-label="Find a folder or file" onclick={() => (palette = true)}><Icon name="search" /></button>{/if}
+    </div>
+    {#if summary}
+      <div class="prog">
+        <span><b>{count(summary.done)} of {count(summary.total)}</b> top folders done · <b>{count(summary.toDecide)} to decide</b></span>
+        <span class="track" aria-hidden="true"><i style:width={`${summary.total ? (100 * summary.done) / summary.total : 0}%`}></i></span>
+        <span>{bySize ? "size of copies" : "by name"}</span>
+      </div>
+    {/if}
+    <div class="tree-scroll" role="tree" aria-label="Folders">
+      {#if rootId === null && !problem}
+        <p class="muted pad">Reading the folders…</p>
+      {/if}
+      {#each lines as l (l.node.id)}
+        {@const n = l.node}
+        {@const w = would.get(n.id)}
+        {@const s = folderSaid(n, l.parentWhole, w)}
+        {@const sz = sizeOf(n)}
+        <div
+          class={["tr", n.id === currentId && "sel", pair?.id === n.id && "sel2", picking && n.id !== currentId && "pickable", lit.has(n.id) && "lit", w !== undefined && w !== n.roll.mark && "ring", decide?.node.id === n.id && "deciding", l.parentWhole && "cov"]}
+          role="treeitem"
+          aria-selected={n.id === currentId}
+          aria-expanded={n.more ? open.has(n.id) : undefined}
+          tabindex="0"
+          data-row
+          data-node={n.id}
+          style:padding-left={`${0.4 + l.depth * 1.35}rem`}
+          onclick={(e) => onRow(n, e)}
+          onkeydown={(e) => { if (e.key === "Enter") go(n.id); else onTreeKey(e, n); }}
+        >
+          <button class="cv" tabindex="-1" aria-label={open.has(n.id) ? "Close" : "Open"} disabled={!n.more} onclick={(e) => toggle(n.id, e)}>
+            {#if n.more}<svg viewBox="0 0 24 24" aria-hidden="true"><path d={open.has(n.id) ? "M6 9l6 6 6-6" : "M9 6l6 6-6 6"} /></svg>{/if}
+          </button>
+          <span class="mk"><Mark name={s.mark} /></span>
+          <span class="nm">{n.name}</span>
+          <span class="w">{#if s.bold}<b>{s.bold}</b>{/if}{s.text}</span>
+          {#if n.person}<span class="who" title={`Belongs to ${n.person}`}>{n.person.slice(0, 1).toUpperCase()}</span>{/if}
+          {#if n.leave || n.protected}<span class="pip" title={n.leave ? `Left alone: ${n.leave}` : `Protected: ${n.protected}`}><Mark name="lock" /></span>{/if}
+          {#if s.some}<span class="pip" title="Some files inside are only here"><Mark name="some" small /></span>{/if}
+          {#if s.decide && n.mine}
+            <button class={["ib sm", n.suggested && "pri"]} onclick={(e) => askDecide(n, e)}>Decide</button>
+          {:else if sz.text}
+            <span class={["gain", sz.quiet && "gq", w === "whole" && n.roll.mark !== "whole" && "dq"]}>{w === "whole" && n.roll.mark !== "whole" ? size(n.roll.size) : sz.text}{#if !sz.quiet && w === undefined}<i><b style:width={`${Math.max(4, Math.round(sz.share * 100))}%`}></b></i>{/if}</span>
+          {/if}
+        </div>
+      {/each}
+      {#if rootId !== null && lines.length === 0}
+        <p class="muted pad">{filter === "all" ? "No folders to show." : "No folder like that among the ones that are open."}</p>
+      {/if}
+    </div>
+    <div class="leg" aria-label="What the marks mean">
+      {#each legend as m (m)}<span><Mark name={m} small />{MARK_WORDS[m]}</span>{/each}
+    </div>
+  </section>
+
+  <section class="pane mid" aria-label="In this folder">
+    {#if current}
+      <nav class="cr" aria-label="Where">
+        {#each current.crumbs as c, i (c.id)}
+          {#if i > 0}<svg class="sep" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6" /></svg>{/if}
+          {#if i === current.crumbs.length - 1}
+            <span class="c last">{#if i > 0}<Mark name={markName(c.mark)} small />{/if}{c.name}</span>
+          {:else}
+            <a class={["c", c.id === crumbTop && "top"]} href={`#/folders/${c.id}`}>{#if i > 0}<Mark name={markName(c.mark)} small />{/if}{c.name}</a>
+          {/if}
+        {/each}
+        <span class="sp"></span>
+        <span class="g">{#if filesOf(current.folder.roll) === 0 && current.folder.roll.binned > 0}{plural(current.folder.roll.binned, "file", "files")} in the Safe Bin · {size(current.folder.roll.binnedBytes)}{:else}{plural(filesOf(current.folder.roll), "file", "files")} · {size(current.folder.roll.bytes)}{/if}</span>
+      </nav>
+      {@const r = current.folder.roll}
+      {#if r.mark === "whole" && proof}
+        <div class="ban">
+          <span class="big"><Mark name="whole" /></span>
+          <div>
+            <h2>Everything here is also kept in {proof.counterpart ? proof.counterpart.said : said(r.chiefMain ?? "a Main folder")}</h2>
+            <p>All {count(r.files)} files are identical, checked by content. You do not need to go through them one by one.</p>
+            {#if current.topOfCopy}<p>The copy starts higher up, at <b>{said(current.topOfCopy.path)}</b>.</p>{/if}
+            <div class="btns left">
+              {#if current.topOfCopy}<button class="ib sm" onclick={() => go(current.topOfCopy!.id)}><Icon name="back" />Go to the top of this copy</button>{/if}
+              {#if proof.counterpart && me.everything}<button class="ib sm" onclick={sideBySide}><Icon name="both" />See both side by side</button>{/if}
+            </div>
+          </div>
+        </div>
+      {:else if r.mark === "partly"}
+        <div class="ban">
+          <span class="big"><Mark name="part" /></span>
+          <div>
+            <h2>{plural(r.only, "file exists", "files exist")} only here. The other {count(r.copies)} {r.chiefMain && r.inMain === r.copies ? `are also kept in ${said(r.chiefMain)}` : r.chiefMain && r.inMain > 0 ? `have copies elsewhere, ${count(r.inMain)} of them in ${said(r.chiefMain)}` : "have copies elsewhere"}{r.empty ? `; ${plural(r.empty, "file is", "files are")} empty` : ""}.</h2>
+            <p>The {r.only === 1 ? "one that is" : `${count(r.only)} that are`} only here stay where they are, whatever you do with the rest.</p>
+            {#if gather}<div class="btns left"><button class="ib sm pri" onclick={() => (copyFor = { kind: "gather", dir: gather.id, other: gather.intoDir, job: null })}><Icon name="gather" />Copy {gather.files === 1 ? "the one file" : `the ${count(gather.files)} files`} that are not in a Main folder{gather.into ? ` into ${place(gather.into).split(" > ").at(-1)}` : ""}…</button></div>{/if}
+          </div>
+        </div>
+      {:else if r.mark === "only"}
+        <div class="ban teal">
+          <span class="big"><Mark name="only" /></span>
+          <div><h2>Nothing in this folder exists anywhere else</h2><p>{plural(r.files, "file", "files")}, each the only one. TidyDrive never moves them.</p>{#if gather}<div class="btns left"><button class="ib sm pri" onclick={() => (copyFor = { kind: "gather", dir: gather.id, other: gather.intoDir, job: null })}><Icon name="gather" />Copy {gather.files === 1 ? "the one file" : `the ${count(gather.files)} files`} that are not in a Main folder{gather.into ? ` into ${place(gather.into).split(" > ").at(-1)}` : ""}…</button></div>{/if}</div>
+        </div>
+      {:else if r.mark === "main" && cur}
+        <div class="ban teal">
+          <span class="big"><Mark name="main" /></span>
+          <div>
+            <h2>{cur.name} is a Main folder</h2>
+            <p>What is in it is kept, and it is never marked as a copy. Copies elsewhere are measured against it.</p>
+            {#if cur.mine}<div class="btns left"><button class="ib sm" onclick={() => notMain(cur)}>Not a Main folder</button></div>{/if}
+          </div>
+        </div>
+      {:else if cur?.suggested}
+        <div class="ban teal dashed">
+          <span class="big"><Mark name="main-q" /></span>
+          <div>
+            <h2>{cur.name} could be the Main folder</h2>
+            <p>{proof?.why ?? "Most of its files are the ones to keep."} Nothing moves when you decide.</p>
+            {#if cur.mine}<div class="btns left"><button class="ib sm pri" onclick={(e) => askDecide(cur, e)}>Decide</button></div>{:else if !viewer}<p class="fine">{me.ownerName} decides about this folder.</p>{/if}
+          </div>
+        </div>
+      {:else if r.mark === "binned" && proof}
+        <div class="ban teal">
+          <span class="big"><Icon name="check" /></span>
+          <div>
+            <h2>Done. Nothing was deleted.</h2>
+            <p>{proof.words}{proof.bin?.[0]?.purgeAfter ? ` It rests there until ${dateWords(proof.bin[0].purgeAfter)}.` : ""}</p>
+            {#if !viewer && proof.bin?.length}<div class="btns left">{#each proof.bin as b (b.batch)}<button class="ib sm" onclick={() => bringBack(b.batch, current.folder.name)}><Icon name="undo" />Put back {plural(b.files, "file", "files")}</button>{/each}</div>{/if}
+          </div>
+        </div>
+      {:else if r.mark === "unchecked"}
+        <div class="ban grey">
+          <span class="big"><Mark name="unchecked" /></span>
+          <div><h2>{plural(r.unchecked, "file was", "files were")} not checked yet</h2><p>No move is offered here until the next scan has read {r.unchecked === 1 ? "it" : "them"}.</p></div>
+        </div>
+      {:else if r.mark === "copies" && proof}
+        <div class="ban grey">
+          <span class="big"><Mark name="plain" /></span>
+          <div><h2>Every file here has a copy elsewhere</h2><p>{proof.words} Choose which folder is the Main folder; then this one shows what it is.</p>{#if gather}<div class="btns left"><button class="ib sm pri" onclick={() => (copyFor = { kind: "gather", dir: gather.id, other: gather.intoDir, job: null })}><Icon name="gather" />Copy {gather.files === 1 ? "the one file" : `the ${count(gather.files)} files`} that are not in a Main folder{gather.into ? ` into ${place(gather.into).split(" > ").at(-1)}` : ""}…</button></div>{/if}</div>
+        </div>
+      {/if}
+
+      <div class="rows">
+        {#each folderRows as n (n.id)}
+          {@const s = folderSaid(n, r.mark === "whole")}
+          <div class={["row", lit.has(n.id) && "lit"]} role="button" data-row tabindex="0" onclick={() => go(n.id)} onkeydown={(e) => e.key === "Enter" && go(n.id)}>
+            <span class="fi"><Mark name={s.mark} /></span>
+            <span class="n">{n.name}</span>
+            <span class="w">{#if s.bold}<b>{s.bold}</b>{/if}{s.text}</span>
+            <span class="g">{filesOf(n.roll) === 0 && n.roll.binned > 0 ? plural(n.roll.binned, "file", "files") : plural(filesOf(n.roll), "file", "files")}</span>
+            <span class="g sz">{size(n.roll.size)}</span>
+          </div>
+        {/each}
+        {#if onlyRows.length}
+          <div class="sec"><Mark name="only" small />Only here · {plural(rows?.onlyHere ?? onlyRows.length, "file", "files")} · these stay</div>
+          {#each showAllOnly ? onlyRows : onlyRows.slice(0, 12) as f (f.id)}
+            {@const fr = f as TreeFile}
+            <div class={["row q", file?.id === fr.id && "sel"]} role="button" data-row tabindex="0" onclick={() => (file = fr)} onkeydown={(e) => e.key === "Enter" && (file = fr)}>
+              <span class="fi"><Icon name="file" /></span>
+              <span class="n">{fr.name}</span>
+              <span class="w"></span>
+              <span class="bd"><Mark name="only" small />only here</span>
+              <span class="g sz">{size(fr.size)}</span>
+            </div>
+          {/each}
+          {#if onlyRows.length > 12 && !showAllOnly}
+            <button class="show-more" onclick={() => (showAllOnly = true)}><Icon name="next" />Show {plural(onlyRows.length - 12, "more that is", "more that are")} only here</button>
+          {/if}
+        {/if}
+        {#if otherFiles.length}
+          {#if onlyRows.length}<div class="sec"><Mark name="whole" small />Also kept elsewhere · {plural(otherFiles.length, "file", "files")}</div>{/if}
+          {#each otherFiles as f (f.id)}
+            {@const fr = f as TreeFile}
+            <div class={["row q", file?.id === fr.id && "sel", fr.state === "binned" && "gone"]} role="button" data-row tabindex="0" onclick={() => (file = fr)} onkeydown={(e) => e.key === "Enter" && (file = fr)}>
+              <span class="fi"><Icon name="file" /></span>
+              <span class="n">{fr.name}</span>
+              <span class="w">{fileWords(fr)}</span>
+              <span class="g">{dateWords(fr.modified)}</span>
+              <span class="g sz">{size(fr.size)}</span>
+            </div>
+          {/each}
+        {/if}
+        {#if rows && rows.page + 1 < rows.pages}
+          <button class="show-more" onclick={more}><Icon name="next" />Show more · {count(rows.total - shownRows.length)} left</button>
+        {/if}
+        {#if rows && rows.total === 0}
+          <p class="muted pad">This folder is empty.</p>
+        {/if}
+        {#if rows && rows.total > 0 && (r.mark === "whole" || r.mark === "partly")}
+          <p class="muted pad fine">A file you want to treat differently? Press it to see where its copies are.</p>
+        {/if}
+      </div>
+    {:else if problem}
+      <p class="notice" role="alert">{problem}</p>
+    {:else}
+      <p class="muted pad">Reading…</p>
+    {/if}
+  </section>
+
+  <aside class="pane proof-pane" aria-label="Why">
+    {#if pair && cur}
+      <div class="ph"><b class="ell">Two folders</b><span class="sp"></span><button class="ib q sm" aria-label="Close" onclick={() => (pair = null)}><Icon name="close" /></button></div>
+      <div class="pscroll">
+        <div class="card pair-card">
+          {#each [cur, pair] as n, i (n.id)}
+            {@const s = folderSaid(n, false)}
+            <div class="pair-row">
+              <span class="mk"><Mark name={s.mark} /></span>
+              <span class="ell"><b>{n.name}</b><br /><span class="muted fine">{said(n.path)}</span></span>
+              <span class="g">{plural(filesOf(n.roll), "file", "files")}<br /><span class="muted fine">{size(n.roll.size)}</span></span>
+            </div>
+            {#if i === 0}<div class="plus" aria-hidden="true">+</div>{/if}
+          {/each}
+        </div>
+        <div class="card merge-card">
+          <h3><Icon name="merge" />Merge</h3>
+          <p class="muted fine sub">join two folders into one</p>
+          {#if pairPlan}
+            <p><b>{pairPlan.targetName}</b> stays. {pairPlan.files === 0 ? "It holds everything already" : `${plural(pairPlan.files, "file", "files")} it lacks ${pairPlan.files === 1 ? "is" : "are"} copied in`}; then <b>{pairPlan.sourceName}</b> goes to the Safe Bin.</p>
+            <dl class="facts">
+              <dt>Before</dt><dd>{count(pairPlan.targetFiles)} + {count(pairPlan.sourceFiles)} files</dd>
+              <dt>In both</dt><dd>{count(pairPlan.already)}, matched by content</dd>
+              <dt>After</dt><dd><b>{plural(pairPlan.after, "file", "files")}</b>, none missing</dd>
+            </dl>
+            <div class="btns left">
+              <button class="ib sm pri" onclick={() => (copyFor = { kind: "merge", dir: keepOf(cur, pair!).id, other: keepOf(cur, pair!) === cur ? pair!.id : cur.id, job: null })}><Icon name="merge" />Merge…</button>
+            </div>
+            <p class="muted fine">You see the whole Plan first, and can choose which one stays and the name.</p>
+          {:else if pairProblem}
+            <p class="muted">{pairProblem}</p>
+          {:else}
+            <p class="muted" role="status">Comparing the two folders…</p>
+          {/if}
+        </div>
+      </div>
+    {:else if file}
+      <div class="ph"><b class="ell">{file.name}</b><span class="sp"></span><button class="ib q sm" aria-label="Close" onclick={() => (file = null)}><Icon name="close" /></button></div>
+      <div class="pscroll">
+        <div class="card">
+          <dl class="facts">
+            <dt>Size</dt><dd>{size(file.size)}</dd>
+            <dt>Changed</dt><dd>{dateWords(file.modified)}</dd>
+            <dt>What it is</dt>
+            <dd>{file.state === "only" ? "The only one: no copy anywhere else." : file.state === "main" ? "A copy: the same file is kept in a Main folder." : file.state === "copy" ? "A copy: the same file is somewhere else, not in a Main folder." : fileWords(file)}</dd>
+            {#if file.where}<dt>{file.state === "main" ? "Kept in" : "Also in"}</dt><dd><a href={`#/folders/${file.whereDir}`}>{file.where}</a></dd>{/if}
+          </dl>
+        </div>
+        {#if me.everything && file.state !== "only"}<p class="pad fine"><a href={`#/panels`} onclick={() => sideBySide()}>Compare the two folders side by side</a></p>{/if}
+      </div>
+    {:else if proof && cur && proof.id === cur.id}
+      {@const r = proof.roll}
+      <div class="ph"><b class="ell">{r.mark === "whole" ? `Why ${proof.said} is a whole copy` : r.mark === "partly" ? `What is in ${cur.name}` : cur.name}</b></div>
+      <div class="pscroll">
+        {#if r.mark === "whole" && proof.counterpart}
+          {@const cp = proof.counterpart}
+          <div class="card">
+            <div class="cmp">
+              <span></span><span class="h"><Mark name="whole" small />The copy</span><span class="h"><Mark name="main" small />The Main folder</span>
+              <span class="k">Folder</span><span class="v">{proof.said}</span><span class="v">{cp.said}</span>
+              <span class="k">Files</span><span class="v">{count(r.files)}</span><span class="v">{count(cp.files)}</span>
+              <span class="k">Identical</span><span class="v">{count(r.inMain)} of {count(r.files)}</span><span class="v">{count(cp.identical)}</span>
+              <span class="k">Only on this side</span><span class="v">{count(r.files - r.inMain)}</span><span class="v">{count(cp.onlyThere)}</span>
+              <span class="k">Size</span><span class="v">{size(r.bytes)}</span><span class="v">{size(cp.bytes)}</span>
+            </div>
+          </div>
+          <div class="card">
+            <p class="ok"><Icon name="check" /><span>Every file was checked by content, not by name.</span></p>
+            <p class="ok"><Icon name="check" /><span>The kept copy is in a Main folder you chose, on this server's own disks.</span></p>
+            <p class="ok"><Icon name="check" /><span>No file here is only here. Hidden files count too, and none is unread.</span></p>
+            <p class="ok"><Icon name="check" /><span>As of the scan{proof.scanAt ? `, ${dateWords(proof.scanAt)}` : ""}. Each file is read again just before it moves.</span></p>
+          </div>
+          {#if !viewer}
+            <div class="card">
+              <h3>If you move it</h3>
+              <p>The {count(proof.topOfCopy?.files ?? r.files)} copies rest in the Safe Bin for {proof.retention > 0 ? `${proof.retention} days` : "as long as you choose"}. {cp.said} stays as it is. One press on Put back returns them.</p>
+              {#if proof.leave || proof.protected}<p class="muted">But it is {proof.leave ? `left alone (${proof.leave})` : `protected (${proof.protected})`}, so it stays.</p>{/if}
+            </div>
+          {/if}
+        {:else if r.mark === "partly"}
+          <div class="card">
+            <dl class="facts">
+              <dt><Mark name="only" small /> Only here</dt><dd><b>{plural(r.only, "file", "files")}</b> · {size(r.onlyBytes)} · they stay</dd>
+              <dt><Mark name="whole" small /> In a Main folder</dt><dd>{r.mainsCount === 0 && r.inMain === 0 ? "No Main folder chosen yet" : `${plural(r.inMain, "file", "files")} · ${size(r.inMainBytes)}`}</dd>
+              {#if r.copies > r.inMain}<dt><Mark name="plain" small /> Elsewhere</dt><dd>{plural(r.copies - r.inMain, "file", "files")}, not in a Main folder</dd>{/if}
+              {#if r.unchecked}<dt><Mark name="unchecked" small /> Not checked</dt><dd>{plural(r.unchecked, "file", "files")}</dd>{/if}
+              {#if r.empty}<dt>Empty</dt><dd>{plural(r.empty, "file", "files")}</dd>{/if}
+            </dl>
+          </div>
+          <div class="card">
+            <p>{proof.words}</p>
+            <p class="muted fine">When the only-here files are copied into a Main folder, this folder becomes a whole copy and can go to the Safe Bin in one step.</p>
+          </div>
+        {:else}
+          <div class="card">
+            <p>{proof.words}</p>
+            {#if filesOf(r) > 0}
+              <dl class="facts">
+                <dt>Files</dt><dd>{count(filesOf(r))} · {size(r.bytes)}</dd>
+                {#if r.copies}<dt>With a copy</dt><dd>{count(r.copies)}</dd>{/if}
+                {#if r.only}<dt>Only here</dt><dd>{count(r.only)}</dd>{/if}
+                {#if r.empty}<dt>Empty</dt><dd>{count(r.empty)}</dd>{/if}
+              </dl>
+            {/if}
+            {#if proof.suggested && proof.why}<p class="muted fine">{proof.why}</p>{/if}
+            {#if r.mark === "binned"}<p class="fine"><a href="#/safebin">Open the Safe Bin</a> to see every file, or press Put back.</p>{/if}
+          </div>
+        {/if}
+        {#if !viewer && cur.mine && r.mark !== "binned" && !current?.top}
+          <div class="card join">
+            <button class="ib sm" aria-pressed={picking} onclick={() => (picking = !picking)}><Icon name="merge" />{picking ? "Now press the other folder…" : "Merge with another folder…"}</button>
+            <p class="muted fine">Or hold Ctrl and press a folder on the left.</p>
+          </div>
+        {/if}
+      </div>
+    {:else if cur}
+      <div class="ph"><b class="ell">{cur.name}</b></div>
+      <p class="pad muted" role="status">Reading the proof…</p>
+    {/if}
+  </aside>
+</div>
+
+<div class="st">
+  {#if summary?.next && !viewer}
+    <button class="ib next" onclick={() => go(summary.next!.id)}>Next: decide {summary.next.name}{summary.next.bytes ? ` · up to ${size(summary.next.bytes)}` : ""}<Icon name="next" /></button>
+  {/if}
+  <p class={["msg", messageBad && "bad", !message && !picking && !(target && currentId !== target.id) && !viewer && "none"]} role="status" aria-live="polite">
+    {#key message}
+      <span class="pop-in">
+        {#if picking && cur}Press the folder to merge with <b>{cur.name}</b>. Esc stops.{:else if message}{message}{:else if target && currentId !== target.id}The whole copy starts at <b>{target.said}</b>. Handle it there, in one step.{:else if viewer}You can look; changes are for {me.ownerName}.{:else if !summary?.next}<span class="muted">{cur ? "The mark of each folder is explained on the right." : "Press a folder to see why it has its mark."}</span>{/if}
+      </span>
+    {/key}
+  </p>
+  {#if running && !copyFor}
+    <button class="ib" onclick={() => (copyFor = { kind: running.kind, dir: 0, other: null, job: running })}><span class="spin" aria-hidden="true"></span>{running.kind === "merge" ? "Merging" : "Copying"} · {STEP_WORDS[running.step]}{running.step === "copy" ? ` · ${count(running.doneFiles)} of ${count(running.files)}` : ""}</button>
+  {/if}
+  {#if undo}<button class="ib" onclick={takeBack}><Icon name="undo" />Undo</button>{/if}
+  {#if putBack}<button class="ib" onclick={() => bringBack(putBack!.batch, putBack!.name)}><Icon name="undo" />Put back</button>{/if}
+  {#if target}
+    <button class="ib pri" onclick={() => (planFor = { id: target.id, said: target.said })}><Icon name="bin" />Move {target.said} to the Safe Bin… · {plural(target.files, "file", "files")} · {size(target.bytes)}</button>
+  {/if}
+</div>
+
+{#if decide}
+  {@const d = decide}
+  <div class="pop" role="dialog" aria-label={`Make ${d.node.name} the Main folder?`} style:top={`${d.top}px`} style:--pop-top={`${d.top}px`} style:left={`${d.left}px`}>
+    <h3 title={`Make ${d.node.name} the Main folder?`}>Make {d.node.name} the Main folder?</h3>
+    <p class="ok"><Icon name="shield" /><span><b>Nothing moves.</b> You can undo this.</span></p>
+    {#if !d.preview}
+      <p class="muted">Looking at what would change…</p>
+    {:else}
+      <p>{d.node.suggested ? "TidyDrive suggests it. " : ""}{d.preview.changes.length > 1 ? "What would change (dashed on the left):" : "No other folder would change."}</p>
+      <ul>
+        {#each d.preview.changes.filter((c) => c.id !== d.node.id).slice(0, 5) as c (c.id)}
+          <li>
+            <Mark name={c.after === "whole" ? "whole-q" : c.after === "partly" ? "part-q" : markName(c.after)} small />
+            <span title={c.name}>{c.name}{c.after === "whole" ? " becomes a whole copy" : c.after === "partly" ? `: ${plural(c.inMainAfter - c.inMainBefore, "of its files becomes a copy", "of its files become copies")}` : ` becomes ${MARK_WORDS[markName(c.after)]}`}</span>
+          </li>
+        {:else}
+          <li class="muted">No other folder changes its mark.</li>
+        {/each}
+      </ul>
+      {#if d.preview.twin}<p class="muted fine">{said(d.preview.twin)} is nearly the same and stops being a Main folder.</p>{/if}
+    {/if}
+    <div class="btns">
+      <button class="ib" onclick={() => (decide = null)}>Not now</button>
+      <button class="ib pri" disabled={!d.preview || d.busy} title={`Make ${d.node.name} the Main folder`} onclick={() => makeMain(d.node)}><Mark name="main" small /><span class="ell">Make {d.node.name} the Main folder</span></button>
+    </div>
+  </div>
+{/if}
+
+{#if copyFor}
+  <CopyPlan kind={copyFor.kind} dir={copyFor.dir} other={copyFor.other} job={copyFor.job} {me} close={() => (copyFor = null)} finished={copyEnded} />
+{/if}
+
+{#if planFor}
+  <FolderPlan dir={planFor.id} what={planFor.said} {me} counterpart={proof?.counterpart ?? null} done={moved} close={() => (planFor = null)} />
+{/if}
+
+{#if palette}
+  <Palette commands={[]} found={(f) => { palette = false; go(f.kind === "folder" ? f.id : f.dir); }} close={() => (palette = false)} />
+{/if}
+
+<style>
+  .person-note { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.75rem; margin: 0 0 0.6rem; padding: 0.55rem 0.8rem; border-radius: 12px; background: var(--keep-soft); color: var(--ink); border: 1px solid color-mix(in srgb, var(--keep) 35%, var(--line)); }
+  .person-note > span { flex: 1 1 20rem; }
+  .person-note :global(.icon) { color: var(--keep); }
+  .fold-page { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(20rem, 1fr) minmax(22rem, 1.2fr) minmax(18rem, 0.8fr); gap: 0.5rem; }
+  .pane { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: var(--card); border: 1px solid var(--line); border-radius: var(--round); box-shadow: var(--shadow); overflow: hidden; }
+  .ph { display: flex; align-items: center; gap: 0.5rem; padding: 0.4rem 0.6rem; border-bottom: 1px solid var(--line); min-height: 2.9rem; }
+  .ph b { font-size: 0.98rem; }
+  .ell { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sp { flex: 1; }
+  .seg { display: inline-flex; gap: 2px; padding: 2px; border-radius: 10px; background: var(--sunk); border: 1px solid var(--line); }
+  .seg button { min-height: 1.85rem; padding: 0 0.65rem; border: 0; border-radius: 8px; background: none; color: var(--muted); font-weight: 650; font-size: 0.85rem; white-space: nowrap; }
+  .seg button.on { background: var(--accent); color: var(--on-accent); }
+  .ib { display: inline-flex; align-items: center; justify-content: center; gap: 0.4rem; min-width: 2.25rem; min-height: 2.25rem; padding: 0 0.65rem; border: 1px solid var(--line); border-radius: 10px; background: var(--card); color: var(--ink); font-weight: 650; font-size: 0.9rem; white-space: nowrap; position: relative; }
+  .ib:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); filter: none; }
+  .ib.pri { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+  .ib.pri:hover:not(:disabled) { color: var(--on-accent); filter: brightness(1.08); }
+  .ib.sm { min-height: 1.9rem; padding: 0 0.55rem; font-size: 0.84rem; border-radius: 8px; }
+  .ib.q { border-color: transparent; background: none; color: var(--accent); }
+  .ib[data-tip]:hover::after { content: attr(data-tip); position: absolute; top: calc(100% + 0.35rem); right: 0; z-index: 9; width: max-content; padding: 0.35rem 0.55rem; border-radius: 8px; background: var(--ink); color: var(--card); font-size: 0.8rem; }
+  .ib[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+  .prog { display: flex; align-items: center; gap: 0.5rem; padding: 0.35rem 0.75rem; border-bottom: 1px solid var(--line); font-size: 0.82rem; color: var(--muted); white-space: nowrap; }
+  .prog b { color: var(--ink); }
+  .track { flex: 1; height: 6px; border-radius: 3px; background: var(--sunk); overflow: hidden; min-width: 2rem; }
+  .track i { display: block; height: 100%; background: var(--accent); border-radius: 3px; transition: width 500ms; }
+  .tree-scroll { flex: 1; min-height: 0; overflow: auto; padding: 0.2rem 0; }
+  .tr { display: flex; align-items: center; gap: 0.35rem; min-height: 2.25rem; padding-right: 0.6rem; cursor: pointer; position: relative; outline-offset: -3px; }
+  .tr:hover { background: var(--sunk); }
+  .tr.sel { background: var(--accent-soft); }
+  .tr.sel .nm { color: var(--accent); font-weight: 800; }
+  .tr.sel2 { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }
+  .tr.sel2 .nm { font-weight: 800; }
+  .tr.pickable:hover { box-shadow: inset 0 0 0 1.5px var(--accent); }
+  .pair-card { display: grid; gap: 0.15rem; }
+  .pair-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 0.6rem; align-items: center; padding: 0.3rem 0; }
+  .pair-row .g { text-align: right; font-size: 0.86rem; white-space: nowrap; }
+  .pair-card .plus { justify-self: center; color: var(--muted); font-weight: 800; line-height: 1; }
+  .merge-card h3 { display: flex; gap: 0.45rem; align-items: center; margin-bottom: 0; }
+  .merge-card h3 :global(.icon) { color: var(--accent); }
+  .merge-card .sub { margin: 0 0 0.4rem; }
+  .join { display: grid; gap: 0.2rem; justify-items: start; }
+  .join button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+  .spin { width: 0.85rem; height: 0.85rem; border-radius: 999px; border: 2px solid var(--accent-soft); border-top-color: var(--accent); animation: spin 0.9s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .tr.cov .nm { font-weight: 500; }
+  .tr.lit { animation: litrow 2.4s ease-out; }
+  .tr.ring { box-shadow: inset 0 0 0 1.5px var(--extra-solid); border-radius: 8px; background: color-mix(in srgb, var(--extra-soft) 55%, transparent); }
+  .tr.deciding { background: var(--accent-soft); box-shadow: inset 0 0 0 1.5px var(--accent); border-radius: 8px; }
+  @keyframes litrow { 0%, 40% { background: var(--extra-soft); } }
+  .cv { width: 1.2rem; min-height: 1.2rem !important; height: 1.2rem; padding: 0; border: 0; background: none; color: var(--muted); display: inline-grid; place-items: center; flex: none; }
+  .cv svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .cv:disabled { opacity: 1; cursor: default; }
+  .mk { display: inline-flex; width: 1.4rem; justify-content: center; flex: none; }
+  .nm { font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; max-width: 46%; }
+  .w { color: var(--muted); font-size: 0.85rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 1; }
+  .w b { color: var(--ink); font-weight: 650; }
+  .pip { display: inline-flex; justify-content: center; width: 1.25rem; flex: none; color: var(--muted); }
+  .who { width: 1.3rem; height: 1.3rem; border-radius: 50%; background: var(--sunk); border: 1px solid var(--line); color: var(--muted); display: inline-grid; place-items: center; font-weight: 800; font-size: 0.68rem; flex: none; }
+  .gain { width: 4.4rem; flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 2px; font-size: 0.82rem; font-variant-numeric: tabular-nums; font-weight: 650; line-height: 1.1; }
+  .gain.gq { color: var(--muted); font-weight: 500; }
+  .gain i { display: block; width: 2.8rem; height: 3px; border-radius: 2px; background: var(--sunk); overflow: hidden; }
+  .gain i b { display: block; height: 100%; margin-left: auto; background: var(--extra-solid); border-radius: 2px; }
+  .gain.dq { border: 1.5px dashed var(--extra-solid); border-radius: 7px; padding: 2px 5px; width: auto; color: var(--extra-solid); }
+  .leg { display: flex; flex-wrap: wrap; gap: 0.2rem 0.9rem; padding: 0.45rem 0.75rem; border-top: 1px solid var(--line); font-size: 0.78rem; color: var(--muted); }
+  .leg span { display: inline-flex; align-items: center; gap: 0.3rem; }
+  .cr { display: flex; align-items: center; gap: 0.2rem; padding: 0.35rem 0.7rem; border-bottom: 1px solid var(--line); font-size: 0.9rem; white-space: nowrap; min-height: 2.9rem; overflow-x: auto; scrollbar-width: none; }
+  .cr .c { display: inline-flex; align-items: center; gap: 0.3rem; padding: 0.15rem 0.4rem; border-radius: 7px; color: var(--accent); font-weight: 600; text-decoration: none; }
+  .cr a.c:hover { background: var(--accent-soft); }
+  .cr .c.top { background: var(--extra-soft); color: var(--extra-solid); font-weight: 800; box-shadow: inset 0 0 0 1.5px var(--extra-solid); }
+  .cr .c.last { color: var(--ink); font-weight: 800; }
+  .sep { width: 14px; height: 14px; fill: none; stroke: var(--muted); stroke-width: 2; flex: none; }
+  .g { color: var(--muted); font-size: 0.82rem; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .ban { display: flex; gap: 0.75rem; padding: 0.75rem 0.9rem; background: var(--extra-soft); border-bottom: 1px solid color-mix(in srgb, var(--extra-solid) 40%, transparent); }
+  .ban.teal { background: var(--accent-soft); border-bottom-color: color-mix(in srgb, var(--accent) 40%, transparent); }
+  .ban.teal.dashed { background: var(--card); border-bottom: 1.5px dashed var(--accent); }
+  .ban.grey { background: var(--sunk); border-bottom-color: var(--line); }
+  .ban .big { width: 2.5rem; height: 2.5rem; border-radius: 12px; background: var(--card); display: grid; place-items: center; flex: none; color: var(--accent); }
+  .ban .big :global(svg) { width: 26px; height: 26px; }
+  .ban h2 { margin: 0; font-size: 1.02rem; font-weight: 800; line-height: 1.3; }
+  .ban p { margin: 0.15rem 0 0; font-size: 0.86rem; }
+  .btns { display: flex; gap: 0.5rem; justify-content: flex-end; margin-top: 0.5rem; flex-wrap: wrap; }
+  .btns.left { justify-content: flex-start; }
+  .rows { flex: 1; min-height: 0; overflow: auto; }
+  .row { display: flex; align-items: center; gap: 0.5rem; min-height: 2.25rem; padding: 0 0.9rem; border-bottom: 1px solid var(--line); cursor: pointer; outline-offset: -3px; }
+  .row:hover { background: var(--sunk); }
+  .row.sel { background: var(--accent-soft); }
+  .row.lit { animation: litrow 2.4s ease-out; }
+  .row.gone .n { color: var(--muted); }
+  .row .fi { color: var(--muted); display: inline-flex; flex: none; }
+  .row .n { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; }
+  .row.q .n { font-weight: 500; }
+  .row .sz { min-width: 4.4rem; text-align: right; }
+  .sec { display: flex; align-items: center; gap: 0.45rem; padding: 0.5rem 0.9rem 0.35rem; font-size: 0.75rem; font-weight: 800; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); border-bottom: 1px solid var(--line); background: var(--sunk); }
+  .bd { display: inline-flex; align-items: center; gap: 0.3rem; padding: 0.1rem 0.5rem; border-radius: 7px; background: var(--accent-soft); color: var(--accent); font-size: 0.72rem; font-weight: 800; letter-spacing: 0.05em; white-space: nowrap; text-transform: uppercase; }
+  .bd :global(svg) { width: 12px; height: 12px; }
+  .show-more { display: flex; align-items: center; gap: 0.4rem; width: 100%; min-height: 2.25rem; padding: 0 0.9rem; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: none; color: var(--ink); font-weight: 500; justify-content: flex-start; }
+  .show-more:hover { background: var(--sunk); filter: none; }
+  .pad { padding: 0.75rem 0.9rem; margin: 0; }
+  .fine { font-size: 0.82rem; }
+  .pscroll { flex: 1; min-height: 0; overflow: auto; padding: 0.6rem; display: grid; gap: 0.6rem; align-content: start; }
+  .card { margin: 0; padding: 0.75rem 0.85rem; border: 1px solid var(--line); border-radius: 12px; box-shadow: none; }
+  .card h3 { margin: 0 0 0.35rem; font-size: 0.98rem; font-weight: 800; }
+  .card p { margin: 0.2rem 0; font-size: 0.88rem; }
+  .cmp { display: grid; grid-template-columns: auto 1fr 1fr; gap: 0.35rem 0.75rem; font-size: 0.86rem; align-items: center; }
+  .cmp .h { font-weight: 800; display: flex; align-items: center; gap: 0.35rem; }
+  .cmp .k { color: var(--muted); }
+  .cmp .v { font-variant-numeric: tabular-nums; font-weight: 600; overflow-wrap: anywhere; }
+  .ok { display: flex; gap: 0.5rem; align-items: flex-start; font-size: 0.86rem; padding: 0.15rem 0; margin: 0; }
+  .ok :global(.icon) { color: var(--accent); width: 1rem; height: 1rem; margin-top: 0.15rem; }
+  .facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0.35rem 0.9rem; margin: 0.2rem 0; font-size: 0.88rem; }
+  .facts dt { color: var(--muted); display: flex; align-items: center; gap: 0.3rem; }
+  .facts dd { margin: 0; overflow-wrap: anywhere; }
+  .st { display: flex; align-items: center; gap: 0.6rem; padding: 0.35rem 0.4rem 0.35rem 0.5rem; background: var(--card); border: 1px solid var(--line); border-radius: 12px; font-size: 0.9rem; min-height: 3.1rem; box-shadow: var(--shadow); }
+  .st .msg { flex: 1; min-width: 0; margin: 0; }
+  .st .msg.bad { color: var(--danger); font-weight: 600; }
+  .pop-in { display: inline-block; animation: popin 260ms cubic-bezier(0.2, 0.7, 0.3, 1); }
+  @keyframes popin { from { opacity: 0; transform: translateY(4px); } }
+  .ib.next { flex: none; }
+  .pop { position: fixed; z-index: 40; max-height: calc(100dvh - var(--pop-top) - 0.5rem); overflow-y: auto; width: min(27rem, calc(100vw - 1rem)); padding: 0.9rem; border-radius: 14px; background: var(--card); border: 1.5px solid var(--accent); box-shadow: var(--shadow-up); animation: popin 200ms cubic-bezier(0.2, 0.7, 0.3, 1); }
+  .pop h3 { margin: 0 0 0.35rem; font-size: 1rem; font-weight: 800; }
+  /* A very long folder name breaks in the words and is cut on the button, never past the box. */
+  .pop h3, .pop li span { overflow-wrap: anywhere; }
+  /* A very long name shows its first three lines; the whole name is in the tooltip. */
+  .pop h3, .pop li > span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden; }
+  .pop .ib { max-width: 100%; min-width: 0; }
+  .pop p { margin: 0 0 0.45rem; font-size: 0.88rem; }
+  .pop ul { margin: 0 0 0.6rem; padding: 0; list-style: none; font-size: 0.88rem; }
+  .pop li { display: flex; gap: 0.45rem; align-items: center; padding: 0.12rem 0 !important; border: 0 !important; }
+  @media (max-width: 1180px) and (min-width: 941px) {
+    .fold-page { grid-template-columns: minmax(18rem, 1fr) minmax(20rem, 1.3fr); }
+    .proof-pane { display: none; }
+  }
+  @media (max-width: 940px) {
+    .fold-page { display: flex; flex-direction: column; }
+    /* One pane at a time: the tree, or the folder that was pressed (its crumbs lead back). */
+    .at-tree .mid, .at-folder .tree-pane { display: none; }
+    .tree-pane, .mid { flex: none; overflow: visible; }
+    .tr, .row { min-height: 2.75rem; }
+    .st { flex-wrap: wrap; position: sticky; bottom: calc(4.4rem + env(safe-area-inset-bottom)); }
+    .st .msg { flex-basis: 100%; order: -1; }
+    .st .msg.none { display: none; }
+    .row .g:not(.sz) { display: none; }
+    /* The filter bar fits a phone: a little tighter, and on a very narrow screen it scrolls. */
+    .ph, .prog { gap: 0.3rem; padding-inline: 0.45rem; }
+    .seg { min-width: 0; overflow-x: auto; scrollbar-width: none; }
+    .seg button { padding: 0 0.4rem; font-size: 0.8rem; }
+    .st .ib { flex: 1; min-height: 2.75rem; }
+    /* Long button words (a folder name, a count) wrap inside the button: the page stays phone wide. */
+    .ban > div { min-width: 0; }
+    .st .ib, .ban .btns .ib { flex-basis: 100%; min-width: 0; max-width: 100%; white-space: normal; text-align: left; line-height: 1.25; padding-block: 0.35rem; }
+    .nm { max-width: 60%; }
+    /* The Decide box ends above the bottom tabs; a long name scrolls inside it. */
+    .pop { max-height: calc(100dvh - var(--pop-top) - 4.9rem - env(safe-area-inset-bottom)); }
+  }
+</style>

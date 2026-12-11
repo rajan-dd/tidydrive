@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { get, problemText, send, type Me, type PutBackOutcome, type SafeBinPage, type SafeItem, type SafetyLine } from "../api";
   import { day, keptFor, plural, size, when } from "../words";
   import Empty from "./Empty.svelte";
@@ -18,6 +19,7 @@
   let deleting = $state<SafeItem | null>(null);
   let words = $state<{ words: string; warning: string } | null>(null);
   let typed = $state("");
+  let deleteProblem = $state("");
   let dialog = $state<HTMLDialogElement>();
 
   $effect(() => {
@@ -58,7 +60,9 @@
     said = "";
     try {
       const out = await send<PutBackOutcome>("/api/safebin/put-back", n === undefined ? { batch } : { batch, n });
-      said = [out.text, ...out.not_back.slice(0, 3)].join(" ");
+      // An item put back earlier, one by one, is not a problem: only the others are named.
+      const problems = out.not_back.filter((line) => !line.endsWith(" already; nothing to do."));
+      said = [out.text, ...problems.slice(0, 3)].join(" ");
       tries += 1;
     } catch (e) {
       said = problemText(e);
@@ -76,10 +80,12 @@
 
   async function askDelete(it: SafeItem) {
     deleting = it;
-    typed = "";
+    typed = deleteProblem = "";
     words = null;
     try {
       words = await get<{ words: string; warning: string }>(`/api/safebin/delete-words/${it.batch}/${it.n}`);
+      // The words field is drawn first, so that the dialog opens with the typing place ready.
+      await tick();
       dialog?.showModal();
     } catch (e) {
       said = problemText(e);
@@ -96,7 +102,8 @@
       dialog?.close();
       tries += 1;
     } catch (e) {
-      said = problemText(e);
+      // Said inside the dialog: the page behind it cannot be seen.
+      deleteProblem = problemText(e);
     }
   }
 
@@ -154,9 +161,9 @@
               </div>
               {#if it.state === "in_bin"}
                 <div class="buttons">
-                  <button class="quiet small" onclick={() => putBack(it.batch, it.n)}><Icon name="undo" />Put back</button>
-                  {#if it.keeper}<button class="quiet small" onclick={() => kept(it)}><Icon name="look" />Show me the kept one</button>{/if}
-                  {#if me.owner}<button class="quiet small danger" onclick={() => askDelete(it)}><Icon name="bin" />Delete now</button>{/if}
+                  <button class="quiet small" title="Put back where it was" onclick={() => putBack(it.batch, it.n)}><Icon name="undo" /><span class="word">Put back</span></button>
+                  {#if it.keeper}<button class="quiet small" title="Show me the kept one" onclick={() => kept(it)}><Icon name="look" /><span class="word">Show me the kept one</span></button>{/if}
+                  {#if me.owner}<button class="quiet small danger apart" title="Delete now, for good. It asks you to type a confirmation." onclick={() => askDelete(it)}><Icon name="bin" /><span class="word">Delete now</span></button>{/if}
                 </div>
               {/if}
             </li>
@@ -184,8 +191,11 @@
       <p class="proof bad"><Icon name="warn" /><span>{words.warning}</span></p>
       <label class="field">
         To go on, type <b>{words.words}</b>
-        <input bind:value={typed} autocomplete="off" spellcheck="false" />
+        <!-- svelte-ignore a11y_autofocus -->
+        <input bind:value={typed} autofocus class:match={typed.trim() === words.words} autocomplete="off" spellcheck="false" />
       </label>
+      <p class="typed-state" role="status">{typed.trim() === words.words ? "The words match. The button is ready." : typed ? "Not the same words yet." : ""}</p>
+      {#if deleteProblem}<Notice text={deleteProblem} />{/if}
       <div class="buttons end">
         <button type="button" class="quiet" data-key="Esc" onclick={() => dialog?.close()}>Cancel</button>
         <button class="danger" disabled={typed.trim() !== words.words}><Icon name="bin" />Delete for good</button>
@@ -196,14 +206,15 @@
 
 <style>
   .line { width: 100%; text-align: left; justify-content: flex-start; font-weight: 600; border: 0; min-height: 0; }
-  .facts { margin: 0 0 1rem; padding: 0.8rem 1rem; display: grid; gap: 0.3rem; }
+  .facts { margin: 0 0 0.5rem; padding: 0.5rem 0.75rem; display: grid; gap: 0.1rem; }
   .facts p { margin: 0; }
-  .batch { margin: 0 0 1rem; padding: 0.9rem 1rem; }
+  .batch { margin: 0 0 0.5rem; padding: 0.4rem 0.75rem; }
   .batch header { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; justify-content: space-between; }
   .batch h2 { font-size: 1rem; margin: 0; }
-  .item { display: grid; grid-template-columns: auto 1fr; gap: 0.4rem 0.75rem; padding: 0.7rem 0; border-top: 1px solid var(--line); }
+  .item { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 0.2rem 0.6rem; align-items: center; padding: 0.3rem 0; border-top: 1px solid var(--line); }
   .item:first-child { border-top: 0; }
-  .item .buttons { grid-column: 2; display: flex; flex-wrap: wrap; gap: 0.4rem; }
+  .item .buttons { margin: 0; display: flex; gap: 0.25rem; }
+  .item .buttons .apart { margin-left: 0.75rem; }
   .item .what p { margin: 0; overflow-wrap: anywhere; }
   .item.put_back, .item.purged { opacity: 0.7; }
   .held { display: flex; gap: 0.35rem; align-items: center; color: var(--danger); }

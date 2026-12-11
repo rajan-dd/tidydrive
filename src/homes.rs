@@ -123,6 +123,11 @@ pub fn start(tx: &Connection, config: &Config) -> Result<bool> {
     Ok(back > 0)
 }
 
+/// Writes the labels file again from the index, after paths changed.
+pub fn save_labels(tx: &Connection, config: &Config) -> Result<()> {
+    save(tx, config)
+}
+
 fn save(tx: &Connection, config: &Config) -> Result<()> {
     let list: Vec<Saved> = tx
         .prepare("SELECT path,label,set_by,created FROM folder_labels ORDER BY id")?
@@ -260,6 +265,28 @@ pub fn set(
     save(&tx, config)?;
     tx.commit()?;
     Ok(Change::Done { settled })
+}
+
+/// Takes away what was said about a folder, so it is as if nothing was ever said (for Undo).
+pub fn clear(conn: &Connection, config: &Config, root_id: i64, path: &[u8]) -> Result<bool> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let current = groups::is_settled(&tx, &config.root)?;
+    if tx.execute("DELETE FROM folder_labels WHERE path=?1", [path])? == 0 {
+        return Ok(false);
+    }
+    marks::raise_version(&tx)?;
+    let scope = if current {
+        Scope::Touched(Touched {
+            trees: vec![path.to_vec()],
+            hashes: Vec::new(),
+        })
+    } else {
+        Scope::All
+    };
+    groups::settle_if_ready(&tx, &config.root, root_id, scope)?;
+    save(&tx, config)?;
+    tx.commit()?;
+    Ok(true)
 }
 
 fn put(tx: &Connection, path: &[u8], label: Label, set_by: &str) -> Result<()> {
@@ -454,7 +481,7 @@ pub fn propose(tx: &Connection, root: &RootConfig, root_id: i64, generation: i64
         let (label, why) = if twin.is_some() {
             (
                 Label::Undecided,
-                "Another folder is nearly the same, so only one of them can be Home.",
+                "Another folder is nearly the same, so only one of them can be a Main folder.",
             )
         } else if t.kept * 2 >= t.files {
             (

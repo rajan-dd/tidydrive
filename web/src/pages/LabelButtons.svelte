@@ -5,11 +5,13 @@
   import LabelDialog from "./LabelDialog.svelte";
 
   // `first` is the one that is proposed; `now` is the one the folder has, so it is not offered.
-  let { dir, path, now = null, first = null, done }: {
+  // `compact`: short words on the buttons, the whole sentence when pointed at.
+  let { dir, path, now = null, first = null, compact = false, done }: {
     dir: number;
     path: string;
     now?: Label | null;
     first?: Label | null;
+    compact?: boolean;
     done: (said: string) => void;
   } = $props();
 
@@ -22,10 +24,10 @@
   );
 </script>
 
-<div class="buttons labels">
+<div class={["buttons", "labels", compact && "compact"]}>
   {#each offered as l (l)}
-    <button class={["small", (l !== first || l === "undecided") && "quiet"]} data-key={KEYS[l]} onclick={() => (chosen = l)}>
-      <Icon name={LABELS[l].icon} /><span class="path">{labelButton(l, path)}</span>
+    <button class={["small", (l !== first || l === "undecided") && "quiet"]} data-key={KEYS[l]} title={compact ? labelButton(l, path) : undefined} onclick={() => (chosen = l)}>
+      <Icon name={LABELS[l].icon} /><span class="path">{compact ? LABELS[l].name : labelButton(l, path)}</span>
     </button>
   {/each}
 </div>

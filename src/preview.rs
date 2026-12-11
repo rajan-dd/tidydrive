@@ -42,6 +42,7 @@ impl View<'_> {
             |r| r.get(0),
         )?;
         self.load_hidden()?;
+        self.load_binned()?;
         let (mut rows, totals) = self.doomed(generation, probably)?;
         let other = if probably {
             Value::Null
@@ -76,10 +77,30 @@ impl View<'_> {
         }
         Ok(json!({
             "scanned": generation > 0, "files": totals.0, "bytes": totals.1, "folders": folders,
+            "binned": self.binned_extras(probably)?,
             "more": other, "skipped": skipped, "without": without, "empty": empty,
             "neighbours": neighbours, "neighbourFolders": in_folders,
             "rows": list, "total": rows.len(), "page": page, "pages": pages, "probably": probably,
         }))
+    }
+
+    /// How many extra copies of this Plan's kind wait in the Safe Bin already, so that an empty
+    /// Plan can say why it is empty.
+    fn binned_extras(&self, probably: bool) -> Result<i64> {
+        let least = if probably {
+            "('sure','probably')"
+        } else {
+            "('sure')"
+        };
+        Ok(self.conn.query_row(
+            &format!(
+                "SELECT count(DISTINCT b.id) FROM binned_files b JOIN group_members m ON m.item_id=b.id
+                   JOIN groups g ON g.id=m.group_id
+                  WHERE g.kind='file' AND g.hidden=0 AND m.role IN ('extra','in_extra') AND g.confidence IN {least}"
+            ),
+            [],
+            |r| r.get(0),
+        )?)
     }
 
     /// Fills the temp table `doomed` with every file that would go, and gives the rows.
@@ -94,12 +115,13 @@ impl View<'_> {
             "CREATE TEMP TABLE IF NOT EXISTS doomed(id INTEGER PRIMARY KEY); DELETE FROM doomed;
              CREATE TEMP TABLE IF NOT EXISTS gone_dirs(id INTEGER PRIMARY KEY); DELETE FROM gone_dirs;",
         )?;
-        let mut rows: Vec<Row> = self
+        let rows: Vec<Row> = self
             .conn
             .prepare(&format!(
                 "SELECT m.item_id,g.id,g.file_count,g.unit_size,g.confidence,g.keeper_reason FROM groups g
                    JOIN group_members m ON m.group_id=g.id
-                  WHERE g.kind='folder' AND g.nested=0 AND g.hidden=0 AND m.role='extra' AND g.confidence IN {least}"
+                  WHERE g.kind='folder' AND g.nested=0 AND g.hidden=0 AND m.role='extra' AND g.confidence IN {least}
+                    AND m.item_id NOT IN (SELECT id FROM binned_dirs)"
             ))?
             .query_map([], |r| {
                 Ok(Row {
@@ -114,6 +136,19 @@ impl View<'_> {
                 })
             })?
             .collect::<Result<_, _>>()?;
+        // A folder that is partly in the Safe Bin already is left out, as the engine's Plan does.
+        let mut partly = self.conn.prepare_cached(
+            "WITH RECURSIVE b(id) AS (SELECT ?1 UNION SELECT d.id FROM dirs d JOIN b ON d.parent_id=b.id)
+             SELECT EXISTS(SELECT 1 FROM files f JOIN binned_files x ON x.id=f.id WHERE f.dir_id IN (SELECT id FROM b))",
+        )?;
+        let mut kept = Vec::new();
+        for row in rows {
+            if !partly.query_row([row.dir], |r| r.get::<_, bool>(0))? {
+                kept.push(row);
+            }
+        }
+        drop(partly);
+        let mut rows = kept;
         for row in &rows {
             self.conn
                 .prepare_cached("INSERT OR IGNORE INTO gone_dirs VALUES(?1)")?
@@ -125,12 +160,13 @@ impl View<'_> {
         )?;
         self.conn.execute(
             "INSERT OR IGNORE INTO doomed SELECT f.id FROM gone_dirs g CROSS JOIN files f ON f.dir_id=g.id
-              WHERE f.generation>=?1 AND f.status<>'gone'",
+              WHERE f.generation>=?1 AND f.status<>'gone' AND f.id NOT IN (SELECT id FROM binned_files)",
             [generation],
         )?;
         self.conn.execute_batch(&format!(
             "INSERT OR IGNORE INTO doomed SELECT m.item_id FROM groups g JOIN group_members m ON m.group_id=g.id
-              WHERE g.kind='file' AND g.hidden=0 AND m.role='extra' AND g.confidence IN {least};"
+              WHERE g.kind='file' AND g.hidden=0 AND m.role='extra' AND g.confidence IN {least}
+                AND m.item_id NOT IN (SELECT id FROM binned_files);"
         ))?;
         // The files that go one by one, together for each folder, rule and confidence.
         let mut singles: HashMap<(i64, String, String), Row> = HashMap::new();
@@ -138,6 +174,7 @@ impl View<'_> {
             "SELECT f.dir_id,g.id,f.size,g.confidence,g.keeper_reason,f.name FROM groups g
                JOIN group_members m ON m.group_id=g.id JOIN files f ON f.id=m.item_id
               WHERE g.kind='file' AND g.hidden=0 AND m.role='extra' AND g.confidence IN {least}
+                AND f.id NOT IN (SELECT id FROM binned_files)
               ORDER BY f.size DESC,f.id"
         ))?;
         let mut found = stmt.query([])?;

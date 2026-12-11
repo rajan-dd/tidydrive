@@ -9,21 +9,30 @@
   </head>
   <body>
     <main>
-      <h1>
-        <svg viewBox="0 0 32 32" aria-hidden="true">
-          <rect width="32" height="32" rx="8" />
-          <rect class="one" x="7" y="7" width="13" height="13" rx="2.5" />
-          <rect class="two" x="12" y="12" width="13" height="13" rx="2.5" />
-        </svg>
-        TidyDrive
-      </h1>
       <form id="form">
-        <label for="name">Name <span class="soft">(empty for the owner)</span></label>
-        <input id="name" autocomplete="username" autofocus />
+        <h1>
+          <svg viewBox="0 0 32 32" aria-hidden="true">
+            <rect width="32" height="32" rx="8" />
+            <rect class="one" x="7" y="7" width="13" height="13" rx="2.5" />
+            <rect class="two" x="12" y="12" width="13" height="13" rx="2.5" />
+          </svg>
+          TidyDrive
+        </h1>
+        <p id="hello" hidden></p>
+        <label for="name" id="name-label">Name <span class="soft">leave empty if you are the owner</span></label>
+        <input id="name" autocomplete="username" autocapitalize="none" spellcheck="false" />
         <label for="password">Password</label>
-        <input id="password" type="password" autocomplete="current-password" required />
-        <button id="go">Log in <kbd>Enter</kbd></button>
+        <div class="row">
+          <input id="password" type="password" autocomplete="current-password" required autofocus />
+          <button type="button" id="show" class="eye" aria-pressed="false" aria-label="Show the password" title="Show the password">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12S6 6 12 6s9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6z" /><path d="M12 9.5a2.5 2.5 0 1 1 0 5 2.5 2.5 0 0 1 0-5z" /></svg>
+          </button>
+        </div>
+        <label for="again" id="again-label" hidden>The same password again</label>
+        <input id="again" type="password" autocomplete="new-password" hidden />
+        <p id="caps" hidden>Caps Lock is on.</p>
         <p id="message" role="alert"></p>
+        <button id="go"><span id="word">Log in</span> <kbd>Enter</kbd></button>
       </form>
     </main>
     <script src="/login.js"></script>

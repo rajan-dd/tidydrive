@@ -5,7 +5,10 @@
   import SafeBin from "./pages/SafeBin.svelte";
   import Advanced from "./pages/Advanced.svelte";
   import ByFolder from "./pages/ByFolder.svelte";
+  import People from "./pages/People.svelte";
   import Findings from "./pages/Findings.svelte";
+  import Drives from "./pages/Drives.svelte";
+  import Folders from "./pages/Folders.svelte";
   import Home from "./pages/Home.svelte";
   import Homes from "./pages/Homes.svelte";
   import Icon, { type IconName } from "./pages/Icon.svelte";
@@ -22,16 +25,15 @@
   import { onKey } from "./keys";
 
   const OWNER_TABS: { at: string; name: string; icon: IconName }[] = [
-    { at: "", name: "Overview", icon: "sparkle" },
-    { at: "findings", name: "Findings", icon: "copies" },
+    { at: "", name: "Folders", icon: "tree" },
     { at: "panels", name: "Two panels", icon: "both" },
-    { at: "homes", name: "Homes", icon: "home" },
     { at: "plan", name: "Plan", icon: "plan" },
     { at: "safebin", name: "Safe Bin", icon: "bin" },
     { at: "more", name: "More", icon: "more" },
   ];
-  // A family member sees only the Safe Bin with what is in their folders, and their History.
+  // A family member or a viewer sees their own folders (and the shared ones), the Safe Bin with what is in them, and their History.
   const FAMILY_TABS: { at: string; name: string; icon: IconName }[] = [
+    { at: "", name: "Folders", icon: "tree" },
     { at: "safebin", name: "Safe Bin", icon: "bin" },
     { at: "history", name: "History", icon: "clock" },
   ];
@@ -46,19 +48,24 @@
 
   const parts = $derived(hash.split("?")[0]!.split("/"));
   const MORE: Record<string, string> = {
+    overview: "Overview",
+    findings: "Findings",
+    homes: "Main folders",
     trust: "Trust test",
     protected: "Protected",
     "leave-alone": "Leave alone",
     history: "History",
     "restore-points": "Restore points",
     "spot-check": "Spot-check",
-    folders: "By folder",
+    "by-folder": "By folder",
+    people: "People",
+    drives: "Drives",
     advanced: "Advanced",
   };
   const tab = $derived(
-    parts[0] === "finding" ? "findings" : MORE[parts[0] ?? ""] && !(me && !me.owner && parts[0] === "history") ? "more" : (parts[0] ?? ""),
+    parts[0] === "folders" ? "" : parts[0] === "finding" ? "more" : parts[0] === "drives" && me && !me.owner ? "drives" : MORE[parts[0] ?? ""] && !(me && !me.owner && parts[0] === "history") ? "more" : (parts[0] ?? ""),
   );
-  const name = $derived(MORE[parts[0] ?? ""] ?? tabs.find((t) => t.at === tab)?.name ?? "Overview");
+  const name = $derived(MORE[parts[0] ?? ""] ?? tabs.find((t) => t.at === tab)?.name ?? "Folders");
   const pill = $derived.by(() => {
     if (progress?.state !== "running") return progress?.userPaused ? "Paused" : "";
     return progress.userPaused || progress.pausedUntil ? "Scan paused" : "Scanning";
@@ -66,37 +73,103 @@
 
   async function refresh() {
     try {
-      progress = await get<Progress>("/api/progress");
+      progress = await get<Progress>("/api/progress", true);
       offline = "";
     } catch (e) {
-      offline = problemText(e);
+      // A server that is away is said by the line of its own, not twice.
+      offline = away === "gone" ? "" : problemText(e);
     }
   }
 
+  // Whether the server answers: "gone" while it does not, "back" for a moment when it does again.
+  let away = $state<"" | "gone" | "back">("");
+  let backTimer: ReturnType<typeof setTimeout> | undefined;
+  function reached(event: Event) {
+    const ok = (event as CustomEvent<boolean>).detail;
+    if (!ok) {
+      clearTimeout(backTimer);
+      away = "gone";
+      offline = "";
+    } else if (away === "gone") {
+      away = "back";
+      backTimer = setTimeout(() => (away = ""), 2500);
+    }
+  }
+  // While it is away, it is asked every few seconds, so that the page comes back by itself.
   $effect(() => {
-    get<Me>("/api/me").then((m) => {
-      me = m;
-      if (!m.owner && !["safebin", "history"].includes(parts[0] ?? "")) location.hash = "#/safebin";
-    });
+    if (away !== "gone") return;
+    const timer = setInterval(() => void refresh(), 3000);
+    return () => clearInterval(timer);
+  });
+
+  // USB drives: a chip in the bar while one is connected, asked for every ten seconds.
+  let drives = $state(0);
+  const lookDrives = () =>
+    get<{ drives?: { parts: unknown[] }[] }>("/api/drives", true).then(
+      (d) => (drives = (d.drives ?? []).reduce((n, x) => n + Math.max(1, x.parts.length), 0)),
+      () => null,
+    );
+  $effect(() => {
+    if (!me) return;
+    void lookDrives();
+    const timer = setInterval(() => {
+      if (!document.hidden) void lookDrives();
+    }, 10_000);
+    return () => clearInterval(timer);
+  });
+
+  const lookLine = () => get<SafetyLine>("/api/safety-line", true).then((l) => (line = l), () => null);
+  // Something was changed, or the person came back to this window: the figures in the bar are asked for at once.
+  function fresh() {
+    void refresh();
+    void lookLine();
+    void lookDrives();
+  }
+  function seen() {
+    if (!document.hidden) fresh();
+  }
+
+  $effect(() => {
+    get<Me>("/api/me").then((m) => (me = m));
+  });
+
+  // A family member or a viewer opens only their own pages, also when the address is changed by
+  // hand later: any other page is not drawn and goes to Folders.
+  const FAMILY_PAGES = ["", "folders", "safebin", "history", "drives"];
+  const mayOpen = $derived(!me || me.owner || FAMILY_PAGES.includes(parts[0] ?? ""));
+  $effect(() => {
+    if (!mayOpen) location.hash = "#/";
   });
 
   // The safety line, always in sight: on every page change and once a minute.
   $effect(() => {
     void parts[0];
-    const look = () => get<SafetyLine>("/api/safety-line").then((l) => (line = l), () => null);
-    void look();
+    void lookLine();
     const timer = setInterval(() => {
-      if (!document.hidden) void look();
+      if (!document.hidden) void lookLine();
     }, 60_000);
     return () => clearInterval(timer);
   });
 
+  // While a scan runs its numbers are asked for every second, so that they move; otherwise every five.
+  const quick = $derived(progress?.state === "running" && !progress.userPaused && !progress.pausedUntil);
   $effect(() => {
     void refresh();
+  });
+  $effect(() => {
     const timer = setInterval(() => {
       if (!document.hidden) void refresh();
-    }, 5000);
+    }, quick ? 1000 : 5000);
     return () => clearInterval(timer);
+  });
+
+  $effect(() => {
+    window.addEventListener("td:changed", fresh);
+    window.addEventListener("td:reached", reached);
+    return () => {
+      window.removeEventListener("td:changed", fresh);
+      window.removeEventListener("td:reached", reached);
+    };
   });
 
   $effect(() => {
@@ -109,9 +182,22 @@
     // A new page: the keyboard and a screen reader start at its top.
     if (hash.split("?")[0] !== before) {
       main?.focus({ preventScroll: true });
+      main?.scrollTo(0, 0);
       scrollTo(0, 0);
     }
   }
+
+  // What a page is for is said behind the "?" in the bar, not in the page: the page keeps its room.
+  let help = $state("");
+  function readHelp() {
+    help = document.querySelector("main .lead, main [data-help]")?.textContent?.replace(/\s+/g, " ").trim() ?? "";
+  }
+  $effect(() => {
+    void hash;
+    void me;
+    const timer = setTimeout(readHelp, 300);
+    return () => clearTimeout(timer);
+  });
 
   async function logOut() {
     await send("/api/logout").catch(() => null);
@@ -119,7 +205,8 @@
   }
 </script>
 
-<svelte:window onhashchange={moved} onkeydown={onKey} />
+<svelte:window onhashchange={moved} onkeydown={onKey} onfocus={seen} />
+<svelte:document onvisibilitychange={seen} />
 
 <header>
   <a class="brand" href="#/">
@@ -135,29 +222,45 @@
       <a href={`#/${t.at}`} aria-current={tab === t.at ? "page" : undefined}><Icon name={t.icon} /><span>{t.name}</span></a>
     {/each}
   </nav>
-  {#if pill}<a class={["pill", pill === "Scanning" && "busy"]} href="#/">{pill}</a>{/if}
-  <button class="quiet small" data-key="Alt+Q" onclick={logOut}><Icon name="out" /><span class="wide-only">Log out</span><span class="offscreen narrow-only">Log out</span></button>
+  {#if pill}<a class={["pill", pill === "Scanning" && "busy"]} href="#/overview">{pill}</a>{/if}
+  {#if drives > 0}
+    <a class="drives-chip" href="#/drives" aria-current={parts[0] === "drives" ? "page" : undefined} title="USB drives connected to the server"><Icon name="drive" /><span>Drives · {drives}</span></a>
+  {/if}
+  {#if line && line.items > 0}
+    <a class={["safety", line.keepers_missing || line.held ? "bad" : "good"]} href="#/safebin" title={line.text}><Icon name="shield" /><span>{line.text}</span></a>
+  {/if}
+  {#if help}
+    <button class="quiet small bar-button" data-tip={help} aria-label={`About this page: ${help}`} onpointerenter={readHelp} onfocus={readHelp}><Icon name="help" /></button>
+  {/if}
+  <button class="quiet small bar-button" data-key="Alt+Q" data-tip="Log out · Alt+Q" aria-label="Log out" onclick={logOut}><Icon name="out" /></button>
 </header>
 
-{#if line && line.items > 0}
-  <a class={["safety", line.keepers_missing || line.held ? "bad" : "good"]} href="#/safebin"><Icon name="shield" /><span>{line.text}</span></a>
-{/if}
-
 <main bind:this={main} tabindex="-1">
+  {#if away === "gone"}
+    <p class="away" role="alert"><span class="dot"></span>The server is not answering. Nothing is lost; trying again every few seconds.<button class="small quiet" onclick={fresh}>Try now</button></p>
+  {:else if away === "back"}
+    <p class="away back" role="status"><span class="dot"></span>Connected again.</p>
+  {/if}
   {#if offline}<Notice text={offline} again={refresh} />{/if}
   {#if progress?.incomplete}
     <Notice text="Findings may be incomplete: a scan has not finished." />
   {/if}
-  {#key parts[0] === "finding" || parts[0] === "trust" || parts[0] === "folders" ? parts.join("/") : parts[0]}
+  {#key parts[0] === "finding" || parts[0] === "trust" || parts[0] === "by-folder" ? parts.join("/") : parts[0] === "folders" ? "" : parts[0]}
     <div class="page">
-      {#if parts[0] === "findings"}
-        <Findings {hash} />
+      {#if !mayOpen}
+        <!-- Not for this person: the effect above goes to Folders. -->
+      {:else if parts[0] === "findings"}
+        <Findings {hash} {me} />
       {:else if parts[0] === "finding"}
         <One id={Number(parts[1])} {me} />
-      {:else if parts[0] === "folders"}
+      {:else if parts[0] === "drives" && me}
+        <Drives {me} />
+      {:else if parts[0] === "people" && me?.owner}
+        <People ownerName={me.ownerName} />
+      {:else if parts[0] === "by-folder"}
         <ByFolder dir={parts[1] ? Number(parts[1]) || 0 : null} />
       {:else if parts[0] === "panels"}
-        <TwoPanels preset="panels" />
+        <TwoPanels preset="panels" {me} />
       {:else if parts[0] === "homes"}
         <Homes />
       {:else if parts[0] === "plan"}
@@ -182,8 +285,10 @@
         <SpotCheck />
       {:else if parts[0] === "advanced"}
         <Advanced />
-      {:else}
+      {:else if parts[0] === "overview"}
         <Home {progress} changed={refresh} />
+      {:else if me}
+        <Folders dir={parts[0] === "folders" && parts[1] ? Number(parts[1]) || null : null} {me} />
       {/if}
     </div>
   {/key}

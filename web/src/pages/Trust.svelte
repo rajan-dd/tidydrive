@@ -41,7 +41,7 @@
   function words(r: TrustRule): string {
     if (r.state === "trusted") return `${r.right} of ${r.of} right, ${when(r.finished)}.`;
     if (r.state === "locked") return `One miss after ${plural(r.right, "right answer", "right answers")}. It can be tested again.`;
-    if (r.state === "again") return "Its Home labels changed since the test.";
+    if (r.state === "again") return "Its Main folder labels changed since the test.";
     if (r.state === "running") return `${r.right} of ${r.of} answered.`;
     return "";
   }
@@ -61,27 +61,27 @@
 {#if rows}
   {#if rows.length === 0}
     <Empty icon="shield" title="No rule to test yet">After a scan, each rule that suggests something is listed here.</Empty>
-  {/if}
-  <ul class="plain marks">
-    {#each rows as r (r.rule + r.confidence)}
-      <li class="card mark trust" data-row tabindex="-1">
-        <span class="badge"><Icon name="shield" /></span>
-        <div class="what">
-          <p class="chips">
-            <b>{r.name}</b><Sureness confidence={r.confidence} />
+  {:else}
+    <section class="card stack fill">
+      <h2>{plural(rows.length, "rule", "rules")} <span class="muted">20 of 20 the same make a rule trusted; one miss locks it</span></h2>
+      <ul class="plain scroll rows">
+        {#each rows as r (r.rule + r.confidence)}
+          <li class="line-row" data-row tabindex="-1">
             <Chip icon={STATES[r.state].icon} tone={STATES[r.state].tone} text={STATES[r.state].text} />
-          </p>
-          <p class="muted">
-            {plural(r.findings, "finding", "findings")} to ask about. {words(r)}
-            {#if !r.enough && r.state !== "trusted"}A test needs at least 20.{/if}
-          </p>
-        </div>
-        {#if r.state !== "trusted" && (r.enough || r.state === "running")}
-          <button class="small" data-key="Alt+S" onclick={() => start(r)}><Icon name="play" />{button(r)}</button>
-        {/if}
-      </li>
-    {/each}
-  </ul>
+            <span class="name">
+              <b>{r.name}</b> <Sureness confidence={r.confidence} />
+              <span class="muted">{plural(r.findings, "finding", "findings")} to ask about. {words(r)}{#if !r.enough && r.state !== "trusted"} A test needs at least 20.{/if}</span>
+            </span>
+            <span class="tools text">
+              {#if r.state !== "trusted" && (r.enough || r.state === "running")}
+                <button class="small" data-key="Alt+S" title={button(r)} onclick={() => start(r)}><Icon name="play" />{r.state === "running" ? "Go on" : r.state === "none" ? "Test" : "Test again"}</button>
+              {/if}
+            </span>
+          </li>
+        {/each}
+      </ul>
+    </section>
+  {/if}
 {:else if !problem}
   <Loading rows={4} />
 {/if}

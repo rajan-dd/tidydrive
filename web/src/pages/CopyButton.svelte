@@ -29,7 +29,7 @@
   }
 </script>
 
-<button class="quiet small" type="button" data-key="Alt+V" onclick={copy} aria-live="polite">
-  <Icon name={said === "Copied" ? "check" : "copies"} />{said || label}
+<button class="quiet small" type="button" data-key="Alt+V" title={label} onclick={copy} aria-live="polite">
+  <Icon name={said === "Copied" ? "check" : "copies"} /><span class="word">{said || label}</span>
 </button>
 <textarea bind:this={spare} hidden aria-hidden="true" tabindex="-1" class="offscreen"></textarea>

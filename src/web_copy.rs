@@ -1,0 +1,180 @@
+//! Copying into a Main folder, and merging two folders: a Plan, a press, then the worker does
+//! it step by step while the page follows.
+
+use crate::safe::copy;
+use crate::web::{Answer, App, Shared, problem, with_db};
+use crate::web_safe::{Access, Caller, answer, who};
+use crate::worker::Job;
+use axum::extract::{Extension, Path, State};
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::json;
+use std::sync::Arc;
+
+pub fn routes() -> Router<Arc<App>> {
+    Router::new()
+        .route("/api/copy/plan", post(plan))
+        .route("/api/copy/run", post(run))
+        .route("/api/copy/mains", get(mains))
+        .route("/api/copy/jobs", get(jobs))
+        .route("/api/copy/jobs/{id}", get(job))
+        .route("/api/copy/undo", post(undo))
+}
+
+#[derive(Deserialize)]
+struct PlanForm {
+    /// "gather" or "merge".
+    kind: String,
+    /// Gather: the folder to copy from. Merge: the folder that stays.
+    dir: i64,
+    /// Gather: the Main folder. Merge: the folder that goes to the Safe Bin.
+    other: i64,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    days: Option<i64>,
+}
+
+async fn plan(
+    State(app): Shared,
+    Extension(caller): Extension<Caller>,
+    Extension(access): Extension<Access>,
+    Json(form): Json<PlanForm>,
+) -> Answer {
+    with_db(&app, move |conn, app| {
+        let who = who(conn, caller)?;
+        let (id, plan) = match form.kind.as_str() {
+            "gather" => {
+                // Copying reads the folder it copies from: family only from what they may see.
+                let seen = crate::web_folders::seen(conn, caller, access)?;
+                let exists: bool = conn.query_row(
+                    "SELECT count(*) FROM dirs WHERE id=?1 AND root_id=?2",
+                    [form.dir, app.root_id],
+                    |r| r.get(0),
+                )?;
+                if exists && !seen.inside(&crate::db::Paths::default().bytes(conn, form.dir, None)?)
+                {
+                    return Err(answer(app.engine.not_yours()));
+                }
+                app.engine.plan_gather(conn, &who, form.dir, form.other)
+            }
+            "merge" => {
+                let days = form
+                    .days
+                    .unwrap_or(app.config.safety.default_retention_days);
+                app.engine
+                    .plan_merge(conn, &who, form.dir, form.other, form.name.as_deref(), days)
+            }
+            _ => return Err(problem(StatusCode::BAD_REQUEST, "Copy or merge, please.")),
+        }
+        .map_err(answer)?;
+        Ok(Json(copy::plan_json(id, &plan)))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct RunForm {
+    id: i64,
+    confirm: String,
+    #[serde(default)]
+    typed: String,
+}
+
+async fn run(
+    State(app): Shared,
+    Extension(caller): Extension<Caller>,
+    Json(form): Json<RunForm>,
+) -> Answer {
+    with_db(&app, move |conn, app| {
+        let who = who(conn, caller)?;
+        let typed: Option<bool> = conn
+            .query_row("SELECT plan FROM copy_jobs WHERE id=?1", [form.id], |r| {
+                r.get::<_, String>(0)
+            })
+            .ok()
+            .and_then(|p| serde_json::from_str::<copy::CopyPlan>(&p).ok())
+            .map(|p| p.typed);
+        if typed == Some(true) && form.typed.trim() != "MOVE" {
+            return Err(problem(
+                StatusCode::CONFLICT,
+                "Type MOVE in capital letters to confirm this Plan.",
+            ));
+        }
+        app.engine
+            .start_copy(conn, &who, form.id, &form.confirm)
+            .map_err(answer)?;
+        app.worker.add(Job::Copy(form.id));
+        Ok(Json(json!({"ok": true, "id": form.id})))
+    })
+    .await
+}
+
+async fn jobs(State(app): Shared, Extension(caller): Extension<Caller>) -> Answer {
+    with_db(&app, move |conn, _| {
+        let who = who(conn, caller)?;
+        Ok(Json(json!(copy::jobs(conn, &who, 20)?)))
+    })
+    .await
+}
+
+async fn job(
+    State(app): Shared,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<i64>,
+) -> Answer {
+    with_db(&app, move |conn, _| {
+        let who = who(conn, caller)?;
+        copy::job(conn, &who, id)?
+            .map(Json)
+            .ok_or_else(|| problem(StatusCode::NOT_FOUND, "There is no such copy."))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct UndoForm {
+    id: i64,
+}
+
+async fn undo(
+    State(app): Shared,
+    Extension(caller): Extension<Caller>,
+    Json(form): Json<UndoForm>,
+) -> Answer {
+    with_db(&app, move |conn, app| {
+        let who = who(conn, caller)?;
+        let text = app.engine.undo_merge(conn, &who, form.id).map_err(answer)?;
+        // The index learns of the name and the files that came back.
+        if crate::scan::unfinished(conn)?.is_none() {
+            let run = crate::scan::begin(conn, &app.config)?;
+            app.worker.add(Job::Scan(run));
+        }
+        Ok(Json(json!({"ok": true, "text": text})))
+    })
+    .await
+}
+
+/// The Main folders this person may copy into, for the choice in the Plan.
+async fn mains(State(app): Shared, Extension(caller): Extension<Caller>) -> Answer {
+    with_db(&app, move |conn, app| {
+        let who = who(conn, caller)?;
+        let mut out = Vec::new();
+        for path in crate::rollup::main_paths(conn)? {
+            let path = path.as_slice();
+            let path = path.strip_prefix(b"/").unwrap_or(path);
+            if !who.may_touch(path) {
+                continue;
+            }
+            if let Some(id) = crate::db::dir_at(conn, app.root_id, path)? {
+                let text = String::from_utf8_lossy(path).into_owned();
+                let name = text.rsplit('/').next().unwrap_or(&text).to_string();
+                out.push(json!({"id": id, "path": text, "name": name}));
+            }
+        }
+        Ok(Json(json!(out)))
+    })
+    .await
+}

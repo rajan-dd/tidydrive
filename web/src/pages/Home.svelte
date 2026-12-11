@@ -24,10 +24,10 @@
     return `${Math.round(part * 100)}%`;
   }
 
-  async function load() {
+  async function load(quiet = false) {
     try {
-      home = await get<Home>("/api/home");
-      jobs = await get<ExportJob[]>("/api/exports");
+      home = await get<Home>("/api/home", quiet);
+      jobs = await get<ExportJob[]>("/api/exports", quiet);
       problem = "";
     } catch (e) {
       problem = problemText(e);
@@ -43,8 +43,8 @@
   $effect(() => {
     if (!exporting) return;
     const timer = setInterval(() => {
-      if (!document.hidden) void load();
-    }, 5000);
+      if (!document.hidden) void load(true);
+    }, 2000);
     return () => clearInterval(timer);
   });
 
@@ -72,8 +72,10 @@
 </script>
 
 <h1 class="offscreen">Overview</h1>
-{#if problem}<Notice text={problem} again={load} />{/if}
+{#if problem}<Notice text={problem} again={() => load()} />{/if}
 
+<div class="fill ov">
+<div class="ov-side">
 {#if home}
   <section class="hero">
     <div class="headline">
@@ -166,19 +168,6 @@
   </section>
 {/if}
 
-{#if home && home.top.length > 0}
-  <section class="card">
-    <div class="heading"><h2>Largest findings</h2><a href="#/findings">All findings</a></div>
-    <ul class="list">
-      {#each home.top as f (f.id)}<FindingRow finding={f} />{/each}
-    </ul>
-  </section>
-{:else if home?.lastScan}
-  <Empty icon="sparkle" title="Nothing to free">The last scan found no extra copies that could go.</Empty>
-{:else if home}
-  <Empty icon="search" title="No finished scan yet">Press "Scan now". It only reads; nothing is changed.</Empty>
-{/if}
-
 <section class="card">
   <h2>Export</h2>
   <p class="muted">
@@ -206,3 +195,19 @@
     </ul>
   {/if}
 </section>
+</div>
+<div class="ov-main">
+{#if home && home.top.length > 0}
+  <section class="card stack">
+    <div class="heading"><h2>Largest findings</h2><a href="#/findings">All findings</a></div>
+    <ul class="list scroll">
+      {#each home.top as f (f.id)}<FindingRow finding={f} />{/each}
+    </ul>
+  </section>
+{:else if home?.lastScan}
+  <Empty icon="sparkle" title="Nothing to free">The last scan found no extra copies that could go.</Empty>
+{:else if home}
+  <Empty icon="search" title="No finished scan yet">Press "Scan now". It only reads; nothing is changed.</Empty>
+{/if}
+</div>
+</div>

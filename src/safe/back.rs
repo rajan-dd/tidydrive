@@ -32,7 +32,14 @@ impl BatchDir {
             Err(Errno::NOENT) => return Ok(None),
             Err(e) => return Err(anyhow!("cannot read a manifest of the Safe Bin: {e}")),
         };
-        Ok(Batch::read(&text).map(|batch| BatchDir { dir, batch }))
+        let renames = match disk::read_small(bin, manifest::RENAMES) {
+            Ok(t) => manifest::read_renames(&t),
+            Err(_) => Vec::new(),
+        };
+        Ok(Batch::read(&text).map(|mut batch| {
+            batch.follow_renames(&renames);
+            BatchDir { dir, batch }
+        }))
     }
 
     /// Adds a line to the manifest (on the disk before this returns) and to what we know.
@@ -177,10 +184,16 @@ impl Engine {
         };
         let who_name = who.name(self.owner());
         let mut out = PutBackOutcome::default();
+        // Items of a batch outside the person's folders are counted, never named.
+        let mut not_theirs: Vec<u32> = Vec::new();
         for n in wanted {
             let s = bd.batch.items[&n].clone();
             let path = s.item.path_bytes();
             let shown = lossy(&path);
+            if !who.may_touch(&path) {
+                not_theirs.push(n);
+                continue;
+            }
             match s.state {
                 State::Purged => {
                     let msg = format!(
@@ -206,25 +219,6 @@ impl Engine {
                     continue;
                 }
             }
-            if !who.may_touch(&path) {
-                let r = Refusal::not_allowed(format!(
-                    "{shown} is not in your folders. {}",
-                    self.ask_owner()
-                ));
-                self.log(
-                    conn.as_ref(),
-                    &who_name,
-                    "refused",
-                    &bd.batch.id,
-                    &format!("{who_name} could not put back {shown}: not in their folders."),
-                    json!({"n": n}),
-                )?;
-                if matches!(target, Target::Item(..)) {
-                    return Err(r.into());
-                }
-                out.not_back.push(r.text);
-                continue;
-            }
             if let Some(why) = &s.held
                 && !who.is_owner()
             {
@@ -244,6 +238,29 @@ impl Engine {
                     .not_back
                     .push(format!("{shown} stays in the Safe Bin: {why}.")),
             }
+        }
+        if !not_theirs.is_empty() {
+            let items = count(not_theirs.len() as i64, "item", "items");
+            self.log(
+                conn.as_ref(),
+                &who_name,
+                "refused",
+                &bd.batch.id,
+                &format!("{who_name} could not put back {items}: not in their folders."),
+                json!({"n": not_theirs}),
+            )?;
+            if matches!(target, Target::Item(..)) {
+                return Err(self.not_yours());
+            }
+            let stay = if not_theirs.len() == 1 {
+                "stays"
+            } else {
+                "stay"
+            };
+            out.not_back.push(format!(
+                "{items} outside your folders {stay} in the Safe Bin. {}",
+                self.ask_owner()
+            ));
         }
         out.batch_state = batch_state(&bd.batch);
         let renamed = out.back.iter().filter(|r| r.now_at.is_some()).count();
@@ -1178,11 +1195,7 @@ impl Engine {
             return refuse("That item is not in this batch.");
         };
         if !who.may_touch(&s.item.path_bytes()) {
-            return Err(Refusal::not_allowed(format!(
-                "That is not in your folders. {}",
-                self.ask_owner()
-            ))
-            .into());
+            return Err(self.not_yours());
         }
         let Some(keeper) = s.item.keeper_bytes() else {
             return Ok(KeptOne {

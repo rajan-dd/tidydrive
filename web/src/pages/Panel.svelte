@@ -20,7 +20,8 @@
     labels?: boolean;
   } = $props();
 
-  const ROW = 58;
+  // One line for each row; taller where a finger does the pointing.
+  const ROW = matchMedia("(max-width: 760px)").matches ? 44 : 36;
   const SLICE = 60;
   const MODES: { mode: Mode; name: string; icon: IconName; key: string }[] = [
     { mode: "list", name: "List", icon: "copies", key: "Alt+L" },
@@ -238,15 +239,15 @@
   onpointerdown={() => (p.active = i)}
 >
   <div class="panel-head">
-    <div class="modes" role="group" aria-label="How this panel shows">
-      {#each MODES as m (m.mode)}
-        <button class="small quiet" aria-pressed={me.mode === m.mode} data-key={m.key} onclick={() => p.setMode(i, m.mode)}>
-          <Icon name={m.icon} /><span>{m.name}</span>
-        </button>
-      {/each}
-    </div>
-    {#if me.mode === "list"}
-      <nav class="crumbs small-crumbs" aria-label="The folders above">
+    <div class="panel-line">
+      <div class="modes" role="group" aria-label="How this panel shows">
+        {#each MODES as m (m.mode)}
+          <button class="small quiet" aria-pressed={me.mode === m.mode} aria-label={m.name} title={`${m.name} · ${m.key}`} data-key={m.key} onclick={() => p.setMode(i, m.mode)}>
+            <Icon name={m.icon} /><span class="mode-name">{m.name}</span>
+          </button>
+        {/each}
+      </div>
+      {#if me.mode === "list"}
         <label class="place-pick">
           <span class="offscreen">Place</span>
           <select>
@@ -256,8 +257,23 @@
             <option disabled>Drives (coming later)</option>
           </select>
         </label>
+        <span class="grow"></span>
+        {#if me.back.length}
+          <button class="small quiet tool" title="Back to where this panel was · Alt+R" aria-label="Back" data-key="Alt+R" onclick={() => p.goBack(i)}><Icon name="back" /></button>
+        {/if}
+        {#if me.step && me.step.list.length > 1}
+          <span class="stepper">copy {me.step.at + 1} of {me.step.list.length}</span>
+          <button class="small quiet tool" title="Next copy · Alt+N" aria-label="Next copy" data-key="Alt+N" onclick={next}><Icon name="next" /></button>
+        {/if}
+        <button class={["chip-button", "tool", me.only && "on"]} aria-pressed={me.only} title="Only what exists only here · Alt+M" aria-label="Only what exists only here" data-key="Alt+M" onclick={() => { me.only = !me.only; p.save(); }}>
+          <Icon name="one" /><span class="mode-name">Only here</span>
+        </button>
+      {/if}
+    </div>
+    {#if me.mode === "list"}
+      <nav class="crumbs small-crumbs" aria-label="The folders above">
         {#each head?.crumbs ?? [] as c, n (c.id)}
-          {#if n > 0}<span class="muted" aria-hidden="true">&gt;</span>{/if}
+          {#if n > 0}<span class="muted" aria-hidden="true">›</span>{/if}
           {#if n < (head?.crumbs?.length ?? 0) - 1}
             <a href={`#/panels`} onclick={(e) => { e.preventDefault(); p.open(i, n === 0 ? 0 : c.id, `d${me.dir}`); }}>{c.name}</a>
           {:else}<b>{c.name}</b>{/if}
@@ -268,22 +284,10 @@
           <Chip icon="look" tone="" text="Not decided yet" />
         {/if}
         {#if head?.leave}<Chip icon="leave" tone="leave" text={`Leave: ${head.leave}`} />{/if}
-      </nav>
-      <div class="panel-tools">
-        <button class={["chip-button", me.only && "on"]} aria-pressed={me.only} data-key="Alt+M" onclick={() => { me.only = !me.only; p.save(); }}>
-          <Icon name="one" />Only what exists only here
-        </button>
         {#if me.name}
           <span class="typed"><Icon name="search" />Names with “{me.name}” <button class="bare-x" aria-label="Show all names" onclick={() => (me.name = "")}>×</button></span>
         {/if}
-        {#if me.back.length}
-          <button class="small quiet" data-key="Alt+R" onclick={() => p.goBack(i)}><Icon name="back" />Back</button>
-        {/if}
-        {#if me.step && me.step.list.length > 1}
-          <span class="stepper">copy {me.step.at + 1} of {me.step.list.length}</span>
-          <button class="small quiet" data-key="Alt+N" onclick={next}>Next copy<Icon name="next" /></button>
-        {/if}
-      </div>
+      </nav>
       {#if labels && head && !head.top}
         {#key head.id}<LabelButtons dir={head.id} path={head.path ?? ""} now={head.own ?? (head.label ? null : "undecided")} done={() => p.open(i, me.dir)} />{/key}
       {/if}
@@ -308,7 +312,7 @@
       {#if head && total === 0}
         <p class="empty-line muted">{me.name || me.only ? "Nothing here with these filters." : "Nothing is in this folder."}</p>
       {/if}
-      <div class="spacer" style:height={`${total * ROW}px`}>
+      <div class="spacer" style:height={`${total * ROW}px`} style:--row={`${ROW}px`}>
         {#each { length: last - first } as _, n (first + n)}
           {@const at = first + n}
           {@const row = rows[at]}
@@ -326,15 +330,16 @@
           >
             {#if row}
               <input type="checkbox" tabindex="-1" checked={p.isMarked(row)} aria-label={`Mark ${row.name}`} onclick={(e) => { e.stopPropagation(); p.toggle(row); }} />
-              <span class="pbadge">{#if row.badge}<Badge word={row.badge} hollow={row.hollow} />{/if}</span>
-              <span class="pname">
-                <span class="title"><Icon name={row.kind} /><b class="path">{row.name}</b></span>
+              <span class="pname" title={where(row)}>
+                <Icon name={row.kind} />
+                {#if row.only}<span class="only-mark" title="Everything inside is an only copy"><Icon name="one" /><span class="offscreen">Everything inside is an only copy.</span></span>{/if}
+                <b class="path">{row.name}</b>
                 <span class="quiet-line">{where(row)}</span>
               </span>
+              <span class="pbadge">{#if row.badge}<Badge word={row.badge} hollow={row.hollow} />{/if}</span>
               <span class="pfacts">
                 {size(row.size)}
                 <span class="muted">{row.kind === "folder" ? plural(row.files, "file", "files") : when(row.modified ?? null)}</span>
-                {#if row.where}<span class="where-word">{row.where}</span>{/if}
               </span>
               <span class="pacts">
                 {#if row.copies > 1}
@@ -351,7 +356,6 @@
     </div>
   {:else if me.mode === "tree"}
     <div class="scroller tree-box">
-      <p class="muted follow-note">Choose a folder: it opens on the other side.</p>
       <FolderTree current={them.dir} go={(dir) => p.open(p.other(i), dir)} />
     </div>
   {:else if me.mode === "details"}

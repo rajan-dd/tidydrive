@@ -174,11 +174,21 @@ impl<'a> View<'a> {
 
     pub fn home(&mut self) -> Result<Value> {
         let totals = Totals::read(self.conn)?;
-        let (space, probably, waiting) = (
-            totals.sure + totals.probably,
-            totals.probably,
-            totals.waiting,
-        );
+        // What is in the Safe Bin already cannot be freed again.
+        self.load_binned()?;
+        let (sure_binned, probably_binned): (i64, i64) = self.conn.query_row(
+            "SELECT coalesce(sum(CASE WHEN confidence='sure' THEN binned END),0),
+                    coalesce(sum(CASE WHEN confidence<>'sure' THEN binned END),0)
+               FROM (SELECT g.confidence, min(g.reclaimable, g.unit_size*count(DISTINCT f.dev||' '||f.ino)) AS binned
+                       FROM binned_files b JOIN files f ON f.id=b.id
+                       JOIN group_members m ON m.item_id=f.id AND m.role IN ('extra','in_extra')
+                       JOIN groups g ON g.id=m.group_id AND g.kind='file' AND g.hidden=0
+                      GROUP BY g.id)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let probably = totals.probably - probably_binned;
+        let (space, waiting) = (totals.sure - sure_binned + probably, totals.waiting);
         let check: i64 = self.conn.query_row(
             &format!("SELECT count(*) FROM groups g WHERE {SHOWN} AND g.guard='check'"),
             [],
@@ -332,6 +342,27 @@ impl<'a> View<'a> {
         full
     }
 
+    /// Where a copy is when it, or a folder above it, waits in the Safe Bin: the index still
+    /// lists it until the next scan, and the pages must not show it as if it were in its place.
+    fn in_bin(&self, path: &[u8]) -> Option<Value> {
+        let mut under = path.to_vec();
+        under.push(b'/');
+        self.conn
+            .query_row(
+                "SELECT batch,n,purge_after,only_copy FROM bin_items
+                  WHERE state='in_bin' AND (path=?1 OR substr(?2,1,length(path)+1)=CAST(path||'/' AS BLOB))
+                  ORDER BY length(path) LIMIT 1",
+                params![path, under],
+                |r| {
+                    Ok(json!({
+                        "batch": r.get::<_, String>(0)?, "n": r.get::<_, i64>(1)?,
+                        "purgeAfter": r.get::<_, Option<i64>>(2)?, "onlyCopy": r.get::<_, i64>(3)? != 0,
+                    }))
+                },
+            )
+            .ok()
+    }
+
     fn member_json(&self, m: &Member, with_hash: bool) -> Value {
         let full = self.full_path(m);
         let mut out = json!({
@@ -341,6 +372,9 @@ impl<'a> View<'a> {
             "status": m.status, "role": m.role, "item": m.item, "dir": m.dir,
             "leave": reason_json(&m.why.leave), "mark": reason_json(&m.why.mark),
         });
+        if let Some(bin) = self.in_bin(&m.path) {
+            out["bin"] = bin;
+        }
         if with_hash {
             out["hash"] = json!(m.hash.as_ref().map(hex::encode));
             out["inode"] = json!(m.inode);
@@ -505,6 +539,33 @@ impl<'a> View<'a> {
             self.root_id,
             &serde_json::from_str::<Vec<String>>(&hidden)?,
         )
+    }
+
+    /// Fills the temp tables `binned_dirs` and `binned_files` with what waits in the Safe Bin,
+    /// folders below a binned folder and the files in them too. The index still lists them
+    /// until the next scan ends, but nothing can move them a second time.
+    pub fn load_binned(&self) -> Result<()> {
+        let (dirs, files) = crate::safe::mirror::in_bin_ids(self.conn, self.root_id)?;
+        self.conn.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS binned_dirs(id INTEGER PRIMARY KEY); DELETE FROM binned_dirs;
+             CREATE TEMP TABLE IF NOT EXISTS binned_files(id INTEGER PRIMARY KEY); DELETE FROM binned_files;",
+        )?;
+        for d in dirs {
+            self.conn
+                .prepare_cached("INSERT OR IGNORE INTO binned_dirs VALUES(?1)")?
+                .execute([d])?;
+        }
+        for f in files {
+            self.conn
+                .prepare_cached("INSERT OR IGNORE INTO binned_files VALUES(?1)")?
+                .execute([f])?;
+        }
+        self.conn.execute_batch(
+            "INSERT OR IGNORE INTO binned_dirs WITH RECURSIVE b(id) AS (SELECT id FROM binned_dirs
+               UNION SELECT d.id FROM dirs d JOIN b ON d.parent_id=b.id) SELECT id FROM b;
+             INSERT OR IGNORE INTO binned_files SELECT f.id FROM binned_dirs b CROSS JOIN files f ON f.dir_id=b.id;",
+        )?;
+        Ok(())
     }
 
     pub fn hidden_now(&self, dir: i64, file: i64) -> Result<bool> {

@@ -52,7 +52,6 @@
 <p class="lead">
   What would move to the Safe Bin. Nothing moves until you press the button in the Plan; everything moved can be put back.
 </p>
-<p class="said" role="status">{moved}</p>
 {#if problem}<Notice text={problem} again={() => (tries += 1)} />{/if}
 {#if data && !data.scanned}
   <Empty icon="plan" title="No finished scan yet">The Plan follows after the first scan.</Empty>
@@ -80,9 +79,6 @@
     </div>
   </section>
 
-  {#if me?.owner && data.total > 0 && data.without === 0}
-    <p><button onclick={() => (moving = true)}><Icon name="bin" />{probably ? "Move what is Sure and Probably…" : "Move what is Sure…"}</button></p>
-  {/if}
   {#if moving && me}
     <MoveDialog
       ask={probably ? { kind: "probably" } : { kind: "sure" }}
@@ -120,9 +116,20 @@
     </p>
   {/if}
 
+  <div class="status-line page-status">
+    <Icon name="info" />
+    <p role="status">{moved || "Nothing moves until you press the button. Everything moved can be put back."}</p>
+    {#if me?.owner && data.total > 0 && data.without === 0}
+      <button class="small" onclick={() => (moving = true)}><Icon name="bin" />{probably ? `Move ${size(data.bytes)}, Sure and Probably…` : `Move ${size(data.bytes)} that is Sure…`}</button>
+    {/if}
+  </div>
   {#if data.total === 0}
     <Empty icon="sparkle" title="Nothing would move">
-      {probably ? "No copy is called extra." : "Nothing is sure yet. Choose Homes, or look at what is probably extra."}
+      {#if data.binned > 0}
+        {probably ? "Every copy called extra is in the Safe Bin already." : "Everything that is Sure is in the Safe Bin already."}
+      {:else}
+        {probably ? "No copy is called extra." : "Nothing is sure yet. Choose Main folders, or look at what is probably extra."}
+      {/if}
     </Empty>
   {:else}
     <ul class="plain marks">

@@ -46,9 +46,10 @@
   }
 </script>
 
-<p class="top"><a class="back" href="#/trust"><Icon name="back" />All rules</a></p>
+<p class="lead">TidyDrive hides its own suggestion. Pick the copy you would keep; the number keys 1 and 2 pick too. 20 of 20 the same as TidyDrive make the rule trusted, and one miss locks it. You can leave and go on later.</p>
 {#if problem}<Notice text={problem} />{/if}
 {#if end}
+  <p class="top"><a class="back" href="#/trust"><Icon name="back" />All rules</a></p>
   <section class="card verdict-card">
     <span class={["round", end.state === "trusted" ? "good" : "bad"]}><Icon name={end.state === "trusted" ? "shield" : "lock"} /></span>
     {#if end.state === "trusted"}
@@ -63,15 +64,15 @@
     <p><a href="#/trust">All rules</a></p>
   </section>
 {:else if question}
-  <h1>Which copy should stay?</h1>
-  <p class="chips">
-    <span class="muted">{question.kind === "folder" ? "These folders hold the same files." : "These files are the same, byte by byte."}</span>
-  </p>
-  <p class="muted" role="status">Question {question.place} of {question.of}</p>
-  <progress max={question.of} value={question.place - 1} aria-label="Questions answered"></progress>
-  <ul class="plain copies">
+  <div class="card toolbar ask-bar">
+    <a class="back" href="#/trust" title="Back to all rules. The test waits for you."><Icon name="back" />All rules</a>
+    <span role="status"><b>Question {question.place} of {question.of}</b></span>
+    <progress class="grow" max={question.of} value={question.place - 1} aria-label="Questions answered"></progress>
+  </div>
+  <h1 class="ask">Which copy should stay? <span class="muted">{question.kind === "folder" ? "These folders hold the same files." : "These files are the same, byte by byte."}</span></h1>
+  <ul class="plain picks">
     {#each question.copies as c, n (c.item)}
-      <li class="card copy pickable">
+      <li class="card pick">
         <div class="what">
           <PathText path={place(c.path)} />
           <p class="muted">{size(c.size)}{c.files > 1 ? `, ${plural(c.files, "file", "files")}` : ""}, modified {when(c.modified)}</p>
@@ -82,9 +83,21 @@
       </li>
     {/each}
   </ul>
-  <div class="buttons">
+  <div class="buttons unsure">
     <button class="quiet" data-key="0" disabled={busy} onclick={() => pick(null)}>Not sure (counts as a miss)</button>
   </div>
 {:else if !problem}
   <Loading rows={3} />
 {/if}
+
+<style>
+  .ask-bar { gap: 0.4rem 1rem; padding: 0.4rem 0.75rem; }
+  .ask-bar progress { margin: 0; flex: 1 1 10rem; }
+  .ask { margin: 0.25rem 0.25rem 0; font-size: 1.25rem; letter-spacing: -0.01em; }
+  .ask .muted { font-size: 0.92rem; font-weight: 400; letter-spacing: 0; margin-left: 0.4rem; }
+  .picks { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); gap: 0.5rem; }
+  .pick { display: grid; grid-template-rows: 1fr auto; gap: 0.6rem; padding: 0.75rem; }
+  .pick .what p { margin: 0.2rem 0 0; }
+  .pick button { width: 100%; justify-content: flex-start; text-align: left; }
+  .unsure { margin: 0; justify-content: flex-end; }
+</style>

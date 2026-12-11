@@ -1,5 +1,7 @@
 import type { BadgeWord, Copy, Finding, Label, LeaveRule, Mark, MarkKind, Progress, Stay } from "./api";
 import type { IconName } from "./pages/Icon.svelte";
+import type { MarkWord, TreeNode } from "./api";
+import type { MarkName } from "./pages/Mark.svelte";
 
 export function size(bytes: number): string {
   const units = ["bytes", "KB", "MB", "GB", "TB"];
@@ -81,14 +83,14 @@ export const BADGES: Record<BadgeWord, { icon: IconName; text: string }> = {
 };
 
 export const LABELS: Record<Label, { icon: IconName; tone: string; name: string; help: string }> = {
-  home: { icon: "home", tone: "home", name: "Home", help: "The folder where these files belong." },
+  home: { icon: "crown", tone: "home", name: "Main folder", help: "The folder where these files belong." },
   old: { icon: "clock", tone: "old", name: "Old copies", help: "Backups and dumps of files that belong elsewhere." },
   undecided: { icon: "look", tone: "", name: "Not decided yet", help: "The other rules decide." },
 };
 
 /** What a button that gives a label says; it names the folder. */
 export function labelButton(label: Label, path: string): string {
-  if (label === "home") return `Home is ${place(path)}`;
+  if (label === "home") return `Main folder is ${place(path)}`;
   if (label === "old") return `Old copies are in ${place(path)}`;
   return `Not decided yet: ${place(path)}`;
 }
@@ -191,4 +193,89 @@ export function keptFor(days: number): string {
 export function day(seconds: number | null): string {
   if (seconds === null) return "";
   return new Date(seconds * 1000).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
+}
+
+// ---- Folder marks: one mark and a few words for every folder ----
+
+export interface Said {
+  mark: MarkName;
+  /** Words in bold, then plain words. */
+  bold: string;
+  text: string;
+  /** A sign at the end of the row: some files inside are only here. */
+  some: boolean;
+  /** To decide: offers the Decide button. */
+  decide: boolean;
+}
+
+/** The mark and words for a folder; `would` is the mark it would have after a change being looked at. */
+export function folderSaid(n: TreeNode, parentWhole = false, would?: MarkWord): Said {
+  const r = n.roll;
+  const mark = would ?? r.mark;
+  const q = would !== undefined && would !== r.mark;
+  const guard = n.leave ? " · left alone" : n.protected ? " · protected" : "";
+  const some = r.only > 0 && mark !== "only" && mark !== "main" && mark !== "in_main";
+  const out = (m: MarkName, bold: string, text: string, decide = false): Said => ({ mark: m, bold, text: text + guard, some, decide });
+  if (n.suggested && !q && mark !== "main") return out("main-q", "", "could be the main folder", true);
+  switch (mark) {
+    case "main":
+      return out(q ? "main-q" : "main", "", q ? "would be the main folder" : "main · kept here");
+    case "in_main":
+      return out("plain", "", "in a Main folder · kept");
+    case "holds_main":
+      return out("plain", "", "holds a Main folder");
+    case "whole":
+      if (parentWhole && !q) return out("inside", "", "part of the copy above");
+      if (q) return { ...out("whole-q", "", "would be a whole copy"), bold: "" };
+      return r.wholeOf ? out("whole", "", `whole copy of ${said(r.wholeOf)}`) : out("whole", "", `whole copy · in ${r.mainsCount} Main folders`);
+    case "partly":
+      return out(q ? "part-q" : "part", `${count(r.only)} only here`, ` · ${plural(r.copies, "copy", "copies")}`);
+    case "only":
+      return out("only", "", "only here");
+    case "copies":
+      return out("plain", "", n.twin ? `not decided · matches ${n.twin}` : `not decided · ${plural(r.copies, "copy", "copies")}`, true);
+    case "unchecked":
+      return out("unchecked", "", `not checked yet · ${plural(r.unchecked, "file", "files")}`);
+    case "binned":
+      return out("binned", "", "in the Safe Bin");
+    default:
+      return out("plain", "", "empty");
+  }
+}
+
+/** The mark of a crumb or a small place, without words. */
+export function markName(m: MarkWord): MarkName {
+  switch (m) {
+    case "main":
+      return "main";
+    case "whole":
+      return "whole";
+    case "partly":
+      return "part";
+    case "only":
+      return "only";
+    case "unchecked":
+      return "unchecked";
+    case "binned":
+      return "binned";
+    default:
+      return "plain";
+  }
+}
+
+/** A date for sentences: "9 Jan 2027". */
+export function dateWords(seconds: number | null): string {
+  if (seconds === null) return "";
+  return new Date(seconds * 1000).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
+}
+
+/** A path as a person reads it: Photos › 2019 › Goa. */
+export function said(path: string): string {
+  return path.split("/").join(" › ");
+}
+
+/** Why the word MOVE is asked, as the server's rule has it: more than 10,000 files, else one of
+ *  the person's first three moves or a shared folder (the page cannot tell which of these two). */
+export function typedWhy(files: number): string {
+  return files > 10_000 ? "It moves more than 10,000 files." : "It is one of your first three moves, or a shared folder.";
 }

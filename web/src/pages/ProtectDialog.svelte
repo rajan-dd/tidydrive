@@ -71,7 +71,7 @@
     {#if problem}<p class="notice" role="alert">{problem}</p>{/if}
     <div class="buttons end">
       <button type="button" class="quiet" data-key="Esc" onclick={() => dialog?.close()}>Cancel</button>
-      <button class="protect" data-key="Enter" disabled={busy}><Icon name="lock" />{busy ? "Protecting..." : "Protect"}</button>
+      <button class="protect" disabled={busy}><Icon name="lock" />{busy ? "Protecting..." : "Protect"}</button>
     </div>
   </form>
 </dialog>

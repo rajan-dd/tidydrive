@@ -19,6 +19,17 @@ use std::sync::Arc;
 #[derive(Debug, Clone, Copy)]
 pub struct Caller(pub i64);
 
+/// What the person logged in may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Owner,
+    Family,
+    /// Looks only. `everything`: the whole tree, not only some folders.
+    Viewer {
+        everything: bool,
+    },
+}
+
 /// The only addresses a family member may use.
 pub fn family_may_use(path: &str) -> bool {
     !path.starts_with("/api/")
@@ -27,13 +38,58 @@ pub fn family_may_use(path: &str) -> bool {
             "/api/me"
                 | "/api/logout"
                 | "/api/progress"
+                | "/api/safety-line"
                 | "/api/safebin"
                 | "/api/cleanup/plan"
                 | "/api/cleanup/run"
                 | "/api/safebin/put-back"
                 | "/api/history"
+                | "/api/main/preview"
+                | "/api/main/set"
+                | "/api/copy/plan"
+                | "/api/copy/run"
+                | "/api/copy/jobs"
+                | "/api/copy/mains"
+                | "/api/copy/undo"
+                | "/api/notes"
+                | "/api/notes/answer"
+                | "/api/drives"
+                | "/api/drives/scan"
+                | "/api/drives/stop"
+                | "/api/drives/plan"
+                | "/api/drives/copy"
+                | "/api/drives/inside"
+                | "/api/drives/eject"
         )
         || path.starts_with("/api/history/kept/")
+        || path.starts_with("/api/tree/")
+        || path.starts_with("/api/copy/jobs/")
+        || path.starts_with("/api/drives/copy/")
+}
+
+/// A viewer looks and changes nothing: only reading, and never a download of a list or a look
+/// into a restore point. A viewer with some folders sees what a family member sees, no more.
+pub fn viewer_may_use(path: &str, get: bool, everything: bool) -> bool {
+    if path == "/api/logout"
+        || path == "/api/main/preview"
+        || (everything && path == "/api/selection")
+    {
+        return true;
+    }
+    if !get {
+        return false;
+    }
+    // Of the drives, a viewer sees the list only.
+    if path.starts_with("/api/drives/") {
+        return false;
+    }
+    if path.starts_with("/api/exports/")
+        || path.contains("/browse")
+        || path.starts_with("/api/people")
+    {
+        return false;
+    }
+    everything || family_may_use(path)
 }
 
 pub fn routes() -> Router<Arc<App>> {
@@ -78,11 +134,17 @@ pub fn who(conn: &Connection, caller: Caller) -> Result<Who, Problem> {
     }
 }
 
-async fn me(State(app): Shared, Extension(caller): Extension<Caller>) -> Answer {
+async fn me(
+    State(app): Shared,
+    Extension(caller): Extension<Caller>,
+    Extension(access): Extension<Access>,
+) -> Answer {
     with_db(&app, move |conn, app| {
         let who = who(conn, caller)?;
         Ok(Json(json!({
             "owner": who.is_owner(),
+            "role": match access { Access::Owner => "owner", Access::Family => "family", Access::Viewer { .. } => "viewer" },
+            "everything": matches!(access, Access::Owner | Access::Viewer { everything: true }),
             "name": who.name(app.engine.owner()),
             "ownerName": app.engine.owner(),
             "folders": match &who { Who::Family { folders, .. } => folders.iter().map(|f| String::from_utf8_lossy(f).into_owned()).collect(), _ => Vec::<String>::new() },
@@ -106,10 +168,12 @@ struct Paged {
 async fn safebin(
     State(app): Shared,
     Extension(caller): Extension<Caller>,
+    Extension(access): Extension<Access>,
     Query(q): Query<Paged>,
 ) -> Answer {
     with_db(&app, move |conn, app| {
-        let who = who(conn, caller)?;
+        let seen = crate::web_folders::seen(conn, caller, access)?;
+        let who = &seen.who;
         // The safety line counts on the disk, so only the first page has it.
         let line = if q.page == 0 { Some(app.engine.safety_line().map_err(answer)?) } else { None };
         let per = 200;
@@ -150,7 +214,7 @@ async fn safebin(
                 "putBackAt": r.get::<_, Option<i64>>(13)?, "putBackTo": to.map(|t| String::from_utf8_lossy(&t).into_owned()),
                 "purgedAt": r.get::<_, Option<i64>>(15)?, "held": r.get::<_, Option<String>>(16)?,
                 "changedInBin": r.get::<_, bool>(17)?, "batchCreated": r.get::<_, i64>(19)?, "by": r.get::<_, String>(20)?,
-                "keeper": keeper.map(|k| String::from_utf8_lossy(&k).into_owned()),
+                "keeper": keeper.map(|k| seen.path_words(&k)),
             }));
         }
         Ok(Json(json!({"line": line, "items": items, "total": total, "page": q.page, "perPage": per})))
@@ -174,12 +238,14 @@ struct PlanForm {
 async fn make_plan(
     State(app): Shared,
     Extension(caller): Extension<Caller>,
+    Extension(access): Extension<Access>,
     Json(form): Json<PlanForm>,
 ) -> Answer {
     with_db(&app, move |conn, app| {
-        let who = who(conn, caller)?;
+        let seen = crate::web_folders::seen(conn, caller, access)?;
+        let who = &seen.who;
         let days = form.days.unwrap_or(app.config.safety.default_retention_days);
-        let plan = app.engine.plan(conn, &who, &form.ask, days).map_err(answer)?;
+        let plan = app.engine.plan(conn, who, &form.ask, days).map_err(answer)?;
         let items: Vec<Value> = plan
             .body
             .groups
@@ -190,7 +256,7 @@ async fn make_plan(
                 json!({
                     "group": g.group, "kind": t.kind, "path": String::from_utf8_lossy(&t.path_bytes()),
                     "files": t.files, "bytes": t.bytes, "confidence": g.confidence,
-                    "keep": g.keepers.first().map(|k| String::from_utf8_lossy(&k.path_bytes()).into_owned()),
+                    "keep": g.keepers.first().map(|k| seen.path_words(&k.path_bytes())),
                 })
             })
             .collect();
@@ -199,6 +265,8 @@ async fn make_plan(
             "files": plan.body.files, "bytes": plan.body.bytes, "folders": plan.body.folders,
             "groups": plan.body.groups.len(), "retentionDays": plan.body.retention_days,
             "onlyCopy": plan.body.only_copy, "needsDialog": plan.body.needs_dialog, "button": plan.body.button,
+            "typed": plan.body.typed, "keptIn": plan.body.kept_in, "ask": plan.body.ask,
+            "folder": plan.body.folder.as_deref().and_then(|h| hex::decode(h).ok()).map(|p| String::from_utf8_lossy(&p).into_owned()),
             "leftOut": plan.body.left_out.iter().take(50).collect::<Vec<_>>(), "leftOutCount": plan.body.left_out.len(),
             "items": items,
         })))
@@ -211,6 +279,9 @@ struct RunForm {
     plan: String,
     #[serde(default)]
     confirm: String,
+    /// The word MOVE, where the Plan asks for it.
+    #[serde(default)]
+    typed: String,
 }
 
 async fn run_plan(
@@ -220,6 +291,15 @@ async fn run_plan(
 ) -> Answer {
     with_db(&app, move |conn, app| {
         let who = who(conn, caller)?;
+        if let Some((_, _, body)) = crate::safe::plan::load(conn, &form.plan)?
+            && body.typed
+            && form.typed.trim() != "MOVE"
+        {
+            return Err(problem(
+                StatusCode::CONFLICT,
+                "Type MOVE in capital letters to confirm this Plan.",
+            ));
+        }
         let out = app
             .engine
             .run(conn, &who, &form.plan, &form.confirm)
@@ -242,6 +322,12 @@ async fn put_back(
 ) -> Answer {
     with_db(&app, move |conn, app| {
         let who = who(conn, caller)?;
+        if app.engine.merge_holding(conn, &form.batch)?.is_some() {
+            return Err(problem(
+                StatusCode::CONFLICT,
+                "This came from a merge, and the folder that stayed has its name now. Use Undo merge in History: it renames back first, then puts back.",
+            ));
+        }
         let target = match form.n {
             Some(n) => Target::Item(&form.batch, n),
             None => Target::Batch(&form.batch),
@@ -313,18 +399,55 @@ async fn history_page(
         let name = who.name(app.engine.owner());
         let mut lines = history::page(conn, q.before, 500)?;
         if !who.is_owner() {
-            lines.retain(|l| l.who == name);
+            // Lines are kept by name, so a person added later under an old name must not see
+            // the lines of the one who had it before.
+            let since: i64 = conn
+                .query_row("SELECT created FROM people WHERE id=?1", [caller.0], |r| r.get(0))
+                .unwrap_or(i64::MAX);
+            lines.retain(|l| l.who == name && l.at >= since);
         }
         lines.truncate(100);
         let check = if who.is_owner() { app.engine.history.read_all().map(|r| r.1.problems).unwrap_or_default() } else { Vec::new() };
-        Ok(Json(json!({
-            "lines": lines.iter().map(|l| json!({
+        let mut out = Vec::new();
+        for l in &lines {
+            out.push(json!({
                 "seq": l.seq, "at": l.at, "who": l.who, "kind": l.kind, "batch": l.batch, "text": l.text, "detail": l.detail,
-            })).collect::<Vec<_>>(),
+                "open": still_open(conn, l)?,
+            }));
+        }
+        Ok(Json(json!({
+            "lines": out,
             "problems": check,
         })))
     })
     .await
+}
+
+/// Whether the button on a History line still has something to do: Put back while anything of
+/// the batch waits in the Safe Bin, Undo merge while the merge is not undone.
+fn still_open(conn: &Connection, line: &history::Line) -> Result<bool, Problem> {
+    match line.kind.as_str() {
+        "moved" if !line.batch.is_empty() => Ok(conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM bin_items WHERE batch=?1 AND state=?2)")?
+            .query_row(
+                rusqlite::params![line.batch, manifest::State::Moved.word()],
+                |r| r.get(0),
+            )?),
+        "merged" => {
+            let Some(job) = line.detail.get("job").and_then(Value::as_i64) else {
+                return Ok(false);
+            };
+            let result: Option<String> = rusqlite::OptionalExtension::optional(
+                conn.prepare_cached("SELECT result FROM copy_jobs WHERE id=?1")?
+                    .query_row([job], |r| r.get(0)),
+            )?;
+            let result: Value = result
+                .and_then(|r| serde_json::from_str(&r).ok())
+                .unwrap_or_default();
+            Ok(result.get("undone").is_none())
+        }
+        _ => Ok(false),
+    }
 }
 
 async fn kept_one(

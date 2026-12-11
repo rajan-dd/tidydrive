@@ -28,8 +28,8 @@ cat > "$dir/inner.sh" <<'T'
 set -e
 dir=$1; tidy=$2
 doctor() { "$tidy" doctor --config "$dir/c.toml"; }
-doctor | grep -q "PROBLEM.*\(missing\|can be written\)" && { echo "FAILED: doctor does not see a read-only mount"; exit 1; }
-doctor | grep -q "is on a read-only mount"
+doctor | grep "PROBLEM.*\(missing\|can be written\)" > /dev/null && { echo "FAILED: doctor does not see a read-only mount"; exit 1; }
+doctor | grep "is on a read-only mount" > /dev/null
 for try in "touch $dir/mnt/new" "rm $dir/mnt/e1.txt" "mv $dir/mnt/e1.txt $dir/mnt/e3.txt" "chmod 600 $dir/mnt/e1.txt"; do
   if $try 2>/dev/null; then echo "FAILED: '$try' worked on the read-only mount"; exit 1; fi
 done

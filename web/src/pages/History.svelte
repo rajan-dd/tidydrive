@@ -1,6 +1,6 @@
 <script lang="ts">
   import { get, problemText, send, type HistoryLine, type PutBackOutcome } from "../api";
-  import { when } from "../words";
+  import { plural, when } from "../words";
   import Empty from "./Empty.svelte";
   import Icon, { type IconName } from "./Icon.svelte";
   import Loading from "./Loading.svelte";
@@ -11,6 +11,7 @@
   let problem = $state("");
   let said = $state("");
   let tries = $state(0);
+  let wide = $state<number | null>(null);
 
   $effect(() => {
     void tries;
@@ -41,45 +42,56 @@
     }
   }
 
+  async function undoMerge(detail: unknown) {
+    const id = (detail as { job?: number } | null)?.job;
+    if (typeof id !== "number") return;
+    try {
+      const out = await send<{ ok: boolean; text: string }>("/api/copy/undo", { id });
+      said = out.text;
+      tries += 1;
+    } catch (e) {
+      said = problemText(e);
+    }
+  }
+
   const ICON: Record<string, IconName> = {
+    merged: "merge", merge_undone: "undo", copied: "gather", copy: "gather",
     moved: "bin", put_back: "undo", purged: "warn", held: "warn", refused: "lock", restore_point: "camera",
     copied_back: "undo", recovered: "tools", records: "warn", announced: "clock",
   };
 </script>
 
 <h1>History</h1>
-<p class="lead">Every move, put back, removal, hold and refusal, one plain sentence each. Lines are only ever added.</p>
+<p class="lead">Every move, copy, merge, put back, removal, hold and refusal, one plain sentence each. Lines are only ever added. Press a line to read it in full.</p>
 {#if problem}<Notice text={problem} again={() => (tries += 1)} />{/if}
 {#each problems as p, i (i)}<p class="proof bad" role="alert"><Icon name="warn" /><span>{p}</span></p>{/each}
 <p class="said" role="status">{said}</p>
 {#if lines && lines.length === 0}
   <Empty icon="clock" title="Nothing yet">The first clean-up starts the History.</Empty>
 {:else if lines}
-  <ol class="plain lines">
-    {#each lines as l (l.seq)}
-      <li class="card line">
-        <span class="badge"><Icon name={ICON[l.kind] ?? "one"} /></span>
-        <div>
-          <p>{l.text}</p>
-          <p class="muted">{when(l.at)} · {l.who}{l.batch ? ` · batch ${l.batch}` : ""}</p>
-        </div>
-        {#if l.kind === "moved" && l.batch}
-          <button class="quiet small" onclick={() => putBack(l.batch)}><Icon name="undo" />Put back</button>
-        {/if}
-      </li>
-    {/each}
-  </ol>
-  {#if lines.length >= 100 && lines.length % 100 === 0}<button class="quiet" onclick={more}>Older lines</button>{/if}
+  <section class="card stack fill">
+    <ol class="plain scroll rows">
+      {#each lines as l (l.seq)}
+        <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+        <li class={["line-row", wide === l.seq && "open"]} data-row tabindex="-1" title={wide === l.seq ? undefined : l.text} onclick={() => (wide = wide === l.seq ? null : l.seq)}>
+          <span class="row-icon"><Icon name={ICON[l.kind] ?? "one"} /></span>
+          <span class="name">{l.text}</span>
+          <span class="row-facts muted">{when(l.at)} · {l.who}{l.batch ? ` · batch ${l.batch}` : ""}</span>
+          <span class="tools">
+            {#if l.kind === "merged" && l.open}
+              <button class="quiet small" title="Rename back, then put back the folder that went to the Safe Bin" onclick={(e) => { e.stopPropagation(); void undoMerge(l.detail); }}><Icon name="undo" /><span class="word">Undo merge</span></button>
+            {:else if l.kind === "moved" && l.batch && l.open}
+              <button class="quiet small" title="Put back everything this clean-up moved" onclick={(e) => { e.stopPropagation(); void putBack(l.batch); }}><Icon name="undo" /><span class="word">Put back</span></button>
+            {/if}
+          </span>
+        </li>
+      {/each}
+    </ol>
+    <p class="foot muted">
+      <span>{plural(lines.length, "line", "lines")}, the newest first</span>
+      {#if lines.length >= 100 && lines.length % 100 === 0}<button class="quiet small" onclick={more}>Older lines</button>{/if}
+    </p>
+  </section>
 {:else if !problem}
   <Loading rows={5} />
 {/if}
-
-<style>
-  .lines { display: grid; gap: 0.5rem; }
-  .line { display: grid; grid-template-columns: auto 1fr auto; gap: 0.75rem; align-items: start; padding: 0.7rem 0.9rem; }
-  .line p { margin: 0; overflow-wrap: anywhere; }
-  @media (max-width: 40rem) {
-    .line { grid-template-columns: auto 1fr; }
-    .line button { grid-column: 2; justify-self: start; }
-  }
-</style>

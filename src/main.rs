@@ -12,7 +12,7 @@ use tidydrive::worker::Worker;
 use tidydrive::{auth, db, doctor, marks, safe, scan, web};
 
 const USAGE: &str = "Usage: tidydrive serve|set-password|doctor [--config FILE]
-       tidydrive safebin|clean-up|add-family ... [--config FILE]   (tidydrive safebin help)
+       tidydrive safebin|clean-up|add-family|add-viewer ... [--config FILE]   (tidydrive safebin help)
 The config file is /etc/tidydrive/config.toml unless you name another.";
 
 fn main() -> ExitCode {
@@ -40,7 +40,10 @@ fn start() -> Result<ExitCode> {
             _ => rest.push(arg),
         }
     }
-    let takes_more = matches!(command.as_str(), "safebin" | "clean-up" | "add-family");
+    let takes_more = matches!(
+        command.as_str(),
+        "safebin" | "clean-up" | "add-family" | "add-viewer"
+    );
     if !matches!(command.as_str(), "serve" | "set-password" | "doctor") && !takes_more {
         bail!("{USAGE}");
     }
@@ -64,6 +67,7 @@ fn start() -> Result<ExitCode> {
         "safebin" => safe::console::safebin(&config, &rest),
         "clean-up" => safe::console::clean_up(&config, &rest),
         "add-family" => safe::console::add_family(&config, &rest),
+        "add-viewer" => safe::console::add_viewer(&config, &rest),
         _ => {
             tracing_subscriber::fmt()
                 .json()
@@ -133,7 +137,7 @@ fn serve(config: Config) -> Result<()> {
                 .with_context(|| format!("cannot listen on {addr}"))?;
             listeners.push(listener);
         }
-        let (worker, thread) = Worker::start(config.clone(), gate.clone())?;
+        let (worker, thread) = Worker::start(config.clone(), gate.clone(), engine.clone())?;
         let app = Arc::new(web::App {
             config: config.clone(),
             gate: gate.clone(),

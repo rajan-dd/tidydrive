@@ -58,10 +58,11 @@
   {#if pick}
     <label class="node">
       <input type="radio" name="folder" value={node.id} onchange={() => pick(node.id, path)} />
+      <span class="only-slot">{#if node.only}<span class="only-mark" title="Everything inside is an only copy"><Icon name="one" /><span class="offscreen">Everything inside is an only copy.</span></span>{/if}</span>
       <span class="name" title={node.name}>{node.name}</span>
     </label>
   {:else}
-    <a class="node" href={`#/folders/${node.id}`} onclick={(e) => { if (go) { e.preventDefault(); go(node.id); } }} aria-current={node.id === current ? "page" : undefined}><span class="name" title={node.name}>{node.name}</span></a>
+    <a class="node" href={`#/by-folder/${node.id}`} onclick={(e) => { if (go) { e.preventDefault(); go(node.id); } }} aria-current={node.id === current ? "page" : undefined}><span class="only-slot">{#if node.only}<span class="only-mark" title="Everything inside is an only copy"><Icon name="one" /><span class="offscreen">Everything inside is an only copy.</span></span>{/if}</span><span class="name" title={node.name}>{node.name}</span></a>
   {/if}
   {#if node.label}<span class={["dot", LABELS[node.label].tone]} title={LABELS[node.label].name}><Icon name={LABELS[node.label].icon} /><span class="offscreen">{LABELS[node.label].name}</span></span>{/if}
   {#if node.leave}<span class="dot leave" title={`Left alone: ${node.leave}`}><Icon name="leave" /><span class="offscreen">Left alone</span></span>{/if}

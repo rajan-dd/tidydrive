@@ -1434,3 +1434,56 @@ fn a_clean_up_that_cannot_begin_is_a_plain_refusal() {
     );
     tree_check(&place, &before, &[]);
 }
+
+/// Hunt-ui 1: a folder some of whose files wait in the Safe Bin already is left out of a new
+/// Plan, by the engine and by the Plan page, not moved again or offered again.
+#[test]
+fn a_folder_partly_in_the_safe_bin_is_left_out_of_a_new_plan() {
+    let (place, config) = setup("");
+    for i in 0..3u64 {
+        place.put(&format!("Photos/{i}.jpg"), &noise(7000 + i, 3000));
+        place.put(&format!("Photos copy/{i}.jpg"), &noise(7000 + i, 3000));
+    }
+    place.put("a/x.bin", &noise(7100, 3000));
+    place.put("a copy/x.bin", &noise(7100, 3000));
+    place.put("a/own.bin", &noise(7101, 3000));
+    let conn = place.scan(&config);
+    let before = tree(&place);
+    let (engine, _) = engine(&config);
+    let root_id = tidydrive::scan::root_id(&conn, &config).unwrap();
+    let folder_rows = |conn: &Connection| -> Vec<String> {
+        let plan = tidydrive::findings::View::new(conn, &config.root, root_id)
+            .unwrap()
+            .plan(&config.root, true, 0)
+            .unwrap();
+        plan["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["kind"] == "folder")
+            .map(|r| r["path"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(folder_rows(&conn), ["Photos copy"]);
+
+    // One file of the extra folder goes on its own.
+    let one = member(&conn, &config, "file", "Photos copy/0.jpg");
+    let out = clean(&engine, &conn, &Who::Owner, members(&[one]), 30);
+    assert_eq!(out.moved_items, 1);
+    assert!(folder_rows(&conn).is_empty(), "{:?}", folder_rows(&conn));
+    let plan = engine.plan(&conn, &Who::Owner, &Ask::Probably, 30).unwrap();
+    let left = plan.body.left_out.join("\n");
+    assert!(
+        left.contains("Part of Photos copy is in the Safe Bin already."),
+        "{left}"
+    );
+    assert!(
+        plan.body.groups.iter().all(|g| g
+            .extras
+            .iter()
+            .all(|t| !t.path_bytes().starts_with(b"Photos copy"))),
+        "{:?}",
+        plan.body.groups
+    );
+    tree_check(&place, &before, &[]);
+}

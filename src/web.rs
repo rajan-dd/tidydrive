@@ -87,6 +87,8 @@ pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/api/login", post(login))
+        .route("/api/invite/name", post(invite_name))
+        .route("/api/invite/use", post(invite_use))
         .route("/api/logout", post(logout))
         .route("/api/progress", get(progress))
         .route("/api/home", get(home))
@@ -98,6 +100,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/protect/folders/{group}/{item}", get(protect_folders))
         .merge(crate::web_plan::routes())
         .merge(crate::web_panels::routes())
+        .merge(crate::web_folders::routes())
+        .merge(crate::web_people::routes())
+        .merge(crate::web_copy::routes())
+        .merge(crate::web_drives::routes())
         .merge(crate::web_safe::routes())
         .route("/api/spotcheck", get(spot_checks))
         .route("/api/spotcheck/new", post(new_spot_checks))
@@ -244,7 +250,12 @@ async fn checked(
     }
     let open = matches!(
         path.as_str(),
-        "/login" | "/login.js" | "/login.css" | "/api/login"
+        "/login"
+            | "/login.js"
+            | "/login.css"
+            | "/api/login"
+            | "/api/invite/name"
+            | "/api/invite/use"
     );
     if open {
         return Ok(next.run(request).await);
@@ -254,23 +265,47 @@ async fn checked(
     let who = match token {
         None => None,
         Some(token) => with_db(app, move |conn, app| {
-            Ok(auth::session_who(conn, &app.config.login, &token, touch)?)
+            Ok(
+                match auth::session_who(conn, &app.config.login, &token, touch)? {
+                    Some(0) => Some((0, None)),
+                    Some(id) => auth::person(conn, id)?
+                        .map(|(_, folders, role)| (id, Some((role, folders.is_empty())))),
+                    None => None,
+                },
+            )
         })
         .await
         .map_err(IntoResponse::into_response)?,
     };
-    if let Some(who) = who {
-        if who != 0 && !crate::web_safe::family_may_use(&path) {
+    if let Some((who, role)) = who {
+        let get = request.method() == Method::GET;
+        let allowed = match role {
+            None => true,
+            Some((auth::Role::Family, _)) => crate::web_safe::family_may_use(&path),
+            Some((auth::Role::Viewer, everything)) => {
+                crate::web_safe::viewer_may_use(&path, get, everything)
+            }
+        };
+        if !allowed {
             let owner = &app.config.safety.owner_name;
-            return Err(refuse(
-                StatusCode::FORBIDDEN,
-                &format!("This is for {owner} only. Ask {owner}."),
-            ));
+            let text = if matches!(role, Some((auth::Role::Viewer, _))) {
+                format!("You can look, but not change anything. Ask {owner}.")
+            } else {
+                format!("This is for {owner} only. Ask {owner}.")
+            };
+            return Err(refuse(StatusCode::FORBIDDEN, &text));
         }
         let mut request = request;
         request
             .extensions_mut()
             .insert(crate::web_safe::Caller(who));
+        request.extensions_mut().insert(match role {
+            None => crate::web_safe::Access::Owner,
+            Some((auth::Role::Family, _)) => crate::web_safe::Access::Family,
+            Some((auth::Role::Viewer, everything)) => {
+                crate::web_safe::Access::Viewer { everything }
+            }
+        });
         Ok(next.run(request).await)
     } else if path.starts_with("/api/") {
         Err(refuse(StatusCode::UNAUTHORIZED, "Please log in."))
@@ -328,7 +363,8 @@ async fn login(
     Json(form): Json<Login>,
 ) -> Result<Response, Problem> {
     let ip = plain_ip(peer.ip());
-    let Some(earlier) = app.guard.start_try(ip) else {
+    let name = form.name.clone();
+    let Some(earlier) = app.guard.start_try(ip, &name) else {
         tracing::warn!(%ip, "login locked");
         return Err(problem(
             StatusCode::TOO_MANY_REQUESTS,
@@ -361,9 +397,102 @@ async fn login(
         tokio::time::sleep(auth::wrong_password_delay(earlier)).await;
         return Err(problem(StatusCode::UNAUTHORIZED, "Wrong password."));
     };
-    app.guard.succeeded(ip);
+    app.guard.succeeded(ip, &name);
     tracing::info!(%ip, "logged in");
     // No Secure flag: the office network has no TLS, and the cookie would not be sent at all.
+    let cookie = format!(
+        "{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
+        app.config.login.max_hours * 3600
+    );
+    Ok(([(header::SET_COOKIE, cookie)], Json(json!({"ok": true}))).into_response())
+}
+
+#[derive(Deserialize)]
+struct InviteForm {
+    token: String,
+    #[serde(default)]
+    password: String,
+}
+
+/// Whose one-time link this is, so the page can greet them. Wrong links count like wrong passwords.
+async fn invite_name(
+    State(app): Shared,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(form): Json<InviteForm>,
+) -> Result<Response, Problem> {
+    let ip = plain_ip(peer.ip());
+    let Some(earlier) = app.guard.start_try(ip, auth::INVITE) else {
+        return Err(problem(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many tries. Wait a while and try again.",
+        ));
+    };
+    let name = with_db(&app, move |conn, _| {
+        Ok(auth::invite_name(conn, &form.token)?)
+    })
+    .await?;
+    match name {
+        Some(name) => Ok(Json(json!({"name": name})).into_response()),
+        None => {
+            tokio::time::sleep(auth::wrong_password_delay(earlier)).await;
+            Err(problem(
+                StatusCode::NOT_FOUND,
+                "This link was used already or is more than a day old. Ask for a new one.",
+            ))
+        }
+    }
+}
+
+/// Sets a person's own password from a one-time link and logs them in.
+async fn invite_use(
+    State(app): Shared,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(form): Json<InviteForm>,
+) -> Result<Response, Problem> {
+    let ip = plain_ip(peer.ip());
+    let Some(earlier) = app.guard.start_try(ip, auth::INVITE) else {
+        return Err(problem(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many tries. Wait a while and try again.",
+        ));
+    };
+    if form.password.chars().count() < auth::MIN_PASSWORD {
+        return Err(problem(
+            StatusCode::BAD_REQUEST,
+            &format!(
+                "Choose a password of at least {} letters.",
+                auth::MIN_PASSWORD
+            ),
+        ));
+    }
+    let token = {
+        let _turn = app.password_turn.acquire().await;
+        with_db(&app, move |conn, app| {
+            Ok(match auth::use_invite(conn, &form.token, &form.password)? {
+                Some((id, name)) => {
+                    app.engine.log(
+                        Some(conn),
+                        &name,
+                        "people",
+                        "",
+                        &format!("{name} chose a password."),
+                        json!({"id": id}),
+                    )?;
+                    Some(auth::new_session_for(conn, &app.config.login, id)?)
+                }
+                None => None,
+            })
+        })
+        .await?
+    };
+    let Some(token) = token else {
+        tokio::time::sleep(auth::wrong_password_delay(earlier)).await;
+        return Err(problem(
+            StatusCode::NOT_FOUND,
+            "This link was used already or is more than a day old. Ask for a new one.",
+        ));
+    };
+    app.guard.succeeded(ip, auth::INVITE);
     let cookie = format!(
         "{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
         app.config.login.max_hours * 3600

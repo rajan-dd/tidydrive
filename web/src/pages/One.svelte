@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { get, problemText, type Copy, type Finding, type Me, type MoveOutcome } from "../api";
-  import { amount, isCopyOf, leaveWords, markWords, plural, ROLES, size, STATUS, when } from "../words";
+  import { get, problemText, send, type Copy, type Finding, type Me, type MoveOutcome, type PutBackOutcome } from "../api";
+  import { amount, day, isCopyOf, leaveWords, markWords, plural, ROLES, size, STATUS, when } from "../words";
   import Chip from "./Chip.svelte";
   import CopyButton from "./CopyButton.svelte";
   import Icon, { type IconName } from "./Icon.svelte";
@@ -11,7 +11,8 @@
   import ProtectDialog from "./ProtectDialog.svelte";
   import MoveDialog from "./MoveDialog.svelte";
 
-  let { id, me }: { id: number; me: Me | null } = $props();
+  // `embedded`: shown beside the list of findings, so there is nothing to go back to.
+  let { id, me, embedded = false }: { id: number; me: Me | null; embedded?: boolean } = $props();
   let moving = $state<[number, number][] | null>(null);
 
   let finding = $state<(Finding & { list: Copy[] }) | null>(null);
@@ -48,6 +49,17 @@
       : "Protected. The other suggestions and the sizes follow when the scan ends.";
   }
 
+  async function putBack(copy: Copy) {
+    if (!copy.bin) return;
+    try {
+      const out = await send<PutBackOutcome>("/api/safebin/put-back", { batch: copy.bin.batch, n: copy.bin.n });
+      await load();
+      said = [out.text, ...out.not_back.slice(0, 3)].join(" ");
+    } catch (e) {
+      said = problemText(e);
+    }
+  }
+
   /** The colour of a copy: what stays by rule or mark first, then what is suggested. */
   function tone(c: Copy): string {
     if (c.leave) return "leave";
@@ -56,7 +68,7 @@
   }
 </script>
 
-<p class="top"><button class="quiet small" data-key="Alt+B" onclick={() => history.back()}><Icon name="back" />Back</button></p>
+{#if !embedded}<p class="top"><button class="quiet small" data-key="Alt+B" onclick={() => history.back()}><Icon name="back" />Back</button></p>{/if}
 {#if problem}<Notice text={problem} again={load} />{/if}
 {#if finding}
   <section class="card summary">
@@ -72,7 +84,9 @@
         {plural(finding.members, "copy", "copies")} in all
       </p>
     </div>
-    {#if finding.reclaimable > 0}
+    {#if finding.list.some((c) => c.bin) && finding.list.every((c) => c.bin || c.role === "keep" || c.mark || c.leave)}
+      <p class="frees"><strong>Done</strong><span class="muted">{finding.list.filter((c) => c.bin).length === 1 ? "the extra copy is" : "the extra copies are"} in the Safe Bin</span></p>
+    {:else if finding.reclaimable > 0}
       <p class="frees"><strong>{size(finding.reclaimable)}</strong><span class="muted">could be freed</span></p>
     {:else if finding.guard === "check" && finding.waiting > 0}
       <p class="frees"><strong>{size(finding.waiting)}</strong><span class="muted">waits for your decision</span></p>
@@ -98,7 +112,7 @@
   {/if}
   <ul class="plain copies">
     {#each finding.list as copy (copy.item)}
-      <li class={["card", "copy", tone(copy)]} data-row tabindex="-1">
+      <li class={["card", "copy", copy.bin ? "binned" : tone(copy)]} data-row tabindex="-1">
         <div class="what">
           <PathText path={copy.path} />
           <p class="muted">
@@ -106,7 +120,9 @@
             {when(copy.modified)}
           </p>
           <p class="chips">
-            {#if copy.role === "keep" && finding.guard !== "protected"}
+            {#if copy.bin}
+              <Chip icon="bin" tone="binned" text={copy.bin.onlyCopy || !copy.bin.purgeAfter ? "In the Safe Bin until you delete it" : `In the Safe Bin until ${day(copy.bin.purgeAfter)}`} />
+            {:else if copy.role === "keep" && finding.guard !== "protected"}
               <Chip icon="check" tone="keep" text={ROLES.keep} />
             {:else if !copy.mark && !copy.leave}
               <Chip icon={ICONS[copy.role]} tone={copy.role} text={ROLES[copy.role]} />
@@ -118,9 +134,13 @@
           </p>
         </div>
         <div class="buttons">
-          <button class="quiet small protect" data-key="Alt+P" onclick={() => (chosen = copy)}><Icon name="lock" />Protect</button>
-          {#if me?.owner && copy.role !== "keep" && !copy.mark && !copy.leave}
-            <button class="quiet small" onclick={() => finding && (moving = [[finding.id, copy.item]])}><Icon name="bin" />Move to Safe Bin</button>
+          {#if copy.bin}
+            <button class="quiet small text" title="Put it back where it was" onclick={() => putBack(copy)}><Icon name="undo" />Put back</button>
+          {:else}
+          <button class="quiet small protect" data-key="Alt+P" title="Protect: never suggest removing this copy" onclick={() => (chosen = copy)}><Icon name="lock" /><span class="word">Protect</span></button>
+          {/if}
+          {#if !copy.bin && me?.owner && copy.role !== "keep" && !copy.mark && !copy.leave}
+            <button class="quiet small" title="Move to Safe Bin" onclick={() => finding && (moving = [[finding.id, copy.item]])}><Icon name="bin" /><span class="word">Move to Safe Bin</span></button>
           {/if}
           <CopyButton text={copy.fullPath} />
         </div>

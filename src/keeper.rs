@@ -119,7 +119,7 @@ impl Rule {
     pub fn name(self) -> &'static str {
         match self {
             Rule::Protected | Rule::HoldsProtected => "Protected",
-            Rule::Home => "Home",
+            Rule::Home => "Main folder",
             Rule::Kept => "Kept folder",
             Rule::Set => "Complete set",
             Rule::Old => "Old copies",
@@ -129,8 +129,8 @@ impl Rule {
             Rule::Time => "Older file",
             Rule::Both => "Two sets",
             Rule::Only | Rule::Inside => "Larger finding",
-            Rule::ByFile => "Home",
-            Rule::TwoHomes => "Home against Home",
+            Rule::ByFile => "Main folder",
+            Rule::TwoHomes => "Main folder against Main folder",
             Rule::HomeNotFuller | Rule::Fuller | Rule::SetAgainstName => "Fuller set",
             Rule::Tie => "No difference",
             Rule::Away => "Not a safe place",
@@ -144,7 +144,7 @@ impl Rule {
             Rule::Protected => "Protected: you protected this copy.",
             Rule::HoldsProtected => "Protected: it holds something you protected.",
             Rule::Home => {
-                "Home: this copy is in a folder you chose as Home, and its folder is at least as complete as the others."
+                "Main folder: this copy is in a folder you chose as a Main folder, and its folder is at least as complete as the others."
             }
             Rule::Kept => "Kept folder: it is inside a folder we already suggest keeping.",
             Rule::Set => {
@@ -163,11 +163,13 @@ impl Rule {
             Rule::Only => "Larger finding: it is the only copy that stays where it is.",
             Rule::Inside => "Larger finding: the copies that can go are inside larger findings.",
             Rule::ByFile => {
-                "Home: every file in it has a copy in a Home, so each file is decided on its own."
+                "Main folder: every file in it has a copy in a Main folder, so each file is decided on its own."
             }
-            Rule::TwoHomes => "Home against Home: more than one copy is in a Home, so you decide.",
+            Rule::TwoHomes => {
+                "Main folder against Main folder: more than one copy is in a Main folder, so you decide."
+            }
             Rule::HomeNotFuller => {
-                "Fuller set: the folder outside Home holds more of this set than the Home does."
+                "Fuller set: the folder outside the Main folder holds more of this set than the Main folder does."
             }
             Rule::Fuller => "Fuller set: the copy that would go is in the fuller folder.",
             Rule::SetAgainstName => {

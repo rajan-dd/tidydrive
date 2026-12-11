@@ -134,6 +134,11 @@ pub fn count_in_file(path: &Path) -> Result<usize> {
     Ok(read_file(path)?.len())
 }
 
+/// Writes the protection file again from the index, after paths changed.
+pub fn save_marks(conn: &Connection, config: &Config) -> Result<()> {
+    write_file(conn, &config.marks_path())
+}
+
 fn write_file(conn: &Connection, path: &Path) -> Result<()> {
     let marks: Vec<Saved> = conn
         .prepare(

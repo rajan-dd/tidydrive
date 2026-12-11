@@ -13,8 +13,10 @@
 pub mod back;
 pub mod clock;
 pub mod console;
+pub mod copy;
 pub mod disk;
 pub mod failpoint;
+pub mod folder;
 pub mod history;
 pub mod manifest;
 pub mod mirror;
@@ -161,6 +163,12 @@ impl Engine {
         format!("Ask {}.", self.owner())
     }
 
+    /// The answer when something is outside a family member's folders. It never names the
+    /// thing, so trying ids one by one tells nothing about what the Archive holds.
+    pub fn not_yours(&self) -> anyhow::Error {
+        Refusal::not_allowed(format!("That is not in your folders. {}", self.ask_owner())).into()
+    }
+
     pub fn lock(&self) -> Result<Lock> {
         let path: PathBuf = self.config.data_dir.join("safebin.lock");
         let file = std::fs::OpenOptions::new()
@@ -238,20 +246,29 @@ pub fn count(n: i64, one: &str, many: &str) -> String {
     format!("{out} {}", if n == 1 { one } else { many })
 }
 
-/// "1.5 MB", for sentences.
+/// "1.50 MB", for sentences: the same words as the pages' `size` (words.ts), so that one
+/// figure never reads two ways on one screen.
 pub fn size_words(bytes: i64) -> String {
-    let b = bytes as f64;
-    if b < 1000.0 {
-        format!("{bytes} bytes")
-    } else if b < 1e6 {
-        format!("{:.1} kB", b / 1e3)
-    } else if b < 1e9 {
-        format!("{:.1} MB", b / 1e6)
-    } else if b < 1e12 {
-        format!("{:.1} GB", b / 1e9)
-    } else {
-        format!("{:.2} TB", b / 1e12)
+    if bytes < 1000 {
+        return format!("{bytes} bytes");
     }
+    let mut n = bytes as f64;
+    let mut unit = "bytes";
+    for next in ["KB", "MB", "GB", "TB"] {
+        if n < 1000.0 && unit != "bytes" {
+            break;
+        }
+        n /= 1000.0;
+        unit = next;
+    }
+    let digits = if n >= 100.0 {
+        0
+    } else if n >= 10.0 {
+        1
+    } else {
+        2
+    };
+    format!("{n:.digits$} {unit}")
 }
 
 /// A date for sentences, in UTC.
@@ -315,5 +332,16 @@ mod tests {
         assert_eq!(count(2314, "file", "files"), "2,314 files");
         assert_eq!(count(1, "file", "files"), "1 file");
         assert_eq!(count(500, "file", "files"), "500 files");
+    }
+
+    /// Hunt-ui 20: sizes in sentences read as the pages write them (words.ts `size`).
+    #[test]
+    fn sizes_as_the_pages_write_them() {
+        assert_eq!(size_words(999), "999 bytes");
+        assert_eq!(size_words(3_000), "3.00 KB");
+        assert_eq!(size_words(215_000), "215 KB");
+        assert_eq!(size_words(4_190_000), "4.19 MB");
+        assert_eq!(size_words(12_800_000_000), "12.8 GB");
+        assert_eq!(size_words(2_500_000_000_000), "2.50 TB");
     }
 }

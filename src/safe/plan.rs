@@ -64,8 +64,17 @@ pub struct PlanBody {
     pub folders: i64,
     /// Plain sentences about what was asked for but left out.
     pub left_out: Vec<String>,
-    /// What was asked: "sure", "probably", "groups", "members" or "only_copy".
+    /// What was asked: "sure", "probably", "groups", "members", "only_copy" or "folder".
     pub ask: String,
+    /// The word MOVE must be typed as well: a person's first three moves, very large Plans,
+    /// and anything in a shared folder.
+    #[serde(default)]
+    pub typed: bool,
+    /// For a whole folder: its path (hex) and what stays in its place.
+    #[serde(default)]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub kept_in: Vec<String>,
 }
 
 /// What a person asks the engine to plan.
@@ -82,6 +91,8 @@ pub enum Ask {
     Members { members: Vec<(i64, i64)> },
     /// One file or folder that has no other copy ("file" or "folder", and its id).
     OnlyCopy { item_kind: String, item: i64 },
+    /// Everything in a folder that is a whole copy of what is kept in Main folders.
+    Folder { dir: i64 },
 }
 
 impl Ask {
@@ -92,6 +103,7 @@ impl Ask {
             Ask::Groups { .. } => "groups",
             Ask::Members { .. } => "members",
             Ask::OnlyCopy { .. } => "only_copy",
+            Ask::Folder { .. } => "folder",
         }
     }
 }
@@ -250,6 +262,9 @@ impl Engine {
             );
         }
         let family = !who.is_owner();
+        if let Ask::Folder { dir } = ask {
+            return self.plan_folder(conn, who, *dir, retention_days);
+        }
         if family && !matches!(ask, Ask::Members { .. } | Ask::OnlyCopy { .. }) {
             return Err(Refusal::not_allowed(format!(
                 "Only {} can clean up by rules. Pick copies in your own folders. {}",
@@ -301,7 +316,7 @@ impl Engine {
                 keys.sort();
                 wanted.extend(keys.into_iter().map(|g| (g, by.remove(&g))));
             }
-            Ask::OnlyCopy { .. } => unreachable!(),
+            Ask::OnlyCopy { .. } | Ask::Folder { .. } => unreachable!(),
         }
         if wanted.is_empty() {
             return refuse("There is nothing to clean up in what was asked.");
@@ -357,14 +372,18 @@ impl Engine {
                     continue;
                 }
                 if family_refuses(who, &path) {
-                    return Err(Refusal::not_allowed(format!(
-                        "{shown} is not in your folders. {}",
-                        self.ask_owner()
-                    ))
-                    .into());
+                    return Err(self.not_yours());
                 }
                 if in_bin.contains(&path) {
                     left_out.push(format!("{shown} is in the Safe Bin already."));
+                    continue;
+                }
+                if kind == "folder"
+                    && in_bin
+                        .iter()
+                        .any(|b| b.starts_with(&path) && b.get(path.len()) == Some(&b'/'))
+                {
+                    left_out.push(format!("Part of {shown} is in the Safe Bin already."));
                     continue;
                 }
                 let held = if kind == "folder" {
@@ -449,7 +468,7 @@ impl Engine {
                         left_out.push(format!(
                             "{} and {} are two names of the same file, not two copies, so it stays.",
                             lossy(&t.path_bytes()),
-                            lossy(&s.path_bytes())
+                            name_for(who, &s.path_bytes())
                         ));
                         false
                     }
@@ -506,7 +525,7 @@ impl Engine {
                 let text = match same_file {
                     Some(other) => format!(
                         "{first} and {} are two names of the same file, not two copies",
-                        lossy(&other)
+                        name_for(who, &other)
                     ),
                     None => format!("every copy of {first} would be in the Safe Bin"),
                 };
@@ -545,7 +564,7 @@ impl Engine {
         self.store_plan(conn, body)
     }
 
-    fn finish_body(
+    pub(super) fn finish_body(
         &self,
         who: &Who,
         ask: &Ask,
@@ -577,10 +596,13 @@ impl Engine {
             folders,
             left_out,
             ask: ask.word().into(),
+            typed: false,
+            folder: None,
+            kept_in: Vec::new(),
         }
     }
 
-    fn store_plan(&self, conn: &Connection, body: PlanBody) -> Result<PlanAnswer> {
+    pub(super) fn store_plan(&self, conn: &Connection, body: PlanBody) -> Result<PlanAnswer> {
         let id = hex::encode(rand::random::<[u8; 16]>());
         let now = self.now();
         let expires = now + PLAN_SECONDS;
@@ -673,6 +695,16 @@ impl Engine {
         };
         let body = self.finish_body(who, &ask, NEVER, true, vec![group], Vec::new());
         self.store_plan(conn, body)
+    }
+}
+
+/// The path of the other name of a hard-linked file, or plain words when it lies outside what
+/// the person may see: a refusal or History line must never show a family member a path there.
+fn name_for(who: &Who, path: &[u8]) -> String {
+    if who.may_touch(path) {
+        lossy(path)
+    } else {
+        "another name outside your folders".to_string()
     }
 }
 

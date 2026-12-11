@@ -9,7 +9,10 @@ use rusqlite::{Connection, params};
 
 /// Never entered, wherever they are.
 pub const SAFE_BIN: &[u8] = b".tidydrive-safebin";
-const LEFT_OUT: [&[u8]; 2] = [b".zfs", SAFE_BIN];
+pub const LEFT_OUT: [&[u8]; 2] = [b".zfs", SAFE_BIN];
+/// The start of the name of a file TidyDrive is in the middle of making (Copy to Archive). It
+/// is not a real file yet, so it is never listed.
+pub const PART_FILE: &[u8] = b".tidydrive-part-";
 
 enum Found {
     Folder {
@@ -124,6 +127,9 @@ fn read_folder(
     }
     let names = folder.names()?;
     for name in names {
+        if name.starts_with(PART_FILE) {
+            continue;
+        }
         if LEFT_OUT.contains(&name.as_slice()) {
             found.push(Found::Skipped {
                 dir_id,

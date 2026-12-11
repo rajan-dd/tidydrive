@@ -305,3 +305,58 @@ fn a_selection_says_what_it_would_mean_and_changes_nothing() {
     let (_, after) = read_all(&place.root());
     assert_eq!(before, after);
 }
+
+fn child<'v>(folder: &'v Value, name: &str) -> &'v Value {
+    folder["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == name)
+        .unwrap_or_else(|| panic!("no {name} in {folder}"))
+}
+
+/// The only-copy mark of a folder: every file in it, however deep, is an only copy.
+#[test]
+fn a_folder_is_marked_only_when_everything_in_it_is_an_only_copy() {
+    let place = Place::new();
+    // Only copies all the way down, in two levels.
+    place.put("Sales/CST/one.xls", &noise(1, 2000));
+    place.put("Sales/CST/two.xls", &noise(2, 2000));
+    place.put("Sales/VAT/deep/three.xls", &noise(3, 2000));
+    // One copy deep inside takes the mark from every folder above it.
+    place.put("Mixed/own/four.xls", &noise(4, 2000));
+    place.put("Mixed/shared/five.xls", &noise(5, 2000));
+    place.put("Other/five.xls", &noise(5, 2000));
+    // An empty file says nothing; a folder with nothing but empty files has no mark.
+    place.put("Sales/CST/empty.txt", b"");
+    place.put("Hollow/empty.txt", b"");
+    let (server, _config) = serve(&place, "onlymark", "", "");
+    let cookie = server.login();
+    server.scan(&cookie);
+
+    let top = server.get("/api/folders/0", &cookie).json();
+    assert_eq!(child(&top, "Sales")["only"], true);
+    assert_eq!(child(&top, "Mixed")["only"], false);
+    assert_eq!(child(&top, "Other")["only"], false);
+    assert_eq!(child(&top, "Hollow")["only"], false);
+    let sales = server
+        .get(
+            &format!("/api/folders/{}", dir(&server, &cookie, "Sales")),
+            &cookie,
+        )
+        .json();
+    assert_eq!(child(&sales, "CST")["only"], true);
+    assert_eq!(child(&sales, "VAT")["only"], true);
+    let mixed = dir(&server, &cookie, "Mixed");
+    let tree = server.get(&format!("/api/folders/{mixed}"), &cookie).json();
+    assert_eq!(child(&tree, "own")["only"], true);
+    assert_eq!(child(&tree, "shared")["only"], false);
+
+    // The rows of a panel say the same.
+    let panel = server.get(&format!("/api/panel/{mixed}"), &cookie).json();
+    assert_eq!(row(&panel, "own")["only"], true);
+    assert_eq!(row(&panel, "shared")["only"], false);
+    let panel = server.get("/api/panel/0", &cookie).json();
+    assert_eq!(row(&panel, "Sales")["only"], true);
+    assert_eq!(row(&panel, "Mixed")["only"], false);
+}

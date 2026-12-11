@@ -109,10 +109,19 @@ CREATE TABLE IF NOT EXISTS history(
 CREATE TABLE IF NOT EXISTS people(
   id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, password TEXT NOT NULL,
   folders TEXT NOT NULL, created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS people_notes(
+  id INTEGER PRIMARY KEY, person INTEGER NOT NULL, path TEXT NOT NULL, other TEXT NOT NULL,
+  files INTEGER NOT NULL, bytes INTEGER NOT NULL, created INTEGER NOT NULL, state TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS copy_jobs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, who TEXT NOT NULL, state TEXT NOT NULL,
+  step TEXT NOT NULL DEFAULT '', plan TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL,
+  started INTEGER, finished INTEGER, done_files INTEGER NOT NULL DEFAULT 0,
+  done_bytes INTEGER NOT NULL DEFAULT 0, cloned_bytes INTEGER NOT NULL DEFAULT 0,
+  message TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT '{}');
 ";
 
 /// Columns that indexes made by an earlier version do not have yet.
-const ADDED: [(&str, &str, &str); 9] = [
+const ADDED: [(&str, &str, &str); 27] = [
     ("sessions", "who", "INTEGER NOT NULL DEFAULT 0"),
     ("groups", "rule", "TEXT NOT NULL DEFAULT ''"),
     ("groups", "confidence", "TEXT NOT NULL DEFAULT ''"),
@@ -122,6 +131,24 @@ const ADDED: [(&str, &str, &str); 9] = [
     ("group_members", "mark_label", "TEXT"),
     ("group_members", "inside", "INTEGER NOT NULL DEFAULT 0"),
     ("export_jobs", "shield", "INTEGER NOT NULL DEFAULT 0"),
+    ("people", "role", "TEXT NOT NULL DEFAULT 'family'"),
+    ("people", "invite", "BLOB"),
+    ("drive_copies", "step", "TEXT NOT NULL DEFAULT ''"),
+    ("drive_copies", "copied_bytes", "INTEGER NOT NULL DEFAULT 0"),
+    ("drive_copies", "own_scan", "INTEGER"),
+    ("drive_copies", "by_size", "INTEGER NOT NULL DEFAULT 0"),
+    ("drive_copies", "by_quick", "INTEGER NOT NULL DEFAULT 0"),
+    ("drive_copies", "by_full", "INTEGER NOT NULL DEFAULT 0"),
+    ("drive_scans", "by_size", "INTEGER NOT NULL DEFAULT 0"),
+    ("drive_scans", "by_quick", "INTEGER NOT NULL DEFAULT 0"),
+    ("drive_scans", "by_full", "INTEGER NOT NULL DEFAULT 0"),
+    ("drive_copies", "part_name", "BLOB"),
+    ("drive_copies", "part_dev", "INTEGER"),
+    ("drive_copies", "part_ino", "INTEGER"),
+    ("drive_files", "ctime_ns", "INTEGER"),
+    ("drive_files", "ino", "INTEGER"),
+    ("drive_scans", "who_key", "TEXT NOT NULL DEFAULT ''"),
+    ("drive_copies", "who_key", "TEXT NOT NULL DEFAULT ''"),
 ];
 
 pub fn open(path: &Path) -> Result<Connection> {
@@ -139,6 +166,8 @@ pub fn open(path: &Path) -> Result<Connection> {
 pub fn create(path: &Path) -> Result<Connection> {
     let conn = open(path)?;
     conn.execute_batch(SCHEMA)
+        .context("cannot set up the index")?;
+    conn.execute_batch(crate::drives::TABLES)
         .context("cannot set up the index")?;
     for (table, column, kind) in ADDED {
         let there: bool = conn.query_row(
