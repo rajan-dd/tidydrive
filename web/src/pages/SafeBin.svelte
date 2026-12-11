@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { putBackItems } from "../safebin";
   import { get, problemText, send, type Me, type PutBackOutcome, type SafeBinPage, type SafeItem, type SafetyLine } from "../api";
   import { day, keptFor, plural, size, when } from "../words";
+  import DeleteNowDialog from "./DeleteNowDialog.svelte";
   import Empty from "./Empty.svelte";
   import Icon from "./Icon.svelte";
   import Loading from "./Loading.svelte";
@@ -17,10 +18,6 @@
   let page = $state(0);
   let proof = $state(false);
   let deleting = $state<SafeItem | null>(null);
-  let words = $state<{ words: string; warning: string } | null>(null);
-  let typed = $state("");
-  let deleteProblem = $state("");
-  let dialog = $state<HTMLDialogElement>();
 
   $effect(() => {
     void tries;
@@ -58,15 +55,8 @@
 
   async function putBack(batch: string, n?: number) {
     said = "";
-    try {
-      const out = await send<PutBackOutcome>("/api/safebin/put-back", n === undefined ? { batch } : { batch, n });
-      // An item put back earlier, one by one, is not a problem: only the others are named.
-      const problems = out.not_back.filter((line) => !line.endsWith(" already; nothing to do."));
-      said = [out.text, ...problems.slice(0, 3)].join(" ");
-      tries += 1;
-    } catch (e) {
-      said = problemText(e);
-    }
+    said = await putBackItems([{ batch, n }]);
+    tries += 1;
   }
 
   async function kept(it: SafeItem) {
@@ -78,33 +68,8 @@
     }
   }
 
-  async function askDelete(it: SafeItem) {
+  function askDelete(it: SafeItem) {
     deleting = it;
-    typed = deleteProblem = "";
-    words = null;
-    try {
-      words = await get<{ words: string; warning: string }>(`/api/safebin/delete-words/${it.batch}/${it.n}`);
-      // The words field is drawn first, so that the dialog opens with the typing place ready.
-      await tick();
-      dialog?.showModal();
-    } catch (e) {
-      said = problemText(e);
-      deleting = null;
-    }
-  }
-
-  async function deleteNow(event: SubmitEvent) {
-    event.preventDefault();
-    if (!deleting) return;
-    try {
-      const r = await send<{ text: string }>("/api/safebin/delete-now", { batch: deleting.batch, n: deleting.n, typed });
-      said = r.text;
-      dialog?.close();
-      tries += 1;
-    } catch (e) {
-      // Said inside the dialog: the page behind it cannot be seen.
-      deleteProblem = problemText(e);
-    }
   }
 
   function stateText(it: SafeItem): string {
@@ -183,26 +148,19 @@
   <Loading rows={4} />
 {/if}
 
-<dialog bind:this={dialog} onclose={() => (deleting = null)} closedby="any" aria-labelledby="delete-title">
-  {#if deleting && words}
-    <form onsubmit={deleteNow}>
-      <h1 id="delete-title"><Icon name="warn" />Delete for good</h1>
-      <p class="path">{deleting.path}</p>
-      <p class="proof bad"><Icon name="warn" /><span>{words.warning}</span></p>
-      <label class="field">
-        To go on, type <b>{words.words}</b>
-        <!-- svelte-ignore a11y_autofocus -->
-        <input bind:value={typed} autofocus class:match={typed.trim() === words.words} autocomplete="off" spellcheck="false" />
-      </label>
-      <p class="typed-state" role="status">{typed.trim() === words.words ? "The words match. The button is ready." : typed ? "Not the same words yet." : ""}</p>
-      {#if deleteProblem}<Notice text={deleteProblem} />{/if}
-      <div class="buttons end">
-        <button type="button" class="quiet" data-key="Esc" onclick={() => dialog?.close()}>Cancel</button>
-        <button class="danger" disabled={typed.trim() !== words.words}><Icon name="bin" />Delete for good</button>
-      </div>
-    </form>
-  {/if}
-</dialog>
+{#if deleting}
+  <DeleteNowDialog
+    item={deleting}
+    done={(text) => {
+      said = text;
+      tries += 1;
+    }}
+    close={(why) => {
+      if (why) said = why;
+      deleting = null;
+    }}
+  />
+{/if}
 
 <style>
   .line { width: 100%; text-align: left; justify-content: flex-start; font-weight: 600; border: 0; min-height: 0; }

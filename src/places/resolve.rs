@@ -33,11 +33,23 @@ fn archive_access(cx: &Ctx, path: &[u8], folder: bool, need: Need) -> Result<()>
 }
 
 /// Opens one name inside a folder: a folder, or a regular file to show. A link or anything
-/// odd is refused with its own words.
-fn open_one(dir: &fsread::Folder, name: &[u8]) -> Result<Thing> {
+/// odd is refused with its own words, and so is anything on another device than the place's
+/// top (`dev`): a disk mounted inside the Archive or a drive is not part of it, as the scanner
+/// passes it by too (planning should-fix from 2a).
+fn open_one(dir: &fsread::Folder, name: &[u8], dev: i64) -> Result<Thing> {
     let facts = dir.stat(name).map_err(read_refusal)?;
+    if facts.dev != dev {
+        return Err(refused(OTHER_DISK));
+    }
     match facts.kind {
-        Kind::Folder => Ok(Thing::Folder(dir.open_folder(name).map_err(read_refusal)?)),
+        Kind::Folder => {
+            let folder = dir.open_folder(name).map_err(read_refusal)?;
+            // Checked again on what was opened: a mount made in between is caught too.
+            if dev_of(&folder)? != dev {
+                return Err(refused(OTHER_DISK));
+            }
+            Ok(Thing::Folder(folder))
+        }
         Kind::File => Ok(Thing::File(dir.open_for_view(name).map_err(read_refusal)?)),
         Kind::Symlink => Err(refused(LINK)),
         Kind::Special => Err(refused(ODD_THING)),
@@ -60,10 +72,11 @@ pub(super) fn read_refusal(e: ReadError) -> anyhow::Error {
     }
 }
 
-/// Walks `names` from `top`, one name at a time. Every name but the last must be a folder; the
-/// last may be a folder or a regular file. TidyDrive's own names are refused in every letter
+/// Walks `names` from `top`, one name at a time, never onto another device. Every name but the
+/// last must be a folder; the last may be a folder or a regular file. TidyDrive's own names are refused in every letter
 /// case (`ours`).
 fn walk(top: fsread::Folder, names: &[Vec<u8>]) -> Result<Thing> {
+    let dev = dev_of(&top)?;
     let mut at = Thing::Folder(top);
     for name in names {
         if ours(name) {
@@ -72,7 +85,7 @@ fn walk(top: fsread::Folder, names: &[Vec<u8>]) -> Result<Thing> {
         let Thing::Folder(dir) = &at else {
             return Err(refused(NOT_HERE));
         };
-        at = open_one(dir, name)?;
+        at = open_one(dir, name, dev)?;
     }
     Ok(at)
 }
@@ -229,19 +242,7 @@ pub fn find_part(conn: &Connection, config: &Config, key: &str) -> Result<Part> 
             message
         }));
     }
-    let path = info["path"].as_str().unwrap_or("");
-    let rest = Path::new(path)
-        .strip_prefix(&config.drives.root)
-        .map_err(|_| refused("That drive is not open in TidyDrive's place for drives."))?;
-    let mut parts = rest.components();
-    let name = match (parts.next(), parts.next()) {
-        (Some(Component::Normal(name)), None) => name.to_string_lossy().into_owned(),
-        _ => {
-            return Err(refused(
-                "That drive is not open in TidyDrive's place for drives.",
-            ));
-        }
-    };
+    let name = drives::mount_name(config, info["path"].as_str().unwrap_or(""))?;
     let fs_kind = FsKind::of_fstype(info["fstype"].as_str().unwrap_or(""));
     Ok(Part {
         info,
@@ -251,37 +252,11 @@ pub fn find_part(conn: &Connection, config: &Config, key: &str) -> Result<Part> 
     })
 }
 
-/// Opens a drive's top: the place for drives once, then the drive's one folder name without
-/// following a link. It must be a mount of its own: not on the device of the place for drives
-/// (an empty mount folder means the drive is gone) and not on the Archive's.
+/// Opens a drive's top through the one drive opening (`drives::open_top`).
 pub fn open_drive_top(config: &Config, part: &Part) -> Result<(fsread::Folder, i64)> {
-    let gone = || refused("The drive cannot be opened. Was it unplugged?");
-    let drives_top = fsread::Folder::open_path(&config.drives.root).map_err(|_| gone())?;
-    let name = part.name.as_bytes();
-    match drives_top.stat(name) {
-        Ok(f) if f.kind == Kind::Symlink => {
-            return Err(refused(drives::MOUNT_LINK));
-        }
-        Ok(f) if f.kind == Kind::Folder => {}
-        _ => return Err(gone()),
-    }
-    let top = drives_top.open_folder(name).map_err(|_| gone())?;
-    let dev = dev_of(&top)?;
     let path = config.drives.root.join(&part.name);
-    let fake = drives::fake_mount(&path.to_string_lossy());
-    if !fake && dev == dev_of(&drives_top)? {
-        return Err(refused(
-            "The drive's folder holds no drive: nothing is mounted there. Was it unplugged?",
-        ));
-    }
-    let archive = fsread::Folder::open_path(&config.root.path)
-        .and_then(|f| f.facts())
-        .map(|f| f.dev)
-        .ok();
-    if !fake && archive == Some(dev) {
-        return Err(refused("The drive's folder is on the Archive's own disk."));
-    }
-    Ok((top, dev))
+    let (top, facts) = drives::open_top(config, &path.to_string_lossy())?;
+    Ok((top, facts.dev))
 }
 
 fn resolve_drive(cx: &Ctx, key: &str, names: &[Vec<u8>], need: Need) -> Result<Open> {
@@ -371,7 +346,7 @@ fn resolve_binned(cx: &Ctx, batch: &str, n: u32, names: &[Vec<u8>], need: Need) 
     for name in &inside[..3] {
         at = at.open_folder(name).map_err(read_refusal)?;
     }
-    let item_thing = open_one(&at, &inside[3])?;
+    let item_thing = open_one(&at, &inside[3], dev_of(&at)?)?;
     let thing = match item_thing {
         Thing::Folder(f) => walk(f, names)?,
         file if names.is_empty() => file,
@@ -389,4 +364,27 @@ fn resolve_binned(cx: &Ctx, batch: &str, n: u32, names: &[Vec<u8>], need: Need) 
         thing,
         indexed: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Planning should-fix from 2a: a walk never steps onto another device. /proc is a mount of
+    /// its own below "/", as a disk mounted inside the Archive or a drive would be; the walk is
+    /// the same for both places.
+    #[test]
+    fn a_walk_does_not_step_onto_another_device() {
+        let top = || fsread::Folder::open_path(std::path::Path::new("/")).unwrap();
+        let root_dev = dev_of(&top()).unwrap();
+        let proc_dev =
+            dev_of(&fsread::Folder::open_path(std::path::Path::new("/proc")).unwrap()).unwrap();
+        assert_ne!(root_dev, proc_dev, "the test needs /proc on its own device");
+        let e = walk(top(), &[b"proc".to_vec()]).err().expect("refused");
+        assert!(e.to_string().contains("another disk"), "{e}");
+        let e = walk(top(), &[b"proc".to_vec(), b"self".to_vec()])
+            .err()
+            .expect("refused");
+        assert!(e.to_string().contains("another disk"), "{e}");
+    }
 }

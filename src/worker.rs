@@ -45,6 +45,11 @@ impl Worker {
             tracing::info!(job, "going on with the copy that was cut short");
             sender.send(Job::Copy(job))?;
         }
+        // A part-file left by a copy that was cut, stopped or failed goes first (it is ours,
+        // checked by name, device and inode); a copy that goes on would clean its own anyway.
+        if let Err(e) = crate::drive_copy::clean_left_parts(&conn, &engine) {
+            tracing::warn!("the part-files of copies were not looked at: {e}");
+        }
         let (scans, copies) = crate::drives::unfinished(&conn)?;
         for id in scans {
             sender.send(Job::DriveScan(id))?;

@@ -886,7 +886,12 @@ fn a_drive_folder_that_is_a_symlink_is_refused() {
     let job = wait_copy(&b.server, &b.owner, id);
     assert_eq!(job["state"], "failed", "{job}");
     assert!(
-        job["message"].as_str().unwrap().contains("symlink"),
+        // Ruling Q(d): one wording for a mount folder that is a link, the places' words
+        // (was: contains("symlink")).
+        job["message"]
+            .as_str()
+            .unwrap()
+            .contains(tidydrive::drives::MOUNT_LINK),
         "{job}"
     );
     assert_eq!(job["copied"], 0, "{job}");

@@ -300,7 +300,9 @@ fn main() {
     );
     let away = tidydrive::scan::plan::Away::new(&config.root);
     let t = Instant::now();
-    let s = view.selection(&away, &[], &[at("Backup 2019")]).unwrap();
+    let s = view
+        .selection(&away, &[], &[at("Backup 2019")], &[], &[])
+        .unwrap();
     println!(
         "Backup 2019 marked, {} files: {:.0} ms",
         s["files"],

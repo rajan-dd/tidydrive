@@ -1,6 +1,7 @@
-/** The state of the two panels: which folder each shows, how, what is marked, and which one
+/** The state of the two panels: which folder each shows, how, and which one
  *  is active. It is kept in this browser, so that a reload comes back to the same place. */
 import type { BinItem, PanelRow } from "./api";
+import { selection } from "./selection.svelte";
 
 export type Mode = "list" | "tree" | "details" | "copies" | "preview";
 const MODES: Mode[] = ["list", "tree", "details", "copies", "preview"];
@@ -64,18 +65,11 @@ function binOf(v: unknown): BinItem | null {
   return b && typeof b.batch === "string" && Number.isInteger(b.n) ? { batch: b.batch, n: b.n } : null;
 }
 
-/** A mark: "f12" or "d34" in the Archive (as before places), "<place>:<hex path>" elsewhere. */
-export function markOf(s: Side, row: PanelRow): string {
-  if (s.place === "archive") return `${row.kind[0]}${row.id}`;
-  const b = row.live?.binned ?? s.bin;
-  return b && s.place === "bin" ? `bin:${b.batch}/${b.n}:${row.live?.rel ?? ""}` : `${s.place}:${row.live?.rel ?? ""}`;
-}
-
 export class Panels {
   sides = $state<[Side, Side]>([side(0, "list"), side(0, "list")]);
   active = $state<0 | 1>(0);
-  /** "f12" for a file, "d34" for a folder. */
-  marked = $state<string[]>([]);
+  /** Bumped to read both panels again (after a Put back, for one). */
+  stamp = $state(0);
   private store: string;
 
   constructor(store: string, left: Mode, right: Mode) {
@@ -99,8 +93,7 @@ export class Panels {
           };
         }
         this.active = saved.active === 1 ? 1 : 0;
-        // Ruling J: only Archive rows are marked in 2a; marks kept from elsewhere are let go.
-        this.marked = Array.isArray(saved.marked) ? saved.marked.filter((m: unknown) => typeof m === "string" && /^[fd][0-9]+$/.test(m)) : [];
+        // Ticks are not kept over a reload (ruling M15); old saved marks are let go.
       }
     } catch {
       // Nothing kept, or the browser keeps nothing: start fresh.
@@ -110,7 +103,7 @@ export class Panels {
   save() {
     try {
       const sides = this.sides.map((s) => ({ place: s.place, dir: s.dir, rel: s.rel, bin: s.bin, sort: s.sort, mode: s.mode, only: s.only }));
-      localStorage.setItem(this.store, JSON.stringify({ sides, active: this.active, marked: this.marked }));
+      localStorage.setItem(this.store, JSON.stringify({ sides, active: this.active }));
     } catch {
       // A private window may keep nothing; the panels work all the same.
     }
@@ -187,7 +180,7 @@ export class Panels {
       }
       this.sides[i].back = this.sides[i].back.filter((b) => b.place !== place);
     }
-    if (this.marked.some((m) => m.startsWith(`${place}:`))) this.clear();
+    if (selection.place === place) selection.clear();
     return left;
   }
 
@@ -204,29 +197,7 @@ export class Panels {
     else this.openPlace(this.other(this.active), from.place, from.rel, from.bin);
   }
 
-  isMarked(i: 0 | 1, row: PanelRow): boolean {
-    return this.marked.includes(markOf(this.sides[i], row));
-  }
-
-  /** Marks live in one place at a time: marking in another place lets go of the old marks. */
-  toggle(i: 0 | 1, row: PanelRow): boolean {
-    const key = markOf(this.sides[i], row);
-    const archive = (m: string) => /^[fd][0-9]+$/.test(m);
-    const here = this.sides[i].place === "archive" ? archive : (m: string) => !archive(m) && m.startsWith(`${this.sides[i].place}:`);
-    const dropped = this.marked.length > 0 && !this.marked.every(here);
-    const kept = dropped ? [] : this.marked;
-    this.marked = kept.includes(key) ? kept.filter((m) => m !== key) : [...kept, key];
-    this.save();
-    return dropped;
-  }
-
-  /** The Archive's marks, as ids, for the figures of the action bar. */
-  get archiveMarks(): string[] {
-    return this.marked.filter((m) => /^[fd][0-9]+$/.test(m));
-  }
-
-  clear() {
-    this.marked = [];
-    this.save();
+  reload() {
+    this.stamp += 1;
   }
 }

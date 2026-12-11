@@ -7,8 +7,27 @@ use super::*;
 pub(super) struct Lists<'a> {
     pub(super) parts: &'a Parts<'a>,
     pub(super) target: &'a Folder,
-    pub(super) target_path: &'a [u8],
     pub(super) paths: ArchivePaths,
+    /// For a picked folder: the lists go to this folder of the data folder instead, so nothing
+    /// unexpected appears among the person's files (03 section 13).
+    pub(super) data: Option<std::path::PathBuf>,
+}
+
+/// Where the lists of a copy into a picked folder are kept: `<data_dir>/drive-copies/<id>/`.
+pub fn list_path(config: &crate::config::Config, id: i64) -> std::path::PathBuf {
+    config.data_dir.join("drive-copies").join(id.to_string())
+}
+
+/// One list, into the tree or the data folder.
+fn put(lists: &Lists, name: &str, text: &str) -> Result<()> {
+    match &lists.data {
+        Some(dir) => {
+            std::fs::create_dir_all(dir)?;
+            std::fs::write(dir.join(name), text)?;
+            Ok(())
+        }
+        None => write_list(lists.parts, lists.target, name, text),
+    }
 }
 
 /// The Archive paths the planner of a copy may see, from the key kept with the Plan.
@@ -21,8 +40,8 @@ pub(super) fn archive_paths_for(conn: &Connection, who_key: &str) -> Result<Arch
 
 /// copied.csv, skipped.csv and, when needed, not-copied.csv in the target folder, from the
 /// job's own list. They are for the person; a list that cannot be written undoes nothing.
-/// Where a skipped file's copy is, is given only when the planner may see that place (or it
-/// is in this job's own folder); otherwise the list says "in the Archive".
+/// Where a file's copy is, is given only when the planner may see that place; otherwise the
+/// list says "in the Archive".
 pub(super) fn write_lists(conn: &Connection, lists: &Lists, own: i64, why: &HashMap<i64, String>) {
     let mut copied = String::from("drive path,size,blake3,copied to\n");
     let mut skipped = String::from("drive path,size,blake3,already in the Archive at\n");
@@ -47,10 +66,12 @@ pub(super) fn write_lists(conn: &Connection, lists: &Lists, own: i64, why: &Hash
             .collect::<Result<Vec<_>, _>>()
         });
     let Ok(rows) = rows else { return };
-    let ours = [lists.target_path, b"/"].concat();
     for (n, rel, size, hash, at, state) in rows {
         let at = at.unwrap_or_default();
-        let shown = if at.is_empty() || at.starts_with(&ours) || lists.paths.shows(&at) {
+        // Every path by the one rule of what the planner may see (Stage 0): their folders and
+        // the shared ones, never below a hidden prefix unless they are the owner. The job's own
+        // folder gets no shortcut: it may hold things the planner may not see.
+        let shown = if at.is_empty() || lists.paths.shows(&at) {
             lossy(&at)
         } else {
             "in the Archive".into()
@@ -84,10 +105,13 @@ pub(super) fn write_lists(conn: &Connection, lists: &Lists, own: i64, why: &Hash
             }
         }
     }
-    let _ = write_list(lists.parts, lists.target, "copied.csv", &copied);
-    let _ = write_list(lists.parts, lists.target, "skipped.csv", &skipped);
+    let _ = put(lists, "copied.csv", &copied);
+    let _ = put(lists, "skipped.csv", &skipped);
     if any_failed {
-        let _ = write_list(lists.parts, lists.target, "not-copied.csv", &failed);
+        let _ = put(lists, "not-copied.csv", &failed);
+    } else if let Some(dir) = &lists.data {
+        // A list from before a restart that no longer holds is not offered.
+        let _ = std::fs::remove_file(dir.join("not-copied.csv"));
     }
 }
 

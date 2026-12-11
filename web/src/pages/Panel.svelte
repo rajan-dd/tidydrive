@@ -1,8 +1,10 @@
 <script lang="ts">
   import { tick } from "svelte";
+  import { tri } from "../tribox";
   import { get, placeQuery, problemText, type CopiesOf, type PanelRow, type PanelSlice, type PlaceList, type PlaceRow } from "../api";
   import { flash } from "../live";
   import type { Mode, Panels, SortBy } from "../panels.svelte";
+  import { archiveKey, hexKey, selection, type TickRef } from "../selection.svelte";
   import { leftWords, places, stateWords } from "../places.svelte";
   import { LABELS, place, plural, size, when } from "../words";
   import Badge from "./Badge.svelte";
@@ -64,7 +66,7 @@
   // What the rows depend on; a change starts the folder again.
   const vs = $derived(them.mode === "list" && archive && them.place === "archive" ? them.dir : null);
   const key = $derived(
-    `${me.place}|${me.dir}|${me.rel}|${me.bin?.batch}/${me.bin?.n}|${me.sort?.by}${me.sort?.desc}|${me.name}|${me.only}|${vs}|${me.mode}|${me.find}`,
+    `${p.stamp}|${me.place}|${me.dir}|${me.rel}|${me.bin?.batch}/${me.bin?.n}|${me.sort?.by}${me.sort?.desc}|${me.name}|${me.only}|${vs}|${me.mode}|${me.find}`,
   );
 
   function url(offset: number, find: string): string {
@@ -249,10 +251,86 @@
     else p.openPlace(i, id, "", null, true);
   }
 
-  /** Ruling J: in 2a drives and the Safe Bin are look-only places, so only Archive rows mark. */
+  // ---- Ticks (10 A): one selection, in one place at a time ----
+
+  /** The folder on show, as a tick key. */
+  const folderKey = $derived(archive ? (head?.top ? "" : (head?.path ?? "")) : me.place === "bin" ? null : hexKey(me.rel));
+
+  /** A row's tick key and what the server needs of it; null for rows that cannot be ticked:
+   *  links and odd files, and what is inside a binned folder (Put back takes whole items). */
+  function tickOf(row: PanelRow): { key: string; ref: TickRef } | null {
+    const kind = row.kind;
+    if (row.live) {
+      if (row.live.kind === "link" || row.live.kind === "other") return null;
+      const b = row.live.binned;
+      if (me.place === "bin") {
+        if (!b || me.bin) return null;
+        return { key: `${b.batch}:${b.n}`, ref: { kind, batch: b.batch, n: b.n, name: row.name, canAct: b.canAct } };
+      }
+      return { key: hexKey(row.live.rel), ref: { kind, rel: row.live.rel, name: row.name } };
+    }
+    if (folderKey === null) return null;
+    return { key: archiveKey(folderKey, row.name), ref: { kind, id: row.id, name: row.name } };
+  }
+
+  function tickState(row: PanelRow) {
+    const t = tickOf(row);
+    return t ? selection.state(me.place, t.key, row.kind === "folder") : "none";
+  }
+
   function toggle(row: PanelRow) {
-    if (row.live) return;
-    if (p.toggle(i, row)) flash(".action-bar", "swapped");
+    const t = tickOf(row);
+    if (!t) return;
+    if (selection.toggle(me.place, t.key, t.ref)) flash(".action-bar", "swapped");
+  }
+
+  /** Alt+A ticks all in the list shown (10 A): the folder shown as one tick, or, while a name
+   *  filter or Only here leaves rows out (UI review 2b #7) and in the Safe Bin's list, each row
+   *  shown, one by one, so nothing hidden is ticked. */
+  const filtered = $derived(!!me.name || (archive && me.only));
+  function tickAll() {
+    if (me.place === "bin" || filtered) {
+      if (me.bin) return;
+      let dropped = false;
+      for (const row of Object.values(rows)) {
+        const t = tickOf(row);
+        if (t) dropped = selection.set(me.place, t.key, t.ref, true) || dropped;
+      }
+      if (dropped) flash(".action-bar", "swapped");
+      return;
+    }
+    if (folderKey === null) return;
+    const ref: TickRef = archive ? { kind: "folder", id: head?.id ?? me.dir, name: head?.path ?? "" } : { kind: "folder", rel: me.rel, name: places.name(me.place) };
+    if (selection.set(me.place, folderKey, ref, true)) flash(".action-bar", "swapped");
+  }
+  const mayTick = $derived(me.place !== "bin" || !me.bin);
+
+  /** Tick all in Tree mode (UI review 2b #6): the folder the tree has open, the one the other
+   *  panel shows, in the Archive or on a drive. */
+  async function tickTree() {
+    const o = them;
+    if (o.place === "bin") return;
+    let key: string;
+    let ref: TickRef;
+    if (o.place === "archive") {
+      if (o.dir) {
+        try {
+          const f = await get<import("../api").Folder>(`/api/folders/${o.dir}`);
+          key = f.path;
+          ref = { kind: "folder", id: f.id, name: f.path };
+        } catch (e) {
+          problem = problemText(e);
+          return;
+        }
+      } else {
+        key = "";
+        ref = { kind: "folder", id: 0, name: places.name("archive") };
+      }
+    } else {
+      key = hexKey(o.rel);
+      ref = { kind: "folder", rel: o.rel, name: places.name(o.place) };
+    }
+    if (selection.set(o.place, key, ref, true)) flash(".action-bar", "swapped");
   }
 
   /** The order shown on the column heads: by name when none was asked. */
@@ -357,6 +435,9 @@
 <style>
   .sort-heads { display: flex; align-items: center; gap: 0.2rem; padding: 0 0.1rem; }
   .sort-heads button[aria-pressed="true"] { color: var(--accent); font-weight: 700; }
+  .sort-heads .tick-all { margin-left: auto; }
+  .tick-all { white-space: nowrap; }
+  .tree-head { display: flex; justify-content: flex-end; padding: 0.25rem 0.5rem; border-bottom: 1px solid var(--line); }
   .arrow { font-weight: 800; }
   .place-pick select { width: auto; max-width: 12rem; text-overflow: ellipsis; }
   .panel-head + .notice { margin: 0.4rem 0.5rem 0; }
@@ -366,6 +447,8 @@
   :global(.small-crumbs) a, :global(.small-crumbs) b { overflow: hidden; text-overflow: ellipsis; }
   @media (max-width: 760px) {
     .sort-heads button, .place-pick select { min-height: 2.75rem; }
+    /* The head keeps its phone width (UI review 2b round 2, R2-4): Tick all is its icon. */
+    .tick-word { display: none; }
   }
   /* On a phone a drive row keeps "new" / "in the Archive" and a Safe Bin row its days: they
      are the row's one fact there. */
@@ -464,6 +547,7 @@
             {o.name}{#if on}<span class="arrow" aria-label={sorted.desc ? "high to low" : "low to high"}>{sorted.desc ? "↓" : "↑"}</span>{/if}
           </button>
         {/each}
+        {#if mayTick}<button class="small quiet tick-all" data-key="Alt+A" aria-label={filtered ? "Tick all shown" : "Tick all"} title={filtered ? "Tick every row shown · Alt+A" : "Tick everything here · Alt+A"} onclick={tickAll}><Icon name="checks" /><span class="tick-word">{filtered ? "Tick all shown" : "Tick all"}</span></button>{/if}
       </div>
       {#if archive && labels && head && !head.top}
         {#key head.id}<LabelButtons dir={head.id} path={head.path ?? ""} now={head.own ?? (head.label ? null : "undecided")} done={() => p.open(i, me.dir)} />{/key}
@@ -496,10 +580,10 @@
           {@const row = rows[at]}
           <div
             id={`p${i}-${at}`}
-            class={["prow", at === cursor && "cursor", row && p.isMarked(i, row) && "marked", row && archive && me.find === `${row.kind[0]}${row.id}` && "lit"]}
+            class={["prow", at === cursor && "cursor", row && tickState(row) !== "none" && "marked", row && archive && me.find === `${row.kind[0]}${row.id}` && "lit"]}
             style:top={`${at * ROW}px`}
             role="option"
-            aria-selected={row ? p.isMarked(i, row) : false}
+            aria-selected={row ? tickState(row) !== "none" : false}
             tabindex="-1"
             data-cursor={at === cursor && active ? "" : undefined}
             onclick={() => { move(at); list?.focus({ preventScroll: true }); }}
@@ -507,7 +591,7 @@
             onkeydown={() => {}}
           >
             {#if row}
-              {#if row.live}<span></span>{:else}<input type="checkbox" tabindex="-1" checked={p.isMarked(i, row)} aria-label={`Mark ${row.name}`} onclick={(e) => { e.stopPropagation(); toggle(row); }} />{/if}
+              {#if tickOf(row)}{@const st = tickState(row)}<input type="checkbox" tabindex="-1" {@attach tri(() => tickState(row))} aria-label={`Tick ${row.name}`} title={st === "some" ? "Some inside are ticked" : undefined} onclick={(e) => { e.stopPropagation(); toggle(row); }} />{:else}<span></span>{/if}
               <span class="pname" title={where(row)}>
                 <Icon name={row.live?.kind === "link" ? "link" : row.live?.kind === "other" ? "warn" : row.kind} />
                 {#if row.only}<span class="only-mark" title="Everything inside is an only copy"><Icon name="one" /><span class="offscreen">Everything inside is an only copy.</span></span>{/if}
@@ -533,8 +617,13 @@
       </div>
     </div>
   {:else if me.mode === "tree"}
+    {#if them.place !== "bin"}
+      <div class="tree-head">
+        <button class="small quiet tick-all" data-key={active ? "Alt+A" : undefined} aria-label="Tick all" title={`Tick the folder the other panel shows · Alt+A`} onclick={tickTree}><Icon name="checks" /><span class="tick-word">Tick all</span></button>
+      </div>
+    {/if}
     <div class="scroller tree-box">
-      <FolderTree current={them.place === "archive" ? them.dir : 0} go={(dir) => p.open(p.other(i), dir)} withPlaces goPlace={(id, rel) => p.openPlace(p.other(i), id, rel)} />
+      <FolderTree current={them.place === "archive" ? them.dir : 0} go={(dir) => p.open(p.other(i), dir)} withPlaces ticks goPlace={(id, rel) => p.openPlace(p.other(i), id, rel)} />
     </div>
   {:else if me.mode === "details"}
     <div class="scroller"><Details row={them.current} /></div>

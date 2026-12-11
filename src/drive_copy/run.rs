@@ -2,7 +2,8 @@
 //! file, writing down what became of each, and goes on after a restart where it was.
 
 use super::file::{clean_parts, make_folders, one_file};
-use super::lists::{Lists, archive_paths_for, write_lists};
+use super::landing::Landing;
+use super::lists::{Lists, archive_paths_for, list_path, write_lists};
 use super::*;
 
 pub(super) struct CopyRow {
@@ -15,13 +16,17 @@ pub(super) struct CopyRow {
     pub(super) target: Vec<u8>,
     pub(super) step: String,
     pub(super) own_scan: Option<i64>,
+    /// Into a folder the person picked: the lists go to the data folder.
+    pub(super) picked: bool,
+    /// What the person chose to copy; None is the whole drive.
+    pub(super) pick: Option<pick::Chosen>,
 }
 
 /// Runs Copy to Archive. A restart goes on where it was: the files done are known from the
 /// job's own list of the drive. Returns whether anything may have changed in the Archive.
 pub fn run_copy(conn: &Connection, engine: &Engine, gate: &Gate, id: i64) -> Result<bool> {
-    let (row, state) = conn.query_row(
-        "SELECT drive,part,label,path,who,target,step,own_scan,state,who_key FROM drive_copies
+    let (row, state, pick) = conn.query_row(
+        "SELECT drive,part,label,path,who,target,step,own_scan,state,who_key,picked,pick FROM drive_copies
           WHERE id=?1",
         [id],
         |r| {
@@ -36,11 +41,21 @@ pub fn run_copy(conn: &Connection, engine: &Engine, gate: &Gate, id: i64) -> Res
                     step: r.get(6)?,
                     own_scan: r.get(7)?,
                     who_key: r.get(9)?,
+                    picked: r.get(10)?,
+                    pick: None,
                 },
                 r.get::<_, String>(8)?,
+                r.get::<_, Option<String>>(11)?,
             ))
         },
     )?;
+    let mut row = row;
+    if let Some(text) = pick {
+        // A choice that cannot be read any more copies nothing rather than everything.
+        let p: Pick = serde_json::from_str(&text)
+            .map_err(|_| Refusal::new("The choice of what to copy cannot be read."))?;
+        row.pick = Some(p.read()?);
+    }
     if state == "stopping" {
         conn.execute(
             "UPDATE drive_copies SET state='stopped', finished=?2, message='Stopped before it began.' WHERE id=?1",
@@ -66,14 +81,17 @@ pub fn run_copy(conn: &Connection, engine: &Engine, gate: &Gate, id: i64) -> Res
             &format!(
                 "Copy to Archive began: {} into {}.",
                 row.label,
-                lossy(&row.target)
+                target_words(engine, &row.target)
             ),
             json!({"copy": id}),
         )?;
     }
     let result = copy_steps(conn, engine, gate, id, &row);
-    if let Ok(root) = engine.root() {
-        let _ = clean_parts(conn, &root, id, &row.target);
+    // A part-file that cannot be taken away now keeps its note: the next start tries again.
+    if let Ok(root) = engine.root()
+        && let Err(e) = clean_parts(conn, &root, id, &row.target)
+    {
+        tracing::warn!(copy = id, "{e}");
     }
     let copied: i64 = conn.query_row("SELECT copied FROM drive_copies WHERE id=?1", [id], |r| {
         r.get(0)
@@ -109,6 +127,16 @@ pub fn run_copy(conn: &Connection, engine: &Engine, gate: &Gate, id: i64) -> Res
         params![id, state, db::now(), text],
     )?;
     end_own_scan(conn, id, if state == "done" { "done" } else { "stopped" })?;
+    if row.pick.is_some() {
+        // A list of the chosen files only does not stand for a scan of the whole drive: it is
+        // "partial", which the Plan and the Drives page pass by (design review 2b #2); its
+        // fingerprints are still used by the next scan or copy.
+        conn.execute(
+            "UPDATE drive_scans SET state='partial', message='Made by Copy to Archive of the chosen files only.'
+              WHERE id=(SELECT own_scan FROM drive_copies WHERE id=?1)",
+            [id],
+        )?;
+    }
     engine.log(
         Some(conn),
         &row.who,
@@ -234,6 +262,22 @@ pub(super) fn copy_steps(
     if root.is_read_only().unwrap_or(true) {
         return refuse(format!("{} is mounted read-only", engine.config.root.name));
     }
+    // The folder it goes into, checked again as the planner's rules are now (08): nothing is
+    // made or copied when it fails. A person not known any more, or not family or the owner any
+    // more (made a viewer, say), gets nothing.
+    let Some(planner) = Seen::of_key(conn, &row.who_key)? else {
+        return Err(Refusal::not_allowed(
+            "the person who made the Plan may not copy into the Archive any more",
+        )
+        .into());
+    };
+    let mut landing = Landing::load(conn, engine, &planner)?;
+    landing = if row.picked {
+        landing.picked(&row.target)
+    } else {
+        landing.made_by_copy(&row.target)
+    };
+    landing.target(&row.target, !row.picked)?;
     // This job's part-file left by a cut (a crash, a power cut) goes first.
     clean_parts(conn, &root, id, &row.target)?;
     let target = make_folders(&root, &row.target, None)?;
@@ -241,8 +285,8 @@ pub(super) fn copy_steps(
     let lists = Lists {
         parts: &parts,
         target: &target,
-        target_path: &row.target,
         paths: archive_paths_for(conn, &row.who_key)?,
+        data: row.picked.then(|| list_path(&engine.config, id)),
     };
     // 1. The job's own list of the drive. It is kept as a scan of the drive, so the next copy
     // or scan can use the fingerprints this one makes.
@@ -288,9 +332,35 @@ pub(super) fn copy_steps(
                 Ok(())
             },
         )?;
-        let Some((files, bytes, _)) = listed else {
+        let Some((mut files, mut bytes, _)) = listed else {
             return Ok(None);
         };
+        if let Some(chosen) = &row.pick {
+            // Only what is chosen stays in the job's list (10 B). These are rows of the job's
+            // own list of the drive, never of the Archive's index.
+            let all: Vec<(i64, Vec<u8>, i64)> = conn
+                .prepare("SELECT n,rel,size FROM drive_files WHERE scan=?1")?
+                .query_map([own], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<_, _>>()?;
+            let tx = conn.unchecked_transaction()?;
+            (files, bytes) = (0, 0);
+            for (n, rel, size) in all {
+                if chosen.holds(&rel) {
+                    files += 1;
+                    bytes += size;
+                } else {
+                    tx.execute(
+                        "DELETE FROM drive_files WHERE scan=?1 AND n=?2",
+                        params![own, n],
+                    )?;
+                }
+            }
+            tx.execute(
+                "UPDATE drive_scans SET files=?2, bytes=?3 WHERE id=?1",
+                params![own, files, bytes],
+            )?;
+            tx.commit()?;
+        }
         conn.execute(
             "UPDATE drive_copies SET step='copy', files=?2, bytes=?3 WHERE id=?1",
             params![id, files, bytes],
@@ -398,6 +468,7 @@ pub(super) fn copy_steps(
         .into());
     }
     // 4. Each file, read once.
+    let mut kept_by_name = 0i64;
     let mut why: HashMap<i64, String> = HashMap::new();
     let mut pending: Vec<Outcome> = Vec::new();
     let mut since = Instant::now();
@@ -410,6 +481,18 @@ pub(super) fn copy_steps(
             }
             since = Instant::now();
         }
+        // Every file is checked where it arrives: never below a hidden prefix for anyone but
+        // the owner, never in a protected or left-alone folder (MUST 1).
+        if let Some((reason, by_name)) = landing.file(&crate::paths::join(&row.target, &it.rel)) {
+            if by_name {
+                kept_by_name += 1;
+            }
+            why.insert(it.n, reason);
+            let outcome = failed(it.n);
+            t.count(outcome.state, it.size);
+            pending.push(outcome);
+            continue;
+        }
         let outcome = one_file(
             &drive,
             &root,
@@ -420,6 +503,7 @@ pub(super) fn copy_steps(
             known.get(&it.rel),
             &mut archive,
             gate,
+            row.picked,
         );
         let outcome = match outcome {
             Ok(o) => o,
@@ -479,18 +563,49 @@ pub(super) fn copy_steps(
         count(t.copied, "file", "files"),
         size_words(t.copied_bytes),
         row.label,
-        lossy(&row.target),
+        target_words(engine, &row.target),
         count(t.skipped, "file was", "files were"),
     );
     text.push(' ');
     text.push_str(&drive_match::words(&t.how));
     if t.failed > 0 {
         text.push_str(&format!(
-            " {} could not be copied; see not-copied.csv there.",
-            count(t.failed, "file", "files")
+            " {} could not be copied; {}.",
+            count(t.failed, "file", "files"),
+            if row.picked {
+                "the list of files not copied is on the Drives page"
+            } else {
+                "see not-copied.csv there"
+            }
+        ));
+    }
+    if kept_by_name > 0 {
+        // Ruling Q(f): never advice to copy into the same folder again, which would keep them
+        // out again; a new folder takes them whole. So "Same folder as last time" lets go of
+        // this folder (safety review 2b R4-1). Only the remembered suggestion goes; no file.
+        conn.execute(
+            "DELETE FROM settings WHERE key=?1 AND value=?2",
+            params![
+                format!("drive_target:{}", row.drive),
+                hex::encode(&row.target)
+            ],
+        )?;
+        text.push_str(&format!(
+            " This copy is not whole: {} went into folders left alone because of their name (such as .git) and stayed out. To bring the rest, copy this drive to the Archive again into a new folder.",
+            count(kept_by_name, "file", "files")
         ));
     }
     Ok(Some(text))
+}
+
+/// The folder a copy goes into, in words: its path, or the Archive's name for its top (safety
+/// review 2b NIT 7).
+fn target_words(engine: &Engine, target: &[u8]) -> String {
+    if target.is_empty() {
+        engine.config.root.name.clone()
+    } else {
+        lossy(target)
+    }
 }
 
 pub(super) fn failed(n: i64) -> Outcome {

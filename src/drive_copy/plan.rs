@@ -1,6 +1,7 @@
 //! Copy to Archive, the Plan: where the copy goes and whether the Archive has room, and the
 //! press of the button.
 
+use super::landing::Landing;
 use super::*;
 
 /// The day in the owner's clock, for the folder name: "2026-12-10".
@@ -20,9 +21,217 @@ pub(super) fn used_on(part: &Value) -> Option<i64> {
     })
 }
 
+/// A folder picked for Copy to Archive (04 F): an Archive folder by its index id, and new
+/// folders to make below it when the copy starts (hex names, at most 8).
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct Into {
+    pub dir: i64,
+    #[serde(default)]
+    pub new: Vec<String>,
+}
+
+/// What a person asks of a Copy to Archive besides the drive: a picked folder, a choice of what
+/// to copy, and who they are for the checks.
+pub struct CopyAsk<'a> {
+    pub into: Option<&'a Into>,
+    pub pick: Option<&'a Pick>,
+    pub seen: &'a Seen,
+    pub root_id: i64,
+}
+
+/// New folders picked under the Archive folder: at most this many levels.
+pub const MOST_NEW: usize = 8;
+
+/// Whether this person may have a copy land in `path` (see `Landing::target`).
+fn may_copy_into(
+    conn: &Connection,
+    engine: &Engine,
+    seen: &Seen,
+    path: &[u8],
+    dated: bool,
+) -> Result<()> {
+    Landing::load(conn, engine, seen)?.target(path, dated)
+}
+
+/// The picked target: the Archive folder's path and the new names below it, each checked.
+fn picked_target(
+    conn: &Connection,
+    engine: &Engine,
+    ask: &CopyAsk,
+    into: &Into,
+) -> Result<(Vec<u8>, Vec<String>)> {
+    if into.new.len() > MOST_NEW {
+        return refuse(format!("At most {MOST_NEW} new folders at once."));
+    }
+    let cx = crate::places::Ctx {
+        conn,
+        config: &engine.config,
+        root_id: ask.root_id,
+        seen: ask.seen,
+    };
+    let r = crate::places::Ref::Id {
+        place: crate::places::Place::Archive,
+        file: false,
+        id: into.dir,
+    };
+    let open = crate::places::resolve(&cx, &r, crate::places::Need::See)?;
+    let mut path = open.path.clone();
+    let mut new = Vec::new();
+    for hex_name in &into.new {
+        let name =
+            hex::decode(hex_name).map_err(|_| Refusal::new("That folder name cannot be read."))?;
+        crate::places::check_name(&name, crate::places::FsKind::Archive)?;
+        path = crate::paths::join(&path, &name);
+        new.push(name);
+    }
+    may_copy_into(conn, engine, ask.seen, &path, false)?;
+    // The first new name is made in a folder that exists; the ones below it in folders that
+    // do not exist yet, so only the first can meet a name that is there already (05 section 0:
+    // "(new folder)" is said only of a folder that is not there).
+    if let (Some(first), crate::places::Thing::Folder(dir)) = (new.first(), &open.thing) {
+        crate::places::name_is_free(dir, first)?;
+    }
+    Ok((path, new.iter().map(|n| lossy(n)).collect()))
+}
+
+/// Where a copy goes when nobody picked a folder (ruling N1): for the owner, and for a family
+/// member with no folder of their own, Drives/<drive>/<day>; for a family member with one
+/// folder, "<their folder>/From <drive> <day>"; with several, they must pick one.
+pub(super) fn default_target(seen: &Seen, dated: &str, label: &str, day: &str) -> Result<Vec<u8>> {
+    if seen.access != crate::web_safe::Access::Family || seen.own.is_empty() {
+        return Ok(dated.as_bytes().to_vec());
+    }
+    match seen.own.as_slice() {
+        [own] => Ok(crate::paths::join(
+            own,
+            format!("From {} {day}", folder_name(label)).as_bytes(),
+        )),
+        _ => refuse("Pick one of your folders for the copy: Change (Alt+E)."),
+    }
+}
+
+/// The folder picked for this drive last time, while it still exists and the person may use it.
+fn last_target(conn: &Connection, engine: &Engine, ask: &CopyAsk, key: &str) -> Result<Value> {
+    let Some(hex_path) = db::setting(conn, &format!("drive_target:{key}"))? else {
+        return Ok(Value::Null);
+    };
+    let Ok(path) = hex::decode(hex_path) else {
+        return Ok(Value::Null);
+    };
+    let Some(dir) = db::dir_at(conn, ask.root_id, &path)? else {
+        return Ok(Value::Null);
+    };
+    if may_copy_into(conn, engine, ask.seen, &path, false).is_err() {
+        return Ok(Value::Null);
+    }
+    Ok(json!({"dir": dir, "shown": shown_path(engine, &path, &[])}))
+}
+
+/// "Archive > Photos > Trip 2019 (new folder)".
+fn shown_path(engine: &Engine, path: &[u8], new: &[String]) -> String {
+    let mut parts = vec![engine.config.root.name.clone()];
+    let names: Vec<String> = split_all(path).iter().map(|n| lossy(n)).collect();
+    let first_new = names.len() - new.len();
+    for (i, n) in names.into_iter().enumerate() {
+        parts.push(if i >= first_new {
+            format!("{n} (new folder)")
+        } else {
+            n
+        });
+    }
+    parts.join(" > ")
+}
+
+/// The files of a drive a choice holds, counted live from the drive's top (no scan needed), by
+/// the same rules as the list a copy makes (`list_into`): the system folders at the top are
+/// passed by, links and special files are not files, and a file with a name kept for TidyDrive
+/// counts as the copy counts it. A folder that cannot be read whole is not guessed at: the
+/// person is asked to scan first. One count per drive at a time (security review 2b #4).
+fn chosen_live(
+    engine: &Engine,
+    key: &str,
+    path: &str,
+    chosen: &pick::Chosen,
+) -> Result<(i64, i64)> {
+    use crate::fsread::Kind as K;
+    let _counting = Counting::start(key)?;
+    let whole = || {
+        refuse(
+            "A folder on the drive cannot be read whole, so what is chosen cannot be counted. Scan it first.",
+        )
+    };
+    let (top, _) = crate::drives::open_top(&engine.config, path)?;
+    let mut todo = vec![(top, Vec::<u8>::new())];
+    let (mut files, mut bytes, mut seen) = (0i64, 0i64, 0usize);
+    while let Some((dir, at)) = todo.pop() {
+        let Ok(Some(names)) = dir.names_up_to(crate::places::MOST_NAMES) else {
+            return whole();
+        };
+        for (name, _) in names {
+            seen += 1;
+            if seen > 2_000_000 {
+                return refuse("The drive holds too much to count what is chosen. Scan it first.");
+            }
+            if crate::drives::passed_by(&at, &name) {
+                continue;
+            }
+            let rel = crate::paths::join(&at, &name);
+            let Ok(f) = dir.stat(&name) else {
+                return whole();
+            };
+            match f.kind {
+                K::File if chosen.holds(&rel) => {
+                    files += 1;
+                    bytes += f.size;
+                }
+                K::Folder if chosen.may_hold_below(&rel) => match dir.open_folder(&name) {
+                    Ok(sub) => todo.push((sub, rel)),
+                    Err(_) => return whole(),
+                },
+                _ => {}
+            }
+        }
+    }
+    Ok((files, bytes))
+}
+
+/// The drives whose choice is being counted now: one count per drive at a time, so many Plans
+/// at once cannot tie up the server or read one drive many times over.
+static COUNTING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+struct Counting(String);
+
+impl Counting {
+    fn start(key: &str) -> Result<Counting> {
+        let mut now = COUNTING.lock().unwrap_or_else(|e| e.into_inner());
+        if now.iter().any(|k| k == key) {
+            return refuse(
+                "TidyDrive is counting what is chosen on this drive already. Try again in a moment.",
+            );
+        }
+        now.push(key.to_string());
+        Ok(Counting(key.to_string()))
+    }
+}
+
+impl Drop for Counting {
+    fn drop(&mut self) {
+        let mut now = COUNTING.lock().unwrap_or_else(|e| e.into_inner());
+        now.retain(|k| *k != self.0);
+    }
+}
+
 /// A Plan for Copy to Archive. Nothing is copied yet. With a finished scan it says how much is
-/// new; without one, the Archive must have room for everything the drive holds.
-pub fn plan_copy(conn: &Connection, engine: &Engine, who: &Who, part: &Value) -> Result<Value> {
+/// new; without one, the Archive must have room for everything the drive holds (or what is
+/// chosen of it). A picked folder (`into`) replaces the dated one; new folders in it are made
+/// only when the copy starts. A choice (`pick`) copies only what it holds.
+pub fn plan_copy(
+    conn: &Connection,
+    engine: &Engine,
+    who: &Who,
+    part: &Value,
+    ask: &CopyAsk,
+) -> Result<Value> {
     let key = part_key(part);
     let config = &engine.config;
     if busy_on(conn, std::slice::from_ref(&key))?.is_some() {
@@ -32,11 +241,12 @@ pub fn plan_copy(conn: &Connection, engine: &Engine, who: &Who, part: &Value) ->
     if path.is_empty() {
         return refuse("This drive is not open, so nothing can be copied from it.");
     }
-    // The last scan counts only when it finished; a copy that finished is as good as one.
+    // The newest scan that finished counts; a copy of the whole drive that finished is as good
+    // as one. The list a copy of a choice made is not one (design review 2b #2).
     let scan: Option<(i64, i64, i64, i64, i64, i64, i64)> = conn
         .query_row(
             "SELECT id,new_files,new_bytes,have_files,have_bytes,empty_files,unread
-               FROM drive_scans WHERE drive=?1 ORDER BY id DESC LIMIT 1",
+               FROM drive_scans WHERE drive=?1 AND state='done' ORDER BY id DESC LIMIT 1",
             [&key],
             |r| {
                 Ok((
@@ -51,21 +261,56 @@ pub fn plan_copy(conn: &Connection, engine: &Engine, who: &Who, part: &Value) ->
             },
         )
         .optional()?;
-    let done: Option<String> = conn
-        .query_row(
-            "SELECT state FROM drive_scans WHERE drive=?1 ORDER BY id DESC LIMIT 1",
-            [&key],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let scan = scan.filter(|_| done.as_deref() == Some("done"));
     let scanned = scan.is_some();
-    let (scan_id, new_files, new_bytes, have_files, have_bytes, empty, unread) =
+    let (scan_id, mut new_files, mut new_bytes, mut have_files, mut have_bytes, mut empty, unread) =
         scan.unwrap_or((0, 0, 0, 0, 0, 0, 0));
+    let chosen = ask.pick.map(|p| p.read()).transpose()?;
+    let mut chosen_files = None;
+    if let Some(c) = &chosen {
+        if scanned {
+            // The scan's figures for the chosen part only.
+            (new_files, new_bytes, have_files, have_bytes, empty) = (0, 0, 0, 0, 0);
+            let mut stmt = conn.prepare("SELECT rel,size,state FROM drive_files WHERE scan=?1")?;
+            let mut rows = stmt.query([scan_id])?;
+            let (mut n, mut b) = (0, 0);
+            while let Some(r) = rows.next()? {
+                let rel: Vec<u8> = r.get(0)?;
+                if !c.holds(&rel) {
+                    continue;
+                }
+                let size: i64 = r.get(1)?;
+                let state: String = r.get(2)?;
+                n += 1;
+                b += size;
+                match state.as_str() {
+                    "have" | "copied" => {
+                        have_files += 1;
+                        have_bytes += size;
+                    }
+                    "empty" => empty += 1,
+                    _ => {
+                        new_files += 1;
+                        new_bytes += size;
+                    }
+                }
+            }
+            chosen_files = Some((n, b));
+        } else {
+            chosen_files = Some(chosen_live(engine, &key, &path, c)?);
+        }
+        if chosen_files.is_some_and(|(n, _)| n == 0) {
+            return refuse(
+                "Nothing is chosen that can be copied. Tick at least one file or folder.",
+            );
+        }
+    }
     let used = used_on(part);
-    // The most the Archive may have to take: what is new, or without a scan the whole drive.
+    // The most the Archive may have to take: what is new, or without a scan the whole drive
+    // (or all of what is chosen).
     let need = if scanned {
         new_bytes
+    } else if let Some((_, b)) = chosen_files {
+        b
     } else {
         used.unwrap_or(0)
     };
@@ -78,20 +323,32 @@ pub fn plan_copy(conn: &Connection, engine: &Engine, who: &Who, part: &Value) ->
         day(engine, now)
     );
     let root = engine.root()?;
-    let mut target = base.clone();
-    let mut k = 2;
-    while on_disk(&root, target.as_bytes()) {
-        target = format!("{base} ({k})");
-        k += 1;
-    }
+    let (target, target_new, picked): (Vec<u8>, Vec<String>, bool) = match ask.into {
+        Some(into) => {
+            let (path, new) = picked_target(conn, engine, ask, into)?;
+            (path, new, true)
+        }
+        None => {
+            let base = default_target(ask.seen, &base, &label, &day(engine, now))?;
+            // The " (2)" rule is the default folder's only.
+            let mut target = base.clone();
+            let mut k = 2;
+            while on_disk(&root, &target) {
+                target = [&base[..], format!(" ({k})").as_bytes()].concat();
+                k += 1;
+            }
+            may_copy_into(conn, engine, ask.seen, &target, true)?;
+            (target, Vec::new(), false)
+        }
+    };
     let free = free_space(&root).unwrap_or(i64::MAX);
     conn.execute(
         "DELETE FROM drive_copies WHERE drive=?1 AND state='planned'",
         [&key],
     )?;
     conn.execute(
-        "INSERT INTO drive_copies(scan,drive,part,label,path,who,who_key,state,target,created,files,bytes)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,'planned',?8,?9,?10,?11)",
+        "INSERT INTO drive_copies(scan,drive,part,label,path,who,who_key,state,target,created,files,bytes,picked,pick)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,'planned',?8,?9,?10,?11,?12,?13)",
         params![
             scan_id,
             key,
@@ -100,15 +357,17 @@ pub fn plan_copy(conn: &Connection, engine: &Engine, who: &Who, part: &Value) ->
             path,
             who.name(&config.safety.owner_name),
             who.key(),
-            target.as_bytes(),
+            target,
             now,
             new_files,
-            need
+            need,
+            picked,
+            ask.pick.map(serde_json::to_string).transpose()?
         ],
     )?;
     let id = conn.last_insert_rowid();
     let enough = free >= need.saturating_add(KEEP_FREE);
-    let lines = if scanned {
+    let mut lines = if scanned {
         let mut lines = vec![
             format!(
                 "{} new · {} · will be copied",
@@ -137,12 +396,23 @@ pub fn plan_copy(conn: &Connection, engine: &Engine, who: &Who, part: &Value) ->
         vec![
             "Each file is read once: new ones are copied, ones the Archive has are skipped".into(),
             format!(
-                "The drive holds {}; the Archive has {} free",
+                "{} {}; the Archive has {} free",
+                if chosen_files.is_some() {
+                    "What you chose holds"
+                } else {
+                    "The drive holds"
+                },
                 size_words(need),
                 size_words(free)
             ),
         ]
     };
+    if let Some((n, b)) = chosen_files {
+        lines.insert(
+            0,
+            format!("Chosen: {} · {}", count(n, "file", "files"), size_words(b)),
+        );
+    }
     let problem = if !enough && scanned {
         Some(format!(
             "The Archive has {} free; this needs {} and 1 GB to spare.",
@@ -151,8 +421,13 @@ pub fn plan_copy(conn: &Connection, engine: &Engine, who: &Who, part: &Value) ->
         ))
     } else if !enough {
         Some(format!(
-            "The Archive has {} free, and this drive holds {}. Scan it first to see how much of it is new.",
+            "The Archive has {} free, and {} holds {}. Scan it first to see how much of it is new.",
             size_words(free),
+            if chosen_files.is_some() {
+                "what you chose"
+            } else {
+                "this drive"
+            },
             size_words(need)
         ))
     } else if scanned && new_files == 0 {
@@ -161,7 +436,10 @@ pub fn plan_copy(conn: &Connection, engine: &Engine, who: &Who, part: &Value) ->
         None
     };
     Ok(json!({
-        "id": id, "target": target, "scanned": scanned, "files": new_files, "bytes": new_bytes,
+        "id": id, "target": lossy(&target), "targetShown": shown_path(engine, &target, &target_new),
+        "targetNew": target_new, "picked": picked, "lastTarget": last_target(conn, engine, ask, &key)?,
+        "chosen": chosen_files.map(|(n, b)| json!({"files": n, "bytes": b})),
+        "scanned": scanned, "files": new_files, "bytes": new_bytes,
         "have": have_files, "haveBytes": have_bytes, "empty": empty, "unread": unread,
         "used": used, "need": need, "free": free, "enough": enough, "lines": lines,
         "problem": problem,
@@ -177,13 +455,25 @@ pub(super) fn on_disk(root: &Folder, path: &[u8]) -> bool {
 }
 
 /// The press of Copy to Archive on a Plan, by the person who made the Plan and no one else
-/// (ruling M11), so History names who really pressed it.
-pub fn start_copy(conn: &Connection, who: &Who, id: i64) -> Result<()> {
-    let (state, drive, expires, by): (String, String, i64, String) = conn
-        .query_row(
-            "SELECT state,drive,created,who_key FROM drive_copies WHERE id=?1",
+/// (ruling M11), so History names who really pressed it. The folder it goes into is checked
+/// again here, as the person's rules are now: a folder protected, left alone, hidden or taken
+/// away since the Plan is refused (08).
+pub fn start_copy(conn: &Connection, engine: &Engine, seen: &Seen, id: i64) -> Result<()> {
+    let who = &seen.who;
+    let (state, drive, expires, by, picked, target): (String, String, i64, String, bool, Vec<u8>) =
+        conn.query_row(
+            "SELECT state,drive,created,who_key,picked,target FROM drive_copies WHERE id=?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .optional()?
         .ok_or_else(|| Refusal::new("That Plan is gone. Make a new one."))?;
@@ -199,6 +489,50 @@ pub fn start_copy(conn: &Connection, who: &Who, id: i64) -> Result<()> {
     if busy_on(conn, std::slice::from_ref(&drive))?.is_some() {
         return refuse("TidyDrive is busy with this drive already.");
     }
+    may_copy_into(conn, engine, seen, &target, !picked)?;
     conn.execute("UPDATE drive_copies SET state='waiting' WHERE id=?1", [id])?;
+    // A picked folder is offered again for this drive: "Same folder as last time".
+    if picked {
+        db::set_setting(conn, &format!("drive_target:{drive}"), &hex::encode(target))?;
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::web_safe::Access;
+
+    fn family(own: &[&str]) -> Seen {
+        let own: Vec<Vec<u8>> = own.iter().map(|o| o.as_bytes().to_vec()).collect();
+        Seen {
+            scope: crate::rollup::scope_from(&own, &[]),
+            who: Who::Family {
+                id: 7,
+                name: "Asha".into(),
+                folders: own.clone(),
+            },
+            access: Access::Family,
+            own,
+            shared: Vec::new(),
+            hidden: Vec::new(),
+        }
+    }
+
+    /// Ruling N1: where a copy goes when nobody picked a folder.
+    #[test]
+    fn the_default_folder_follows_the_person() {
+        let dated = "Drives/Test Drive/2026-12-11";
+        let at = |seen: &Seen| default_target(seen, dated, "Test Drive", "2026-12-11");
+        assert_eq!(at(&family(&[])).unwrap(), dated.as_bytes());
+        assert_eq!(
+            at(&family(&["Kids/Asha"])).unwrap(),
+            b"Kids/Asha/From Test Drive 2026-12-11"
+        );
+        assert!(at(&family(&["Kids/Asha", "Kids/Ravi"])).is_err());
+        let mut owner = family(&[]);
+        owner.access = Access::Owner;
+        owner.who = Who::Owner;
+        assert_eq!(at(&owner).unwrap(), dated.as_bytes());
+    }
 }

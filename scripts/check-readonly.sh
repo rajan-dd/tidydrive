@@ -4,7 +4,7 @@
 cd "$(dirname "$0")/.." || exit 2
 bad=0
 calls='std::fs::|tokio::fs|File::create|OpenOptions|File::options|create_dir|remove_file|remove_dir|fs::rename|renameat|unlinkat|unlink\(|mkdirat|mknodat|symlinkat|linkat|hard_link|set_permissions|chmod|chown|ftruncate|set_len|pwrite|io::write|utimens|setxattr|fallocate|copy_file_range|sendfile|O_WRONLY|O_RDWR|OFlags::(WRONLY|RDWR|CREATE|TRUNC|APPEND|TMPFILE)|Command::new|unsafe'
-for file in src/fsread.rs src/gate.rs src/keeper.rs src/findings.rs src/explore.rs src/preview.rs src/panels.rs src/scan/*.rs src/safe/verify.rs src/safe/plan.rs src/safe/manifest.rs src/safe/mirror.rs src/safe/copy/plan.rs src/drive_copy/plan.rs src/drives/scan.rs src/drives/browse.rs src/paths.rs src/places/*.rs src/view.rs; do
+for file in src/fsread.rs src/gate.rs src/keeper.rs src/findings.rs src/explore.rs src/preview.rs src/panels.rs src/scan/*.rs src/safe/verify.rs src/safe/plan.rs src/safe/manifest.rs src/safe/mirror.rs src/safe/copy/plan.rs src/drive_copy/plan.rs src/drive_copy/pick.rs src/drive_copy/landing.rs src/drives/scan.rs src/drives/browse.rs src/paths.rs src/places/*.rs src/view.rs; do
   if grep -nE "$calls" "$file"; then
     echo "PROBLEM: $file has a call that could write"; bad=1
   fi

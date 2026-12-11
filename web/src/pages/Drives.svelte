@@ -3,6 +3,7 @@
   import { tick } from "svelte";
   import { count, plural, size, when } from "../words";
   import Crumbs from "./Crumbs.svelte";
+  import CopyToArchive, { type CopyPlanAnswer } from "./CopyToArchive.svelte";
   import Icon from "./Icon.svelte";
 
   let { me }: { me: Me } = $props();
@@ -51,6 +52,8 @@
     message: string;
     step: "" | "list" | "copy";
     by: Decided;
+    /** Into a folder the person picked: the lists are kept by TidyDrive. */
+    picked?: boolean;
   }
   interface Part {
     id: string;
@@ -67,6 +70,8 @@
     can_allow_changes: boolean;
     scan: Scan | null;
     copy: CopyJob | null;
+    /** Where this person's copy goes by default (ruling N1): a path, or they must pick. */
+    copyTo?: { path: string | null; pick: boolean };
   }
   interface Drive {
     id: string;
@@ -87,22 +92,6 @@
     archiveFree?: number | null;
     keepFree?: number;
   }
-  interface CopyPlanAnswer {
-    id: number;
-    target: string;
-    scanned: boolean;
-    used: number | null;
-    need: number;
-    files: number;
-    bytes: number;
-    have: number;
-    empty: number;
-    unread: number;
-    free: number;
-    enough: boolean;
-    lines: string[];
-    problem: string | null;
-  }
   interface Inside {
     folder: string;
     folders: { name: string; files: number; bytes: number; new: number }[];
@@ -115,7 +104,7 @@
   let said = $state("");
   let saidBad = $state(false);
   let plan = $state<CopyPlanAnswer | null>(null);
-  let planFor = $state("");
+  let copier = $state<CopyToArchive>();
   let looking = $state(false);
   let inside = $state<Inside | null>(null);
   let insideProblem = $state("");
@@ -336,38 +325,37 @@
     }
   }
 
-  async function makePlan() {
-    if (!part || pending) return;
-    pending = "plan";
-    try {
-      plan = await send<CopyPlanAnswer>("/api/drives/plan", { part: part.key }, true);
-      planFor = part.key;
-      looking = false;
-      notice = false;
-    } catch (e) {
-      say(problemText(e), true);
-    } finally {
-      pending = "";
-    }
+  function makePlan() {
+    looking = false;
+    notice = false;
+    void copier?.makePlan();
   }
 
-  async function copyNow() {
-    if (!plan || pending) return;
-    pending = "copy";
+  // Copy to Archive of what was ticked in Two panels or Folders: the Drives page opens with
+  // that choice, for that drive.
+  $effect(() => {
+    if (!list || viewer) return;
+    let wanted: { place: string; pick: { include: string[]; exclude: string[] } } | null = null;
     try {
-      await send("/api/drives/copy", { id: plan.id });
-      // A copy pressed here: its end is said even when it ends before the page first sees it run.
-      lastCopyState = "pressed";
-      pressedId = plan.id;
-      say(plan.scanned ? `Copying ${plural(plan.files, "file", "files")} into ${plan.target}.` : `Copying into ${plan.target}. Each file is read once.`);
-      plan = null;
-      await load();
-    } catch (e) {
-      say(problemText(e), true);
-      plan = null;
-    } finally {
-      pending = "";
+      wanted = JSON.parse(sessionStorage.getItem("tidydrive.choose") ?? "null");
+      sessionStorage.removeItem("tidydrive.choose");
+    } catch {
+      wanted = null;
     }
+    if (!wanted?.place?.startsWith("drive:")) return;
+    const handed = wanted.pick;
+    chosen = wanted.place.slice("drive:".length);
+    void tick().then(() => {
+      looking = false;
+      notice = false;
+      void copier?.makePlan(handed);
+    });
+  });
+
+  /** A copy pressed here: its end is said even when it ends before the page first sees it run. */
+  function pressed(id: number) {
+    lastCopyState = "pressed";
+    pressedId = id;
   }
 
   async function switchChanges(allow: boolean) {
@@ -593,6 +581,9 @@
       {/if}
 
       {#if part && open}
+        {#if !viewer && drive}
+          <CopyToArchive bind:this={copier} bind:plan bind:pending {me} {part} label={name(drive, part)} {copy} {say} reload={load} {pressed} mustPick={!!part.copyTo?.pick} />
+        {/if}
         {#if notice && !viewer && !scanning && !copying}
           <div class="box plan copy-tip" role="dialog" aria-labelledby="notice-title" aria-describedby="notice-text" tabindex="-1" onkeydown={(e) => e.key === "Escape" && (notice = false)}>
             <h3 id="notice-title"><Icon name="gather" />Copy to Archive is the quicker choice</h3>
@@ -610,41 +601,8 @@
               <button class="ib pri" bind:this={noticeGo} onclick={makePlan} disabled={!!pending}>{#if pending === "plan"}<span class="spin light"></span>Making the Plan…{:else}<Icon name="gather" />Copy to Archive{/if}</button>
             </div>
           </div>
-        {:else if plan && planFor === part.key}
-          <div class="box plan" role="dialog" aria-label="Copy to Archive">
-            <h3>Copy to Archive · the Plan</h3>
-            {#if plan.scanned}
-              <div class="figs">
-                <div><strong class="acc">{plural(plan.files, "file", "files")}</strong><span>new · {size(plan.bytes)} · will be copied</span></div>
-                <div><strong>{plural(plan.have, "file", "files")}</strong><span>already in the Archive · skipped</span></div>
-                <div><strong class="path">Archive/{plan.target.split("/")[0]}/</strong><span>{plan.target.split("/").slice(1).join("/")}</span></div>
-              </div>
-            {:else}
-              <div class="figs">
-                <div><strong class="acc">{plan.used != null ? size(plan.used) : "Not known"}</strong><span>on the drive · each file read once</span></div>
-                <div><strong>{size(plan.free)}</strong><span>free in the Archive</span></div>
-                <div><strong class="path">Archive/{plan.target.split("/")[0]}/</strong><span>{plan.target.split("/").slice(1).join("/")}</span></div>
-              </div>
-            {/if}
-            {#if plan.empty || plan.unread}
-              <p class="small muted">
-                {#if plan.empty}{plural(plan.empty, "empty file is", "empty files are")} left out, as they hold nothing.{/if}
-                {#if plan.unread}{plural(plan.unread, "file or folder", "files or folders")} could not be read on the drive.{/if}
-              </p>
-            {/if}
-            <p class="small muted">
-              {#if plan.scanned}Matched by content, never by name, using what the scan found.{:else}Each file is fingerprinted as it is copied; one the Archive has already is taken away again, so only new files stay.{/if}
-              Each new copy is read back and compared before it gets its name. Nothing on the drive changes. You get copied.csv and skipped.csv in
-              the new folder, with where every skipped file's copy is.
-            </p>
-            {#if plan.problem}<p class="warnline"><Icon name="warn" />{plan.problem}</p>{/if}
-            <div class="btns">
-              <button class="ib" onclick={() => (plan = null)} disabled={pending === "copy"}>Not now</button>
-              <button class="ib pri" onclick={copyNow} disabled={!!plan.problem || !!pending}>
-                {#if pending === "copy"}<span class="spin light"></span>Starting…{:else}<Icon name="gather" />{plan.scanned ? `Copy ${plural(plan.files, "file", "files")}` : "Copy to Archive"}{/if}
-              </button>
-            </div>
-          </div>
+        {:else if plan}
+          <!-- The Plan is drawn by CopyToArchive, above. -->
         {:else if copying && copy}
           <div class="box">
             <h3>{copy.state === "waiting" ? "Waiting for the other work to finish…" : copy.step === "copy" ? `Copying into ${copy.target}` : "Listing the files on the drive"}</h3>
@@ -726,21 +684,27 @@
             <h3><Icon name="check" />Everything on this drive is in the Archive</h3>
             <p class="small muted">{plural(scan.haveFiles, "file was", "files were")} matched by content{scan.emptyFiles ? `, and ${plural(scan.emptyFiles, "empty file holds", "empty files hold")} nothing` : ""}. You can eject it.</p>
             {@render decided(scan.by)}
-            {#if lastCopy}
+            {#if lastCopy && !lastCopy.picked}
               <p class={["small", lastCopy.state === "failed" ? "bad" : "muted"]}>Last copy: {lastCopy.message}</p>
             {/if}
           </div>
         {:else if scanned && scan}
           <div class="box">
-            <h3>Copy to Archive · what will happen</h3>
+            <h3>{viewer ? "What is on this drive" : "Copy to Archive · what will happen"}</h3>
             <div class="figs">
-              <div><strong class="acc">{plural(scan.newFiles, "file", "files")}</strong><span>new · {size(scan.newBytes)} · will be copied</span></div>
-              <div><strong>{plural(scan.haveFiles, "file", "files")}</strong><span>already in the Archive · skipped</span></div>
-              <div><strong class="path">Archive/Drives/</strong><span>{name(drive, part)}/{new Date().toLocaleDateString("sv-SE")}</span></div>
+              <div><strong class="acc">{plural(scan.newFiles, "file", "files")}</strong><span>new · {size(scan.newBytes)}{viewer ? "" : " · will be copied"}</span></div>
+              <div><strong>{plural(scan.haveFiles, "file", "files")}</strong><span>already in the Archive{viewer ? "" : " · skipped"}</span></div>
+              {#if viewer}
+                <div><strong class="path">You look only</strong><span>copying is for {me.ownerName}</span></div>
+              {:else if part.copyTo?.path}
+                <div><strong class="path">Archive/{part.copyTo.path.split("/")[0]}/</strong><span>{part.copyTo.path.split("/").slice(1).join("/")}</span></div>
+              {:else}
+                <div><strong class="path">One of your folders</strong><span>you pick it when you copy</span></div>
+              {/if}
             </div>
             <p class="small muted">{scan.byCopy ? "Last copied" : "Scanned"} {when(scan.finished)}. Matched by content, never by name. You get a list of every skipped file and where its copy is.</p>
             {@render decided(scan.by)}
-            {#if lastCopy}
+            {#if lastCopy && !lastCopy.picked}
               <p class={["small", lastCopy.state === "failed" ? "bad" : "muted"]}>Last copy: {lastCopy.message}</p>
             {/if}
           </div>
@@ -748,11 +712,16 @@
           <div class="box"><h3>The scan did not finish</h3><p class="bad small">{scan.message}</p></div>
         {:else}
           <div class="box quiet-box">
-            <h3>Copy to Archive · what will happen</h3>
-            <p class="small muted">
-              Copy to Archive reads each file once: what is new is copied in, what the Archive has already is skipped. No scan is needed first. Or
-              Scan to only look. Nothing on the drive changes either way.
-            </p>
+            {#if viewer}
+              <h3>What is on this drive</h3>
+              <p class="small muted">You can look at this drive; copying it to the Archive is for {me.ownerName}.</p>
+            {:else}
+              <h3>Copy to Archive · what will happen</h3>
+              <p class="small muted">
+                Copy to Archive reads each file once: what is new is copied in, what the Archive has already is skipped. No scan is needed first. Or
+                Scan to only look. Nothing on the drive changes either way.
+              </p>
+            {/if}
           </div>
         {/if}
       {/if}

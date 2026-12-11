@@ -888,7 +888,7 @@ export interface PlaceRow {
   note?: string;
   /** Where in the Archive the copy is, when the person may see that folder. */
   where?: string;
-  binned?: BinItem & { daysLeft?: number | null; onlyCopy?: boolean; files?: number };
+  binned?: BinItem & { daysLeft?: number | null; onlyCopy?: boolean; files?: number; canAct?: boolean };
 }
 
 export interface PlaceList {

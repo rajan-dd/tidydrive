@@ -404,7 +404,17 @@ impl View<'_> {
     }
 
     /// What marked files and folders would mean if they went to the Safe Bin. It only counts.
-    pub fn selection(&mut self, away: &Away, files: &[i64], dirs: &[i64]) -> Result<Value> {
+    /// What a tick selection would mean in the Plan (10 A): files and folders ticked, and
+    /// files and folders unticked inside ticked folders. A file counts when its nearest rule at
+    /// or above it is a tick; an untick never widens the selection.
+    pub fn selection(
+        &mut self,
+        away: &Away,
+        files: &[i64],
+        dirs: &[i64],
+        ex_files: &[i64],
+        ex_dirs: &[i64],
+    ) -> Result<Value> {
         self.load_hidden()?;
         let done = self.last_done()?;
         self.conn.execute_batch(
@@ -439,7 +449,41 @@ impl View<'_> {
             "DELETE FROM sel WHERE id IN (SELECT id FROM hidden_files)",
             [],
         )?;
-        let rows: Vec<(i64, i64, Vec<u8>, i64, Option<Vec<u8>>, i64, i64, i64)> = self
+        // The nearest rule decides: a file's own, else its folder's, else the folder above.
+        let mut rule: HashMap<i64, bool> = HashMap::new();
+        for d in dirs {
+            rule.insert(*d, true);
+        }
+        for d in ex_dirs {
+            rule.insert(*d, false);
+        }
+        let mut nearest: HashMap<i64, bool> = HashMap::new();
+        let mut dir_chosen = |conn: &rusqlite::Connection, start: i64| -> Result<bool> {
+            let mut chain = Vec::new();
+            let mut at = start;
+            let found = loop {
+                if let Some(v) = nearest.get(&at) {
+                    break *v;
+                }
+                chain.push(at);
+                if let Some(v) = rule.get(&at) {
+                    break *v;
+                }
+                let parent: Option<i64> = conn
+                    .prepare_cached("SELECT parent_id FROM dirs WHERE id=?1")?
+                    .query_row([at], |r| r.get(0))
+                    .optional()?;
+                match parent {
+                    Some(p) if p != 0 => at = p,
+                    _ => break false,
+                }
+            };
+            for d in chain {
+                nearest.insert(d, found);
+            }
+            Ok(found)
+        };
+        let mut rows: Vec<(i64, i64, Vec<u8>, i64, Option<Vec<u8>>, i64, i64, i64)> = self
             .conn
             .prepare(
                 "SELECT f.id,f.dir_id,f.name,f.size,f.full_hash,f.dev,f.ino,f.nlink FROM sel s JOIN files f ON f.id=s.id",
@@ -451,6 +495,33 @@ impl View<'_> {
                 ))
             })?
             .collect::<Result<_, _>>()?;
+        let ex_files: std::collections::HashSet<i64> = ex_files.iter().copied().collect();
+        let in_files: std::collections::HashSet<i64> = files.iter().copied().collect();
+        let mut kept_rows = Vec::new();
+        for row in rows.drain(..) {
+            let chosen = if ex_files.contains(&row.0) {
+                false
+            } else if in_files.contains(&row.0) {
+                true
+            } else {
+                dir_chosen(self.conn, row.1)?
+            };
+            if chosen {
+                kept_rows.push(row);
+            }
+        }
+        rows = kept_rows;
+        let sel_dirs: Vec<i64> = self
+            .conn
+            .prepare("SELECT id FROM sel_dirs")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        let mut folders = 0i64;
+        for d in sel_dirs {
+            if dir_chosen(self.conn, d)? {
+                folders += 1;
+            }
+        }
         let (mut skipped, mut without, mut going) = (0i64, 0i64, Vec::new());
         let mut kept_for: HashMap<Vec<u8>, bool> = HashMap::new();
         for (_, dir, name, size, hash, dev, ino, nlink) in &rows {
@@ -491,9 +562,6 @@ impl View<'_> {
             .filter(|(seen, nlink, _)| nlink <= seen)
             .map(|v| v.2)
             .sum();
-        let folders: i64 = self
-            .conn
-            .query_row("SELECT count(*) FROM sel_dirs", [], |r| r.get(0))?;
         Ok(json!({
             "files": rows.len(), "folders": folders, "frees": frees, "skipped": skipped,
             "without": without, "going": going.len(),

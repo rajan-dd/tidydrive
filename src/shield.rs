@@ -180,6 +180,35 @@ impl Shield {
         })
     }
 
+    /// A folder chosen in the app to be left alone, at or above `path`: its label.
+    pub fn left_mark(&self, path: &[u8]) -> Option<String> {
+        upwards(path).find_map(|p| self.left.get(p)).cloned()
+    }
+
+    /// A leave-alone rule (by a name or a path in the config) that matches `path`: its label.
+    pub fn left_by_rule(&self, path: &[u8]) -> Option<String> {
+        let parts: Vec<String> = path.split(|b| *b == b'/').map(small).collect();
+        self.rules
+            .iter()
+            .find(|rule| match &rule.name {
+                Some(name) => parts.contains(name),
+                None => parts.starts_with(&rule.path),
+            })
+            .map(|r| r.label.clone())
+    }
+
+    /// A "files in" protect mark on exactly this folder: its words.
+    pub fn files_in(&self, folder: &[u8]) -> Option<String> {
+        self.folders
+            .contains(folder)
+            .then(|| format!("files in {}", folder_word(folder)))
+    }
+
+    /// An "all of" protect mark at or above `path`: its words.
+    pub fn all_of(&self, path: &[u8]) -> Option<String> {
+        self.tree_above(path)
+    }
+
     fn tree_above(&self, path: &[u8]) -> Option<String> {
         let hit = upwards(path).find(|p| self.trees.contains(*p))?;
         Some(format!("all of {}", folder_word(hit)))

@@ -1,12 +1,14 @@
 <script lang="ts">
   import { tick } from "svelte";
+  import { tri } from "../tribox";
   import { get, placeQuery, problemText, type Folder, type FolderNode, type PlaceTree } from "../api";
   import { places } from "../places.svelte";
+  import { hexKey, selection } from "../selection.svelte";
   import { LABELS } from "../words";
   import Icon from "./Icon.svelte";
 
   // With `pick` the folders are choices; without it they are links to the folder view.
-  let { current = 0, pick, go, withPlaces = false, goPlace }: {
+  let { current = 0, pick, go, withPlaces = false, goPlace, ticks = false }: {
     current?: number;
     pick?: (dir: number, path: string) => void;
     /** Instead of a link: what choosing a folder does. */
@@ -15,6 +17,8 @@
     withPlaces?: boolean;
     /** What choosing a drive's folder does: the place and the hex of the folder's path. */
     goPlace?: (place: string, rel: string) => void;
+    /** Tick boxes on the folders (10 A), into the page's one selection. */
+    ticks?: boolean;
   } = $props();
 
   // The folders of drives, read live as they are opened: by place, then by the folder's rel.
@@ -82,7 +86,14 @@
   }
 </script>
 
+{#snippet tickBox(place: string, key: string, ref: { id?: number; rel?: string; name: string })}
+  {#if ticks}
+    <input class="tick" type="checkbox" {@attach tri(() => selection.state(place, key, true))} aria-label={`Tick ${ref.name}`} onclick={() => selection.toggle(place, key, { kind: "folder", ...ref })} />
+  {/if}
+{/snippet}
+
 {#snippet name(node: FolderNode, path: string)}
+  {@render tickBox("archive", path, { id: node.id, name: node.name })}
   {#if pick}
     <label class="node">
       <input type="radio" name="folder" value={node.id} onchange={() => pick(node.id, path)} />
@@ -127,7 +138,7 @@
         {:else}
           <span class="leaf"></span>
         {/if}
-        <span class="line"><button class="node bare" onclick={() => goPlace?.(place, node.rel)}><span class="only-slot"></span><span class="name" title={node.name}>{node.name}</span></button></span>
+        <span class="line">{@render tickBox(place, hexKey(node.rel), { rel: node.rel, name: node.name })}<button class="node bare" onclick={() => goPlace?.(place, node.rel)}><span class="only-slot"></span><span class="name" title={node.name}>{node.name}</span></button></span>
       </li>
     {/each}
   </ul>
@@ -163,6 +174,7 @@
 </div>
 
 <style>
+  .tick { flex: none; margin: 0 0.15rem 0 0; }
   .bare { border: 0; background: none; min-height: 0; font: inherit; text-align: left; }
   .top { font-weight: 700; }
   .top :global(.icon) { color: var(--accent); flex: none; }

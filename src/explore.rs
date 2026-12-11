@@ -349,10 +349,16 @@ impl View<'_> {
                 false,
                 format!("Also in {}{more}. Both stay", place(any)),
             ),
+            // The reason is this row's, the one that is kept: said of it, before the place of
+            // the copy, so "Work copy (Main folder)" never names the copy as the Main folder.
             "keep" => (
                 Badge::Keep,
                 probably && first(&["extra", "in_extra"]).is_some(),
-                format!("Also in {}{more} ({rule})", place(any)),
+                if others > 1 {
+                    format!("Kept here ({rule}). Copies are in {}{more}", place(any))
+                } else {
+                    format!("Kept here ({rule}). The copy is in {}", place(any))
+                },
             ),
             "link" => (
                 Badge::Keep,

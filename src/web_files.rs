@@ -162,7 +162,11 @@ struct ViewQuery {
 
 /// A file found, opened and checked, ready to be sent.
 struct Ready {
+    /// Declared before `slot`, so it is closed first when both are let go.
     file: crate::fsread::View,
+    /// The stream's slot travels with the file: wherever the file is let go, on any path, the
+    /// slot goes with it, never before it (safety and security R3-1 of 2a).
+    slot: view::Slot,
     name: Vec<u8>,
     shown: Option<(Shown, &'static str)>,
 }
@@ -229,6 +233,9 @@ async fn view_answer(
         ));
     };
     let ready = with_db(&app, move |conn, app| {
+        // The slot lives in here from now on: dropped after the file on every early return
+        // (locals go in reverse order), or handed out with it in `Ready`.
+        let slot = slot;
         // The role check for View is the middleware's (`places::query_allows`), and `resolve`
         // checks the person again on what it opens (design review F8: a third check here
         // could never be reached).
@@ -267,6 +274,7 @@ async fn view_answer(
             Ready {
                 shown: view::kind_of(&name, &head),
                 file,
+                slot,
                 name,
             },
             q.download == "1",
@@ -316,7 +324,7 @@ async fn view_answer(
         }
     };
     let (send, receive) = tokio::sync::mpsc::channel(2);
-    let file = ready.file;
+    let (file, slot) = (ready.file, ready.slot);
     tokio::task::spawn_blocking(move || view::pump(file, from, len, slot, send));
     let mut response = Response::new(Body::from_stream(Chunks(receive)));
     *response.status_mut() = status;

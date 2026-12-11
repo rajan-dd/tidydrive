@@ -16,7 +16,6 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::cmp::Ordering;
-use std::path::{Component, Path};
 
 /// At most this many rows in one listing.
 pub const MOST_ROWS: usize = 500;
@@ -33,6 +32,7 @@ const PROBE_NAMES: usize = 2000;
 
 pub const LINK: &str = "This is a shortcut (link). TidyDrive does not follow links.";
 pub const ODD_THING: &str = "TidyDrive does not open this kind of thing.";
+pub const OTHER_DISK: &str = "This is on another disk, so it is not shown here.";
 pub const NOT_HERE: &str = "This is not there any more. It may have been moved or renamed.";
 pub const TOO_MANY: &str = "Too many to show here.";
 pub const UNREADABLE: &str = "It cannot be read now. If it is on a drive, was the drive unplugged?";
@@ -120,6 +120,10 @@ pub enum WinFs {
 pub enum FsKind {
     Unix,
     Windows(WinFs),
+    /// The Archive: a Unix file system that is also opened from Windows over the share, so a
+    /// name typed for it follows the Windows rules too, and must be plain text with no marks
+    /// that turn the direction of writing (ruling N2).
+    Archive,
 }
 
 impl FsKind {
@@ -134,6 +138,10 @@ impl FsKind {
     }
     pub fn windows(self) -> bool {
         matches!(self, FsKind::Windows(_))
+    }
+    /// Whether a typed name must also be one Windows can use.
+    fn windows_names(self) -> bool {
+        matches!(self, FsKind::Windows(_) | FsKind::Archive)
     }
 }
 
@@ -254,7 +262,14 @@ pub fn ours(name: &[u8]) -> bool {
 const WINDOWS_SIGNS: &[u8] = b"\\:*?\"<>|";
 const WINDOWS_RESERVED: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
 
-/// Whether a new name may be given on a file system of this kind (03 section 4.8).
+/// Marks that turn the direction of writing, so a name can look like another (ruling N2).
+fn direction_mark(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Whether a new name typed by a person may be given on a file system of this kind (03
+/// section 4.8, rulings N2 and Q(e)). Names that are copied keep what they are; this is for
+/// typed names only.
 pub fn check_name(name: &[u8], fs: FsKind) -> Result<(), Refusal> {
     let no = |text: &str| Err(Refusal::new(text));
     if name.is_empty() || name.len() > MOST_NAME {
@@ -272,9 +287,26 @@ pub fn check_name(name: &[u8], fs: FsKind) -> Result<(), Refusal> {
     if name.iter().any(|b| *b < 0x20 || *b == 0x7f) {
         return no("A name cannot hold control characters.");
     }
-    if fs.windows() {
+    // Every typed name, on every kind of file system (ruling Q(e)): plain text, no control
+    // character, no mark that turns the direction of writing.
+    {
+        let Ok(text) = std::str::from_utf8(name) else {
+            return no("A name must be plain text; this one cannot be read as letters.");
+        };
+        if text.chars().any(|c| c.is_control()) {
+            return no("A name cannot hold control characters.");
+        }
+        if text.chars().any(direction_mark) {
+            return no("A name cannot hold marks that change the direction of writing.");
+        }
+    }
+    if fs.windows_names() {
         if name.iter().any(|b| WINDOWS_SIGNS.contains(b)) || name.last() == Some(&b'.') {
-            return no("A name on this drive cannot contain : ? * and similar signs.");
+            return no(if fs == FsKind::Archive {
+                "A name in the Archive cannot contain \\ : * ? \" < > | or end with a dot, as Windows cannot open it."
+            } else {
+                "A name on this drive cannot contain : ? * and similar signs."
+            });
         }
         let base = name.split(|b| *b == b'.').next().unwrap_or(name);
         let base = String::from_utf8_lossy(base).to_ascii_uppercase();
@@ -283,7 +315,39 @@ pub fn check_name(name: &[u8], fs: FsKind) -> Result<(), Refusal> {
                 .is_some_and(|d| d.len() == 1 && d.as_bytes()[0].is_ascii_digit() && d != "0")
         };
         if WINDOWS_RESERVED.contains(&base.as_str()) || numbered("COM") || numbered("LPT") {
-            return no("That name is kept for Windows itself on this drive.");
+            return no(if fs == FsKind::Archive {
+                "That name is kept for Windows itself, so Windows could not open it."
+            } else {
+                "That name is kept for Windows itself on this drive."
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Whether a new name may be made in `dir`: not when something there has that name, nor a
+/// name that differs only in capitals (ruling N2; Windows sees those as one name).
+pub fn name_is_free(dir: &fsread::Folder, name: &[u8]) -> Result<(), Refusal> {
+    let names = dir
+        .names_up_to(MOST_NAMES)
+        .map_err(|e| Refusal::new(format!("The folder cannot be read ({e}).")))?
+        .ok_or_else(|| Refusal::new("The folder holds too many names to check the new one."))?;
+    let key = db::name_key(name);
+    for (there, kind) in names {
+        if there == name {
+            return Err(Refusal::new(match kind {
+                Some(fsread::Kind::Folder) => format!(
+                    "{} is there already. Open it instead of making it as a new folder.",
+                    db::lossy(name)
+                ),
+                _ => format!("There is already a file named {} there.", db::lossy(name)),
+            }));
+        }
+        if db::name_key(&there) == key {
+            return Err(Refusal::new(format!(
+                "{} is there already. Names that differ only in capitals cannot be told apart from Windows.",
+                db::lossy(&there)
+            )));
         }
     }
     Ok(())
@@ -502,15 +566,15 @@ mod tests {
     fn new_names_follow_the_rules_of_the_file_system() {
         let unix = FsKind::Unix;
         let win = FsKind::Windows(WinFs::Exfat);
-        for ok in [
-            &b"a.jpg"[..],
-            b"Trip 2019",
-            b"CON",
-            b"a:b",
-            b"x.",
-            &[0xff, 0xfe],
-        ] {
+        // Ruling Q(e) (changed in the 2b fix round): a typed name that is not plain text is
+        // refused on every file system; [0xff, 0xfe] moved from the names allowed on Unix.
+        for ok in [&b"a.jpg"[..], b"Trip 2019", b"CON", b"a:b", b"x."] {
             assert!(check_name(ok, unix).is_ok(), "{ok:?}");
+        }
+        for fs in [unix, win] {
+            assert!(check_name(&[0xff, 0xfe], fs).is_err());
+            assert!(check_name("a\u{202E}b".as_bytes(), fs).is_err());
+            assert!(check_name("a\u{85}b".as_bytes(), fs).is_err());
         }
         for bad in [
             &b""[..],
@@ -549,6 +613,42 @@ mod tests {
         }
         for ok in [&b"COM0"[..], b"COM10", b"Console", b"a.jpg"] {
             assert!(check_name(ok, win).is_ok(), "{ok:?}");
+        }
+    }
+
+    /// Ruling N2: a name typed for the Archive follows the Windows rules too, is plain text,
+    /// and holds no control character and no mark that turns the direction of writing.
+    #[test]
+    fn typed_archive_names_follow_the_windows_rules_and_are_plain_text() {
+        let archive = FsKind::Archive;
+        for ok in [
+            &b"a.jpg"[..],
+            "Trip 2019".as_bytes(),
+            "Ma\u{f1}ana".as_bytes(),
+            b"COM0",
+        ] {
+            assert!(check_name(ok, archive).is_ok(), "{ok:?}");
+        }
+        for (bad, words) in [
+            (&b"con"[..], "kept for Windows"),
+            (b"Aux.txt", "kept for Windows"),
+            (b"a:b", "Windows cannot open it"),
+            (b"a\\b", "Windows cannot open it"),
+            (b"x.", "Windows cannot open it"),
+            (&[0xff, 0xfe], "plain text"),
+            ("a\u{85}b".as_bytes(), "control characters"),
+            (b"a\tb", "control characters"),
+            ("a\u{61C}b".as_bytes(), "direction of writing"),
+            ("a\u{200E}b".as_bytes(), "direction of writing"),
+            ("a\u{200F}b".as_bytes(), "direction of writing"),
+            ("a\u{202A}b".as_bytes(), "direction of writing"),
+            ("a\u{202E}b".as_bytes(), "direction of writing"),
+            ("a\u{2066}b".as_bytes(), "direction of writing"),
+            ("a\u{2069}b".as_bytes(), "direction of writing"),
+            (b".TidyDrive-SafeBin", "kept for TidyDrive"),
+        ] {
+            let e = check_name(bad, archive).expect_err(&format!("{bad:?}"));
+            assert!(e.text.contains(words), "{bad:?}: {}", e.text);
         }
     }
 

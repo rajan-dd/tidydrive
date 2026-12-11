@@ -27,8 +27,8 @@ pub(crate) use browse::ArchivePaths;
 pub use browse::browse;
 pub(crate) use helper::folder_name;
 pub use helper::{
-    Away, ask, busy_on, call, copy_by_id, find_part, forget_list, fresh_list, list, listed_part,
-    part_key, shown_name,
+    Away, ask, busy_on, call, copy_by_id, find_part, forget_list, fresh_list, fresh_list_to_look,
+    last_copy_by, list, listed_part, part_key, shown_name,
 };
 pub(crate) use scan::list_into;
 pub use scan::{new_scan, run_scan, stop, unfinished};
@@ -51,12 +51,20 @@ const SYSTEM: [&[u8]; 8] = [
 /// Our own files in the middle of being made; Archive scans pass them by.
 pub(crate) const PART: &[u8] = crate::scan::walk::PART_FILE;
 
+/// Whether a walk of a drive passes this name by: the system folders at the drive's top. One
+/// rule for the list a scan or copy makes and the count of a choice (design review 2b #4).
+pub(crate) fn passed_by(rel: &[u8], name: &[u8]) -> bool {
+    rel.is_empty() && SYSTEM.contains(&name)
+}
+
 /// Whether a drive path holds a name the Archive keeps for TidyDrive itself: a part-file, the
 /// Safe Bin or `.zfs`. Such a file is never copied in: Archive scans would pass it by, and a
-/// part-file's name could be taken for one of our own.
+/// part-file's name could be taken for one of our own. In any letter case, as the places match
+/// them (`places::ours`, ruling I): on a share that ignores case ".TidyDrive-SafeBin" is the
+/// Safe Bin itself (safety review 2b #4).
 pub(crate) fn reserved(rel: &[u8]) -> bool {
     rel.split(|b| *b == b'/')
-        .any(|n| n.starts_with(PART) || crate::scan::walk::LEFT_OUT.contains(&n))
+        .any(|n| n.starts_with(PART) || crate::places::ours(n))
 }
 
 pub const TABLES: &str = "
@@ -88,11 +96,12 @@ CREATE TABLE IF NOT EXISTS drive_copies(
   message TEXT NOT NULL DEFAULT '', step TEXT NOT NULL DEFAULT '',
   copied_bytes INTEGER NOT NULL DEFAULT 0, own_scan INTEGER, by_size INTEGER NOT NULL DEFAULT 0,
   by_quick INTEGER NOT NULL DEFAULT 0, by_full INTEGER NOT NULL DEFAULT 0,
-  part_name BLOB, part_dev INTEGER, part_ino INTEGER, who_key TEXT NOT NULL DEFAULT '');
+  part_name BLOB, part_dev INTEGER, part_ino INTEGER, who_key TEXT NOT NULL DEFAULT '',
+  picked INTEGER NOT NULL DEFAULT 0, pick TEXT);
 ";
 
-/// Said by the places when a drive's mount folder is a link: it is not followed (the words of
-/// `places::LINK`).
+/// Said by the places, Scan and Copy to Archive alike when a drive's mount folder is a link:
+/// it is not followed (the words of `places::LINK`; ruling Q(d), design review 2b #9).
 pub const MOUNT_LINK: &str =
     "The drive's folder is a shortcut (link). TidyDrive does not follow links.";
 
@@ -121,42 +130,81 @@ pub(crate) fn stopping(conn: &Connection, table: &str, id: i64, gate: &Gate) -> 
     Ok(state_of(conn, table, id)? == "stopping")
 }
 
-/// Opens a drive's folder for reading, only below the drives' own place. Each name below that
-/// place is opened without following a symlink, and the folder must be a mount of its own: a
-/// folder on the same device as the place for drives is an empty mount folder (the drive is
-/// gone), and reading it would call the drive "all in the Archive" (06-tests rule 5).
-pub(crate) fn open_drive(config: &Config, path: &str) -> Result<Folder> {
-    use std::os::unix::ffi::OsStrExt;
+/// A drive's path is not one name inside the place for drives.
+pub const NOT_IN_PLACE: &str = "That drive is not open in TidyDrive's place for drives.";
+/// The drive's folder cannot be opened.
+pub const DRIVE_GONE: &str = "The drive cannot be opened. Was it unplugged?";
+/// The drive's folder is an empty mount folder: on the device of the place for drives.
+pub const NOTHING_MOUNTED: &str =
+    "The drive's folder holds no drive: nothing is mounted there. Was it unplugged?";
+/// The drive's folder is on the Archive's device.
+pub const ON_ARCHIVE_DISK: &str = "The drive's folder is on the Archive's own disk.";
+
+/// The one name of a drive's mount folder inside the place for drives, from the helper's path:
+/// exactly one plain name below `drives.root`, nothing deeper, no `..`.
+pub fn mount_name(config: &Config, path: &str) -> Result<String> {
     if !under(&config.drives.root, path) {
-        return refuse("That drive is not open in TidyDrive's place for drives.");
+        return refuse(NOT_IN_PLACE);
     }
-    let gone = || {
-        anyhow::Error::new(Refusal::new(
-            "The drive cannot be opened. Was it unplugged?",
-        ))
-    };
     let rest = Path::new(path)
         .strip_prefix(&config.drives.root)
-        .map_err(|_| gone())?;
-    let top = Folder::open_path(&config.drives.root).map_err(|_| gone())?;
-    let mut at = top.open_self().map_err(|_| gone())?;
-    for part in rest.components() {
-        let std::path::Component::Normal(name) = part else {
-            return refuse("That drive is not open in TidyDrive's place for drives.");
-        };
-        let name = name.as_bytes();
-        if at.stat(name).is_ok_and(|st| st.kind == Kind::Symlink) {
-            // Scan and Copy to Archive keep their words (an earlier stage's test pins them) until
-            // the one drive opening of 2b (design review F3) gives both the words of MOUNT_LINK.
-            return refuse("The drive's folder is a symlink, so it is not read.");
-        }
-        at = at.open(name).map_err(|_| gone())?;
+        .map_err(|_| Refusal::new(NOT_IN_PLACE))?;
+    let mut parts = rest.components();
+    match (parts.next(), parts.next()) {
+        (Some(std::path::Component::Normal(name)), None) => Ok(name.to_string_lossy().into_owned()),
+        _ => refuse(NOT_IN_PLACE),
     }
-    let dev = at.stat_self().map_err(|_| gone())?.dev;
-    if dev == top.stat_self().map_err(|_| gone())?.dev && !fake_mount(path) {
-        return refuse(
-            "The drive's folder holds no drive: nothing is mounted there. Was it unplugged?",
-        );
+}
+
+/// THE opening of a drive's top, for the places, Scan and Copy to Archive alike (design review
+/// F3). The place for drives is opened once, then the drive's one folder name without following
+/// a link; it must be a mount of its own: not on the device of the place for drives (an empty
+/// mount folder means the drive is gone, and reading it would call the drive "all in the
+/// Archive", 06-tests rule 5) and not on the Archive's device. A mount folder that is a link
+/// is refused with `MOUNT_LINK`.
+pub fn open_top(
+    config: &Config,
+    path: &str,
+) -> Result<(crate::fsread::Folder, crate::fsread::Facts)> {
+    use crate::fsread;
+    let name = mount_name(config, path)?;
+    let gone = || anyhow::Error::new(Refusal::new(DRIVE_GONE));
+    let drives_top = fsread::Folder::open_path(&config.drives.root).map_err(|_| gone())?;
+    match drives_top.stat(name.as_bytes()) {
+        Ok(f) if f.kind == fsread::Kind::Symlink => return refuse(MOUNT_LINK),
+        Ok(f) if f.kind == fsread::Kind::Folder => {}
+        _ => return Err(gone()),
+    }
+    let top = drives_top
+        .open_folder(name.as_bytes())
+        .map_err(|_| gone())?;
+    let facts = top.facts().map_err(|_| gone())?;
+    let fake = fake_mount(&config.drives.root.join(&name).to_string_lossy());
+    if !fake && facts.dev == drives_top.facts().map_err(|_| gone())?.dev {
+        return refuse(NOTHING_MOUNTED);
+    }
+    let archive = fsread::Folder::open_path(&config.root.path)
+        .and_then(|f| f.facts())
+        .map(|f| f.dev)
+        .ok();
+    if !fake && archive == Some(facts.dev) {
+        return refuse(ON_ARCHIVE_DISK);
+    }
+    Ok((top, facts))
+}
+
+/// A drive's top as a folder Scan and Copy to Archive read files with: the checks of
+/// `open_top`, then the same one name opened again (never through a link), which must be the
+/// very folder the checks saw.
+pub(crate) fn open_drive(config: &Config, path: &str) -> Result<Folder> {
+    let (_, seen) = open_top(config, path)?;
+    let gone = || anyhow::Error::new(Refusal::new(DRIVE_GONE));
+    let name = mount_name(config, path)?;
+    let top = Folder::open_path(&config.drives.root).map_err(|_| gone())?;
+    let at = top.open(name.as_bytes()).map_err(|_| gone())?;
+    let st = at.stat_self().map_err(|_| gone())?;
+    if (st.dev, st.ino) != (seen.dev, seen.ino) {
+        return Err(gone());
     }
     Ok(at)
 }

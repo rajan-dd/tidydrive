@@ -13,8 +13,10 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::sync::Arc;
 
-/// So many marked rows at most in one question.
-const MOST_MARKED: usize = 50_000;
+/// So many ticks and unticks at most in one question, as for a drive's choice (10 A).
+const MOST_MARKED: usize = crate::drive_copy::pick::MOST_RULES;
+/// The body of one question at most (10 A): 256 KiB.
+const MOST_BODY: usize = 256 * 1024;
 
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
@@ -25,7 +27,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/search", get(search))
         .route(
             "/api/selection",
-            post(selection).layer(DefaultBodyLimit::max(MOST_MARKED * 24)),
+            post(selection).layer(DefaultBodyLimit::max(MOST_BODY)),
         )
 }
 
@@ -139,18 +141,40 @@ struct Marked {
     files: Vec<i64>,
     #[serde(default)]
     dirs: Vec<i64>,
+    /// Unticked inside ticked folders (10 A).
+    #[serde(default, rename = "exFiles")]
+    ex_files: Vec<i64>,
+    #[serde(default, rename = "exDirs")]
+    ex_dirs: Vec<i64>,
 }
 
-async fn selection(State(app): Shared, Json(m): Json<Marked>) -> Answer {
+async fn selection(
+    State(app): Shared,
+    m: Result<Json<Marked>, axum::extract::rejection::JsonRejection>,
+) -> Answer {
+    // A body over the limit is too many ticks too, in the same words (design review 2b #7).
+    let Json(m) = m.map_err(|e| {
+        if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            problem(StatusCode::BAD_REQUEST, crate::drive_copy::pick::TOO_MANY)
+        } else {
+            problem(e.status(), &e.body_text())
+        }
+    })?;
     with_db(&app, move |conn, app| {
-        if m.files.len() + m.dirs.len() > MOST_MARKED {
+        if m.files.len() + m.dirs.len() + m.ex_files.len() + m.ex_dirs.len() > MOST_MARKED {
             return Err(problem(
                 StatusCode::BAD_REQUEST,
-                "Too many marked rows. Mark whole folders instead.",
+                crate::drive_copy::pick::TOO_MANY,
             ));
         }
         let away = Away::new(&app.config.root);
-        Ok(Json(view(conn, app)?.selection(&away, &m.files, &m.dirs)?))
+        Ok(Json(view(conn, app)?.selection(
+            &away,
+            &m.files,
+            &m.dirs,
+            &m.ex_files,
+            &m.ex_dirs,
+        )?))
     })
     .await
 }

@@ -8,6 +8,7 @@
   import StatusLine from "./StatusLine.svelte";
   import Palette, { type Command } from "./Palette.svelte";
   import Panel from "./Panel.svelte";
+  import { selection } from "../selection.svelte";
 
   // One engine for Two panels and for By folder; `dir` opens a folder in the second panel.
   let { preset, dir = null, me = null }: { preset: "panels" | "byfolder"; dir?: number | null; me?: Me | null } = $props();
@@ -64,7 +65,8 @@
     },
     ...(mayMerge ? [{ name: "Merge this side's folder into the one opposite", key: "Shift+F5", run: merge }] : []),
     { name: "Go to the top folder", run: () => p.open(p.active, 0) },
-    { name: "Clear marks", key: "Alt+U", run: () => p.clear() },
+    { name: "Tick all", key: "Alt+A", run: () => document.querySelector<HTMLButtonElement>("[data-panel][data-active] .tick-all")?.click() },
+    { name: "Clear ticks", key: "Alt+U", run: () => selection.clear() },
     { name: "Open the Plan", run: () => (location.hash = "#/plan") },
     { name: "Go to Main folders", run: () => (location.hash = "#/homes") },
     { name: "Go to Findings", run: () => (location.hash = "#/findings") },
@@ -75,7 +77,7 @@
 
   const help = byFolder
     ? "Each file has one badge: KEEP, EXTRA, ONLY COPY, PLEASE CHECK or BOTH. A hollow badge means probably."
-    : "One badge for each row, and a grey word for where else it is. A diamond before a folder: everything inside is an only copy. The picker at the top of a panel opens the Archive, a drive or the Safe Bin. Space marks, Tab goes to the other side, typing a name shows only rows with it, F3 previews the file opposite. It only reads.";
+    : "One badge for each row, and a grey word for where else it is. A diamond before a folder: everything inside is an only copy. The picker at the top of a panel opens the Archive, a drive or the Safe Bin. Space ticks, Tab goes to the other side, typing a name shows only rows with it, F3 previews the file opposite. It only reads.";
 
   function found(f: Found) {
     if (f.kind === "folder") p.open(p.active, f.id, "", true);
@@ -98,7 +100,7 @@
     {#if !narrow || p.active === 1}<Panel {p} i={1} counts={byFolder} labels={byFolder} />{/if}
   </div>
   <StatusLine {p} />
-  <ActionBar {p} />
+  <ActionBar {me} acted={() => p.reload()} />
 </div>
 
 {#if merging && me}

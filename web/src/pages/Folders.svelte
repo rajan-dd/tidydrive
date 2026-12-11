@@ -10,6 +10,10 @@
   import Mark, { MARK_WORDS, type MarkName } from "./Mark.svelte";
   import Palette from "./Palette.svelte";
   import Preview from "./Preview.svelte";
+  import ActionBar from "./ActionBar.svelte";
+  import { tri } from "../tribox";
+  import { otherChanges } from "../decide";
+  import { archiveKey, hexKey, selection, type TickRef } from "../selection.svelte";
   import { leftWords, places, stateWords } from "../places.svelte";
 
   // The first screen: the tree with one mark for each folder on the left, what is in the folder
@@ -132,22 +136,31 @@
     };
   });
 
+  /** False once the page is left: an answer that comes after that is not read into it (it
+   *  would read values of a page that is gone, Svelte's derived_inert warning). */
+  let alive = true;
+  $effect(() => () => {
+    alive = false;
+  });
+
   async function readFolder(id: number) {
     // The contents first, the proof as soon as it is here: neither waits for the other.
     const proofCame = get<Proof>(`/api/tree/${id}/proof`, true).then(
       (p) => {
-        if (currentId === null || id === currentId) proof = p;
+        if (alive && (currentId === null || id === currentId)) proof = p;
       },
-      (e) => (problem = problemText(e)),
+      (e) => {
+        if (alive) problem = problemText(e);
+      },
     );
     try {
       const r = await get<TreeRows>(`/api/tree/${id}/rows`, true);
-      if (currentId !== null && id !== currentId) return;
+      if (!alive || (currentId !== null && id !== currentId)) return;
       rows = r;
       shownRows = r.rows;
       problem = "";
     } catch (e) {
-      problem = problemText(e);
+      if (alive) problem = problemText(e);
     }
     await proofCame;
   }
@@ -524,6 +537,44 @@
     return r.note ?? "";
   }
 
+  // ---- Ticks (10 A): the one selection of the page ----
+
+  /** The Archive folder on show, as a tick key ("" is the top). */
+  const hereKey = $derived(current ? (current.top ? "" : current.folder.path) : null);
+
+  function tickBox(place: string, key: string | null, ref: TickRef) {
+    void selection.version;
+    if (key === null) return { st: "none" as const, now: () => "none" as const, go: () => {} };
+    return {
+      st: selection.state(place, key, ref.kind === "folder"),
+      /** Read again by the box itself (`tri`), so a click never leaves a tick that is not there. */
+      now: () => selection.state(place, key, ref.kind === "folder"),
+      go: () => {
+        if (selection.toggle(place, key, ref)) light(".action-bar");
+      },
+    };
+  }
+
+  /** A row's keys: Enter opens it, Space ticks it (10 A). */
+  function rowKey(e: KeyboardEvent, open: (() => void) | null, tickIt?: () => void) {
+    if (e.key === "Enter" && open) open();
+    else if (e.key === " " && tickIt) {
+      e.preventDefault();
+      tickIt();
+    }
+  }
+
+  /** Tick all · Alt+A: the folder shown, as one tick (10 A). */
+  function tickAll() {
+    let dropped: boolean;
+    if (onDrive && placeId) {
+      dropped = selection.set(placeId, hexKey(rel), { kind: "folder", rel, name: driveName || places.name(placeId) }, true);
+    } else if (current && hereKey !== null) {
+      dropped = selection.set("archive", hereKey, { kind: "folder", id: current.folder.id, name: current.top ? places.name("archive") : current.folder.path }, true);
+    } else return;
+    if (dropped) light(".action-bar");
+  }
+
   // ---- Words ----
 
   const cur = $derived(current?.folder ?? null);
@@ -602,6 +653,10 @@
   Nothing moves without a Plan.
 </p>
 
+{#snippet tickAllButton()}
+  <button class="small quiet tick-all" data-key="Alt+A" aria-label="Tick all" title="Tick everything in this folder · Alt+A" onclick={tickAll}><Icon name="checks" /><span class="tick-word">Tick all</span></button>
+{/snippet}
+
 {#each notes as n (n.id)}
   <div class="person-note" role="status">
     <Icon name="info" />
@@ -642,6 +697,7 @@
         {@const w = would.get(n.id)}
         {@const s = folderSaid(n, l.parentWhole, w)}
         {@const sz = sizeOf(n)}
+        {@const t = tickBox("archive", n.path, { kind: "folder", id: n.id, name: n.name })}
         <div
           class={["tr", n.id === currentId && "sel", pair?.id === n.id && "sel2", picking && n.id !== currentId && "pickable", lit.has(n.id) && "lit", w !== undefined && w !== n.roll.mark && "ring", decide?.node.id === n.id && "deciding", l.parentWhole && "cov"]}
           role="treeitem"
@@ -657,6 +713,7 @@
           <button class="cv" tabindex="-1" aria-label={open.has(n.id) ? "Close" : "Open"} disabled={!n.more} onclick={(e) => toggle(n.id, e)}>
             {#if n.more}<svg viewBox="0 0 24 24" aria-hidden="true"><path d={open.has(n.id) ? "M6 9l6 6 6-6" : "M9 6l6 6-6 6"} /></svg>{/if}
           </button>
+          <input class="tick" type="checkbox" tabindex="-1" {@attach tri(t.now)} aria-label={`Tick ${n.name}`} onclick={(e) => { e.stopPropagation(); t.go(); }} />
           <span class="mk"><Mark name={s.mark} /></span>
           <span class="nm">{n.name}</span>
           <span class="w">{#if s.bold}<b>{s.bold}</b>{/if}{s.text}</span>
@@ -699,6 +756,7 @@
         {#if d.open}
           {#each driveLines(d.id) as l (l.rel)}
             {@const lk = `${d.id}|${l.rel}`}
+            {@const t = tickBox(d.id, hexKey(l.rel), { kind: "folder", rel: l.rel, name: l.name })}
             <div
               class={["tr", placeId === d.id && rel === l.rel && "sel"]}
               role="treeitem"
@@ -713,6 +771,7 @@
               <button class="cv" tabindex="-1" aria-label={driveOpen[lk] ? "Close" : "Open"} disabled={!l.more} onclick={(e) => toggleDrive(d.id, l.rel, e)}>
                 {#if l.more}<svg viewBox="0 0 24 24" aria-hidden="true"><path d={driveOpen[lk] ? "M6 9l6 6 6-6" : "M9 6l6 6-6 6"} /></svg>{/if}
               </button>
+              <input class="tick" type="checkbox" tabindex="-1" {@attach tri(t.now)} aria-label={`Tick ${l.name}`} onclick={(e) => { e.stopPropagation(); t.go(); }} />
               <span class="mk"><Icon name="folder" /></span>
               <span class="nm">{l.name}</span>
               <span class="w"></span>
@@ -739,12 +798,15 @@
         {/snippet}
         {#snippet tail()}
           {#if driveList}<span class="g">{plural(driveList.total, "thing", "things")}{driveList.writable ? "" : " · read-only"}</span>{/if}
+          {@render tickAllButton()}
         {/snippet}
       </Crumbs>
       <div class="rows">
         {#each driveRows as r (r.rel)}
           {#if r.kind === "folder"}
-            <a class="row" href={`#/folders/${placeId}/${r.rel}`} data-row>
+            {@const t = tickBox(placeId ?? "", hexKey(r.rel), { kind: "folder", rel: r.rel, name: r.name })}
+            <a class={["row", t.st !== "none" && "ticked"]} href={`#/folders/${placeId}/${r.rel}`} data-row onkeydown={(e) => rowKey(e, null, t.go)}>
+              <input class="tick" type="checkbox" {@attach tri(t.now)} aria-label={`Tick ${r.name}`} onclick={(e) => { e.stopPropagation(); t.go(); }} />
               <span class="fi"><Icon name="folder" /></span>
               <span class="n">{r.name}</span>
               <span class="w"></span>
@@ -752,7 +814,9 @@
               <span class="g sz"></span>
             </a>
           {:else}
-            <div class={["row q", driveFile?.rel === r.rel && "sel", r.kind !== "file" && "gone"]} role="button" data-row tabindex="0" onclick={() => (driveFile = r)} onkeydown={(e) => e.key === "Enter" && (driveFile = r)}>
+            {@const t = r.kind === "file" ? tickBox(placeId ?? "", hexKey(r.rel), { kind: "file", rel: r.rel, name: r.name }) : null}
+            <div class={["row q", driveFile?.rel === r.rel && "sel", r.kind !== "file" && "gone", t && t.st !== "none" && "ticked"]} role="button" data-row tabindex="0" onclick={() => (driveFile = r)} onkeydown={(e) => rowKey(e, () => (driveFile = r), t?.go)}>
+              {#if t}<input class="tick" type="checkbox" {@attach tri(t.now)} aria-label={`Tick ${r.name}`} onclick={(e) => { e.stopPropagation(); t.go(); }} />{:else}<span class="tick"></span>{/if}
               <span class="fi"><Icon name={r.kind === "link" ? "link" : r.kind === "other" ? "warn" : "file"} /></span>
               <span class="n">{r.name}</span>
               <span class="w">{driveWords(r)}</span>
@@ -785,6 +849,7 @@
         {/snippet}
         {#snippet tail()}
           <span class="g">{#if filesOf(current.folder.roll) === 0 && current.folder.roll.binned > 0}{plural(current.folder.roll.binned, "file", "files")} in the Safe Bin · {size(current.folder.roll.binnedBytes)}{:else}{plural(filesOf(current.folder.roll), "file", "files")} · {size(current.folder.roll.bytes)}{/if}</span>
+          {@render tickAllButton()}
         {/snippet}
       </Crumbs>
       {@const r = current.folder.roll}
@@ -857,7 +922,9 @@
       <div class="rows">
         {#each folderRows as n (n.id)}
           {@const s = folderSaid(n, r.mark === "whole")}
-          <div class={["row", lit.has(n.id) && "lit"]} role="button" data-row tabindex="0" onclick={() => go(n.id)} onkeydown={(e) => e.key === "Enter" && go(n.id)}>
+          {@const t = tickBox("archive", hereKey === null ? null : archiveKey(hereKey, n.name), { kind: "folder", id: n.id, name: n.name })}
+          <div class={["row", lit.has(n.id) && "lit", t.st !== "none" && "ticked"]} role="button" data-row tabindex="0" onclick={() => go(n.id)} onkeydown={(e) => rowKey(e, () => go(n.id), t.go)}>
+            <input class="tick" type="checkbox" {@attach tri(t.now)} aria-label={`Tick ${n.name}`} onclick={(e) => { e.stopPropagation(); t.go(); }} />
             <span class="fi"><Mark name={s.mark} /></span>
             <span class="n">{n.name}</span>
             <span class="w">{#if s.bold}<b>{s.bold}</b>{/if}{s.text}</span>
@@ -869,7 +936,9 @@
           <div class="sec"><Mark name="only" small />Only here · {plural(rows?.onlyHere ?? onlyRows.length, "file", "files")} · these stay</div>
           {#each showAllOnly ? onlyRows : onlyRows.slice(0, 12) as f (f.id)}
             {@const fr = f as TreeFile}
-            <div class={["row q", file?.id === fr.id && "sel"]} role="button" data-row tabindex="0" onclick={() => (file = fr)} onkeydown={(e) => e.key === "Enter" && (file = fr)}>
+            {@const t = tickBox("archive", hereKey === null ? null : archiveKey(hereKey, fr.name), { kind: "file", id: fr.id, name: fr.name })}
+            <div class={["row q", file?.id === fr.id && "sel", t.st !== "none" && "ticked"]} role="button" data-row tabindex="0" onclick={() => (file = fr)} onkeydown={(e) => rowKey(e, () => (file = fr), t.go)}>
+              <input class="tick" type="checkbox" {@attach tri(t.now)} aria-label={`Tick ${fr.name}`} onclick={(e) => { e.stopPropagation(); t.go(); }} />
               <span class="fi"><Icon name="file" /></span>
               <span class="n">{fr.name}</span>
               <span class="w"></span>
@@ -885,7 +954,9 @@
           {#if onlyRows.length}<div class="sec"><Mark name="whole" small />Also kept elsewhere · {plural(otherFiles.length, "file", "files")}</div>{/if}
           {#each otherFiles as f (f.id)}
             {@const fr = f as TreeFile}
-            <div class={["row q", file?.id === fr.id && "sel", fr.state === "binned" && "gone"]} role="button" data-row tabindex="0" onclick={() => (file = fr)} onkeydown={(e) => e.key === "Enter" && (file = fr)}>
+            {@const t = tickBox("archive", hereKey === null ? null : archiveKey(hereKey, fr.name), { kind: "file", id: fr.id, name: fr.name })}
+            <div class={["row q", file?.id === fr.id && "sel", fr.state === "binned" && "gone", t.st !== "none" && "ticked"]} role="button" data-row tabindex="0" onclick={() => (file = fr)} onkeydown={(e) => rowKey(e, () => (file = fr), t.go)}>
+              <input class="tick" type="checkbox" {@attach tri(t.now)} aria-label={`Tick ${fr.name}`} onclick={(e) => { e.stopPropagation(); t.go(); }} />
               <span class="fi"><Icon name="file" /></span>
               <span class="n">{fr.name}</span>
               <span class="w">{fileWords(fr)}</span>
@@ -1062,11 +1133,13 @@
   </aside>
 </div>
 
+<ActionBar {me} acted={() => void again()} />
+
 <div class="st">
   {#if summary?.next && !viewer && !onDrive}
     <button class="ib next" onclick={() => go(summary.next!.id)}>Next: decide {summary.next.name}{summary.next.bytes ? ` · up to ${size(summary.next.bytes)}` : ""}<Icon name="next" /></button>
   {/if}
-  <p class={["msg", messageBad && "bad", !message && !picking && !(target && currentId !== target.id) && !viewer && !onDrive && "none"]} role="status" aria-live="polite">
+  <p title={message || undefined} class={["msg", messageBad && "bad", !message && !picking && !(target && currentId !== target.id) && !viewer && !onDrive && "none"]} role="status" aria-live="polite">
     {#key message}
       <span class="pop-in">
         {#if onDrive && !message}<span class="muted">{drive?.writable ? `Changes are allowed on ${driveName}.` : `TidyDrive only reads ${driveName || "this drive"}.`}{driveFile ? "" : " Press a file to see it."}</span>{:else if picking && cur}Press the folder to merge with <b>{cur.name}</b>. Esc stops.{:else if message}{message}{:else if target && currentId !== target.id}The whole copy starts at <b>{target.said}</b>. Handle it there, in one step.{:else if viewer}You can look; changes are for {me.ownerName}.{:else if !summary?.next}<span class="muted">{cur ? "The mark of each folder is explained on the right." : "Press a folder to see why it has its mark."}</span>{/if}
@@ -1093,10 +1166,10 @@
     {:else}
       <p>{d.node.suggested ? "TidyDrive suggests it. " : ""}{d.preview.changes.length > 1 ? "What would change (dashed on the left):" : "No other folder would change."}</p>
       <ul>
-        {#each d.preview.changes.filter((c) => c.id !== d.node.id).slice(0, 5) as c (c.id)}
+        {#each otherChanges(d.preview.changes, d.node.id).slice(0, 5) as c (c.id)}
           <li>
             <Mark name={c.after === "whole" ? "whole-q" : c.after === "partly" ? "part-q" : markName(c.after)} small />
-            <span title={c.name}>{c.name}{c.after === "whole" ? " becomes a whole copy" : c.after === "partly" ? `: ${plural(c.inMainAfter - c.inMainBefore, "of its files becomes a copy", "of its files become copies")}` : ` becomes ${MARK_WORDS[markName(c.after)]}`}</span>
+            <span title={c.said}>{c.said}{c.after === "whole" ? " becomes a whole copy" : c.after === "partly" ? `: ${plural(c.inMainAfter - c.inMainBefore, "of its files becomes a copy", "of its files become copies")}` : ` becomes ${MARK_WORDS[markName(c.after)]}`}</span>
           </li>
         {:else}
           <li class="muted">No other folder changes its mark.</li>
@@ -1120,7 +1193,7 @@
 {/if}
 
 {#if palette}
-  <Palette commands={[]} found={(f) => { palette = false; go(f.kind === "folder" ? f.id : f.dir); }} close={() => (palette = false)} />
+  <Palette commands={[{ name: "Tick all", key: "Alt+A", run: tickAll }, { name: "Clear ticks", key: "Alt+U", run: () => selection.clear() }]} found={(f) => { palette = false; go(f.kind === "folder" ? f.id : f.dir); }} close={() => (palette = false)} />
 {/if}
 
 <style>
@@ -1209,11 +1282,14 @@
   .row:hover { background: var(--sunk); }
   .row.sel { background: var(--accent-soft); }
   .row.lit { animation: litrow 2.4s ease-out; }
+  .row.ticked { background: var(--accent-soft); }
+  .tick { flex: none; margin: 0; width: 1.05rem; height: 1.05rem; }
   .row.gone .n { color: var(--muted); }
   .row .fi { color: var(--muted); display: inline-flex; flex: none; }
   .row .n { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; }
   .row.q .n { font-weight: 500; }
   .row .sz { min-width: 4.4rem; text-align: right; }
+  .tick-all { white-space: nowrap; flex: none; }
   .sec { display: flex; align-items: center; gap: 0.45rem; padding: 0.5rem 0.9rem 0.35rem; font-size: 0.75rem; font-weight: 800; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); border-bottom: 1px solid var(--line); background: var(--sunk); }
   .bd { display: inline-flex; align-items: center; gap: 0.3rem; padding: 0.1rem 0.5rem; border-radius: 7px; background: var(--accent-soft); color: var(--accent); font-size: 0.72rem; font-weight: 800; letter-spacing: 0.05em; white-space: nowrap; text-transform: uppercase; }
   .bd :global(svg) { width: 12px; height: 12px; }
@@ -1262,7 +1338,13 @@
     .tr, .row { min-height: 2.75rem; }
     .st { flex-wrap: wrap; position: sticky; bottom: calc(4.4rem + env(safe-area-inset-bottom)); }
     .st .msg { flex-basis: 100%; order: -1; }
+    /* The bar stays small, so it covers little of the card behind it while it sticks: two
+       lines of words at most (the whole sentence is its title), buttons side by side. */
+    .st .msg { display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
     .st .msg.none { display: none; }
+    /* A bar with nothing in it is not drawn: no empty card over the page (screenshot thread). */
+    .st:has(> .msg.none):not(:has(> button)) { display: none; }
+    .tick-word { display: none; }
     .row .g:not(.sz) { display: none; }
     /* The filter bar fits a 390 px phone with 44 px buttons; on a narrower screen it scrolls. */
     .ph, .prog { gap: 0.3rem; padding-inline: 0.45rem; }
@@ -1273,7 +1355,8 @@
     .st .ib { flex: 1; min-height: 2.75rem; }
     /* Long button words (a folder name, a count) wrap inside the button: the page stays phone wide. */
     .ban > div { min-width: 0; }
-    .st .ib, .ban .btns .ib { flex-basis: 100%; min-width: 0; max-width: 100%; white-space: normal; text-align: left; line-height: 1.25; padding-block: 0.35rem; }
+    .ban .btns .ib { flex-basis: 100%; min-width: 0; max-width: 100%; white-space: normal; text-align: left; line-height: 1.25; padding-block: 0.35rem; }
+    .st .ib { flex: 1 1 9rem; min-width: 0; max-width: 100%; white-space: normal; text-align: left; line-height: 1.25; padding-block: 0.35rem; }
     .nm { max-width: 60%; }
     /* The Decide box ends above the bottom tabs; a long name scrolls inside it. */
     .pop { max-height: calc(100dvh - var(--pop-top) - 4.9rem - env(safe-area-inset-bottom)); }

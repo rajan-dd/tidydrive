@@ -24,24 +24,56 @@ pub const OUTSIDE: &str = "outside your folders";
 
 pub fn seen(conn: &Connection, caller: Caller, access: Access) -> Result<Seen, Problem> {
     let who = who(conn, caller)?;
-    let shared = shared_list(conn)?;
-    let own = own_folders(&who);
-    let scope = match access {
-        Access::Owner | Access::Viewer { everything: true } => Scope(None),
-        _ => scope_from(&own, &shared),
-    };
-    let hidden = crate::db::hidden_keys(conn)?;
-    Ok(Seen {
-        scope,
-        who,
-        access,
-        own,
-        shared,
-        hidden,
-    })
+    Ok(Seen::of(conn, who, access)?)
 }
 
 impl Seen {
+    /// One person's view, for a person known by who they are and what they may do.
+    pub fn of(conn: &Connection, who: Who, access: Access) -> anyhow::Result<Seen> {
+        let shared = shared_list(conn)?;
+        let own = own_folders(&who);
+        let scope = match access {
+            Access::Owner | Access::Viewer { everything: true } => Scope(None),
+            _ => scope_from(&own, &shared),
+        };
+        let hidden = crate::db::hidden_keys(conn)?;
+        Ok(Seen {
+            scope,
+            who,
+            access,
+            own,
+            shared,
+            hidden,
+        })
+    }
+
+    /// The view of the person a stored key stands for now (a job's planner): the owner, or a
+    /// family member with the folders they have now. None for a person not known any more.
+    /// The role is read again from the person's row: someone made a viewer since the key was
+    /// written down is no one here (security confirm R2-1).
+    pub fn of_key(conn: &Connection, key: &str) -> anyhow::Result<Option<Seen>> {
+        if key == "owner" {
+            return Ok(Some(Seen::of(conn, Who::Owner, Access::Owner)?));
+        }
+        let Some(id) = key
+            .strip_prefix("family:")
+            .and_then(|n| n.parse::<i64>().ok())
+        else {
+            return Ok(None);
+        };
+        Ok(match crate::auth::person(conn, id)? {
+            Some((name, folders, crate::auth::Role::Family)) => {
+                let who = Who::Family {
+                    id,
+                    name,
+                    folders: folders.into_iter().map(String::into_bytes).collect(),
+                };
+                Some(Seen::of(conn, who, Access::Family)?)
+            }
+            _ => None,
+        })
+    }
+
     /// At or below a hidden prefix, for anyone but the owner (03 section 10, ruling I: hidden
     /// prefixes are the owner's everywhere, the Safe Bin and drives included).
     pub fn hidden_for_me(&self, path: &[u8]) -> bool {

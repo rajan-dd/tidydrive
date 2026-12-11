@@ -32,6 +32,13 @@ pub fn call(socket: &Path, request: &Value, wait: Duration) -> Result<Value> {
 /// The helper's list, with what this program knows about each part added: the last scan, a
 /// running copy, and whether TidyDrive is busy on it.
 pub fn list(conn: &Connection, config: &Config) -> Result<Value> {
+    list_and(conn, config, true)
+}
+
+/// The helper's list as `list` gives it; with `forget`, what is known about drives gone for a
+/// month is let go too. Only the Drives page lets go (as before 2a): a look at a place only
+/// reads (safety review R2-2).
+fn list_and(conn: &Connection, config: &Config, forget: bool) -> Result<Value> {
     let mut answer = match call(
         &config.drives.socket,
         &json!({"op": "list"}),
@@ -82,7 +89,9 @@ pub fn list(conn: &Connection, config: &Config) -> Result<Value> {
             }
         }
     }
-    forget_old(conn, &here)?;
+    if forget {
+        forget_old(conn, config, &here)?;
+    }
     // For the Scan notice: whether the Archive could take the whole drive.
     let free = Folder::open_path(&config.root.path)
         .ok()
@@ -100,6 +109,15 @@ static LAST: std::sync::Mutex<Option<(std::time::Instant, Value)>> = std::sync::
 
 /// The helper's list as `list` gives it, at most one second old.
 pub fn fresh_list(conn: &Connection, config: &Config) -> Result<Value> {
+    fresh(conn, config, true)
+}
+
+/// The same list for a look at a place: never lets go of anything (safety review R2-2).
+pub fn fresh_list_to_look(conn: &Connection, config: &Config) -> Result<Value> {
+    fresh(conn, config, false)
+}
+
+fn fresh(conn: &Connection, config: &Config, forget: bool) -> Result<Value> {
     {
         let last = LAST.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((at, v)) = last.as_ref()
@@ -108,7 +126,7 @@ pub fn fresh_list(conn: &Connection, config: &Config) -> Result<Value> {
             return Ok(v.clone());
         }
     }
-    let v = list(conn, config)?;
+    let v = list_and(conn, config, forget)?;
     *LAST.lock().unwrap_or_else(|p| p.into_inner()) = Some((std::time::Instant::now(), v.clone()));
     Ok(v)
 }
@@ -120,7 +138,7 @@ pub fn forget_list() {
 
 /// The part with this key in the fresh list (`fresh_list`).
 pub fn listed_part(conn: &Connection, config: &Config, key: &str) -> Result<Value> {
-    let answer = fresh_list(conn, config)?;
+    let answer = fresh_list_to_look(conn, config)?;
     if answer["away"] == Value::Bool(true) {
         return refuse("The drive helper is not running on the server.");
     }
@@ -220,16 +238,40 @@ pub fn shown_name(part: &Value) -> String {
 }
 
 /// A folder name made from a drive's label: no slashes or control characters.
+/// A drive's label as a folder name TidyDrive makes: the dated folder's, and part of a family
+/// member's "From <drive> <day>". Signs Windows cannot use, control characters and marks that
+/// turn the direction of writing become a space, so the name passes `check_name` for the
+/// Archive (ruling N2, security confirm R2-2); a name that still would not is "USB drive".
 pub(crate) fn folder_name(label: &str) -> String {
     let clean: String = label
         .chars()
-        .map(|c| if c == '/' || c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if c == '/'
+                || c.is_control()
+                || "\\:*?\"<>|".contains(c)
+                || matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+            {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect();
-    let clean = clean.trim().trim_start_matches('.').trim().to_string();
-    if clean.is_empty() {
+    let clean: String = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean: String = clean.trim_start_matches('.').chars().take(80).collect();
+    let clean = clean.trim_end_matches(['.', ' ']).trim().to_string();
+    let fine = |n: &str| {
+        crate::places::check_name(n.as_bytes(), crate::places::FsKind::Archive).is_ok()
+            && crate::places::check_name(
+                format!("From {n} 2026-12-11").as_bytes(),
+                crate::places::FsKind::Archive,
+            )
+            .is_ok()
+    };
+    if clean.is_empty() || !fine(&clean) {
         "USB drive".into()
     } else {
-        clean.chars().take(80).collect()
+        clean
     }
 }
 
@@ -240,7 +282,7 @@ pub(super) fn last_scan(conn: &Connection, key: &str) -> Result<Option<Value>> {
                     have_files,have_bytes,empty_files,unread,message,
                     EXISTS(SELECT 1 FROM drive_copies c WHERE c.own_scan=drive_scans.id),
                     by_size,by_quick,by_full
-               FROM drive_scans WHERE drive=?1 ORDER BY id DESC LIMIT 1",
+               FROM drive_scans WHERE drive=?1 AND state<>'partial' ORDER BY id DESC LIMIT 1",
             [key],
             |r| {
                 Ok(json!({
@@ -271,10 +313,11 @@ pub(super) fn copy_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "message": r.get::<_, String>(12)?, "scan": r.get::<_, i64>(13)?,
         "step": r.get::<_, String>(14)?, "copiedBytes": r.get::<_, i64>(15)?,
         "by": {"size": r.get::<_, i64>(16)?, "quick": r.get::<_, i64>(17)?, "full": r.get::<_, i64>(18)?},
+        "picked": r.get::<_, bool>(19)?,
     }))
 }
 
-pub(super) const COPY_COLS: &str = "id,state,created,finished,target,files,bytes,done_files,done_bytes,copied,skipped,failed,message,scan,step,copied_bytes,by_size,by_quick,by_full";
+pub(super) const COPY_COLS: &str = "id,state,created,finished,target,files,bytes,done_files,done_bytes,copied,skipped,failed,message,scan,step,copied_bytes,by_size,by_quick,by_full,picked";
 
 pub(super) fn last_copy(conn: &Connection, key: &str) -> Result<Option<Value>> {
     Ok(conn
@@ -283,6 +326,20 @@ pub(super) fn last_copy(conn: &Connection, key: &str) -> Result<Option<Value>> {
                 "SELECT {COPY_COLS} FROM drive_copies WHERE drive=?1 AND state<>'planned' ORDER BY id DESC LIMIT 1"
             ),
             [key],
+            copy_json,
+        )
+        .optional()?)
+}
+
+/// The newest Copy to Archive of a drive made by one person (design review 2b round 3, NIT B).
+pub fn last_copy_by(conn: &Connection, key: &str, who_key: &str) -> Result<Option<Value>> {
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT {COPY_COLS} FROM drive_copies WHERE drive=?1 AND who_key=?2 AND state<>'planned'
+                  ORDER BY id DESC LIMIT 1"
+            ),
+            [key, who_key],
             copy_json,
         )
         .optional()?)
@@ -312,7 +369,7 @@ pub fn copy_by_id(conn: &Connection, who: &Who, id: i64) -> Result<Option<Value>
 }
 
 /// Lets go of what is known about drives that have not been seen for a month.
-pub(super) fn forget_old(conn: &Connection, here: &[String]) -> Result<()> {
+pub(super) fn forget_old(conn: &Connection, config: &Config, here: &[String]) -> Result<()> {
     let before = db::now() - KEEP_DAYS * 86_400;
     let old: Vec<(i64, String)> = conn
         .prepare("SELECT id,drive FROM drive_scans WHERE coalesce(finished,created)<?1")?
@@ -324,14 +381,30 @@ pub(super) fn forget_old(conn: &Connection, here: &[String]) -> Result<()> {
         }
         conn.execute("DELETE FROM drive_files WHERE scan=?1", [id])?;
         conn.execute(
-            "DELETE FROM drive_scans WHERE id=?1 AND state IN ('done','failed','stopped')",
+            "DELETE FROM drive_scans WHERE id=?1 AND state IN ('done','failed','stopped','partial')",
             [id],
         )?;
     }
-    conn.execute(
-        "DELETE FROM drive_copies WHERE coalesce(finished,created)<?1 AND state IN ('done','failed','stopped','planned')",
-        [before],
-    )?;
+    // A copy whose part-file is still written down keeps its row: the clean-up at start finds
+    // the part-file by it (safety review R2-2).
+    let gone: Vec<i64> = conn
+        .prepare(
+            "SELECT id FROM drive_copies WHERE coalesce(finished,created)<?1 AND state IN ('done','failed','stopped','planned')
+                AND part_name IS NULL",
+        )?
+        .query_map([before], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for id in gone {
+        conn.execute("DELETE FROM drive_copies WHERE id=?1", [id])?;
+        // Its lists go with it: they are in TidyDrive's data folder, never in the Archive
+        // (safety review 2b NIT 6, security review 2b NIT 6).
+        let lists = crate::drive_copy::list_path(config, id);
+        if lists.exists()
+            && let Err(e) = std::fs::remove_dir_all(&lists)
+        {
+            tracing::warn!(copy = id, "its lists stay in the data folder: {e}");
+        }
+    }
     Ok(())
 }
 
@@ -360,4 +433,39 @@ pub fn busy_on(conn: &Connection, keys: &[String]) -> Result<Option<String>> {
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::folder_name;
+    use crate::places::{FsKind, check_name};
+
+    /// Security confirm R2-2: a hostile made-up label still makes a name the Archive takes.
+    #[test]
+    fn a_hostile_drive_label_makes_a_name_the_archive_takes() {
+        for (label, want) in [
+            ("Test Drive", "Test Drive"),
+            ("Cam: \"Trip\" *?<>|\\ 2019", "Cam Trip 2019"),
+            ("Cam\u{202E}gpj.exe", "Cam gpj.exe"),
+            ("Cam\u{2066}\u{200F}\u{061C}x", "Cam x"),
+            ("Cam\tx\u{85}y", "Cam x y"),
+            ("..Cam..", "Cam"),
+            (".tidydrive-safebin", "tidydrive-safebin"),
+            ("CON", "USB drive"),
+            ("", "USB drive"),
+            ("?*:", "USB drive"),
+        ] {
+            let got = folder_name(label);
+            assert_eq!(got, want, "{label:?}");
+            assert!(
+                check_name(got.as_bytes(), FsKind::Archive).is_ok(),
+                "{got:?}"
+            );
+            let from = format!("From {got} 2026-12-11");
+            assert!(
+                check_name(from.as_bytes(), FsKind::Archive).is_ok(),
+                "{from:?}"
+            );
+        }
+    }
 }

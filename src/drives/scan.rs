@@ -272,7 +272,7 @@ pub(crate) fn list_into(
         names.sort();
         let mut below = Vec::new();
         for name in names {
-            if rel.is_empty() && SYSTEM.contains(&name.as_slice()) {
+            if super::passed_by(&rel, &name) {
                 continue;
             }
             let Ok(st) = folder.stat(&name) else {

@@ -389,6 +389,31 @@ async fn put_back(
             }
             None => None,
         };
+        // Hidden prefixes are the owner's when acting too (ruling I, J): a non-owner never puts
+        // back an item below one, even inside their own folders.
+        if !who.is_owner() {
+            let seen = crate::access::seen(conn, caller, access)?;
+            let paths: Vec<(i64, Vec<u8>)> = conn
+                .prepare("SELECT n,path FROM bin_items WHERE batch=?1 AND state='in_bin'")?
+                .query_map([&form.batch], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            let hidden = paths.iter().any(|(n, p)| {
+                form.n.is_none_or(|want| want as i64 == *n)
+                    && folder.as_ref().is_none_or(|f| crate::paths::in_folders([f.as_slice()], p, crate::paths::Top::Everything))
+                    && who.may_touch(p)
+                    && seen.hidden_for_me(p)
+            });
+            if hidden {
+                return Err(problem(
+                    StatusCode::FORBIDDEN,
+                    &format!(
+                        "This is in a folder kept for {}. {}",
+                        app.engine.owner(),
+                        app.engine.ask_owner()
+                    ),
+                ));
+            }
+        }
         let target = match (form.n, &folder) {
             (Some(n), _) => Target::Item(&form.batch, n),
             (None, Some(f)) => Target::Under(&form.batch, f),

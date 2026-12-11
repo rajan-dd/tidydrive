@@ -1,0 +1,257 @@
+<script module lang="ts">
+  export interface CopyPlanAnswer {
+    id: number;
+    target: string;
+    targetShown: string;
+    targetNew: string[];
+    picked: boolean;
+    lastTarget: { dir: number; shown: string } | null;
+    chosen: { files: number; bytes: number } | null;
+    scanned: boolean;
+    used: number | null;
+    need: number;
+    files: number;
+    bytes: number;
+    have: number;
+    empty: number;
+    unread: number;
+    free: number;
+    enough: boolean;
+    lines: string[];
+    problem: string | null;
+  }
+  /** What the page needs to know of the drive's last copy. */
+  export interface CopyEnd {
+    id: number;
+    state: string;
+    target: string;
+    failed: number;
+    message: string;
+    picked?: boolean;
+  }
+  export type Choice = { include: string[]; exclude: string[] };
+</script>
+
+<script lang="ts">
+  import { problemText, send, type Me } from "../api";
+  import { tick } from "svelte";
+  import { plural, size } from "../words";
+  import ChooseTicks from "./ChooseTicks.svelte";
+  import FolderPick from "./FolderPick.svelte";
+  import Icon from "./Icon.svelte";
+
+  // Copy to Archive's Plan for one drive (04 F, 10 B): where it goes (To:) and what it takes
+  // (What:), the figures for what is chosen, the press, and when a copy into a picked folder
+  // ends, the result with its lists. The server checks every choice again.
+  let {
+    me,
+    part,
+    label,
+    copy,
+    plan = $bindable(null),
+    pending = $bindable(""),
+    say,
+    reload,
+    pressed,
+    mustPick = false,
+  }: {
+    me: Me;
+    part: { key: string };
+    /** The drive's name, as the page shows it. */
+    label: string;
+    /** The drive's last copy, while it is the one shown. */
+    copy: CopyEnd | null;
+    plan?: CopyPlanAnswer | null;
+    pending?: "" | "scan" | "plan" | "copy";
+    say: (text: string, bad?: boolean) => void;
+    reload: () => Promise<void>;
+    /** A copy was started here: the page says its end. */
+    pressed: (id: number) => void;
+    /** This person has no folder a copy goes to by itself: they always pick (ruling N1). */
+    mustPick?: boolean;
+  } = $props();
+
+  /** The folder picked, with new folders below it (made when the copy starts). */
+  let into = $state<{ dir: number; shown: string; new: string[]; newHex: string[] } | null>(null);
+  /** What was chosen to copy (10 B); null is everything on the drive. */
+  let pick = $state<Choice | null>(null);
+  let picking = $state(false);
+  let choosing = $state(false);
+  let planFor = $state("");
+  let box = $state<HTMLDivElement>();
+
+  // A choice and a folder belong to one drive: they go when the drive shown changes, never
+  // because a Plan was refused (UI review 2b round 2, R2-1: a family member who must pick a
+  // folder picks it after the first refusal, and that folder is used).
+  let forDrive = "";
+  $effect.pre(() => {
+    if (part.key !== forDrive) {
+      forDrive = part.key;
+      into = null;
+      pick = null;
+    }
+  });
+
+  /** Makes the Plan. `handed`: a choice from ticks in Two panels or Folders, for this drive. */
+  export async function makePlan(handed?: Choice) {
+    if (pending) return;
+    if (handed) {
+      pick = handed;
+      into = null;
+    }
+    pending = "plan";
+    try {
+      const ask: Record<string, unknown> = { part: part.key };
+      if (into) ask.into = { dir: into.dir, new: into.newHex };
+      if (pick) ask.pick = pick;
+      plan = await send<CopyPlanAnswer>("/api/drives/plan", ask, true);
+      planFor = part.key;
+      // UI 9: the Plan asked for is brought into view, on a phone it is below the fold.
+      if (handed || window.matchMedia("(max-width: 940px)").matches) {
+        await tick();
+        box?.scrollIntoView({ block: "start", behavior: "smooth" });
+      }
+    } catch (e) {
+      // A refused Plan leaves no earlier Plan up beside it (safety review 2b round 4 NIT).
+      plan = null;
+      say(problemText(e), true);
+      // Ruling N1: a family member with several folders of their own picks one first.
+      if (!into && me.role === "family") picking = true;
+    } finally {
+      pending = "";
+    }
+  }
+
+  async function copyNow() {
+    if (!plan || pending) return;
+    pending = "copy";
+    try {
+      await send("/api/drives/copy", { id: plan.id });
+      pressed(plan.id);
+      say(plan.scanned ? `Copying ${plural(plan.files, "file", "files")} into ${plan.target}.` : `Copying into ${plan.target}. Each file is read once.`);
+      // New folders exist once the copy starts: they are not offered as new again.
+      if (into?.new.length) into = null;
+      plan = null;
+      await reload();
+    } catch (e) {
+      say(problemText(e), true);
+      plan = null;
+    } finally {
+      pending = "";
+    }
+  }
+
+  const ended = $derived(!plan && !!copy?.picked && ["done", "stopped", "failed"].includes(copy.state) ? copy : null);
+</script>
+
+{#if plan && planFor === part.key}
+  <div class="box plan" role="dialog" aria-label="Copy to Archive" bind:this={box}>
+    <h3>Copy to Archive · the Plan</h3>
+    <div class="choice">
+      <div class="cl">
+        <span class="cw"><b>To:</b> <span class="path">{plan.targetShown}</span></span>
+        <button class="ib sm" data-key="Alt+E" title="Pick the folder it goes into · Alt+E" onclick={() => (picking = true)} disabled={!!pending}><Icon name="folder" />Change</button>
+        {#if into && !mustPick}
+          <button class="ib sm" title={me.owner ? "Back to a new dated folder in Drives" : "Back to the folder it goes into by itself"} onclick={() => { into = null; void makePlan(); }} disabled={!!pending}><Icon name="back" />{me.owner ? "A new dated folder" : "The usual folder"}</button>
+        {:else if plan.lastTarget}
+          <button class="ib sm" title={`Copy into ${plan.lastTarget.shown}`} onclick={() => { into = { dir: plan!.lastTarget!.dir, shown: plan!.lastTarget!.shown, new: [], newHex: [] }; void makePlan(); }} disabled={!!pending}><Icon name="undo" />Same folder as last time</button>
+        {/if}
+      </div>
+      <div class="cl">
+        <span class="cw"><b>What:</b> {pick && plan.chosen ? `Chosen: ${plural(plan.chosen.files, "file", "files")} · ${size(plan.chosen.bytes)}` : "Everything on the drive"}</span>
+        <button class="ib sm" title="Tick the folders and files to copy" onclick={() => (choosing = true)} disabled={!!pending}><Icon name="checks" />Choose…</button>
+        {#if pick}<button class="ib sm" title="Copy everything on the drive" onclick={() => { pick = null; void makePlan(); }} disabled={!!pending}><Icon name="drive" />Everything</button>{/if}
+      </div>
+      <p class="small muted">Copy to Archive brings only what the Archive does not have yet.</p>
+    </div>
+    {#if plan.scanned}
+      <div class="figs">
+        <div><strong class="acc">{plural(plan.files, "file", "files")}</strong><span>new · {size(plan.bytes)} · will be copied</span></div>
+        <div><strong>{plural(plan.have, "file", "files")}</strong><span>already in the Archive · skipped</span></div>
+        <div><strong class="path">Archive/{plan.target.split("/")[0]}/</strong><span>{plan.target.split("/").slice(1).join("/")}</span></div>
+      </div>
+    {:else}
+      <div class="figs">
+        {#if plan.chosen}
+          <div><strong class="acc" data-figure="chosen">{size(plan.chosen.bytes)}</strong><span>chosen · each file read once</span></div>
+        {:else}
+          <div><strong class="acc" data-figure="drive">{plan.used != null ? size(plan.used) : "Not known"}</strong><span>on the drive · each file read once</span></div>
+        {/if}
+        <div><strong>{size(plan.free)}</strong><span>free in the Archive</span></div>
+        <div><strong class="path">Archive/{plan.target.split("/")[0]}/</strong><span>{plan.target.split("/").slice(1).join("/")}</span></div>
+      </div>
+    {/if}
+    {#if plan.empty || plan.unread}
+      <p class="small muted">
+        {#if plan.empty}{plural(plan.empty, "empty file is", "empty files are")} left out, as they hold nothing.{/if}
+        {#if plan.unread}{plural(plan.unread, "file or folder", "files or folders")} could not be read on the drive.{/if}
+      </p>
+    {/if}
+    <p class="small muted">
+      {#if plan.scanned}Matched by content, never by name, using what the scan found.{:else}Each file is fingerprinted as it is copied; one the Archive has already is taken away again, so only new files stay.{/if}
+      Each new copy is read back and compared before it gets its name. Nothing on the drive changes.
+      {#if plan.picked}TidyDrive keeps the lists of copied and skipped files, with where every skipped file's copy is, and offers them here when the copy ends; nothing else is added to your folder.{:else}You get copied.csv and skipped.csv in the new folder, with where every skipped file's copy is.{/if}
+    </p>
+    {#if plan.problem}<p class="warnline"><Icon name="warn" />{plan.problem}</p>{/if}
+    <div class="btns">
+      <button class="ib" onclick={() => (plan = null)} disabled={pending === "copy"}><Icon name="close" />Not now</button>
+      <button class="ib pri" onclick={copyNow} disabled={!!plan.problem || !!pending}>
+        {#if pending === "copy"}<span class="spin light"></span>Starting…{:else}<Icon name="gather" />{plan.scanned ? `Copy ${plural(plan.files, "file", "files")}` : "Copy to Archive"}{/if}
+      </button>
+    </div>
+  </div>
+{:else if ended}
+  <!-- UI 8: a copy into a picked folder ends in a result of its own, with its lists. -->
+  <div class={["box", "ended", ended.state === "failed" && "failed"]} role="status">
+    <h3><Icon name={ended.state === "done" ? "check" : "warn"} />{ended.state === "done" ? "Copy to Archive finished" : ended.state === "stopped" ? "Copy to Archive stopped" : "Copy to Archive did not finish"}</h3>
+    <p class="small">{ended.message}</p>
+    <p class="small lists">
+      <a href={`/api/drives/copy/${ended.id}/list/copied`} download><Icon name="save" />List of copied files</a>
+      <a href={`/api/drives/copy/${ended.id}/list/skipped`} download><Icon name="save" />List of files the Archive had already</a>
+      {#if ended.failed}<a href={`/api/drives/copy/${ended.id}/list/not-copied`} download><Icon name="save" />List of files not copied</a>{/if}
+    </p>
+  </div>
+{/if}
+
+{#if picking}
+  <FolderPick {me} start={into?.dir ?? 0} done={(x) => { into = x; void makePlan(); }} close={() => (picking = false)} />
+{/if}
+{#if choosing}
+  <ChooseTicks place={`drive:${part.key}`} name={label} start={pick} done={(x) => { pick = x; void makePlan(); }} close={() => (choosing = false)} />
+{/if}
+
+<style>
+  .box { padding: 0.9rem 1rem; border-radius: 12px; background: var(--sunk); display: flex; flex-direction: column; gap: 0.55rem; }
+  .box.plan { background: var(--card); border: 1.5px solid var(--accent); box-shadow: var(--shadow); animation: popin 220ms cubic-bezier(0.2, 0.7, 0.3, 1); scroll-margin-top: 4.5rem; }
+  .box h3 { margin: 0; font-size: 1rem; font-weight: 800; }
+  .box p { margin: 0; }
+  .ended { background: var(--accent-soft); }
+  .ended h3 { display: flex; align-items: center; gap: 0.45rem; color: var(--accent); }
+  .ended.failed { background: var(--danger-soft); }
+  .ended.failed h3 { color: var(--danger); }
+  .figs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.75rem; }
+  .figs > div { display: grid; gap: 0.1rem; min-width: 0; }
+  .figs strong { font-size: 1.3rem; font-weight: 800; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .figs strong.path { font-size: 1.05rem; }
+  .figs .acc { color: var(--accent); }
+  .figs span { color: var(--muted); font-size: 0.82rem; overflow-wrap: anywhere; }
+  .small { font-size: 0.85rem; }
+  .warnline { display: flex; gap: 0.45rem; align-items: center; color: var(--extra-solid); font-weight: 650; }
+  .btns { display: flex; gap: 0.5rem; justify-content: flex-end; flex-wrap: wrap; }
+  .ib { min-width: auto; padding: 0 0.75rem; }
+  .spin.light { border-color: rgb(255 255 255 / 0.35); border-top-color: #fff; }
+  @keyframes popin { from { opacity: 0; transform: translateY(4px); } }
+  /* One line each for To: and What:, with their buttons; a long path wraps, never clips. */
+  .box.plan .choice { display: grid; gap: 0.35rem; padding: 0 0 0.55rem; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: none; box-shadow: none; }
+  .choice p { margin: 0; overflow-wrap: anywhere; }
+  .box.plan .choice .cl { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem 0.5rem; padding: 0; border: 0; background: none; }
+  .cw { flex: 1 1 16rem; min-width: 0; overflow-wrap: anywhere; }
+  .lists { display: flex; flex-wrap: wrap; gap: 0.3rem 1rem; }
+  .lists a { display: inline-flex; align-items: center; gap: 0.3rem; min-height: 2rem; }
+  @media (max-width: 940px) {
+    .figs { grid-template-columns: 1fr 1fr; }
+    .figs > div:last-child { grid-column: 1 / -1; }
+    .ib { min-height: 2.75rem; }
+    .btns .ib { flex: 1; }
+  }
+</style>

@@ -6,13 +6,21 @@
 //! Nothing on the drive is ever changed.
 
 mod file;
+mod landing;
 mod lists;
+pub mod pick;
 mod plan;
 mod run;
+mod seen_by;
 
-pub use plan::{plan_copy, start_copy};
+pub use file::clean_left_parts;
+pub use lists::list_path;
+pub use pick::Pick;
+pub use plan::{CopyAsk, Into, MOST_NEW, plan_copy, start_copy};
 pub use run::run_copy;
+pub use seen_by::for_person;
 
+use crate::access::Seen;
 use crate::db;
 use crate::drive_match::{self, Among, Archive, Decided, HowDecided, quick_print};
 use crate::drives::{

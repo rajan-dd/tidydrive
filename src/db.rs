@@ -121,7 +121,7 @@ CREATE TABLE IF NOT EXISTS copy_jobs(
 ";
 
 /// Columns that indexes made by an earlier version do not have yet.
-const ADDED: [(&str, &str, &str); 27] = [
+const ADDED: [(&str, &str, &str); 29] = [
     ("sessions", "who", "INTEGER NOT NULL DEFAULT 0"),
     ("groups", "rule", "TEXT NOT NULL DEFAULT ''"),
     ("groups", "confidence", "TEXT NOT NULL DEFAULT ''"),
@@ -149,6 +149,8 @@ const ADDED: [(&str, &str, &str); 27] = [
     ("drive_files", "ino", "INTEGER"),
     ("drive_scans", "who_key", "TEXT NOT NULL DEFAULT ''"),
     ("drive_copies", "who_key", "TEXT NOT NULL DEFAULT ''"),
+    ("drive_copies", "picked", "INTEGER NOT NULL DEFAULT 0"),
+    ("drive_copies", "pick", "TEXT"),
 ];
 
 pub fn open(path: &Path) -> Result<Connection> {

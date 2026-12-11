@@ -361,6 +361,9 @@ fn bin_items_seen(cx: &Ctx) -> Result<Vec<(Row, Value)>> {
         }
         let kind: String = r.get(2)?;
         let folder = kind == "folder";
+        // Acting goes by `may_touch`, as on the Safe Bin page (ruling 2a-I, J).
+        let can_act =
+            cx.seen.who.may_touch(&path) && !matches!(cx.seen.access, Access::Viewer { .. });
         let size: i64 = if folder { r.get(7)? } else { r.get(4)? };
         let modified = r.get::<_, i64>(5)?.div_euclid(1_000_000_000);
         items.push((
@@ -374,6 +377,7 @@ fn bin_items_seen(cx: &Ctx) -> Result<Vec<(Row, Value)>> {
                 "batch": r.get::<_, String>(0)?, "n": r.get::<_, i64>(1)?,
                 "daysLeft": days_left(r.get(8)?), "onlyCopy": r.get::<_, bool>(9)?,
                 "files": r.get::<_, i64>(6)?, "bytes": r.get::<_, i64>(7)?,
+                "canAct": can_act,
             }),
         ));
     }
@@ -494,7 +498,7 @@ pub fn all(cx: &Ctx) -> Result<Value> {
         "id": "archive", "name": cx.config.root.name, "kind": "archive", "state": "open",
         "open": true, "writable": archive_writable && !matches!(seen.access, Access::Viewer { .. }),
     })];
-    let list = drives::fresh_list(cx.conn, cx.config)?;
+    let list = drives::fresh_list_to_look(cx.conn, cx.config)?;
     let away = list["away"] == Value::Bool(true);
     for drive in list["drives"].as_array().into_iter().flatten() {
         for part in drive["parts"].as_array().into_iter().flatten() {

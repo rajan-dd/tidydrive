@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 [ -f "$HOME/.local/opt/rust-1.91/env.sh" ] && . "$HOME/.local/opt/rust-1.91/env.sh"
 say() { printf '\n== %s\n' "$1"; }
 say "pages: install, types, build"
-(cd web && npm ci --ignore-scripts --no-audit --no-fund && npm run -s check && npm run -s build)
+(cd web && npm ci --ignore-scripts --no-audit --no-fund && npm run -s check && npm run -s test && npm run -s build)
 say "no writing calls where the tree is read"; scripts/check-readonly.sh
 # One command per line: under set -e a failure in the middle of an && chain does not stop the script.
 say "layout and lint"

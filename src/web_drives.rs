@@ -19,7 +19,11 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/drives", get(list))
         .route("/api/drives/scan", post(scan))
         .route("/api/drives/stop", post(stop))
-        .route("/api/drives/plan", post(plan))
+        .route(
+            "/api/drives/plan",
+            post(plan).layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
+        )
+        .route("/api/drives/copy/{id}/list/{kind}", get(copy_list))
         .route("/api/drives/copy", post(copy))
         .route("/api/drives/copy/{id}", get(copy_job))
         .route("/api/drives/inside", get(inside))
@@ -43,13 +47,34 @@ fn forget_list() {
     drives::forget_list();
 }
 
-async fn list(State(app): Shared) -> Answer {
-    with_db(&app, move |conn, app| Ok(Json(fresh_list(conn, app)?))).await
+async fn list(
+    State(app): Shared,
+    Extension(caller): Extension<Caller>,
+    Extension(access): Extension<Access>,
+) -> Answer {
+    with_db(&app, move |conn, app| {
+        let seen = crate::access::seen(conn, caller, access)?;
+        let mut list = fresh_list(conn, app)?;
+        drive_copy::for_person(conn, &app.engine, &seen, &mut list).map_err(answer)?;
+        Ok(Json(list))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
 struct PartForm {
     part: String,
+}
+
+/// A Plan for Copy to Archive: the drive, and if the person chose them, the folder to copy into
+/// and what to copy (04 F, 10 B). Without them it is today's Plan, unchanged.
+#[derive(Deserialize)]
+struct PlanForm {
+    part: String,
+    #[serde(default)]
+    into: Option<drive_copy::Into>,
+    #[serde(default)]
+    pick: Option<drive_copy::Pick>,
 }
 
 async fn scan(
@@ -86,16 +111,66 @@ async fn stop(
 async fn plan(
     State(app): Shared,
     Extension(caller): Extension<Caller>,
-    Json(form): Json<PartForm>,
+    Extension(access): Extension<Access>,
+    Json(form): Json<PlanForm>,
 ) -> Answer {
     with_db(&app, move |conn, app| {
-        let who = who(conn, caller)?;
+        let seen = crate::access::seen(conn, caller, access)?;
         let (_, part) = drives::find_part(&app.config, &form.part).map_err(answer)?;
+        let ask = drive_copy::CopyAsk {
+            into: form.into.as_ref(),
+            pick: form.pick.as_ref(),
+            seen: &seen,
+            root_id: app.root_id,
+        };
         Ok(Json(
-            drive_copy::plan_copy(conn, &app.engine, &who, &part).map_err(answer)?,
+            drive_copy::plan_copy(conn, &app.engine, &seen.who, &part, &ask).map_err(answer)?,
         ))
     })
     .await
+}
+
+/// The list of what a copy into a picked folder copied, or found in the Archive already: kept
+/// in the data folder, not among the person's files (03 section 13). For the owner and the
+/// person who ran the copy.
+async fn copy_list(
+    State(app): Shared,
+    Extension(caller): Extension<Caller>,
+    Path((id, kind)): Path<(i64, String)>,
+) -> Result<axum::response::Response, crate::web::Problem> {
+    use axum::response::IntoResponse;
+    let name = match kind.as_str() {
+        "copied" => "copied.csv",
+        "skipped" => "skipped.csv",
+        "not-copied" => "not-copied.csv",
+        _ => return Err(problem(StatusCode::NOT_FOUND, "There is no such list.")),
+    };
+    let data = with_db(&app, move |conn, app| {
+        let who = who(conn, caller)?;
+        if drives::copy_by_id(conn, &who, id)
+            .map_err(answer)?
+            .is_none()
+        {
+            return Err(problem(StatusCode::NOT_FOUND, "There is no such copy."));
+        }
+        std::fs::read(drive_copy::list_path(&app.config, id).join(name))
+            .map_err(|_| problem(StatusCode::NOT_FOUND, "This copy has no such list."))
+    })
+    .await?;
+    Ok((
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "text/csv; charset=utf-8".to_string(),
+            ),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"copy-{id}-{name}\""),
+            ),
+        ],
+        data,
+    )
+        .into_response())
 }
 
 #[derive(Deserialize)]
@@ -106,11 +181,12 @@ struct CopyForm {
 async fn copy(
     State(app): Shared,
     Extension(caller): Extension<Caller>,
+    Extension(access): Extension<Access>,
     Json(form): Json<CopyForm>,
 ) -> Answer {
     with_db(&app, move |conn, app| {
-        let who = who(conn, caller)?;
-        drive_copy::start_copy(conn, &who, form.id).map_err(answer)?;
+        let seen = crate::access::seen(conn, caller, access)?;
+        drive_copy::start_copy(conn, &app.engine, &seen, form.id).map_err(answer)?;
         app.worker.add(Job::DriveCopy(form.id));
         forget_list();
         Ok(Json(json!({"ok": true, "id": form.id})))

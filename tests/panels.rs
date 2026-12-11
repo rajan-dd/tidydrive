@@ -360,3 +360,36 @@ fn a_folder_is_marked_only_when_everything_in_it_is_an_only_copy() {
     assert_eq!(row(&panel, "Sales")["only"], true);
     assert_eq!(row(&panel, "Mixed")["only"], false);
 }
+
+/// UI bug from the screenshot thread: a kept row says that it is the one kept and where the copy
+/// is, never "Also in Work copy (Main folder)", which names the copy as the Main folder.
+#[test]
+fn a_kept_row_says_which_is_kept_and_which_is_the_copy() {
+    let place = Place::new();
+    for f in ["a", "b", "c"] {
+        place.put(
+            &format!("Work/{f}.pdf"),
+            &noise(f.len() as u64 + 60, 2000 + f.len()),
+        );
+        place.put(
+            &format!("Work copy/{f}.pdf"),
+            &noise(f.len() as u64 + 60, 2000 + f.len()),
+        );
+    }
+    let (server, _) = serve(&place, "data", "", "");
+    let cookie = server.login();
+    server.scan(&cookie);
+    let work = dir(&server, &cookie, "Work");
+    let set = server.post(
+        "/api/main/set",
+        &cookie,
+        &json!({"dir": work, "main": true}).to_string(),
+    );
+    assert_eq!(set.code, 200, "{}", String::from_utf8_lossy(&set.body));
+    server.scan(&cookie);
+    let top = server.get("/api/panel/0?limit=100", &cookie).json();
+    let text = row(&top, "Work")["text"].as_str().unwrap().to_string();
+    assert!(!text.contains("Work copy (Main folder)"), "{text}");
+    assert!(text.starts_with("Kept here"), "{text}");
+    assert!(text.contains("The copy is in Work copy"), "{text}");
+}

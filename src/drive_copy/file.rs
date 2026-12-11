@@ -17,6 +17,7 @@ pub(super) fn one_file(
     known: Option<&Known>,
     archive: &mut Archive,
     gate: &Gate,
+    picked: bool,
 ) -> Result<Outcome> {
     if it.size == 0 {
         return Ok(Outcome {
@@ -174,9 +175,12 @@ pub(super) fn one_file(
                         .is_some_and(|h| h == written);
                     if same {
                         parts.drop(target, &part);
+                        // In the job's own new folder it is this file, copied before a
+                        // restart. In a folder the person picked it may be theirs: it is
+                        // counted as there already, not as copied (safety review 2b NIT 5).
                         return Ok(Outcome {
                             n: it.n,
-                            state: "copied",
+                            state: if picked { "have" } else { "copied" },
                             hash: Some(written),
                             archive: Some(
                                 [
@@ -216,25 +220,53 @@ pub(super) fn one_file(
 }
 
 /// Takes away this job's part-file left by a cut: only the one written down with the job, at
-/// the top of its folder, and only while its name, device and inode all match.
+/// the top of its folder, and only while its name, device and inode all match. The note is
+/// let go only once the part-file is gone or is known not to be ours; when the folder cannot
+/// be opened or the file system refuses, the note stays and this is an error, so the next
+/// start tries again (safety review 2b #3).
 pub(super) fn clean_parts(conn: &Connection, root: &Folder, id: i64, target: &[u8]) -> Result<()> {
     let (name, dev, ino): (Option<Vec<u8>>, Option<i64>, Option<i64>) = conn.query_row(
         "SELECT part_name,part_dev,part_ino FROM drive_copies WHERE id=?1",
         [id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    if let (Some(name), Some(dev), Some(ino)) = (name, dev, ino)
-        && let Ok(dir) = root.open_names(&split_all(target))
-    {
-        // A file system that refuses now keeps the note, to be tried again on the next start.
+    if let (Some(name), Some(dev), Some(ino)) = (name, dev, ino) {
+        let dir = root.open_names(&split_all(target)).map_err(|e| {
+            anyhow!(
+                "the folder {} cannot be opened ({e}), and a part-file of TidyDrive may still be in it",
+                lossy(target)
+            )
+        })?;
         Part { name, dev, ino }
             .remove(&dir)
-            .map_err(|e| anyhow!("{e}"))?;
+            .map_err(|e| anyhow!("a part-file of TidyDrive could not be taken away ({e})"))?;
     }
     conn.execute(
         "UPDATE drive_copies SET part_name=NULL, part_dev=NULL, part_ino=NULL WHERE id=?1",
         [id],
     )?;
+    Ok(())
+}
+
+/// At start: every part-file still written down with a copy is taken away, whatever became of
+/// the copy (stopped while stopping, failed, or a clean-up that did not work last time).
+pub fn clean_left_parts(conn: &Connection, engine: &Engine) -> Result<()> {
+    let rows: Vec<(i64, Vec<u8>)> = conn
+        .prepare("SELECT id,target FROM drive_copies WHERE part_name IS NOT NULL ORDER BY id")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let root = engine.root()?;
+    for (id, target) in rows {
+        if let Err(e) = clean_parts(conn, &root, id, &target) {
+            tracing::warn!(
+                copy = id,
+                "a part-file is not taken away yet, tried again at the next start: {e}"
+            );
+        }
+    }
     Ok(())
 }
 
