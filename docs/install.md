@@ -71,7 +71,7 @@ disk (in the web UI, or with `pct create`). Then, on the host:
 
 ```sh
 # CTID is your container's number. The tree, read-only for now; use your own path.
-pct set CTID -mp0 /pool/archive,mp=/srv/archive,ro=1
+pct set CTID -mp0 /pool/archive,mp=/srv/photos-archive,ro=1
 
 # Optional: a separate small disk for TidyDrive's data, so the index is backed up apart from the tree.
 pct set CTID -mp1 local-zfs:16,mp=/var/lib/tidydrive
@@ -118,7 +118,7 @@ expected_utc_offset = "+01:00"                # your clock's offset from UTC
 
 [root]
 name = "Archive"                              # the name the pages use for the tree
-path = "/srv/archive"
+path = "/srv/photos-archive"
 require_read_only = true                      # keep this true until step 9
 hidden_prefixes = ["Private"]                 # findings that touch these folders are never shown
 
@@ -168,7 +168,7 @@ systemctl enable --now tidydrive
 journalctl -u tidydrive -f        # it should say "listening"
 ```
 
-If your tree is not at `/srv/archive`, change `ReadOnlyPaths=` in the service file to match.
+The service file that ships with TidyDrive names a different folder in `ReadOnlyPaths=`. Change it to `/srv/photos-archive`, or to wherever your tree is, to match.
 Run TidyDrive as root only if a normal user cannot read the files.
 
 ## 8. The first scan, and checking it
@@ -187,7 +187,7 @@ Before you trust it with real files:
    outside office hours:
 
    ```sh
-   python3 scripts/rmlint-compare.py --root /srv/archive --db /var/lib/tidydrive/tidydrive.db
+   python3 scripts/rmlint-compare.py --root /srv/photos-archive --db /var/lib/tidydrive/tidydrive.db
    ```
 4. The **Spot-check** page (under More) picks random findings, with a ready `b3sum` or `diff` command
    to check each by hand.
@@ -200,7 +200,7 @@ None of it moves a file.
 Only when you are ready. A clean-up moves extra copies into a hidden `.tidydrive-safebin` folder at the
 top of the tree, by a rename on the same disk.
 
-1. Mount the tree writable. In Proxmox: `pct set CTID -mp0 /pool/archive,mp=/srv/archive` and restart the
+1. Mount the tree writable. In Proxmox: `pct set CTID -mp0 /pool/archive,mp=/srv/photos-archive` and restart the
    container.
 2. In the config, set `require_read_only = false`. In the service file, move the tree's path from
    `ReadOnlyPaths=` to `ReadWritePaths=`. Run `systemctl daemon-reload && systemctl restart tidydrive`.
