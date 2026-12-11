@@ -1,7 +1,7 @@
 <script lang="ts">
   import { get, problemText, send, type CopyJob, type CopyPlanAnswer, type MainChoice, type Me } from "../api";
   import { copying, ended, follow, STEP_WORDS, stepsOf } from "../copyjob.svelte";
-  import { count, dateWords, plural, said, size, typedWhy } from "../words";
+  import { count, dateWords, plural, said, size } from "../words";
   import Icon from "./Icon.svelte";
   import Mark from "./Mark.svelte";
 
@@ -324,7 +324,7 @@
 
         {#if plan?.typed}
           <label class="typed">
-            <span>{merge ? typedWhy(plan.sourceFiles) : "This is a big one."} Type <b>MOVE</b> to go ahead.</span>
+            <span>{merge ? plan.typedWhy : "This is a big one."} Type <b>MOVE</b> to go ahead.</span>
             <input bind:value={typed} autocomplete="off" spellcheck="false" placeholder="MOVE" aria-label="Type MOVE" class={[typed && !typedOk && "wrong"]} />
           </label>
         {/if}

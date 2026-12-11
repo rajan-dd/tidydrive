@@ -273,9 +273,3 @@ export function dateWords(seconds: number | null): string {
 export function said(path: string): string {
   return path.split("/").join(" › ");
 }
-
-/** Why the word MOVE is asked, as the server's rule has it: more than 10,000 files, else one of
- *  the person's first three moves or a shared folder (the page cannot tell which of these two). */
-export function typedWhy(files: number): string {
-  return files > 10_000 ? "It moves more than 10,000 files." : "It is one of your first three moves, or a shared folder.";
-}

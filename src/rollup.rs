@@ -117,6 +117,18 @@ impl Mark {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct Scope(pub Option<Vec<Vec<u8>>>);
 
+impl Scope {
+    /// Whether `path` is inside the scope: everything when the scope is everything, otherwise
+    /// at or below one of its folders. `top` says what an empty folder name stands for; the
+    /// callers differ on purpose (see `paths::Top`).
+    pub fn holds(&self, path: &[u8], top: crate::paths::Top) -> bool {
+        match &self.0 {
+            None => true,
+            Some(folders) => crate::paths::in_folders(folders.iter().map(Vec::as_slice), path, top),
+        }
+    }
+}
+
 pub struct Rollup {
     pub done: i64,
     pub counts: HashMap<i64, Count>,

@@ -4,6 +4,9 @@
 use super::manifest::{Batch, ItemState, State};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 fn rank(state: &str) -> i32 {
     match state {
@@ -121,19 +124,79 @@ fn insert(conn: &Connection, batch: &str, by: &str, s: &ItemState) -> Result<()>
 
 /// The index ids of what is now in the Safe Bin: whole folders, and single files. The index
 /// still lists them until the next scan ends, so the pages leave these out.
-pub fn in_bin_ids(
+///
+/// Looking each binned path up in the index takes long for a big Safe Bin, and the Overview
+/// and the Plan ask on every load (Stage 0 panel, design 5). So the answer is kept, and worked
+/// out again as soon as anything it comes from may have changed: the binned paths themselves
+/// (read every time, so any change of the Safe Bin counts), rows added to the index (the
+/// highest ids), a finished scan, a folder renamed in the index (`index_renamed`, and the
+/// shield version raised after it), or another index file.
+pub fn in_bin_ids(conn: &Connection, root_id: i64) -> Result<(HashSet<i64>, HashSet<i64>)> {
+    let paths = in_bin_paths(conn)?;
+    // An index in memory has no name to tell it from another one: nothing is kept for it.
+    let db = match conn.path() {
+        Some(p) if !p.is_empty() => p.to_string(),
+        _ => return look_up_ids(conn, root_id, &paths),
+    };
+    let (top_dir, top_file, version, done): (i64, i64, String, i64) = conn.query_row(
+        "SELECT coalesce((SELECT max(id) FROM dirs),0), coalesce((SELECT max(id) FROM files),0),
+                coalesce((SELECT value FROM settings WHERE key='shield_version'),'0'),
+                (SELECT coalesce(max(generation),0) FROM runs WHERE state='done' AND root_id=?1)",
+        [root_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    let key = BinnedKey {
+        db,
+        root_id,
+        stamp: (
+            top_dir,
+            top_file,
+            version,
+            done,
+            RENAMED.load(Ordering::SeqCst),
+        ),
+        paths,
+    };
+    if let Some((k, ids)) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && *k == key
+    {
+        return Ok(ids.clone());
+    }
+    let ids = look_up_ids(conn, root_id, &key.paths)?;
+    *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, ids.clone()));
+    Ok(ids)
+}
+
+/// What the kept answer of `in_bin_ids` was worked out from.
+#[derive(PartialEq, Eq)]
+struct BinnedKey {
+    db: String,
+    root_id: i64,
+    /// Highest folder and file ids, the shield version, the last finished scan, renames.
+    stamp: (i64, i64, String, i64, u64),
+    paths: HashSet<Vec<u8>>,
+}
+
+type BinnedIds = (HashSet<i64>, HashSet<i64>);
+static KEPT: Mutex<Option<(BinnedKey, BinnedIds)>> = Mutex::new(None);
+static RENAMED: AtomicU64 = AtomicU64::new(0);
+
+/// Called right after a folder was renamed in the index, so the kept binned ids are not used
+/// again: the same path may now be another folder.
+pub fn index_renamed() {
+    RENAMED.fetch_add(1, Ordering::SeqCst);
+}
+
+fn look_up_ids(
     conn: &Connection,
     root_id: i64,
-) -> Result<(
-    std::collections::HashSet<i64>,
-    std::collections::HashSet<i64>,
-)> {
-    let mut dirs = std::collections::HashSet::new();
-    let mut files = std::collections::HashSet::new();
+    in_bin: &HashSet<Vec<u8>>,
+) -> Result<(HashSet<i64>, HashSet<i64>)> {
+    let mut dirs = HashSet::new();
+    let mut files = HashSet::new();
     // Many binned files share a folder: each folder is looked up once.
-    let mut folder: std::collections::HashMap<Vec<u8>, Option<i64>> =
-        std::collections::HashMap::new();
-    for path in in_bin_paths(conn)? {
+    let mut folder: HashMap<Vec<u8>, Option<i64>> = HashMap::new();
+    for path in in_bin {
         let (above, name) = match path.iter().rposition(|b| *b == b'/') {
             Some(cut) => (&path[..cut], &path[cut + 1..]),
             None => (&b""[..], &path[..]),
@@ -167,7 +230,7 @@ pub fn in_bin_ids(
 }
 
 /// Paths now in the Safe Bin, so a new Plan leaves them out.
-pub fn in_bin_paths(conn: &Connection) -> Result<std::collections::HashSet<Vec<u8>>> {
+pub fn in_bin_paths(conn: &Connection) -> Result<HashSet<Vec<u8>>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT path FROM bin_items WHERE state IN ('{}','{}','{}')",
         State::Moved.word(),

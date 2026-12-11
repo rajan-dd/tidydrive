@@ -5,6 +5,7 @@
 use super::plan::{Ask, PlanAnswer, PlanGroup, Thing};
 use super::{Engine, Who, count, lossy, mirror, refuse};
 use crate::db::Paths;
+use crate::paths::at_or_below;
 use crate::rollup::{self, Mark};
 use crate::scan::plan::Away;
 use crate::shield::Shield;
@@ -15,8 +16,27 @@ use std::collections::{HashMap, HashSet};
 /// Above this many files the word MOVE must be typed.
 pub const TYPED_FILES: i64 = 10_000;
 
-fn below_or_at(path: &[u8], folder: &[u8]) -> bool {
-    path == folder || (path.starts_with(folder) && path.get(folder.len()) == Some(&b'/'))
+/// Why the word MOVE must be typed, in one sentence for the page; empty when it need not be.
+/// Sent with the Plan, so the page never repeats the rule or its numbers.
+pub fn typed_why(first_moves: bool, many_files: bool, shared: bool) -> String {
+    let mut why = Vec::new();
+    if many_files {
+        why.push(format!(
+            "moves more than {}",
+            count(TYPED_FILES, "file", "files")
+        ));
+    }
+    if shared {
+        why.push("changes a shared folder".to_string());
+    }
+    if first_moves {
+        why.push("is one of your first three moves".to_string());
+    }
+    match why.split_last() {
+        None => String::new(),
+        Some((last, [])) => format!("It {last}."),
+        Some((last, rest)) => format!("It {} and {last}.", rest.join(", ")),
+    }
 }
 
 impl Engine {
@@ -96,7 +116,7 @@ impl Engine {
             Some(keep) => {
                 if real_mains
                     .iter()
-                    .any(|m| below_or_at(m, &path) || below_or_at(&path, m))
+                    .any(|m| at_or_below(m, &path) || at_or_below(&path, m))
                 {
                     return refuse(format!(
                         "{shown} is or holds a Main folder, so it is never moved as a copy. Keep it as the folder that stays."
@@ -204,7 +224,7 @@ impl Engine {
                     continue;
                 }
                 let opath = paths.bytes(conn, odir, Some(&oname))?;
-                if below_or_at(&opath, &path)
+                if at_or_below(&opath, &path)
                     || in_bin.contains(&opath)
                     || ostatus != "ok"
                     || ohash.as_deref() != Some(&key[..])
@@ -233,7 +253,7 @@ impl Engine {
             let first = keepers[0].path_bytes();
             let main = mains
                 .iter()
-                .find(|m| below_or_at(&first, m))
+                .find(|m| at_or_below(&first, m))
                 .cloned()
                 .unwrap_or_default();
             *kept_in.entry(main).or_default() += 1;
@@ -281,12 +301,40 @@ impl Engine {
             [who.name(self.owner())],
             |r| r.get(0),
         )?;
-        body.typed =
-            earlier < 3 || body.files > TYPED_FILES || shared.iter().any(|s| below_or_at(&path, s));
+        let (first, many, in_shared) = (
+            earlier < 3,
+            body.files > TYPED_FILES,
+            shared.iter().any(|s| at_or_below(&path, s)),
+        );
+        body.typed = first || many || in_shared;
+        body.typed_why = typed_why(first, many, in_shared);
         body.folder = Some(hex::encode(&path));
         let mut kept: Vec<(Vec<u8>, i64)> = kept_in.into_iter().collect();
         kept.sort_by_key(|a| std::cmp::Reverse(a.1));
         body.kept_in = kept.into_iter().map(|(m, _)| lossy(&m)).collect();
         self.store_plan(conn, body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::typed_why;
+
+    #[test]
+    fn the_reason_for_move_names_each_part_of_the_rule() {
+        assert_eq!(typed_why(false, false, false), "");
+        assert_eq!(
+            typed_why(true, false, false),
+            "It is one of your first three moves."
+        );
+        assert_eq!(
+            typed_why(false, true, false),
+            "It moves more than 10,000 files."
+        );
+        assert_eq!(typed_why(false, false, true), "It changes a shared folder.");
+        assert_eq!(
+            typed_why(true, true, true),
+            "It moves more than 10,000 files, changes a shared folder and is one of your first three moves."
+        );
     }
 }

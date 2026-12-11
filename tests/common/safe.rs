@@ -311,6 +311,7 @@ pub fn plant_binned(
             keeper_ino: None,
             only_copy: keepers.get(n).copied().flatten().is_none(),
             retention_days,
+            twins_at: None,
         };
         lines.push(Line::Item(item));
         moves.push((n as u32, full, meta.ino() as i64));

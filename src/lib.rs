@@ -3,6 +3,7 @@
 // Rows read from the index are short tuples, named where they are read.
 #![allow(clippy::type_complexity)]
 
+pub mod access;
 pub mod auth;
 pub mod beside;
 pub mod config;
@@ -21,6 +22,7 @@ pub mod keeper;
 pub mod leave;
 pub mod marks;
 pub mod panels;
+pub mod paths;
 pub mod preview;
 pub mod rollup;
 pub mod safe;
@@ -31,6 +33,7 @@ pub mod web;
 pub mod web_copy;
 pub mod web_drives;
 pub mod web_folders;
+pub mod web_login;
 pub mod web_panels;
 pub mod web_people;
 pub mod web_plan;

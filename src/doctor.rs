@@ -87,6 +87,7 @@ pub fn run(config: &Config, config_path: &Path) -> Result<u32> {
                 "no password is set (tidydrive set-password)"
             },
         );
+        leftover_parts(config, &conn, &mut r);
     }
     if config.marks_path().exists() {
         let path = config.marks_path();
@@ -137,6 +138,97 @@ pub fn run(config: &Config, config_path: &Path) -> Result<u32> {
     ));
     safety(config, &mut r);
     Ok(r.bad)
+}
+
+/// Part-files of copies that stopped, which the copy could not prove its own and so left where
+/// they are (ruling M2). They are hidden from every page, so they are counted here with their
+/// folders: every folder the scans have seen is looked into. Nothing is removed.
+fn leftover_parts(config: &Config, conn: &rusqlite::Connection, r: &mut Report) {
+    use crate::scan::walk::PART_FILE;
+    let Ok(tree) = Tree::open(&config.root.path) else {
+        return;
+    };
+    let dirs: Vec<i64> = match conn
+        .prepare(
+            "SELECT d.id FROM dirs d JOIN roots r ON r.id=d.root_id WHERE r.path=?1 ORDER BY d.id",
+        )
+        .and_then(|mut q| {
+            q.query_map([config.root.path.to_string_lossy()], |row| row.get(0))?
+                .collect::<Result<Vec<i64>, _>>()
+        }) {
+        Ok(d) => d,
+        Err(e) => {
+            r.note(&format!("leftover part-files could not be looked for: {e}"));
+            return;
+        }
+    };
+    let mut paths = db::Paths::default();
+    let (mut files, mut bytes) = (0i64, 0i64);
+    let mut folders: Vec<String> = Vec::new();
+    for dir in dirs {
+        let Ok(names) = paths.names(conn, dir) else {
+            continue;
+        };
+        // A folder gone since the scan is simply not looked into.
+        let Ok(folder) = tree.folder(&names) else {
+            continue;
+        };
+        let mut here = 0;
+        for name in folder.names().unwrap_or_default() {
+            if name.starts_with(PART_FILE)
+                && let Ok(f) = folder.stat(&name)
+                && f.kind == crate::fsread::Kind::File
+            {
+                files += 1;
+                bytes += f.size;
+                here += 1;
+            }
+        }
+        if here > 0 {
+            // Control bytes in a name could rewrite the operator's terminal: shown as '?'.
+            let path: String = crate::safe::lossy(&names.join(&b'/'))
+                .chars()
+                .map(|ch| {
+                    // Control bytes, and marks that turn the direction of the text around.
+                    let turns = matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+                    if ch.is_control() || turns { '?' } else { ch }
+                })
+                .collect();
+            folders.push(if path.is_empty() {
+                "the top folder".into()
+            } else {
+                path
+            });
+        }
+    }
+    if files == 0 {
+        r.line(
+            true,
+            "no part-files left by stopped copies in the folders the last scan saw",
+        );
+        return;
+    }
+    let mut at = folders
+        .iter()
+        .take(10)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if folders.len() > 10 {
+        let more = folders.len() - 10;
+        at.push_str(&format!(
+            " and {more} more {}",
+            if more == 1 { "folder" } else { "folders" }
+        ));
+    }
+    let one = files == 1;
+    let them = if one { "it" } else { "them" };
+    let open = if one { "Open it" } else { "Open each one" };
+    r.note(&format!(
+        "{files} leftover {} ({}), most likely from copies that stopped, in {at}, among the folders the last scan saw. TidyDrive leaves {them}, as it cannot prove {them} its own. {open} and check it before removing it, and only when no copy is running.",
+        if one { "part-file" } else { "part-files" },
+        crate::safe::size_words(bytes),
+    ));
 }
 
 /// The Safe Bin: whether anything can be moved, and why not.

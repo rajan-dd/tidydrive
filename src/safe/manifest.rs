@@ -2,6 +2,7 @@
 //! before the step it announces. It is the truth about the Safe Bin. The index only keeps a
 //! copy of it for the pages, so a Put back works with the manifest alone.
 
+use crate::paths::rename_path;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -27,18 +28,6 @@ pub fn read_renames(text: &[u8]) -> Vec<Rename> {
         .collect()
 }
 
-/// `path` with the folder `from` (or `path` itself) replaced by `to`.
-fn moved_path(path: &[u8], from: &[u8], to: &[u8]) -> Option<Vec<u8>> {
-    if path == from {
-        return Some(to.to_vec());
-    }
-    if path.starts_with(from) && path.get(from.len()) == Some(&b'/') {
-        let mut out = to.to_vec();
-        out.extend_from_slice(&path[from.len()..]);
-        return Some(out);
-    }
-    None
-}
 pub const VERSION: u32 = 1;
 
 /// Days in the Safe Bin; `NEVER` stays until "Delete now".
@@ -89,6 +78,11 @@ pub struct Item {
     pub keeper_ino: Option<i64>,
     pub only_copy: bool,
     pub retention_days: i64,
+    /// For a folder a merge left: the same place in the folder that stays, as hex of its path,
+    /// where every empty file below the folder had its empty twin. Checked again before the
+    /// folder is removed for good. Older programs ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub twins_at: Option<String>,
 }
 
 impl Item {
@@ -237,9 +231,14 @@ impl Batch {
             };
             for s in self.items.values_mut() {
                 if let Some(k) = s.item.keeper_bytes()
-                    && let Some(n) = moved_path(&k, &from, &to)
+                    && let Some(n) = rename_path(&k, &from, &to)
                 {
                     s.item.keeper = Some(hex::encode(n));
+                }
+                if let Some(t) = s.item.twins_at.as_ref().and_then(|t| hex::decode(t).ok())
+                    && let Some(n) = rename_path(&t, &from, &to)
+                {
+                    s.item.twins_at = Some(hex::encode(n));
                 }
             }
         }
@@ -419,6 +418,7 @@ mod tests {
             keeper_ino: None,
             only_copy: false,
             retention_days: 30,
+            twins_at: None,
         }
     }
 

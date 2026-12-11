@@ -646,3 +646,58 @@ fn private_files_have_private_modes_and_doctor_reports() {
     );
     assert!(text.contains("can be written") && text.contains("a password is set"));
 }
+
+/// Stage 0 NIT: part-files a stopped copy could not prove its own stay hidden. `doctor` counts
+/// them and says where, so the owner can look; it removes nothing.
+#[test]
+fn doctor_counts_leftover_part_files_and_says_where() {
+    let place = Place::new();
+    place.put("Phones/Mira/a.jpg", b"x");
+    place.put("Phones/Mira/.tidydrive-part-copy-3-1", &[7u8; 3000]);
+    place.put(
+        "Drives/Cam/2026-12-01/.tidydrive-part-drive-4-7",
+        &[7u8; 2000],
+    );
+    place.put("Drives/Cam/2026-12-01/.tidydrive-part-5-2", b"old");
+    // Not in the Archive itself: never counted.
+    place.put(".zfs/snapshot/s1/Phones/.tidydrive-part-copy-3-1", b"snap");
+    place.put(
+        ".tidydrive-safebin/x/items/0/.tidydrive-part-copy-1-1",
+        b"bin",
+    );
+    // The folders the scan saw are looked into.
+    let config = place.config("");
+    let _ = place.scan(&config);
+    let port = free_port();
+    let text = format!("bind=['127.0.0.1:{port}']\n{}", place.config_text(""));
+    let path = place.dir.path().join("fresh.toml");
+    std::fs::write(&path, text).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_tidydrive"))
+        .args(["doctor", "--config"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let line = text
+        .lines()
+        .find(|l| l.contains("part-file"))
+        .unwrap_or_else(|| panic!("no line on part-files: {text}"));
+    assert!(line.starts_with("[note]"), "{line}");
+    assert!(line.contains("3 leftover part-files (5.00 KB)"), "{line}");
+    assert!(line.contains("Phones/Mira"), "{line}");
+    assert!(line.contains("Drives/Cam/2026-12-01"), "{line}");
+    assert!(
+        !line.contains(".zfs") && !line.contains("safebin"),
+        "{line}"
+    );
+    let root = place.root();
+    assert!(root.join("Phones/Mira/.tidydrive-part-copy-3-1").exists());
+    assert!(
+        root.join("Drives/Cam/2026-12-01/.tidydrive-part-drive-4-7")
+            .exists()
+    );
+    assert!(
+        root.join("Drives/Cam/2026-12-01/.tidydrive-part-5-2")
+            .exists()
+    );
+}

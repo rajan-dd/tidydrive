@@ -18,11 +18,17 @@ pub mod disk;
 pub mod failpoint;
 pub mod folder;
 pub mod history;
+pub mod journal;
+pub mod leftovers;
 pub mod manifest;
 pub mod mirror;
 pub mod plan;
+pub mod purge;
+pub mod recover;
 pub mod run;
 pub mod snap;
+pub mod spot;
+pub mod transfer;
 pub mod verify;
 
 use crate::config::Config;
@@ -73,15 +79,42 @@ impl Who {
         matches!(self, Who::Owner)
     }
 
-    /// Whether this person may move or put back something at `path`.
+    /// Whether this person may move or put back something at `path`. A folder given as "" or
+    /// "/" counts as none here, never as the top folder (`Top::Nothing`).
     pub fn may_touch(&self, path: &[u8]) -> bool {
         match self {
             Who::Owner | Who::System => true,
-            Who::Family { folders, .. } => folders.iter().any(|f| {
-                let f = trim_slashes(f);
-                !f.is_empty()
-                    && (path == f || (path.starts_with(f) && path.get(f.len()) == Some(&b'/')))
+            Who::Family { folders, .. } => crate::paths::in_folders(
+                folders.iter().map(|f| trim_slashes(f)),
+                path,
+                crate::paths::Top::Nothing,
+            ),
+        }
+    }
+
+    /// A family member as the index knows them now, by id; None when they are gone.
+    pub fn family(conn: &Connection, id: i64) -> Result<Option<Who>> {
+        Ok(
+            crate::auth::family(conn, id)?.map(|(name, folders)| Who::Family {
+                id,
+                name,
+                folders: folders.into_iter().map(String::into_bytes).collect(),
             }),
+        )
+    }
+
+    /// The person a stored key (`key()`) stands for now: "owner", or "family:<id>" while that
+    /// person is still known. None for anything else.
+    pub fn from_key(conn: &Connection, key: &str) -> Result<Option<Who>> {
+        match key {
+            "owner" => Ok(Some(Who::Owner)),
+            key => match key
+                .strip_prefix("family:")
+                .and_then(|n| n.parse::<i64>().ok())
+            {
+                Some(id) => Who::family(conn, id),
+                None => Ok(None),
+            },
         }
     }
 }
@@ -325,6 +358,19 @@ mod tests {
         assert!(!who.may_touch(b"Kids/Ashaa/x.jpg"));
         assert!(!who.may_touch(b"Kids/x.jpg"));
         assert!(Who::Owner.may_touch(b"anything"));
+    }
+
+    /// Stage 1 panel (security 2): a folder given as "" or "/" lets a family member move nothing.
+    #[test]
+    fn family_with_an_empty_folder_may_touch_nothing() {
+        let who = Who::Family {
+            id: 1,
+            name: "A".into(),
+            folders: vec![b"".to_vec(), b"/".to_vec()],
+        };
+        for p in [&b""[..], b"Kids", b"Kids/Asha/x.jpg", b"Owner/x"] {
+            assert!(!who.may_touch(p), "{p:?}");
+        }
     }
 
     #[test]

@@ -1,7 +1,6 @@
 //! The JSON for the Safe Bin, the Plan's Move button, History and Restore points. Every change
 //! goes through the safety engine; nothing here touches the tree itself.
 
-use crate::auth;
 use crate::safe::back::Target;
 use crate::safe::plan::Ask;
 use crate::safe::{Refusal, Who, history, manifest};
@@ -10,7 +9,7 @@ use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -124,12 +123,8 @@ pub fn who(conn: &Connection, caller: Caller) -> Result<Who, Problem> {
     if caller.0 == 0 {
         return Ok(Who::Owner);
     }
-    match auth::family(conn, caller.0)? {
-        Some((name, folders)) => Ok(Who::Family {
-            id: caller.0,
-            name,
-            folders: folders.into_iter().map(String::into_bytes).collect(),
-        }),
+    match Who::family(conn, caller.0)? {
+        Some(who) => Ok(who),
         None => Err(problem(StatusCode::UNAUTHORIZED, "Please log in.")),
     }
 }
@@ -265,7 +260,7 @@ async fn make_plan(
             "files": plan.body.files, "bytes": plan.body.bytes, "folders": plan.body.folders,
             "groups": plan.body.groups.len(), "retentionDays": plan.body.retention_days,
             "onlyCopy": plan.body.only_copy, "needsDialog": plan.body.needs_dialog, "button": plan.body.button,
-            "typed": plan.body.typed, "keptIn": plan.body.kept_in, "ask": plan.body.ask,
+            "typed": plan.body.typed, "typedWhy": plan.body.typed_why, "keptIn": plan.body.kept_in, "ask": plan.body.ask,
             "folder": plan.body.folder.as_deref().and_then(|h| hex::decode(h).ok()).map(|p| String::from_utf8_lossy(&p).into_owned()),
             "leftOut": plan.body.left_out.iter().take(50).collect::<Vec<_>>(), "leftOutCount": plan.body.left_out.len(),
             "items": items,
@@ -313,11 +308,14 @@ async fn run_plan(
 struct PutBackForm {
     batch: String,
     n: Option<u32>,
+    /// Only what of the batch is at or below this folder (the proof of a folder on Folders).
+    dir: Option<i64>,
 }
 
 async fn put_back(
     State(app): Shared,
     Extension(caller): Extension<Caller>,
+    Extension(access): Extension<Access>,
     Json(form): Json<PutBackForm>,
 ) -> Answer {
     with_db(&app, move |conn, app| {
@@ -328,9 +326,37 @@ async fn put_back(
                 "This came from a merge, and the folder that stayed has its name now. Use Undo merge in History: it renames back first, then puts back.",
             ));
         }
-        let target = match form.n {
-            Some(n) => Target::Item(&form.batch, n),
-            None => Target::Batch(&form.batch),
+        let folder = match form.dir {
+            Some(dir) => {
+                let known: Option<i64> = conn
+                    .query_row(
+                        "SELECT id FROM dirs WHERE id=?1 AND root_id=?2",
+                        [dir, app.root_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                // A folder this person is not shown answers as one that is not there.
+                let gone = || {
+                    problem(
+                        StatusCode::NOT_FOUND,
+                        "This folder is not in the list any more.",
+                    )
+                };
+                if known.is_none() {
+                    return Err(gone());
+                }
+                let path = crate::db::Paths::default().bytes(conn, dir, None)?;
+                if !crate::access::seen(conn, caller, access)?.may_see(&path) {
+                    return Err(gone());
+                }
+                Some(path)
+            }
+            None => None,
+        };
+        let target = match (form.n, &folder) {
+            (Some(n), _) => Target::Item(&form.batch, n),
+            (None, Some(f)) => Target::Under(&form.batch, f),
+            (None, None) => Target::Batch(&form.batch),
         };
         Ok(Json(json!(
             app.engine.put_back(&who, target).map_err(answer)?

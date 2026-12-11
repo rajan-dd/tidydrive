@@ -3,6 +3,7 @@
 
 use crate::auth::{self, Role};
 use crate::db::{self, Paths};
+use crate::paths::at_or_below;
 use crate::rollup::shared_folders;
 use crate::safe::size_words;
 use crate::web::{Answer, App, Problem, Shared, problem, with_db};
@@ -52,10 +53,6 @@ fn clean_folder(f: &str) -> Result<String, Problem> {
     Ok(f)
 }
 
-fn under(path: &[u8], folder: &[u8]) -> bool {
-    path == folder || (path.starts_with(folder) && path.get(folder.len()) == Some(&b'/'))
-}
-
 /// Pairs of people whose folders hold the same files, for the owner only. A copy in two people's
 /// folders is never a copy for either of them: each keeps their own.
 fn cross_copies(
@@ -101,7 +98,7 @@ fn cross_copies(
             e.insert(
                 owners
                     .iter()
-                    .find(|(_, f)| under(&p, f))
+                    .find(|(_, f)| at_or_below(&p, f))
                     .map(|(i, f)| (*i, f.clone())),
             );
         }

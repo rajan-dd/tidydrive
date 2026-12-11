@@ -240,6 +240,8 @@ export interface Plan {
   files: number;
   /** Extra copies of this kind that wait in the Safe Bin already. */
   binned: number;
+  /** How many Main folders are chosen. */
+  mains: number;
   bytes: number;
   folders: number;
   more: { files: number; bytes: number } | null;
@@ -487,6 +489,8 @@ export interface MovePlan {
   button: string;
   /** The word MOVE must be typed too. */
   typed?: boolean;
+  /** Why MOVE must be typed, as the server's rule has it. */
+  typedWhy?: string;
   keptIn?: string[];
   folder?: string | null;
   ask?: string;
@@ -794,6 +798,8 @@ export interface CopyPlanAnswer {
   retention: number;
   button: string;
   typed: boolean;
+  /** Merge: why MOVE must be typed, as the server's rule has it. */
+  typedWhy: string;
   lines: string[];
   sample: { from: string; to: string; size: number }[];
 }

@@ -259,6 +259,7 @@ fn a_whole_folder_goes_to_the_safe_bin_with_one_plan_and_comes_back() {
     assert_eq!(plan["files"], 4);
     assert_eq!(plan["button"], "Move Backup to the Safe Bin · 4 files");
     assert_eq!(plan["typed"], true, "a first move asks for MOVE");
+    assert_eq!(plan["typedWhy"], "It is one of your first three moves.");
     assert_eq!(plan["keptIn"][0], "Photos");
     assert!(
         plan["leftOut"][0]
@@ -317,6 +318,54 @@ fn a_whole_folder_goes_to_the_safe_bin_with_one_plan_and_comes_back() {
         mark(&server.get("/api/tree/0", &owner).json(), "Backup"),
         "whole"
     );
+}
+
+/// Panel round: a folder that the Sure Plan moves as one item offers to put back all of its
+/// files, not "1 file".
+#[test]
+fn a_folder_binned_as_one_item_counts_its_files_for_put_back() {
+    let place = Place::new();
+    for i in 0..4u64 {
+        place.put(&format!("Photos/2019/{i}.jpg"), &noise(60 + i, 3000));
+        place.put(&format!("Backup/Photos 2019/{i}.jpg"), &noise(60 + i, 3000));
+    }
+    let (server, _config) = serve(
+        &place,
+        "data",
+        "",
+        "[safety]\nsnapshots='off'\nowner_name='Sam'\n",
+    );
+    let owner = server.login();
+    server.scan(&owner);
+    let top = server.get("/api/tree/0", &owner).json();
+    let photos = child(&top, "Photos")["id"].as_i64().unwrap();
+    let r = server.post(
+        "/api/main/set",
+        &owner,
+        &json!({"dir": photos, "main": true}).to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    let plan = server
+        .post(
+            "/api/cleanup/plan",
+            &owner,
+            &json!({"ask": {"kind": "sure"}, "days": 30}).to_string(),
+        )
+        .json();
+    let run = server.post(
+        "/api/cleanup/run",
+        &owner,
+        &json!({"plan": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
+    );
+    assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));
+    let bin = server.get("/api/safebin", &owner).json();
+    assert_eq!(bin["items"].as_array().unwrap().len(), 1, "{bin}");
+    assert_eq!(bin["items"][0]["kind"], "folder", "{bin}");
+    let backup = child(&top, "Backup")["id"].as_i64().unwrap();
+    let proof = server
+        .get(&format!("/api/tree/{backup}/proof"), &owner)
+        .json();
+    assert_eq!(proof["bin"][0]["files"], 4, "{proof}");
 }
 
 /// Every route the server has, read from its own source, so that a new one is never missed.

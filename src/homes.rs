@@ -5,6 +5,7 @@
 use crate::config::{Config, RootConfig};
 use crate::db::{self, Paths};
 use crate::keeper::{self, Label};
+use crate::paths::below;
 use crate::scan::groups::{self, Scope, Touched};
 use crate::scan::sets::content_key;
 use crate::shield::{Shield, folder_word, parent, upwards};
@@ -47,9 +48,10 @@ impl Labels {
             return None;
         }
         let holds_home = is_folder
-            && self.known.iter().any(|(p, l)| {
-                *l == Label::Home && p.starts_with(path) && p.get(path.len()) == Some(&b'/')
-            });
+            && self
+                .known
+                .iter()
+                .any(|(p, l)| *l == Label::Home && below(p, path));
         if holds_home {
             return Some(Label::Home);
         }
@@ -323,10 +325,6 @@ pub fn nearly_same(a: &HashSet<u128>, b: &HashSet<u128>) -> bool {
     shared as f64 >= SAME_SHARE * large.len() as f64
 }
 
-fn is_below(path: &[u8], dir: &[u8]) -> bool {
-    path.starts_with(dir) && path.get(dir.len()) == Some(&b'/')
-}
-
 /// A Home that is nearly the same as this folder; not one inside it or around it.
 pub fn twin(conn: &Connection, root_id: i64, path: &[u8]) -> Result<Option<Vec<u8>>> {
     let generation = generation_done(conn, root_id)?;
@@ -339,7 +337,7 @@ pub fn twin(conn: &Connection, root_id: i64, path: &[u8]) -> Result<Option<Vec<u
         .collect::<Result<_, _>>()?;
     let mut mine = None;
     for home in homes {
-        if is_below(&home, path) || is_below(path, &home) {
+        if below(&home, path) || below(path, &home) {
             continue;
         }
         let Some(other) = db::dir_at(conn, root_id, &home)? else {
@@ -376,7 +374,7 @@ fn same_homes(conn: &Connection, root_id: i64) -> Result<Vec<(Vec<u8>, Vec<u8>)>
         };
         let mine = contents_below(conn, dir, generation)?;
         for (other, theirs) in &seen {
-            if !is_below(&home, other) && !is_below(other, &home) && nearly_same(&mine, theirs) {
+            if !below(&home, other) && !below(other, &home) && nearly_same(&mine, theirs) {
                 out.push((other.clone(), home.clone()));
             }
         }

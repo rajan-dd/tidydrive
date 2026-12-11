@@ -5,11 +5,11 @@
 use crate::db::{self, Paths};
 use crate::homes::{self, Change};
 use crate::keeper::Label;
-use crate::rollup::{self, Mark, Rollup, Scope};
-use crate::safe::{Who, count, mirror, size_words};
+use crate::rollup::{self, Mark, Rollup};
+use crate::safe::{count, mirror, size_words};
 use crate::shield::{Shield, folder_word};
 use crate::web::{Answer, App, Problem, Shared, problem, with_db};
-use crate::web_safe::{Access, Caller, who};
+use crate::web_safe::{Access, Caller};
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
@@ -32,105 +32,10 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/main/set", post(main_set))
 }
 
-// ---- Who sees what ----
+// ---- Who sees what: in access.rs ----
 
+pub use crate::access::{OUTSIDE, Seen, seen};
 pub use crate::rollup::shared_folders;
-
-/// What one person may see and count: everything, or their folders and the shared ones.
-pub struct Seen {
-    pub scope: Scope,
-    pub who: Who,
-    pub access: Access,
-    pub own: Vec<Vec<u8>>,
-    pub shared: Vec<Vec<u8>>,
-}
-
-/// Said instead of a path outside what the person may see.
-pub const OUTSIDE: &str = "outside your folders";
-
-pub fn seen(conn: &Connection, caller: Caller, access: Access) -> Result<Seen, Problem> {
-    let who = who(conn, caller)?;
-    let shared: Vec<Vec<u8>> = shared_folders(conn)?
-        .into_iter()
-        .map(|s| s.trim_matches('/').as_bytes().to_vec())
-        .collect();
-    let own: Vec<Vec<u8>> = match &who {
-        Who::Family { folders, .. } => folders
-            .iter()
-            .map(|f| {
-                String::from_utf8_lossy(f)
-                    .trim_matches('/')
-                    .as_bytes()
-                    .to_vec()
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
-    let scope = match access {
-        Access::Owner | Access::Viewer { everything: true } => Scope(None),
-        _ => {
-            let mut all = own.clone();
-            all.extend(shared.iter().cloned());
-            all.sort();
-            all.dedup();
-            Scope(Some(all))
-        }
-    };
-    Ok(Seen {
-        scope,
-        who,
-        access,
-        own,
-        shared,
-    })
-}
-
-fn below_or_at(path: &[u8], folder: &[u8]) -> bool {
-    folder.is_empty()
-        || path == folder
-        || (path.starts_with(folder) && path.get(folder.len()) == Some(&b'/'))
-}
-
-impl Seen {
-    /// May this folder be shown: inside the scope, or on the way to it.
-    fn may_see(&self, path: &[u8]) -> bool {
-        match &self.scope.0 {
-            None => true,
-            Some(list) => list
-                .iter()
-                .any(|f| below_or_at(path, f) || below_or_at(f, path)),
-        }
-    }
-    /// Inside the scope itself, not only on the way to it.
-    pub fn inside(&self, path: &[u8]) -> bool {
-        match &self.scope.0 {
-            None => true,
-            Some(list) => list.iter().any(|f| below_or_at(path, f)),
-        }
-    }
-    fn in_shared(&self, path: &[u8]) -> bool {
-        self.shared.iter().any(|f| below_or_at(path, f))
-    }
-    fn is_owner(&self) -> bool {
-        self.access == Access::Owner
-    }
-    /// A path as the person may see it: the path inside their scope, otherwise only where it is.
-    pub fn path_words(&self, path: &[u8]) -> String {
-        if self.inside(path) {
-            String::from_utf8_lossy(path).into_owned()
-        } else {
-            OUTSIDE.into()
-        }
-    }
-    /// The person may decide about this folder: the owner anywhere, family in their own folders.
-    fn may_decide(&self, path: &[u8]) -> bool {
-        match self.access {
-            Access::Owner => true,
-            Access::Family => !path.is_empty() && self.own.iter().any(|f| below_or_at(path, f)),
-            Access::Viewer { .. } => false,
-        }
-    }
-}
 
 // ---- One folder, as a row or a node ----
 
@@ -618,17 +523,37 @@ async fn proof(
             let p = c.path(top)?;
             out["topOfCopy"] = json!({"id": top, "said": said(&p), "files": roll.count(top).files, "bytes": roll.count(top).bytes});
         }
-        // What of this folder waits in the Safe Bin, by batch, so it can be put back.
+        // What of this folder waits in the Safe Bin, by batch, so it can be put back. A folder
+        // moved as one item counts all of its files. Only items the person may see count, by
+        // the same rule as the roll-up that shows the panel: a folder on the way to their own
+        // holds other people's batches too.
         if count_here.binned > 0 {
             let mut like = path.clone();
             like.push(b'/');
-            let rows: Vec<(String, i64, i64, Option<i64>)> = conn
+            let items: Vec<(String, Vec<u8>, i64, i64, Option<i64>)> = conn
                 .prepare(
-                    "SELECT batch,count(*),sum(bytes),min(purge_after) FROM bin_items
-                      WHERE state='in_bin' AND (path=?1 OR substr(path,1,length(?2))=?2) GROUP BY batch ORDER BY batch DESC",
+                    "SELECT batch,path,files,bytes,purge_after FROM bin_items
+                      WHERE state='in_bin' AND (path=?1 OR substr(path,1,length(?2))=?2) ORDER BY batch DESC",
                 )?
-                .query_map(params![path, like], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .query_map(params![path, like], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
                 .collect::<Result<_, _>>()?;
+            let mut rows: Vec<(String, i64, i64, Option<i64>)> = Vec::new();
+            for (batch, item, files, bytes, until) in items {
+                if !c.seen.inside(&item) {
+                    continue;
+                }
+                match rows.last_mut() {
+                    Some(last) if last.0 == batch => {
+                        last.1 += files;
+                        last.2 += bytes;
+                        last.3 = match (last.3, until) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (a, b) => a.or(b),
+                        };
+                    }
+                    _ => rows.push((batch, files, bytes, until)),
+                }
+            }
             out["bin"] = json!(rows.iter().map(|(b, n, bytes, until)| json!({"batch": b, "files": n, "bytes": bytes, "purgeAfter": until})).collect::<Vec<_>>());
         }
         // What may move from here, in plain words.
@@ -695,7 +620,8 @@ fn change_rows(c: &mut Ctx, before: &Rollup, after: &Rollup) -> anyhow::Result<V
 fn may_decide(c: &Ctx, path: &[u8]) -> Result<(), Problem> {
     match c.seen.access {
         Access::Owner => Ok(()),
-        Access::Family if c.seen.own.iter().any(|f| below_or_at(path, f)) => Ok(()),
+        // One rule with what the pages show as "mine" (`Seen::may_decide`).
+        Access::Family if c.seen.may_decide(path) => Ok(()),
         Access::Family => Err(problem(
             StatusCode::FORBIDDEN,
             &format!(

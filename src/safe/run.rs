@@ -4,8 +4,9 @@ use super::back::{BatchDir, purge_date};
 use super::disk::{self, Folder, Kind};
 use super::manifest::{self, Item, Line, Parent};
 use super::plan::{self, PlanGroup, Thing};
+use super::spot::{Place, Spot};
 use super::verify::{self, Content, Look};
-use super::{Engine, Refusal, Who, count, lossy, mirror, refuse, size_words};
+use super::{Engine, Lock, Refusal, Who, count, lossy, mirror, refuse, size_words};
 use crate::scan::plan::Away;
 use crate::shield::Shield;
 use anyhow::{Result, anyhow};
@@ -14,6 +15,8 @@ use rustix::io::Errno;
 use serde::Serialize;
 use serde_json::json;
 use std::collections::HashMap;
+
+pub use super::leftovers::{Leftover, LeftoversOutcome};
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct RunOutcome {
@@ -30,7 +33,7 @@ pub struct RunOutcome {
 }
 
 /// The mode and owner of every folder above a path, from the top down.
-fn parents_of(root: &Folder, above: &[Vec<u8>]) -> Result<Vec<Parent>, Errno> {
+pub(super) fn parents_of(root: &Folder, above: &[Vec<u8>]) -> Result<Vec<Parent>, Errno> {
     let mut out = Vec::new();
     let mut at = root.open_self()?;
     for name in above {
@@ -55,8 +58,37 @@ impl Engine {
         plan_id: &str,
         confirm: &str,
     ) -> Result<RunOutcome> {
+        self.refusal_logged(conn, who, plan_id, || {
+            let lock = self.lock()?;
+            self.run_inner(&lock, conn, who, plan_id, confirm)
+        })
+    }
+
+    /// As `run`, for a caller that holds the Safe Bin lock already. Ruling M1: the lock is
+    /// taken once per action, and nothing under it ever takes it again.
+    pub fn run_locked(
+        &self,
+        lock: &Lock,
+        conn: &Connection,
+        who: &Who,
+        plan_id: &str,
+        confirm: &str,
+    ) -> Result<RunOutcome> {
+        self.refusal_logged(conn, who, plan_id, || {
+            self.run_inner(lock, conn, who, plan_id, confirm)
+        })
+    }
+
+    /// A refused clean-up gets its History line, after the lock is let go.
+    fn refusal_logged(
+        &self,
+        conn: &Connection,
+        who: &Who,
+        plan_id: &str,
+        run: impl FnOnce() -> Result<RunOutcome>,
+    ) -> Result<RunOutcome> {
         let who_name = who.name(self.owner());
-        let out = self.run_inner(conn, who, plan_id, confirm);
+        let out = run();
         if let Err(e) = &out
             && let Some(r) = e.downcast_ref::<Refusal>()
         {
@@ -74,12 +106,12 @@ impl Engine {
 
     fn run_inner(
         &self,
+        _lock: &Lock,
         conn: &Connection,
         who: &Who,
         plan_id: &str,
         confirm: &str,
     ) -> Result<RunOutcome> {
-        let _lock = self.lock()?;
         let Some((state, expires, body)) = plan::load(conn, plan_id)? else {
             return refuse(
                 "That is not a Plan TidyDrive made. Make a Plan first; only a Plan can move files.",
@@ -108,7 +140,7 @@ impl Engine {
         if quick != "ok" {
             return refuse("The index is damaged, so nothing can be moved. Put back still works.");
         }
-        let root = self.root()?;
+        let Spot { root, .. } = self.spot(&Place::Archive)?;
         if root.is_read_only().unwrap_or(true) {
             return refuse(format!(
                 "{} is mounted read-only, so nothing can be moved. Changes have to be allowed on the server first.",
@@ -429,78 +461,17 @@ impl Engine {
                     .as_ref()
                     .filter(|_| t.kind == "file")
                     .and_then(|k| k.inodes.iter().next().map(|i| i.1));
-                // Announce, move, record. A stop between any two is finished at the next start.
-                let announced = bd
-                    .add(Line::Item(item.clone()))
-                    .and_then(|_| bd.add(Line::Moving { n, at: self.now() }));
-                if let Err(e) = announced {
-                    out.stopped = Some(format!("the manifest could not be written ({e})"));
-                    if let Some(s) = bd.batch.items.get_mut(&n) {
-                        s.state = manifest::State::Planned;
+                match self.move_in(&mut bd, &items, &found, &item, body.retention_days)? {
+                    MoveIn::Moved => {}
+                    MoveIn::Stays(why) => {
+                        out.skipped.push(format!("{shown} stays: {why}."));
+                        continue;
                     }
-                    continue 'groups;
-                }
-                super::failpoint::hit("journal_write");
-                let key = n.to_string().into_bytes();
-                match disk::rename_new(&found.parent, &found.name, &items, &key, "rename") {
-                    Ok(()) => {}
-                    Err(e) => {
-                        let why = match e {
-                            Errno::NOSPC | Errno::DQUOT => "the disk is full".to_string(),
-                            Errno::XDEV => "it is on another file system".to_string(),
-                            Errno::INVAL => "this file system cannot rename without the risk of replacing something".to_string(),
-                            other => format!("the rename failed ({other})"),
-                        };
-                        // Was it moved after all (the error came after the rename)?
-                        if items.stat(&key).is_ok_and(|st| st.ino == found.stat.ino) {
-                            self.record_moved(&mut bd, n, found.stat.ino, body.retention_days)?;
-                        } else {
-                            bd.add(Line::NotMoved {
-                                n,
-                                at: self.now(),
-                                why: why.clone(),
-                            })
-                            .ok();
-                        }
+                    MoveIn::Stopped(why) => {
                         out.stopped = Some(why);
                         continue 'groups;
                     }
                 }
-                super::failpoint::hit("after_rename");
-                let now_in_bin = items.stat(&key);
-                if !now_in_bin.is_ok_and(|st| st.ino == found.stat.ino) {
-                    // Something was swapped in at the last moment: it goes straight back.
-                    match disk::rename_new(&items, &key, &found.parent, &found.name, "rename") {
-                        Ok(()) => bd.add(Line::NotMoved {
-                            n,
-                            at: self.now(),
-                            why: "it was replaced at the last moment".into(),
-                        })?,
-                        Err(_) => {
-                            self.record_moved(
-                                &mut bd,
-                                n,
-                                now_in_bin.map(|s| s.ino).unwrap_or(0),
-                                body.retention_days,
-                            )?;
-                            self.hold(
-                                &mut bd,
-                                n,
-                                "it was replaced at the last moment and could not go back",
-                            )?;
-                        }
-                    }
-                    out.skipped.push(format!(
-                        "{shown} stays: it was replaced at the last moment."
-                    ));
-                    continue;
-                }
-                if let Err(e) = self.record_moved(&mut bd, n, found.stat.ino, body.retention_days) {
-                    // On the disk it is in the bin; the next start records it from the disk.
-                    out.stopped = Some(format!("the manifest could not be written ({e})"));
-                    continue 'groups;
-                }
-                super::failpoint::hit("manifest");
                 out.moved_items += 1;
                 out.moved_files += item.files;
                 out.bytes += item.bytes;
@@ -568,6 +539,89 @@ impl Engine {
         Ok(out)
     }
 
+    /// Announce, move, record: the one way a thing goes into the Safe Bin, after every check
+    /// on it was made. A stop between any two steps is finished at the next start.
+    pub(super) fn move_in(
+        &self,
+        bd: &mut BatchDir,
+        items: &Folder,
+        found: &verify::Found,
+        item: &Item,
+        retention_days: i64,
+    ) -> Result<MoveIn> {
+        let n = item.n;
+        let announced = bd
+            .add(Line::Item(item.clone()))
+            .and_then(|_| bd.add(Line::Moving { n, at: self.now() }));
+        if let Err(e) = announced {
+            if let Some(s) = bd.batch.items.get_mut(&n) {
+                s.state = manifest::State::Planned;
+            }
+            return Ok(MoveIn::Stopped(format!(
+                "the manifest could not be written ({e})"
+            )));
+        }
+        super::failpoint::hit("journal_write");
+        let key = n.to_string().into_bytes();
+        if let Err(e) = disk::rename_new(&found.parent, &found.name, items, &key, "rename") {
+            let why = match e {
+                Errno::NOSPC | Errno::DQUOT => "the disk is full".to_string(),
+                Errno::XDEV => "it is on another file system".to_string(),
+                Errno::INVAL => {
+                    "this file system cannot rename without the risk of replacing something"
+                        .to_string()
+                }
+                other => format!("the rename failed ({other})"),
+            };
+            // Was it moved after all (the error came after the rename)?
+            if items.stat(&key).is_ok_and(|st| st.ino == found.stat.ino) {
+                self.record_moved(bd, n, found.stat.ino, retention_days)?;
+            } else {
+                bd.add(Line::NotMoved {
+                    n,
+                    at: self.now(),
+                    why: why.clone(),
+                })
+                .ok();
+            }
+            return Ok(MoveIn::Stopped(why));
+        }
+        super::failpoint::hit("after_rename");
+        let now_in_bin = items.stat(&key);
+        if !now_in_bin.is_ok_and(|st| st.ino == found.stat.ino) {
+            // Something was swapped in at the last moment: it goes straight back.
+            match disk::rename_new(items, &key, &found.parent, &found.name, "rename") {
+                Ok(()) => bd.add(Line::NotMoved {
+                    n,
+                    at: self.now(),
+                    why: "it was replaced at the last moment".into(),
+                })?,
+                Err(_) => {
+                    self.record_moved(
+                        bd,
+                        n,
+                        now_in_bin.map(|s| s.ino).unwrap_or(0),
+                        retention_days,
+                    )?;
+                    self.hold(
+                        bd,
+                        n,
+                        "it was replaced at the last moment and could not go back",
+                    )?;
+                }
+            }
+            return Ok(MoveIn::Stays("it was replaced at the last moment".into()));
+        }
+        if let Err(e) = self.record_moved(bd, n, found.stat.ino, retention_days) {
+            // On the disk it is in the bin; the next start records it from the disk.
+            return Ok(MoveIn::Stopped(format!(
+                "the manifest could not be written ({e})"
+            )));
+        }
+        super::failpoint::hit("manifest");
+        Ok(MoveIn::Moved)
+    }
+
     fn record_moved(&self, bd: &mut BatchDir, n: u32, ino: i64, retention_days: i64) -> Result<()> {
         let at = self.now();
         let days = if bd.batch.items.get(&n).is_some_and(|s| s.item.only_copy) {
@@ -632,6 +686,15 @@ impl Engine {
     }
 }
 
+/// How one move into the Safe Bin ended.
+pub(super) enum MoveIn {
+    Moved,
+    /// It stays in its place, for this plain reason.
+    Stays(String),
+    /// Nothing more can be moved now, for this plain reason.
+    Stopped(String),
+}
+
 struct Kept {
     path: Vec<u8>,
     hash: Vec<u8>,
@@ -666,6 +729,7 @@ fn planned_item(n: u32, g: &PlanGroup, t: &Thing, retention_days: i64) -> Item {
         } else {
             retention_days
         },
+        twins_at: None,
     }
 }
 

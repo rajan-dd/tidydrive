@@ -127,8 +127,12 @@
     <Empty icon="sparkle" title="Nothing would move">
       {#if data.binned > 0}
         {probably ? "Every copy called extra is in the Safe Bin already." : "Everything that is Sure is in the Safe Bin already."}
+      {:else if probably}
+        No copy is called extra.
+      {:else if data.mains > 0}
+        Nothing else is Sure. Choose more Main folders, or look at what is probably extra.
       {:else}
-        {probably ? "No copy is called extra." : "Nothing is sure yet. Choose Main folders, or look at what is probably extra."}
+        Nothing is sure yet. Choose Main folders, or look at what is probably extra.
       {/if}
     </Empty>
   {:else}

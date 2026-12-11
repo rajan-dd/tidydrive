@@ -1,6 +1,6 @@
 <script lang="ts">
   import { problemText, send, type Me, type MoveOutcome, type MovePlan, type Proof } from "../api";
-  import { count, dateWords, plural, size, typedWhy } from "../words";
+  import { count, dateWords, plural, size } from "../words";
   import Icon from "./Icon.svelte";
   import Mark from "./Mark.svelte";
 
@@ -153,7 +153,7 @@
 
       {#if plan?.typed}
         <label class="typed">
-          <span>{typedWhy(plan.files)} Type <b>MOVE</b> to go ahead.</span>
+          <span>{plan.typedWhy} Type <b>MOVE</b> to go ahead.</span>
           <input bind:value={typed} autocomplete="off" spellcheck="false" placeholder="MOVE" aria-label="Type MOVE" class={[typed && !typedOk && "wrong"]} />
         </label>
       {/if}

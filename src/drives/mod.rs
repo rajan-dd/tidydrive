@@ -1,0 +1,211 @@
+//! USB drives, through the helper on the host: the list, Allow changes / Read-only / Eject, and
+//! a scan of one drive against the Archive's index. Copy to Archive is in drive_copy.rs. Nothing
+//! here writes to a drive, and a scan writes nothing to the Archive either.
+
+use crate::config::Config;
+use crate::db;
+use crate::drive_match::{Archive, Decided, HowDecided, quick_print};
+use crate::gate::{Gate, Stopped};
+use crate::safe::disk::{self, Folder, Kind};
+use crate::safe::verify::split;
+use crate::safe::{Refusal, Who, lossy, refuse};
+use anyhow::{Result, anyhow};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::Duration;
+
+mod browse;
+mod helper;
+mod scan;
+
+pub(crate) use browse::ArchivePaths;
+pub use browse::browse;
+pub(crate) use helper::folder_name;
+pub use helper::{Away, ask, busy_on, call, copy_by_id, find_part, list, part_key, shown_name};
+pub(crate) use scan::list_into;
+pub use scan::{new_scan, run_scan, stop, unfinished};
+
+/// Space the Archive keeps free, as for any other copy.
+pub(crate) const KEEP_FREE: i64 = 1 << 30;
+/// How long finished scans and copies of a drive that is gone are kept.
+const KEEP_DAYS: i64 = 30;
+/// Folders that Windows and Mac keep for themselves at the top of a drive.
+const SYSTEM: [&[u8]; 8] = [
+    b"System Volume Information",
+    b"$RECYCLE.BIN",
+    b"$Recycle.Bin",
+    b".Trashes",
+    b".Spotlight-V100",
+    b".fseventsd",
+    b".TemporaryItems",
+    b"lost+found",
+];
+/// Our own files in the middle of being made; Archive scans pass them by.
+pub(crate) const PART: &[u8] = crate::scan::walk::PART_FILE;
+
+/// Whether a drive path holds a name the Archive keeps for TidyDrive itself: a part-file, the
+/// Safe Bin or `.zfs`. Such a file is never copied in: Archive scans would pass it by, and a
+/// part-file's name could be taken for one of our own.
+pub(crate) fn reserved(rel: &[u8]) -> bool {
+    rel.split(|b| *b == b'/')
+        .any(|n| n.starts_with(PART) || crate::scan::walk::LEFT_OUT.contains(&n))
+}
+
+pub const TABLES: &str = "
+CREATE TABLE IF NOT EXISTS drive_scans(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, drive TEXT NOT NULL, part TEXT NOT NULL, label TEXT NOT NULL,
+  path TEXT NOT NULL, who TEXT NOT NULL, state TEXT NOT NULL, step TEXT NOT NULL DEFAULT '',
+  created INTEGER NOT NULL, finished INTEGER,
+  files INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0,
+  done_files INTEGER NOT NULL DEFAULT 0, done_bytes INTEGER NOT NULL DEFAULT 0,
+  new_files INTEGER NOT NULL DEFAULT 0, new_bytes INTEGER NOT NULL DEFAULT 0,
+  have_files INTEGER NOT NULL DEFAULT 0, have_bytes INTEGER NOT NULL DEFAULT 0,
+  empty_files INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0,
+  message TEXT NOT NULL DEFAULT '', by_size INTEGER NOT NULL DEFAULT 0,
+  by_quick INTEGER NOT NULL DEFAULT 0, by_full INTEGER NOT NULL DEFAULT 0,
+  who_key TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS drive_scans_drive ON drive_scans(drive, id);
+CREATE TABLE IF NOT EXISTS drive_files(
+  scan INTEGER NOT NULL, n INTEGER NOT NULL, rel BLOB NOT NULL, size INTEGER NOT NULL,
+  mtime_ns INTEGER NOT NULL, hash BLOB, archive BLOB, state TEXT NOT NULL,
+  ctime_ns INTEGER, ino INTEGER,
+  PRIMARY KEY(scan, n)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS drive_copies(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, scan INTEGER NOT NULL, drive TEXT NOT NULL, part TEXT NOT NULL,
+  label TEXT NOT NULL, path TEXT NOT NULL, who TEXT NOT NULL, state TEXT NOT NULL,
+  target BLOB NOT NULL, created INTEGER NOT NULL, started INTEGER, finished INTEGER,
+  files INTEGER NOT NULL, bytes INTEGER NOT NULL, done_files INTEGER NOT NULL DEFAULT 0,
+  done_bytes INTEGER NOT NULL DEFAULT 0, copied INTEGER NOT NULL DEFAULT 0,
+  skipped INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0,
+  message TEXT NOT NULL DEFAULT '', step TEXT NOT NULL DEFAULT '',
+  copied_bytes INTEGER NOT NULL DEFAULT 0, own_scan INTEGER, by_size INTEGER NOT NULL DEFAULT 0,
+  by_quick INTEGER NOT NULL DEFAULT 0, by_full INTEGER NOT NULL DEFAULT 0,
+  part_name BLOB, part_dev INTEGER, part_ino INTEGER, who_key TEXT NOT NULL DEFAULT '');
+";
+
+pub(crate) fn under(root: &Path, path: &str) -> bool {
+    let p = Path::new(path);
+    p.is_absolute()
+        && p.starts_with(root)
+        && p != root
+        && !p
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+fn state_of(conn: &Connection, table: &str, id: i64) -> Result<String> {
+    Ok(conn.query_row(
+        &format!("SELECT state FROM {table} WHERE id=?1"),
+        [id],
+        |r| r.get(0),
+    )?)
+}
+
+pub(crate) fn stopping(conn: &Connection, table: &str, id: i64, gate: &Gate) -> Result<bool> {
+    if gate.stopping() {
+        return Err(Stopped.into());
+    }
+    Ok(state_of(conn, table, id)? == "stopping")
+}
+
+/// Opens a drive's folder for reading, only below the drives' own place. Each name below that
+/// place is opened without following a symlink, and the folder must be a mount of its own: a
+/// folder on the same device as the place for drives is an empty mount folder (the drive is
+/// gone), and reading it would call the drive "all in the Archive" (06-tests rule 5).
+pub(crate) fn open_drive(config: &Config, path: &str) -> Result<Folder> {
+    use std::os::unix::ffi::OsStrExt;
+    if !under(&config.drives.root, path) {
+        return refuse("That drive is not open in TidyDrive's place for drives.");
+    }
+    let gone = || {
+        anyhow::Error::new(Refusal::new(
+            "The drive cannot be opened. Was it unplugged?",
+        ))
+    };
+    let rest = Path::new(path)
+        .strip_prefix(&config.drives.root)
+        .map_err(|_| gone())?;
+    let top = Folder::open_path(&config.drives.root).map_err(|_| gone())?;
+    let mut at = top.open_self().map_err(|_| gone())?;
+    for part in rest.components() {
+        let std::path::Component::Normal(name) = part else {
+            return refuse("That drive is not open in TidyDrive's place for drives.");
+        };
+        let name = name.as_bytes();
+        if at.stat(name).is_ok_and(|st| st.kind == Kind::Symlink) {
+            return refuse("The drive's folder is a symlink, so it is not read.");
+        }
+        at = at.open(name).map_err(|_| gone())?;
+    }
+    let dev = at.stat_self().map_err(|_| gone())?.dev;
+    if dev == top.stat_self().map_err(|_| gone())?.dev && !fake_mount(path) {
+        return refuse(
+            "The drive's folder holds no drive: nothing is mounted there. Was it unplugged?",
+        );
+    }
+    Ok(at)
+}
+
+/// A test build may be told that one folder is a mount of its own (TIDYDRIVE_FAKE_MOUNT), as
+/// the test drives are plain folders on the same disk as the place for drives.
+fn fake_mount(path: &str) -> bool {
+    #[cfg(feature = "testing")]
+    if std::env::var("TIDYDRIVE_FAKE_MOUNT").is_ok_and(|p| p == path) {
+        return true;
+    }
+    let _ = path;
+    false
+}
+
+/// BLAKE3 of an open file, checking for a stop every few megabytes.
+pub(crate) fn hash_fd(fd: &OwnedFd, gate: &Gate) -> Result<Vec<u8>> {
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut at: u64 = 0;
+    loop {
+        if gate.stopping() {
+            return Err(Stopped.into());
+        }
+        let got = match rustix::io::pread(fd, &mut buf, at) {
+            Ok(n) => n,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => return Err(anyhow!("cannot read: {e}")),
+        };
+        if got == 0 {
+            break;
+        }
+        hasher.update(&buf[..got]);
+        at += got as u64;
+    }
+    Ok(hasher.finalize().as_bytes().to_vec())
+}
+
+pub(crate) fn open_rel(base: &Folder, rel: &[u8]) -> Result<(Folder, Vec<u8>), rustix::io::Errno> {
+    let (above, name) = split(rel);
+    Ok((base.open_names(&above)?, name))
+}
+
+pub(crate) fn split_all(rel: &[u8]) -> Vec<Vec<u8>> {
+    rel.split(|b| *b == b'/')
+        .filter(|n| !n.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
+/// The space TidyDrive may still write in the Archive. A test build may pretend it is less
+/// (TIDYDRIVE_FAKE_FREE, in bytes), to try a nearly full Archive.
+pub(crate) fn free_space(dir: &Folder) -> Result<i64> {
+    #[cfg(feature = "testing")]
+    if let Some(n) = std::env::var("TIDYDRIVE_FAKE_FREE")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+    {
+        return Ok(n);
+    }
+    disk::free_bytes(dir).map_err(|e| anyhow!("cannot see the free space: {e}"))
+}

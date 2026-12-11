@@ -5,6 +5,7 @@
 use super::manifest::{self, NEVER};
 use super::{Engine, Refusal, Who, count, lossy, mirror, refuse, size_words};
 use crate::db::{self, Paths};
+use crate::paths::below;
 use crate::scan::plan::Away;
 use crate::shield::Shield;
 use anyhow::Result;
@@ -70,6 +71,9 @@ pub struct PlanBody {
     /// and anything in a shared folder.
     #[serde(default)]
     pub typed: bool,
+    /// Why MOVE must be typed, in one sentence for the page.
+    #[serde(default)]
+    pub typed_why: String,
     /// For a whole folder: its path (hex) and what stays in its place.
     #[serde(default)]
     pub folder: Option<String>,
@@ -123,10 +127,6 @@ struct Member {
     /// Full hash of a file, fingerprint of a folder.
     content: Option<Vec<u8>>,
     ok_status: bool,
-}
-
-fn under(path: &[u8], folder: &[u8]) -> bool {
-    path.len() > folder.len() && path.starts_with(folder) && path[folder.len()] == b'/'
 }
 
 fn file_thing(
@@ -378,11 +378,7 @@ impl Engine {
                     left_out.push(format!("{shown} is in the Safe Bin already."));
                     continue;
                 }
-                if kind == "folder"
-                    && in_bin
-                        .iter()
-                        .any(|b| b.starts_with(&path) && b.get(path.len()) == Some(&b'/'))
-                {
+                if kind == "folder" && in_bin.iter().any(|b| below(b, &path)) {
                     left_out.push(format!("Part of {shown} is in the Safe Bin already."));
                     continue;
                 }
@@ -447,7 +443,7 @@ impl Engine {
         for (g, _) in &mut groups {
             g.extras.retain(|t| {
                 let p = t.path_bytes();
-                !folders_going.iter().any(|f| under(&p, f))
+                !folders_going.iter().any(|f| below(&p, f))
             });
         }
         // Two names of one file (hard links) are one copy: a name whose file stays under
@@ -498,9 +494,9 @@ impl Engine {
                 if going_set.contains(&p) {
                     continue;
                 }
-                let why_not = if going.iter().any(|x| under(&p, x)) {
+                let why_not = if going.iter().any(|x| below(&p, x)) {
                     Some("inside something that goes")
-                } else if going.iter().any(|x| under(x, &p)) {
+                } else if going.iter().any(|x| below(x, &p)) {
                     Some("holds something that goes")
                 } else if away.uncounted_place(&p, g.kind == "folder") {
                     Some("in the Safe Bin or on a removable drive")
@@ -597,6 +593,7 @@ impl Engine {
             left_out,
             ask: ask.word().into(),
             typed: false,
+            typed_why: String::new(),
             folder: None,
             kept_in: Vec::new(),
         }

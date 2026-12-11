@@ -391,9 +391,10 @@
     await again();
   }
 
-  async function bringBack(batch: string, name: string) {
+  /** Puts back a batch; with `dir`, only what of it is in that folder, as its proof counts. */
+  async function bringBack(batch: string, name: string, dir?: number) {
     try {
-      await send("/api/safebin/put-back", { batch });
+      await send("/api/safebin/put-back", dir === undefined ? { batch } : { batch, dir });
       putBack = null;
       say(`${name} is back in its place.`);
       await again(currentId !== null ? [currentId] : []);
@@ -620,7 +621,7 @@
           <div>
             <h2>Done. Nothing was deleted.</h2>
             <p>{proof.words}{proof.bin?.[0]?.purgeAfter ? ` It rests there until ${dateWords(proof.bin[0].purgeAfter)}.` : ""}</p>
-            {#if !viewer && proof.bin?.length}<div class="btns left">{#each proof.bin as b (b.batch)}<button class="ib sm" onclick={() => bringBack(b.batch, current.folder.name)}><Icon name="undo" />Put back {plural(b.files, "file", "files")}</button>{/each}</div>{/if}
+            {#if !viewer && proof.bin?.length}<div class="btns left">{#each proof.bin as b (b.batch)}<button class="ib sm" onclick={() => bringBack(b.batch, current.folder.name, current.folder.id)}><Icon name="undo" />Put back {plural(b.files, "file", "files")}</button>{/each}</div>{/if}
           </div>
         </div>
       {:else if r.mark === "unchecked"}
@@ -888,14 +889,6 @@
   .seg { display: inline-flex; gap: 2px; padding: 2px; border-radius: 10px; background: var(--sunk); border: 1px solid var(--line); }
   .seg button { min-height: 1.85rem; padding: 0 0.65rem; border: 0; border-radius: 8px; background: none; color: var(--muted); font-weight: 650; font-size: 0.85rem; white-space: nowrap; }
   .seg button.on { background: var(--accent); color: var(--on-accent); }
-  .ib { display: inline-flex; align-items: center; justify-content: center; gap: 0.4rem; min-width: 2.25rem; min-height: 2.25rem; padding: 0 0.65rem; border: 1px solid var(--line); border-radius: 10px; background: var(--card); color: var(--ink); font-weight: 650; font-size: 0.9rem; white-space: nowrap; position: relative; }
-  .ib:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); filter: none; }
-  .ib.pri { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
-  .ib.pri:hover:not(:disabled) { color: var(--on-accent); filter: brightness(1.08); }
-  .ib.sm { min-height: 1.9rem; padding: 0 0.55rem; font-size: 0.84rem; border-radius: 8px; }
-  .ib.q { border-color: transparent; background: none; color: var(--accent); }
-  .ib[data-tip]:hover::after { content: attr(data-tip); position: absolute; top: calc(100% + 0.35rem); right: 0; z-index: 9; width: max-content; padding: 0.35rem 0.55rem; border-radius: 8px; background: var(--ink); color: var(--card); font-size: 0.8rem; }
-  .ib[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
   .prog { display: flex; align-items: center; gap: 0.5rem; padding: 0.35rem 0.75rem; border-bottom: 1px solid var(--line); font-size: 0.82rem; color: var(--muted); white-space: nowrap; }
   .prog b { color: var(--ink); }
   .track { flex: 1; height: 6px; border-radius: 3px; background: var(--sunk); overflow: hidden; min-width: 2rem; }
@@ -917,8 +910,6 @@
   .merge-card .sub { margin: 0 0 0.4rem; }
   .join { display: grid; gap: 0.2rem; justify-items: start; }
   .join button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
-  .spin { width: 0.85rem; height: 0.85rem; border-radius: 999px; border: 2px solid var(--accent-soft); border-top-color: var(--accent); animation: spin 0.9s linear infinite; }
-  @keyframes spin { to { transform: rotate(360deg); } }
   .tr.cov .nm { font-weight: 500; }
   .tr.lit { animation: litrow 2.4s ease-out; }
   .tr.ring { box-shadow: inset 0 0 0 1.5px var(--extra-solid); border-radius: 8px; background: color-mix(in srgb, var(--extra-soft) 55%, transparent); }
@@ -1017,10 +1008,12 @@
     .st .msg { flex-basis: 100%; order: -1; }
     .st .msg.none { display: none; }
     .row .g:not(.sz) { display: none; }
-    /* The filter bar fits a phone: a little tighter, and on a very narrow screen it scrolls. */
+    /* The filter bar fits a 390 px phone with 44 px buttons; on a narrower screen it scrolls. */
     .ph, .prog { gap: 0.3rem; padding-inline: 0.45rem; }
-    .seg { min-width: 0; overflow-x: auto; scrollbar-width: none; }
-    .seg button { padding: 0 0.4rem; font-size: 0.8rem; }
+    .seg { flex: 1 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+    .seg button { flex: 1 1 auto; min-height: 2.75rem; padding: 0 0.2rem; font-size: 0.8rem; }
+    .tree-pane .ph .sp { display: none; }
+    .tree-pane .ph .ib { min-width: 2.75rem; min-height: 2.75rem; }
     .st .ib { flex: 1; min-height: 2.75rem; }
     /* Long button words (a folder name, a count) wrap inside the button: the page stays phone wide. */
     .ban > div { min-width: 0; }

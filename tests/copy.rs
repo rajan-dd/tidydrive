@@ -201,22 +201,22 @@ fn two_folders_merge_into_one_with_a_new_name_and_the_merge_can_be_undone() {
     // The big one has most; the small one a few of its own, one clash and the same files elsewhere.
     for i in 0..6u64 {
         place.put(
-            &format!("Phones/Pooja 2021/DCIM/{i}.jpg"),
+            &format!("Phones/Mira 2021/DCIM/{i}.jpg"),
             &noise(30 + i, 4000),
         );
     }
     for i in 0..3u64 {
         place.put(
-            &format!("Phones/Pooja 2023/Camera/{i}.jpg"),
+            &format!("Phones/Mira 2023/Camera/{i}.jpg"),
             &noise(30 + i, 4000),
         );
     }
-    place.put("Phones/Pooja 2023/Camera/new.jpg", &noise(40, 3500));
-    place.put("Phones/Pooja 2023/WhatsApp/voice.opus", &noise(41, 2200));
-    place.put("Phones/Pooja 2023/.nomedia", &noise(42, 100));
-    place.put("Phones/Pooja 2021/notes.txt", &noise(43, 1000));
-    place.put("Phones/Pooja 2023/notes.txt", &noise(44, 1100));
-    place.put("Phones/Pooja 2023/empty.txt", b"");
+    place.put("Phones/Mira 2023/Camera/new.jpg", &noise(40, 3500));
+    place.put("Phones/Mira 2023/WhatsApp/voice.opus", &noise(41, 2200));
+    place.put("Phones/Mira 2023/.nomedia", &noise(42, 100));
+    place.put("Phones/Mira 2021/notes.txt", &noise(43, 1000));
+    place.put("Phones/Mira 2023/notes.txt", &noise(44, 1100));
+    place.put("Phones/Mira 2023/empty.txt", b"");
     let (server, _config) = serve(
         &place,
         "data",
@@ -225,8 +225,8 @@ fn two_folders_merge_into_one_with_a_new_name_and_the_merge_can_be_undone() {
     );
     let owner = server.login();
     server.scan(&owner);
-    let big = id_of(&server, &owner, "Phones/Pooja 2021");
-    let small = id_of(&server, &owner, "Phones/Pooja 2023");
+    let big = id_of(&server, &owner, "Phones/Mira 2021");
+    let small = id_of(&server, &owner, "Phones/Mira 2023");
 
     // Nested folders cannot be merged.
     let phones = id_of(&server, &owner, "Phones");
@@ -244,7 +244,8 @@ fn two_folders_merge_into_one_with_a_new_name_and_the_merge_can_be_undone() {
     let plan = server.post(
         "/api/copy/plan",
         &owner,
-        &json!({"kind": "merge", "dir": big, "other": small, "name": "Pooja 2021-2023", "days": 30}).to_string(),
+        &json!({"kind": "merge", "dir": big, "other": small, "name": "Mira 2021-2023", "days": 30})
+            .to_string(),
     );
     assert_eq!(plan.code, 200, "{}", String::from_utf8_lossy(&plan.body));
     let plan = plan.json();
@@ -258,10 +259,12 @@ fn two_folders_merge_into_one_with_a_new_name_and_the_merge_can_be_undone() {
         plan["names"]
             .as_array()
             .unwrap()
-            .contains(&json!("Pooja 2021-2023"))
+            .contains(&json!("Mira 2021-2023"))
     );
     assert_eq!(plan["typed"], true);
-    assert_eq!(plan["button"], "Merge Pooja 2023 into Pooja 2021-2023");
+    // The page shows the server's own reason (stage 1, item 6).
+    assert_eq!(plan["typedWhy"], "It is one of your first three moves.");
+    assert_eq!(plan["button"], "Merge Mira 2023 into Mira 2021-2023");
     assert_eq!(plan["sourceFiles"], 8);
     assert_eq!(plan["targetFiles"], 7);
     assert!(plan["lines"].to_string().contains("none missing"), "{plan}");
@@ -285,14 +288,14 @@ fn two_folders_merge_into_one_with_a_new_name_and_the_merge_can_be_undone() {
     assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));
     let job = wait_job(&server, &owner, plan["id"].as_i64().unwrap());
     assert_eq!(job["state"], "done", "{job}");
-    assert_eq!(job["renamed"], "Phones/Pooja 2021-2023");
+    assert_eq!(job["renamed"], "Phones/Mira 2021-2023");
     let batch = job["batch"].as_str().unwrap().to_string();
 
     let root = place.root();
-    let merged = root.join("Phones/Pooja 2021-2023");
-    assert!(!root.join("Phones/Pooja 2021").exists());
+    let merged = root.join("Phones/Mira 2021-2023");
+    assert!(!root.join("Phones/Mira 2021").exists());
     assert!(
-        !root.join("Phones/Pooja 2023").exists(),
+        !root.join("Phones/Mira 2023").exists(),
         "empty folders left behind are gone"
     );
     for i in 0..6 {
@@ -319,7 +322,7 @@ fn two_folders_merge_into_one_with_a_new_name_and_the_merge_can_be_undone() {
         "the one that stays keeps its file"
     );
     assert_eq!(
-        std::fs::read(merged.join("notes (from Pooja 2023).txt")).unwrap(),
+        std::fs::read(merged.join("notes (from Mira 2023).txt")).unwrap(),
         noise(44, 1100),
         "both kept"
     );
@@ -330,7 +333,7 @@ fn two_folders_merge_into_one_with_a_new_name_and_the_merge_can_be_undone() {
     );
     let h = history(&server, &owner);
     assert!(
-        h.contains("Sam merged Phones › Pooja 2023 into Phones › Pooja 2021-2023"),
+        h.contains("Sam merged Phones › Mira 2023 into Phones › Mira 2021-2023"),
         "{h}"
     );
     assert!(h.contains("None missing."), "{h}");
@@ -363,16 +366,16 @@ fn two_folders_merge_into_one_with_a_new_name_and_the_merge_can_be_undone() {
         &json!({"id": plan["id"]}).to_string(),
     );
     assert_eq!(undo.code, 200, "{}", String::from_utf8_lossy(&undo.body));
-    assert!(root.join("Phones/Pooja 2021/DCIM/0.jpg").exists());
-    assert!(!root.join("Phones/Pooja 2021-2023").exists());
+    assert!(root.join("Phones/Mira 2021/DCIM/0.jpg").exists());
+    assert!(!root.join("Phones/Mira 2021-2023").exists());
     for i in 0..3 {
         assert_eq!(
-            std::fs::read(root.join(format!("Phones/Pooja 2023/Camera/{i}.jpg"))).unwrap(),
+            std::fs::read(root.join(format!("Phones/Mira 2023/Camera/{i}.jpg"))).unwrap(),
             noise(30 + i, 4000)
         );
     }
     assert_eq!(
-        std::fs::read(root.join("Phones/Pooja 2023/notes.txt")).unwrap(),
+        std::fs::read(root.join("Phones/Mira 2023/notes.txt")).unwrap(),
         noise(44, 1100)
     );
     assert_eq!(
@@ -1148,4 +1151,301 @@ fn a_file_put_at_a_journaled_part_name_during_a_stop_is_never_removed() {
         std::fs::read(root.join("Both/f2.bin")).unwrap(),
         noise(102, 2002)
     );
+}
+
+/// Every name below `dir`, as paths below it ("Empty", "Sub/Deeper").
+fn names_below(dir: &std::path::Path) -> Vec<String> {
+    fn walk(dir: &std::path::Path, top: &std::path::Path, out: &mut Vec<String>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            out.push(
+                e.path()
+                    .strip_prefix(top)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            if e.file_type().unwrap().is_dir() {
+                walk(&e.path(), top, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+/// Ruling for Stage 1: what a merge leaves of the other folder that holds nothing (empty
+/// folders, and empty files with an empty twin in the folder that stays) goes into the merge's
+/// own Safe Bin batch, never removed outside it; Undo merge brings it back.
+#[test]
+fn empty_folders_and_empty_files_left_by_a_merge_go_to_its_safe_bin_batch_and_come_back() {
+    let place = Place::new();
+    place.put("Keep/a.jpg", &noise(1, 3000));
+    place.put("Keep/blank.txt", b"");
+    place.put("Other/a.jpg", &noise(1, 3000));
+    place.put("Other/b.jpg", &noise(2, 3000));
+    place.put("Other/blank.txt", b"");
+    place.put("Other/Sub/c.jpg", &noise(3, 2000));
+    let root = place.root();
+    std::fs::create_dir_all(root.join("Other/Empty")).unwrap();
+    std::fs::create_dir_all(root.join("Other/Sub/Deeper")).unwrap();
+    let (server, _config) = serve(
+        &place,
+        "data",
+        "",
+        "[safety]\nsnapshots='off'\nowner_name='Sam'\n",
+    );
+    let owner = server.login();
+    server.scan(&owner);
+    let keep = id_of(&server, &owner, "Keep");
+    let other = id_of(&server, &owner, "Other");
+    let plan = server
+        .post(
+            "/api/copy/plan",
+            &owner,
+            &json!({"kind": "merge", "dir": keep, "other": other, "name": "Both", "days": 30})
+                .to_string(),
+        )
+        .json();
+    let run = server.post(
+        "/api/copy/run",
+        &owner,
+        &json!({"id": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
+    );
+    assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));
+    let job = wait_job(&server, &owner, plan["id"].as_i64().unwrap());
+    assert_eq!(job["state"], "done", "{job}");
+    assert!(!root.join("Other").exists(), "nothing of Other is left");
+    let batch = job["batch"].as_str().unwrap().to_string();
+    let in_bin = names_below(&root.join(".tidydrive-safebin").join(&batch).join("items"));
+    for want in ["Empty", "Sub/Deeper", "blank.txt"] {
+        assert!(
+            in_bin.iter().any(|n| n.ends_with(want)),
+            "{want} is in the merge's batch: {in_bin:?}"
+        );
+    }
+    let line = server.get("/api/safety-line", &owner).json();
+    assert_eq!(line["keepers_missing"], 0, "{line}");
+
+    let undo = server.post(
+        "/api/copy/undo",
+        &owner,
+        &json!({"id": plan["id"]}).to_string(),
+    );
+    assert_eq!(undo.code, 200, "{}", String::from_utf8_lossy(&undo.body));
+    assert!(root.join("Other/Empty").is_dir());
+    assert!(root.join("Other/Sub/Deeper").is_dir());
+    assert_eq!(std::fs::read(root.join("Other/blank.txt")).unwrap(), b"");
+    assert_eq!(
+        std::fs::read(root.join("Other/b.jpg")).unwrap(),
+        noise(2, 3000)
+    );
+    assert_eq!(
+        std::fs::read(root.join("Other/Sub/c.jpg")).unwrap(),
+        noise(3, 2000)
+    );
+    assert!(
+        !root.join("Other (restored)").exists(),
+        "Other comes back as one folder: {:?}",
+        names_below(&root)
+    );
+    assert_eq!(std::fs::read(root.join("Keep/blank.txt")).unwrap(), b"");
+    // The Plan said so.
+    assert!(
+        plan["lines"]
+            .to_string()
+            .contains("Empty folders and empty files left in Other go to the Safe Bin too"),
+        "{plan}"
+    );
+}
+
+/// The same when something stays in the other folder: the empty things go one by one, and
+/// what holds something stays where it is.
+#[test]
+fn empty_things_beside_a_file_that_stays_go_to_the_safe_bin_one_by_one_and_come_back() {
+    let place = Place::new();
+    place.put("New/x.jpg", &noise(5, 3000));
+    place.put("New/blank.txt", b"");
+    place.put("Old/x.jpg", &noise(5, 3000));
+    place.put("Old/blank.txt", b"");
+    place.put("Old/fresh.jpg", &noise(6, 3000));
+    place.put("Old/Fresh/y.jpg", &noise(7, 3000));
+    let root = place.root();
+    std::fs::create_dir_all(root.join("Old/Empty/Inner")).unwrap();
+    // Changed just now: the Safe Bin never takes files this new, so these two stay.
+    for f in ["Old/fresh.jpg", "Old/Fresh/y.jpg"] {
+        std::fs::File::options()
+            .write(true)
+            .open(root.join(f))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now())
+            .unwrap();
+    }
+    let (server, _config) = serve(
+        &place,
+        "data",
+        "",
+        "[safety]\nsnapshots='off'\nowner_name='Sam'\n",
+    );
+    let owner = server.login();
+    server.scan(&owner);
+    let keep = id_of(&server, &owner, "New");
+    let other = id_of(&server, &owner, "Old");
+    let plan = server
+        .post(
+            "/api/copy/plan",
+            &owner,
+            &json!({"kind": "merge", "dir": keep, "other": other}).to_string(),
+        )
+        .json();
+    let run = server.post(
+        "/api/copy/run",
+        &owner,
+        &json!({"id": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
+    );
+    assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));
+    let job = wait_job(&server, &owner, plan["id"].as_i64().unwrap());
+    assert_eq!(job["state"], "done", "{job}");
+    assert_eq!(
+        names_below(&root.join("Old")),
+        ["Fresh", "Fresh/y.jpg", "fresh.jpg"],
+        "only what holds something stays"
+    );
+    let batch = job["batch"].as_str().unwrap().to_string();
+    let in_bin = names_below(&root.join(".tidydrive-safebin").join(&batch).join("items"));
+    assert!(
+        in_bin.iter().any(|n| n.ends_with("/Inner")),
+        "the empty folder went whole: {in_bin:?}"
+    );
+
+    let undo = server.post(
+        "/api/copy/undo",
+        &owner,
+        &json!({"id": plan["id"]}).to_string(),
+    );
+    assert_eq!(undo.code, 200, "{}", String::from_utf8_lossy(&undo.body));
+    assert!(root.join("Old/Empty/Inner").is_dir());
+    assert_eq!(std::fs::read(root.join("Old/blank.txt")).unwrap(), b"");
+    assert_eq!(
+        std::fs::read(root.join("Old/x.jpg")).unwrap(),
+        noise(5, 3000)
+    );
+}
+
+/// A stop while the empty things a merge left go to the Safe Bin: the next start finishes it,
+/// and Undo merge still brings everything back.
+#[test]
+fn a_merge_stopped_while_its_empty_folders_go_to_the_safe_bin_finishes_and_can_be_undone() {
+    // Six files go first (six renames into the Safe Bin), then the empty folder.
+    for point in ["journal_write:7", "after_rename:7", "manifest:7"] {
+        let place = Place::new();
+        place.put("Keep/x.txt", &noise(1, 1000));
+        for i in 0..6u64 {
+            place.put(&format!("Other/f{i}.bin"), &noise(100 + i, 2000));
+        }
+        let root = place.root();
+        std::fs::create_dir_all(root.join("Other/Empty")).unwrap();
+        let port = free_port();
+        let (path, _config) = config_file(
+            &place,
+            "data",
+            port,
+            "",
+            "[safety]\nsnapshots='off'\nowner_name='Sam'\n",
+        );
+        let mut server = launch(&path, port, &[("TIDYDRIVE_FAILPOINT", point.into())]);
+        up(&server);
+        let owner = server.login();
+        server.scan(&owner);
+        let keep = id_of(&server, &owner, "Keep");
+        let other = id_of(&server, &owner, "Other");
+        let plan = server
+            .post(
+                "/api/copy/plan",
+                &owner,
+                &json!({"kind": "merge", "dir": keep, "other": other, "days": 30}).to_string(),
+            )
+            .json();
+        let run = server.post(
+            "/api/copy/run",
+            &owner,
+            &json!({"id": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
+        );
+        assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        while server.child.try_wait().unwrap().is_none() {
+            assert!(
+                std::time::Instant::now() < end,
+                "the failpoint {point} was not reached"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(server);
+
+        let server = launch(&path, port, &[]);
+        up(&server);
+        let owner = server.login();
+        let job = wait_job(&server, &owner, plan["id"].as_i64().unwrap());
+        assert_eq!(job["state"], "done", "{point}: {job}");
+        assert!(!root.join("Other").exists(), "{point}");
+        let undo = server.post(
+            "/api/copy/undo",
+            &owner,
+            &json!({"id": plan["id"]}).to_string(),
+        );
+        assert_eq!(
+            undo.code,
+            200,
+            "{point}: {}",
+            String::from_utf8_lossy(&undo.body)
+        );
+        assert!(root.join("Other/Empty").is_dir(), "{point}");
+        for i in 0..6u64 {
+            assert_eq!(
+                std::fs::read(root.join(format!("Other/f{i}.bin"))).unwrap(),
+                noise(100 + i, 2000),
+                "{point}"
+            );
+        }
+        assert!(
+            !root.join("Other (restored)").exists(),
+            "{point}: {:?}",
+            names_below(&root)
+        );
+    }
+}
+
+/// Stage 0 NIT: a Copy or Merge that a program from before part-files was making when it
+/// stopped leaves a half-made file at the copy's own name (its journal ends with "making").
+/// The new program never removes it, and says what it may be instead of "appeared".
+#[test]
+fn a_half_made_copy_of_an_older_program_is_named_and_never_removed() {
+    let stopped = merge_stopped_at("copy_new_file:3", false);
+    let root = stopped.place.root();
+    // As the older program left it: the journal's last line, and a cut copy at the name.
+    let journal = root
+        .parent()
+        .unwrap()
+        .join("data/copies")
+        .join(format!("{}.log", stopped.job));
+    let mut text = std::fs::read_to_string(&journal).unwrap();
+    assert!(text.lines().last().unwrap().contains("copying"), "{text}");
+    text.push_str("{\"making\":2}\n");
+    std::fs::write(&journal, text).unwrap();
+    let half = &noise(102, 2002)[..700];
+    stopped.place.put("Keep/f2.bin", half);
+    let (server, owner) = stopped.relaunch();
+    let job = wait_job(&server, &owner, stopped.job);
+    assert_eq!(job["state"], "failed", "{job}");
+    let message = job["message"].as_str().unwrap();
+    assert!(
+        message.contains("Keep/f2.bin may be a half-made copy from before the update"),
+        "{message}"
+    );
+    assert!(message.contains("Nothing was removed"), "{message}");
+    assert_eq!(std::fs::read(root.join("Keep/f2.bin")).unwrap(), half);
+    for i in 0..6u64 {
+        assert!(root.join(format!("Other/f{i}.bin")).exists());
+    }
 }

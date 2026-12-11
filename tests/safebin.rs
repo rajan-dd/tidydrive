@@ -1487,3 +1487,162 @@ fn a_folder_partly_in_the_safe_bin_is_left_out_of_a_new_plan() {
     );
     tree_check(&place, &before, &[]);
 }
+
+/// Stage 1 ruling: the empty folders a merge leaves go into its Safe Bin batch with no kept
+/// copy, as they hold nothing. When their time is over they go like everything else, instead of
+/// being held as an "only copy" for the owner to look at.
+#[test]
+fn an_empty_folder_left_by_a_merge_leaves_the_safe_bin_on_its_day() {
+    let (place, config) = setup("");
+    place.put("Old/blank.txt", b"");
+    std::fs::create_dir_all(place.root().join("Old/Empty/Inner")).unwrap();
+    let _conn = place.scan(&config);
+    let (engine, clock) = engine(&config);
+    let planted = plant_binned(&place, &[b"Old"], &[None], 30, T0);
+    // As a merge writes it: no kept copy, and not an only copy.
+    let manifest = place
+        .root()
+        .join(".tidydrive-safebin")
+        .join(&planted.batch)
+        .join("manifest.jsonl");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    assert_eq!(text.matches("\"only_copy\":true").count(), 1, "{text}");
+    std::fs::write(
+        &manifest,
+        text.replace("\"only_copy\":true", "\"only_copy\":false"),
+    )
+    .unwrap();
+    days(&engine, &clock, 1, 29);
+    assert_eq!(in_bin(&engine), 1, "day 29: still there");
+    days(&engine, &clock, 30, 31);
+    let line = engine.safety_line().unwrap();
+    assert_eq!((line.items, line.held), (0, 0), "{line:?}");
+    assert!(
+        !history_texts(&config).iter().any(|t| t.contains("held")),
+        "{:?}",
+        history_texts(&config)
+    );
+}
+
+/// Stage 1 panel (safety 1): the rule that chose a merge leftover is checked again under the
+/// lock. An empty file with no empty twin that appears in the folder after the walk exists
+/// nowhere else, so the folder stays where it is; with its twin there, the folder goes.
+#[test]
+fn a_merge_leftover_folder_stays_when_an_empty_file_in_it_has_no_twin() {
+    let (place, config) = setup("");
+    place.put("Keep/a.jpg", b"keep me");
+    place.put("Spare/x.txt", b"in the batch");
+    place.put("Other/Empty/.nomedia", b"");
+    place.put("Other/Twin/.nomedia", b"");
+    place.put("Keep/Twin/.nomedia", b"");
+    let conn = place.scan(&config);
+    let (engine, clock) = engine(&config);
+    let planted = plant_binned(&place, &[b"Spare/x.txt"], &[Some(b"Keep/a.jpg")], 30, T0);
+    clock.set(T0);
+    let leftover = |path: &str, keep: &str| tidydrive::safe::run::Leftover {
+        path: path.as_bytes().to_vec(),
+        folder: true,
+        twin: None,
+        keep: Some(keep.as_bytes().to_vec()),
+    };
+    let out = engine
+        .bin_leftovers(
+            &conn,
+            &Who::Owner,
+            &planted.batch,
+            30,
+            &[
+                leftover("Other/Empty", "Keep/Empty"),
+                leftover("Other/Twin", "Keep/Twin"),
+            ],
+        )
+        .unwrap();
+    assert_eq!(out.moved, 1, "{:?}", out.stayed);
+    assert_eq!(out.stayed.len(), 1, "{:?}", out.stayed);
+    assert!(
+        out.stayed[0].starts_with("Other/Empty stays: something in it has no empty twin"),
+        "{:?}",
+        out.stayed
+    );
+    assert!(place.root().join("Other/Empty/.nomedia").exists());
+    assert!(!place.root().join("Other/Twin").exists());
+    // A folder with no folder that stays named is never moved.
+    let out = engine
+        .bin_leftovers(
+            &conn,
+            &Who::Owner,
+            &planted.batch,
+            30,
+            &[tidydrive::safe::run::Leftover {
+                path: b"Other/Empty".to_vec(),
+                folder: true,
+                twin: None,
+                keep: None,
+            }],
+        )
+        .unwrap();
+    assert_eq!(out.moved, 0, "{:?}", out.stayed);
+    assert!(place.root().join("Other/Empty/.nomedia").exists());
+    // Nothing of Other/Empty is ever purged: it never went in.
+    days(&engine, &clock, 1, 40);
+    assert!(place.root().join("Other/Empty/.nomedia").exists());
+}
+
+/// Stage 1 panel round 2 (safety 1): a merge leftover folder with empty files in it is removed
+/// for good only while each still has its empty twin in the folder that stays; once a twin is
+/// gone, that empty file is the last of its name and the folder is held.
+#[test]
+fn a_merge_leftover_folder_is_held_at_purge_when_an_empty_twin_is_gone() {
+    let (place, config) = setup("");
+    place.put("Keep/a.jpg", b"keep me");
+    place.put("Spare/x.txt", b"keep me");
+    place.put("Other/Sub/.nomedia", b"");
+    place.put("Keep/Sub/.nomedia", b"");
+    place.put("Other/Still/.nomedia", b"");
+    place.put("Keep/Still/.nomedia", b"");
+    let conn = place.scan(&config);
+    let (engine, clock) = engine(&config);
+    let planted = plant_binned(&place, &[b"Spare/x.txt"], &[Some(b"Keep/a.jpg")], 30, T0);
+    clock.set(T0);
+    let leftover = |path: &str, keep: &str| tidydrive::safe::run::Leftover {
+        path: path.as_bytes().to_vec(),
+        folder: true,
+        twin: None,
+        keep: Some(keep.as_bytes().to_vec()),
+    };
+    let out = engine
+        .bin_leftovers(
+            &conn,
+            &Who::Owner,
+            &planted.batch,
+            30,
+            &[
+                leftover("Other/Sub", "Keep/Sub"),
+                leftover("Other/Still", "Keep/Still"),
+            ],
+        )
+        .unwrap();
+    assert_eq!(out.moved, 2, "{:?}", out.stayed);
+    std::fs::remove_file(place.root().join("Keep/Sub/.nomedia")).unwrap();
+    days(&engine, &clock, 1, 40);
+    let bin = place
+        .root()
+        .join(".tidydrive-safebin")
+        .join(&planted.batch)
+        .join("items");
+    let mut left: Vec<String> = std::fs::read_dir(&bin)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    // Items: 0 = Spare/x.txt, 1 = Other/Sub, 2 = Other/Still.
+    assert_eq!(left, vec!["1".to_string()], "only Other/Sub is held");
+    assert!(bin.join("1/.nomedia").exists());
+    assert!(
+        history_texts(&config)
+            .iter()
+            .any(|t| t.contains("no empty twin in Keep/Sub")),
+        "{:?}",
+        history_texts(&config)
+    );
+}

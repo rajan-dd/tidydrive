@@ -1,15 +1,19 @@
-//! Putting back, finishing what a crash left half done, removing for good what is due, and
-//! "Delete now". Everything here reads the manifests, so it works without the index.
+//! Putting back, the batches of the Safe Bin and the safety line. Everything here reads the
+//! manifests, so it works without the index. What a crash left half done is finished in
+//! recover.rs; removing for good and "Delete now" are in purge.rs.
 
 use super::disk::{self, Folder, Kind};
 use super::manifest::{self, Batch, ItemState, Line, State};
+use super::spot::{Place, Spot};
 use super::verify::{self, DAY, Look};
-use super::{Engine, Refusal, Who, count, date_words, lossy, mirror, refuse, size_words};
+use super::{Engine, Lock, Who, count, date_words, lossy, mirror, refuse};
 use anyhow::{Result, anyhow};
 use rusqlite::Connection;
 use rustix::io::Errno;
 use serde::Serialize;
 use serde_json::json;
+
+pub use super::purge::PurgeOutcome;
 
 /// One batch folder of the Safe Bin, open, with its manifest read.
 pub struct BatchDir {
@@ -105,29 +109,20 @@ pub fn restored_name(name: &[u8], k: u32, folder: bool) -> Vec<u8> {
         return name.to_vec();
     }
     let tag = if k == 1 {
-        " (restored)".to_string()
+        "restored".to_string()
     } else {
-        format!(" (restored {k})")
+        format!("restored {k}")
     };
-    let cut = if folder {
-        None
-    } else {
-        name.iter().rposition(|b| *b == b'.').filter(|at| *at > 0)
-    };
-    let (stem, ext) = match cut {
-        Some(at) => (&name[..at], &name[at..]),
-        None => (name, &b""[..]),
-    };
-    let mut out = stem.to_vec();
-    out.extend_from_slice(tag.as_bytes());
-    out.extend_from_slice(ext);
-    out
+    crate::paths::with_tag(name, &tag, folder)
 }
 
 #[derive(Debug, Clone, Copy)]
 pub enum Target<'a> {
     Batch(&'a str),
     Item(&'a str, u32),
+    /// What of the batch is at or below one folder ("" is the top folder, so all of it): what
+    /// the proof of that folder counts.
+    Under(&'a str, &'a [u8]),
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -154,9 +149,20 @@ impl Engine {
     /// Puts back a whole batch or one item. Never replaces anything: when the old name is
     /// taken, the item comes back as "name (restored).ext".
     pub fn put_back(&self, who: &Who, target: Target) -> Result<PutBackOutcome> {
-        let _lock = self.lock()?;
+        let lock = self.lock()?;
+        self.put_back_locked(&lock, who, target)
+    }
+
+    /// As `put_back`, for a caller that holds the Safe Bin lock already. Ruling M1: the lock is
+    /// taken once per action, and nothing under it ever takes it again.
+    pub fn put_back_locked(
+        &self,
+        _lock: &Lock,
+        who: &Who,
+        target: Target,
+    ) -> Result<PutBackOutcome> {
         let conn = self.healthy_db();
-        let root = self.root()?;
+        let Spot { root, .. } = self.spot(&Place::Archive)?;
         if root.is_read_only().unwrap_or(true) {
             return refuse("The root folder is mounted read-only, so nothing can be put back now.");
         }
@@ -164,7 +170,7 @@ impl Engine {
             return refuse("There is nothing in the Safe Bin.");
         };
         let id = match target {
-            Target::Batch(id) | Target::Item(id, _) => id,
+            Target::Batch(id) | Target::Item(id, _) | Target::Under(id, _) => id,
         };
         let Some(mut bd) = BatchDir::open(&bin, id)? else {
             return refuse("That batch is not in the Safe Bin.");
@@ -174,12 +180,22 @@ impl Engine {
             self.settle_records(conn, &mut bd)?;
         }
         let wanted: Vec<u32> = match target {
-            Target::Batch(_) => bd.batch.items.keys().copied().collect(),
+            Target::Batch(_) => put_back_order(&bd.batch),
             Target::Item(_, n) => {
                 if !bd.batch.items.contains_key(&n) {
                     return refuse("That item is not in this batch.");
                 }
                 vec![n]
+            }
+            Target::Under(_, folder) => {
+                let some: Vec<u32> = put_back_order(&bd.batch)
+                    .into_iter()
+                    .filter(|n| crate::paths::within(&bd.batch.items[n].item.path_bytes(), folder))
+                    .collect();
+                if some.is_empty() {
+                    return refuse("Nothing of that folder is in this batch.");
+                }
+                some
             }
         };
         let who_name = who.name(self.owner());
@@ -428,7 +444,7 @@ impl Engine {
         }
     }
 
-    fn back_to_bin(&self, bd: &mut BatchDir, s: &ItemState) -> Result<()> {
+    pub(super) fn back_to_bin(&self, bd: &mut BatchDir, s: &ItemState) -> Result<()> {
         bd.add(Line::Moved {
             n: s.item.n,
             at: s.moved_at.unwrap_or(self.now()),
@@ -457,611 +473,9 @@ impl Engine {
         )
     }
 
-    /// When the index copy says something the manifest does not, the manifest wins, the
-    /// difference goes to History, and the item is held for the owner.
-    fn settle_records(&self, conn: &Connection, bd: &mut BatchDir) -> Result<()> {
-        for (n, what) in mirror::disagreements(conn, &bd.batch)? {
-            let path = lossy(&bd.batch.items[&n].item.path_bytes());
-            self.log(
-                Some(conn),
-                "TidyDrive",
-                "records",
-                &bd.batch.id,
-                &format!("The index and the manifest disagreed about {what} of {path}. The manifest was followed."),
-                json!({"n": n}),
-            )?;
-            if bd.batch.items[&n].held.is_none() {
-                bd.add(Line::Held {
-                    n,
-                    at: self.now(),
-                    why: format!("the records disagreed about {what}"),
-                })?;
-            }
-        }
-        mirror::write(conn, &bd.batch)
-    }
-
-    /// Finishes or undoes what a stop left half done in one batch, from what is on the disk.
-    pub(crate) fn finish_batch(
-        &self,
-        root: &Folder,
-        bd: &mut BatchDir,
-        conn: Option<&Connection>,
-    ) -> Result<Vec<String>> {
-        let mut said = Vec::new();
-        let items = match bd.dir.open(manifest::ITEMS) {
-            Ok(f) => Some(f),
-            Err(Errno::NOENT) => None,
-            Err(e) => return Err(anyhow!("cannot open the items of a batch: {e}")),
-        };
-        let open: Vec<ItemState> = bd
-            .batch
-            .items
-            .values()
-            .filter(|s| {
-                matches!(
-                    s.state,
-                    State::Moving | State::PuttingBack | State::Purging | State::Planned
-                )
-            })
-            .cloned()
-            .collect();
-        for s in open {
-            let n = s.item.n;
-            let key = n.to_string().into_bytes();
-            let path = s.item.path_bytes();
-            let shown = lossy(&path);
-            let in_bin = match items.as_ref().map(|f| f.stat(&key)) {
-                None | Some(Err(Errno::NOENT)) => None,
-                Some(Ok(st)) => Some(st),
-                Some(Err(e)) => {
-                    said.push(format!("{shown} cannot be looked at in the Safe Bin now ({e}); it is left as it is until the next start."));
-                    continue;
-                }
-            };
-            match s.state {
-                State::Planned => {
-                    // The clean-up stopped before this one was begun (the lock is held, so
-                    // no clean-up is running now).
-                    bd.add(Line::NotMoved {
-                        n,
-                        at: self.now(),
-                        why: "the clean-up stopped before it".into(),
-                    })?;
-                }
-                State::Moving => {
-                    let at_old = verify::find(root, &path).ok().map(|f| f.stat);
-                    if in_bin.is_some_and(|st| st.ino == s.item.ino) {
-                        let at = s.moving_at.unwrap_or(self.now());
-                        bd.add(Line::Moved {
-                            n,
-                            at,
-                            ino: s.item.ino,
-                            purge_after: purge_date(at, s.item.retention_days),
-                        })?;
-                        said.push(format!("{shown} had been moved to the Safe Bin when the program stopped; it is recorded as moved."));
-                    } else if let Some(st) = in_bin {
-                        // Something else was renamed in (swapped in at the last moment): it is
-                        // recorded as in the Safe Bin, held for the owner to look at.
-                        let at = s.moving_at.unwrap_or(self.now());
-                        bd.add(Line::Moved {
-                            n,
-                            at,
-                            ino: st.ino,
-                            purge_after: None,
-                        })?;
-                        let why = "after a restart something other than what was planned was found in its place in the Safe Bin";
-                        bd.add(Line::Held {
-                            n,
-                            at: self.now(),
-                            why: why.into(),
-                        })?;
-                        said.push(format!("{shown}: {why}. {} should look.", self.owner()));
-                    } else if at_old.is_some_and(|st| st.ino == s.item.ino) {
-                        bd.add(Line::NotMoved {
-                            n,
-                            at: self.now(),
-                            why: "the program stopped before the move".into(),
-                        })?;
-                        said.push(format!("{shown} was about to be moved when the program stopped; it is still in its place."));
-                    } else {
-                        bd.add(Line::NotMoved {
-                            n,
-                            at: self.now(),
-                            why: "not found after a restart".into(),
-                        })?;
-                        let why =
-                            "after a restart it was found neither in its place nor in the Safe Bin";
-                        bd.add(Line::Held {
-                            n,
-                            at: self.now(),
-                            why: why.into(),
-                        })?;
-                        said.push(format!("{shown}: {why}. {} should look.", self.owner()));
-                    }
-                }
-                State::PuttingBack => {
-                    let to = s
-                        .put_back_to
-                        .as_ref()
-                        .and_then(|t| hex::decode(t).ok())
-                        .unwrap_or_default();
-                    if in_bin.is_some_and(|st| Some(st.ino) == s.bin_ino) {
-                        self.back_to_bin(bd, &s)?;
-                        said.push(format!("{shown} was about to be put back when the program stopped; it is still in the Safe Bin."));
-                    } else if verify::find(root, &to)
-                        .ok()
-                        .is_some_and(|f| Some(f.stat.ino) == s.bin_ino)
-                    {
-                        bd.add(Line::PutBack {
-                            n,
-                            at: self.now(),
-                            to: hex::encode(&to),
-                            by: "system".into(),
-                            changed: false,
-                        })?;
-                        said.push(format!("{shown} had been put back when the program stopped; it is recorded as put back."));
-                    } else {
-                        let why = "after a restart it was found neither in the Safe Bin nor at its old place";
-                        self.back_to_bin(bd, &s)?;
-                        bd.add(Line::Held {
-                            n,
-                            at: self.now(),
-                            why: why.into(),
-                        })?;
-                        said.push(format!("{shown}: {why}. {} should look.", self.owner()));
-                    }
-                }
-                State::Purging => {
-                    // Still whole? Then the removal had not begun: check the kept copy again
-                    // before finishing it, and hold the item when that fails.
-                    if let (Some(f), Some(st)) = (&items, in_bin) {
-                        let look = Look {
-                            now: self.now(),
-                            not_recent: false,
-                            not_in_use: false,
-                            shield: None,
-                            dev: None,
-                        };
-                        let read = verify::content(f, &key, &st, &look);
-                        let whole = read
-                            .as_ref()
-                            .is_ok_and(|c| hex::encode(&c.hash) == s.item.hash);
-                        // Only a folder can be part removed; a file that cannot be read, has
-                        // changed, or is another one, is held rather than removed unchecked.
-                        let doubtful = Some(st.ino) != s.bin_ino
-                            || read.is_err()
-                            || (!whole && !s.item.is_folder());
-                        if doubtful {
-                            self.back_to_bin(bd, &s)?;
-                            let why =
-                                "its removal was stopped, and it cannot be checked now".to_string();
-                            bd.add(Line::Held {
-                                n,
-                                at: self.now(),
-                                why: why.clone(),
-                            })?;
-                            said.push(format!("{shown} stays in the Safe Bin: {why}."));
-                            continue;
-                        }
-                        if whole && let Err(why) = self.check_keeper(root, &s) {
-                            self.back_to_bin(bd, &s)?;
-                            let why = format!("its removal was stopped, and now {why}");
-                            bd.add(Line::Held {
-                                n,
-                                at: self.now(),
-                                why: why.clone(),
-                            })?;
-                            said.push(format!("{shown} stays in the Safe Bin: {why}."));
-                            continue;
-                        }
-                    }
-                    if let (Some(f), Some(_)) = (&items, in_bin) {
-                        disk::remove_all(f, &key)
-                            .map_err(|e| anyhow!("cannot finish removing an item: {e}"))?;
-                        f.sync().ok();
-                    }
-                    bd.add(Line::Purged {
-                        n,
-                        at: self.now(),
-                        by: "system".into(),
-                    })?;
-                    said.push(format!("{shown} was being removed for good when the program stopped; that was finished."));
-                }
-                _ => {}
-            }
-        }
-        for line in &said {
-            self.log(
-                conn,
-                "TidyDrive",
-                "recovered",
-                &bd.batch.id,
-                line,
-                json!({}),
-            )?;
-        }
-        if !bd.batch.closed {
-            // The clean-up was cut off before its own History line: say what had moved.
-            let moved: Vec<&ItemState> = bd
-                .batch
-                .items
-                .values()
-                .filter(|s| s.moved_at.is_some())
-                .collect();
-            let files: i64 = moved.iter().map(|s| s.item.files).sum();
-            let bytes: i64 = moved.iter().map(|s| s.item.bytes).sum();
-            let who = if bd.batch.by == "owner" {
-                self.owner().to_string()
-            } else {
-                bd.batch.by.clone()
-            };
-            let text = if moved.is_empty() {
-                format!("A clean-up by {who} stopped before anything was moved.")
-            } else {
-                format!(
-                    "A clean-up by {who} was cut off before its end; {} ({}) had been moved to the Safe Bin by then, and can be put back.",
-                    count(files, "file", "files"),
-                    size_words(bytes)
-                )
-            };
-            let detail = json!({
-                "items": moved.iter().take(1000).map(|s| json!({
-                    "n": s.item.n,
-                    "path": lossy(&s.item.path_bytes()),
-                    "original_date": s.item.mtime_ns / 1_000_000_000,
-                    "kept": s.item.keeper_bytes().map(|k| lossy(&k)),
-                })).collect::<Vec<_>>(),
-                "files": files,
-                "bytes": bytes,
-            });
-            self.log(conn, "TidyDrive", "moved", &bd.batch.id, &text, detail)?;
-            said.push(text);
-            bd.add(Line::Closed { at: self.now() }).ok();
-        }
-        Ok(said)
-    }
-
-    /// At start-up: finishes what a stop left half done, makes the index copy of the Safe Bin
-    /// again from the manifests, and checks History. Returns plain sentences for the owner.
-    pub fn recover(&self) -> Result<Vec<String>> {
-        let _lock = self.lock()?;
-        let conn = self.healthy_db();
-        let mut said = Vec::new();
-        if conn.is_none() {
-            said.push("The index is damaged: nothing can be moved until it is made again. Put back still works.".to_string());
-        }
-        let check = self.history.check_and_restore(conn.as_ref())?;
-        said.extend(check.problems.iter().cloned());
-        if let Some(conn) = &conn {
-            conn.execute(
-                "UPDATE cleanup_plans SET state='stopped' WHERE state='running'",
-                [],
-            )?;
-        }
-        let root = self.root()?;
-        let writable = !root.is_read_only().unwrap_or(true);
-        if let Some(bin) = self.bin(&root, false)? {
-            said.extend(batch_problems(&bin));
-            for mut bd in all_batches(&bin)? {
-                if writable {
-                    said.extend(self.finish_batch(&root, &mut bd, conn.as_ref())?);
-                }
-                if bd.batch.bad_lines > 0 {
-                    said.push(format!(
-                        "The manifest of batch {} has {} that cannot be read.",
-                        bd.batch.id,
-                        count(bd.batch.bad_lines as i64, "line", "lines")
-                    ));
-                }
-                if let Some(conn) = &conn {
-                    self.settle_records(conn, &mut bd)?;
-                }
-            }
-        }
-        Ok(said)
-    }
-
-    /// Removes for good what is due, after the kept copy is read again. Items due within a day
-    /// are announced first in History; nothing goes before it was announced half a day earlier.
-    pub fn purge_due(&self) -> Result<PurgeOutcome> {
-        let _lock = self.lock()?;
-        let conn = self.healthy_db();
-        let root = self.root()?;
-        let mut out = PurgeOutcome::default();
-        if root.is_read_only().unwrap_or(true) {
-            return Ok(out);
-        }
-        let Some(bin) = self.bin(&root, false)? else {
-            return Ok(out);
-        };
-        let now = self.now();
-        let mut announced: Vec<(String, i64, i64)> = Vec::new();
-        for mut bd in all_batches(&bin)? {
-            let before = bd.batch.clone();
-            self.finish_batch(&root, &mut bd, conn.as_ref())?;
-            let due: Vec<ItemState> = bd
-                .batch
-                .items
-                .values()
-                .filter(|s| s.state == State::Moved)
-                .cloned()
-                .collect();
-            for s in due {
-                let n = s.item.n;
-                if s.item.only_copy || s.held.is_some() {
-                    continue;
-                }
-                let Some(when) = s.purge_after else { continue };
-                if now >= when - DAY && s.announced_at.is_none() {
-                    bd.add(Line::Announced { n, at: now })?;
-                    announced.push((lossy(&s.item.path_bytes()), s.item.bytes, when));
-                    continue;
-                }
-                let Some(told) = s.announced_at else { continue };
-                if now < when || told > now || now - told < DAY / 2 {
-                    continue;
-                }
-                match self.remove_one(&root, &mut bd, n, &Who::System, false)? {
-                    Ok(()) => {
-                        out.purged += 1;
-                        out.bytes += s.item.bytes;
-                    }
-                    Err(_) => out.held += 1,
-                }
-            }
-            if let Some(conn) = &conn
-                && bd.batch != before
-            {
-                mirror::write(conn, &bd.batch)?;
-            }
-        }
-        if !announced.is_empty() {
-            let bytes: i64 = announced.iter().map(|a| a.1).sum();
-            let first = announced.iter().map(|a| a.2).min().unwrap_or(now);
-            let text = format!(
-                "{} ({}) leave the Safe Bin for good from {}, after their kept copies are checked again.",
-                count(announced.len() as i64, "item", "items"),
-                size_words(bytes),
-                date_words(first)
-            );
-            self.log(
-                conn.as_ref(),
-                "TidyDrive",
-                "announced",
-                "",
-                &text,
-                json!({"items": announced.iter().map(|a| json!({"path": a.0, "bytes": a.1, "on": a.2})).collect::<Vec<_>>()}),
-            )?;
-            out.announced = announced.len() as i64;
-        }
-        if out.purged > 0 {
-            self.log(
-                conn.as_ref(),
-                "TidyDrive",
-                "purged",
-                "",
-                &format!("Removed {} for good ({}): their time in the Safe Bin was over and their kept copies were checked.", count(out.purged, "item", "items"), size_words(out.bytes)),
-                json!({}),
-            )?;
-        }
-        Ok(out)
-    }
-
-    /// Removes one item for good. Reads the item and its kept copy again first; when either is
-    /// not as recorded the item is held instead (unless `last_copy_ok`, from "Delete now").
-    fn remove_one(
-        &self,
-        root: &Folder,
-        bd: &mut BatchDir,
-        n: u32,
-        who: &Who,
-        last_copy_ok: bool,
-    ) -> Result<Result<(), String>> {
-        let s = bd.batch.items[&n].clone();
-        let items = bd.items()?;
-        let key = n.to_string().into_bytes();
-        let look = Look {
-            now: self.now(),
-            not_recent: false,
-            not_in_use: false,
-            shield: None,
-            dev: None,
-        };
-        let in_bin = match items.stat(&key) {
-            Ok(st) if Some(st.ino) == s.bin_ino => st,
-            _ => {
-                let why = "it is not in the Safe Bin any more";
-                self.hold(bd, n, why)?;
-                return Ok(Err(why.into()));
-            }
-        };
-        match verify::content(&items, &key, &in_bin, &look) {
-            Ok(c) if hex::encode(&c.hash) == s.item.hash => {}
-            _ if last_copy_ok => {}
-            _ => {
-                let why = "it changed while in the Safe Bin";
-                self.hold(bd, n, why)?;
-                return Ok(Err(why.into()));
-            }
-        }
-        if !last_copy_ok && let Err(why) = self.check_keeper(root, &s) {
-            self.hold(bd, n, &why)?;
-            return Ok(Err(why));
-        }
-        bd.add(Line::Purging { n, at: self.now() })?;
-        super::failpoint::hit("purge_announced");
-        disk::remove_all(&items, &key).map_err(|e| anyhow!("cannot remove an item: {e}"))?;
-        items.sync().ok();
-        bd.add(Line::Purged {
-            n,
-            at: self.now(),
-            by: who.key(),
-        })?;
-        Ok(Ok(()))
-    }
-
-    /// Reads the kept copy of an item again and compares it with the item's own hash.
-    pub fn check_keeper(&self, root: &Folder, s: &ItemState) -> Result<(), String> {
-        let Some(keeper) = s.item.keeper_bytes() else {
-            return Err("it is the only copy".into());
-        };
-        let look = Look {
-            now: self.now(),
-            not_recent: false,
-            not_in_use: false,
-            shield: None,
-            dev: None,
-        };
-        let found = verify::find(root, &keeper)
-            .map_err(|_| format!("its kept copy, {}, is gone", lossy(&keeper)))?;
-        let want = if s.item.is_folder() {
-            Kind::Folder
-        } else {
-            Kind::File
-        };
-        if found.stat.kind != want {
-            return Err(format!("its kept copy, {}, was replaced", lossy(&keeper)));
-        }
-        match verify::content(&found.parent, &found.name, &found.stat, &look) {
-            Ok(c) if hex::encode(&c.hash) == s.item.hash => Ok(()),
-            Ok(_) => Err(format!("its kept copy, {}, has changed", lossy(&keeper))),
-            Err(why) => Err(format!(
-                "its kept copy, {}, cannot be checked: {why}",
-                lossy(&keeper)
-            )),
-        }
-    }
-
-    /// What "Delete now" will ask the owner to type, and the warning to show.
-    pub fn delete_words(&self, batch: &str, n: u32) -> Result<(String, String)> {
-        let root = self.root()?;
-        let Some(bin) = self.bin(&root, false)? else {
-            return refuse("That item is not in the Safe Bin.");
-        };
-        let Some(bd) = BatchDir::open(&bin, batch)? else {
-            return refuse("That item is not in the Safe Bin.");
-        };
-        let Some(s) = bd.batch.items.get(&n) else {
-            return refuse("That item is not in the Safe Bin.");
-        };
-        if s.state != State::Moved {
-            return refuse("That item is not in the Safe Bin.");
-        }
-        let path = lossy(&s.item.path_bytes());
-        // The item itself must still be what was moved: if it changed in the Safe Bin, what it
-        // holds now may be nowhere else.
-        let items = bd.items()?;
-        let key = n.to_string().into_bytes();
-        let look = Look {
-            now: self.now(),
-            not_recent: false,
-            not_in_use: false,
-            shield: None,
-            dev: None,
-        };
-        let item_ok = items
-            .stat(&key)
-            .ok()
-            .filter(|st| Some(st.ino) == s.bin_ino)
-            .and_then(|st| verify::content(&items, &key, &st, &look).ok())
-            .is_some_and(|c| hex::encode(&c.hash) == s.item.hash);
-        let keeper = if item_ok {
-            self.check_keeper(&root, s)
-        } else {
-            Err("it changed while in the Safe Bin, so what it holds now may be nowhere else".into())
-        };
-        Ok(match keeper {
-            Ok(()) => (
-                "delete for good".into(),
-                format!(
-                    "{path} will be removed for good. This cannot be undone. Its kept copy was checked and is fine."
-                ),
-            ),
-            Err(why) => (
-                "delete the last copy".into(),
-                format!(
-                    "This is the last copy: {why}. {path} will be removed for good. This cannot be undone."
-                ),
-            ),
-        })
-    }
-
-    /// "Delete now": the owner only, with the words from `delete_words` typed exactly.
-    pub fn delete_now(&self, who: &Who, batch: &str, n: u32, typed: &str) -> Result<String> {
-        if !who.is_owner() {
-            let name = who.name(self.owner());
-            self.log(
-                self.healthy_db().as_ref(),
-                &name,
-                "refused",
-                batch,
-                &format!(
-                    "{name} could not delete for good: only {} can.",
-                    self.owner()
-                ),
-                json!({"n": n}),
-            )?;
-            return Err(Refusal::not_allowed(format!(
-                "Only {} can delete for good. {}",
-                self.owner(),
-                self.ask_owner()
-            ))
-            .into());
-        }
-        // The words are worked out again under the lock, so a kept copy that went in the
-        // meantime is noticed: then only "delete the last copy" goes on.
-        let _lock = self.lock()?;
-        let (words, warning) = self.delete_words(batch, n)?;
-        if typed.trim() != words {
-            return refuse(format!("{warning} To go on, type \"{words}\"."));
-        }
-        let conn = self.healthy_db();
-        let root = self.root()?;
-        if root.is_read_only().unwrap_or(true) {
-            return refuse("The root folder is mounted read-only, so nothing can be removed now.");
-        }
-        let bin = self
-            .bin(&root, false)?
-            .ok_or_else(|| anyhow!("the Safe Bin is gone"))?;
-        let mut bd = BatchDir::open(&bin, batch)?.ok_or_else(|| anyhow!("the batch is gone"))?;
-        let s = bd
-            .batch
-            .items
-            .get(&n)
-            .cloned()
-            .ok_or_else(|| anyhow!("the item is gone"))?;
-        if s.state != State::Moved {
-            return refuse("That item is not in the Safe Bin.");
-        }
-        let path = lossy(&s.item.path_bytes());
-        let last = words == "delete the last copy";
-        match self.remove_one(&root, &mut bd, n, who, last)? {
-            Ok(()) => {}
-            Err(why) => return refuse(format!("{path} stays in the Safe Bin: {why}.")),
-        }
-        let text = format!(
-            "{} deleted {path} for good{}.",
-            self.owner(),
-            if last { " (it was the last copy)" } else { "" }
-        );
-        self.log(
-            conn.as_ref(),
-            &who.name(self.owner()),
-            "purged",
-            batch,
-            &text,
-            json!({"n": n, "path": path, "bytes": s.item.bytes, "last_copy": last}),
-        )?;
-        if let Some(conn) = &conn {
-            mirror::write(conn, &bd.batch)?;
-        }
-        Ok(text)
-    }
-
     /// The safety line, from a direct count of the Safe Bin on the disk and the manifests.
     pub fn safety_line(&self) -> Result<SafetyLine> {
-        let root = self.root()?;
+        let Spot { root, .. } = self.spot(&Place::Archive)?;
         let mut line = SafetyLine::default();
         let Some(bin) = self.bin(&root, false)? else {
             line.text = "Nothing is in the Safe Bin.".into();
@@ -1119,6 +533,43 @@ impl Engine {
     }
 }
 
+/// Something that held nothing when it was moved (empty folders and empty files that a merge
+/// left), and is not an only copy.
+pub(super) fn holds_nothing(s: &ItemState) -> bool {
+    s.item.bytes == 0 && !s.item.only_copy
+}
+
+/// The order a whole batch goes back in: a folder that holds the place of other items of the
+/// batch first (the empty folders a merge left hold the place of the files it moved), so they
+/// go back into it instead of making it again; everything else in the order it was moved.
+fn put_back_order(batch: &Batch) -> Vec<u32> {
+    let folders: std::collections::HashMap<Vec<u8>, u32> = batch
+        .items
+        .values()
+        .filter(|s| s.item.is_folder() && s.state == State::Moved)
+        .map(|s| (s.item.path_bytes(), s.item.n))
+        .collect();
+    let mut first: Vec<(usize, u32)> = Vec::new();
+    for s in batch.items.values() {
+        let path = s.item.path_bytes();
+        for (at, b) in path.iter().enumerate() {
+            if *b == b'/'
+                && let Some(n) = folders.get(&path[..at])
+                && !first.iter().any(|f| f.1 == *n)
+            {
+                first.push((path[..at].iter().filter(|c| **c == b'/').count(), *n));
+            }
+        }
+    }
+    first.sort();
+    let early: std::collections::HashSet<u32> = first.iter().map(|f| f.1).collect();
+    first
+        .iter()
+        .map(|f| f.1)
+        .chain(batch.items.keys().copied().filter(|n| !early.contains(n)))
+        .collect()
+}
+
 fn count_files(dir: &Folder, name: &[u8]) -> i64 {
     match dir.stat(name) {
         Ok(st) if st.kind == Kind::Folder => match dir.open(name) {
@@ -1151,14 +602,6 @@ pub fn batch_state(b: &Batch) -> String {
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
-pub struct PurgeOutcome {
-    pub announced: i64,
-    pub purged: i64,
-    pub held: i64,
-    pub bytes: i64,
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
 pub struct SafetyLine {
     pub text: String,
     pub items: i64,
@@ -1184,7 +627,7 @@ pub struct KeptOne {
 
 impl Engine {
     pub fn kept_one(&self, conn: &Connection, who: &Who, batch: &str, n: u32) -> Result<KeptOne> {
-        let root = self.root()?;
+        let Spot { root, .. } = self.spot(&Place::Archive)?;
         let Some(bin) = self.bin(&root, false)? else {
             return refuse("That item is not in the Safe Bin.");
         };

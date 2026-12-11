@@ -847,7 +847,7 @@ button.rail::after, button.rail[data-key]::after { opacity: 1; padding: 0.4rem 0
   main { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; }
   main:has(.panels-page) { padding: 0.5rem; overflow: hidden; }
   .page { min-height: 100%; flex: none; }
-  .page:has(> .fill), .page:has(> .panels-page) { flex: 1; min-height: 0; }
+  .page:has(> .fill), .page:has(> .fold-page), .page:has(> .panels-page) { flex: 1; min-height: 0; }
   .split-view { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 0.5rem; }
   .two-cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0.5rem; }
   .ov { display: grid; grid-template-columns: 22rem minmax(0, 1fr); gap: 0.5rem; }
@@ -910,3 +910,18 @@ input.match ~ .typed-state, label:has(input.match) + .typed-state { color: var(-
 /* The page names never give way to the safety line: the line shortens first. */
 @media (min-width: 941px) { header nav { flex: 1 0 auto; } header .safety { flex: 0 1 26rem; min-width: 2.2rem; } }
 @media (max-width: 940px) { .said:not(:empty) { flex-wrap: nowrap; align-items: flex-start; } .said:not(:empty)::before { margin-top: 0.35em; } .said[data-bad]:not(:empty)::before { margin-top: 0.05em; } }
+
+/* ---- Small buttons and the turning ring of Folders and Drives (one copy, ruling M16) ---- */
+/* Written as button.ib so that, coming last, it wins over the plain button rules above, as the
+   pages' own copies did. */
+button.ib { display: inline-flex; align-items: center; justify-content: center; gap: 0.4rem; min-width: 2.25rem; min-height: 2.25rem; padding: 0 0.65rem; border: 1px solid var(--line); border-radius: 10px; background: var(--card); color: var(--ink); font-weight: 650; font-size: 0.9rem; white-space: nowrap; position: relative; }
+button.ib:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); filter: none; }
+button.ib.pri { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+button.ib.pri:hover:not(:disabled) { color: var(--on-accent); filter: brightness(1.08); }
+button.ib.sm { min-height: 1.9rem; padding: 0 0.55rem; font-size: 0.84rem; border-radius: 8px; }
+button.ib.q { border-color: transparent; background: none; color: var(--accent); }
+button.ib:disabled { opacity: 0.55; cursor: not-allowed; }
+button.ib[data-tip]:hover::after { content: attr(data-tip); position: absolute; top: calc(100% + 0.35rem); right: 0; z-index: 9; width: max-content; padding: 0.35rem 0.55rem; border-radius: 8px; background: var(--ink); color: var(--card); font-size: 0.8rem; }
+button.ib[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+.spin { width: 0.85rem; height: 0.85rem; border-radius: 999px; border: 2px solid var(--accent-soft); border-top-color: var(--accent); animation: spin 0.9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }

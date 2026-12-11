@@ -78,6 +78,8 @@ impl View<'_> {
         Ok(json!({
             "scanned": generation > 0, "files": totals.0, "bytes": totals.1, "folders": folders,
             "binned": self.binned_extras(probably)?,
+            // An empty Plan tells "nothing is sure yet" from "nothing else is sure" by this.
+            "mains": self.conn.query_row("SELECT count(*) FROM folder_labels WHERE label='home'", [], |r| r.get::<_, i64>(0))?,
             "more": other, "skipped": skipped, "without": without, "empty": empty,
             "neighbours": neighbours, "neighbourFolders": in_folders,
             "rows": list, "total": rows.len(), "page": page, "pages": pages, "probably": probably,
@@ -141,9 +143,15 @@ impl View<'_> {
             "WITH RECURSIVE b(id) AS (SELECT ?1 UNION SELECT d.id FROM dirs d JOIN b ON d.parent_id=b.id)
              SELECT EXISTS(SELECT 1 FROM files f JOIN binned_files x ON x.id=f.id WHERE f.dir_id IN (SELECT id FROM b))",
         )?;
+        // With nothing binned no folder is partly binned, and the look per folder is skipped.
+        let any_binned: bool =
+            self.conn
+                .query_row("SELECT EXISTS(SELECT 1 FROM binned_files)", [], |r| {
+                    r.get(0)
+                })?;
         let mut kept = Vec::new();
         for row in rows {
-            if !partly.query_row([row.dir], |r| r.get::<_, bool>(0))? {
+            if !any_binned || !partly.query_row([row.dir], |r| r.get::<_, bool>(0))? {
                 kept.push(row);
             }
         }

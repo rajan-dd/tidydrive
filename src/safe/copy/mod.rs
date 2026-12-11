@@ -1,0 +1,536 @@
+//! Copying files into another folder, and merging two folders into one. Nothing here moves or
+//! removes a file of the person's: it only makes new files, each checked by content against
+//! its source. The one step that takes something away is the normal Plan into the Safe Bin,
+//! made and checked by the engine like any other, and only after a fresh scan has seen the
+//! copies.
+//!
+//! Two kinds of job:
+//! - "gather": the files of a folder that have no copy in a Main folder yet are copied into a
+//!   new folder "From <name>" inside a Main folder, with their layout. The folder then is a
+//!   whole copy and can go to the Safe Bin in one step.
+//! - "merge": the files of one folder that the other lacks (by content, wherever they are in
+//!   it) are copied into the folder that stays, at the same place; the emptied folder goes to
+//!   the Safe Bin; the folder that stays may then take a new name in the same parent folder.
+//!
+//! Steps, each only after the one before succeeded, written down as they go so that a stop at
+//! any point goes on where it was: restore point, copy (each file checked), check, scan, and
+//! for a merge: Safe Bin, tidy (what the other folder left that holds nothing goes into the
+//! same Safe Bin batch), rename.
+
+use super::disk::{self, Folder, Kind, Made};
+use super::journal::Journal;
+use super::transfer::{self, Part};
+use super::verify::split;
+use super::{Engine, Refusal, Who, count, lossy, refuse, size_words};
+use crate::db::{self, Paths};
+use crate::gate::{Gate, Stopped};
+use crate::paths::{rename_path, with_tag, within};
+use crate::rollup::{self, Scope};
+use crate::shield::Shield;
+use anyhow::{Result, anyhow};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+
+mod merge;
+mod plan;
+mod run;
+
+pub(in crate::safe) use merge::leftovers;
+
+/// A Plan is good for an hour, like a clean-up Plan.
+const PLAN_LIFE: i64 = 3600;
+/// Files changed this recently may still be in use.
+const RECENT_NS: i64 = 10 * 60 * 1_000_000_000;
+/// The Safe Bin leaves a file changed this recently where it is.
+const DAY_NS: i64 = 24 * 3600 * 1_000_000_000;
+/// Copying stops when less than this would be left on the disk.
+const KEEP_FREE: i64 = 1 << 30;
+
+fn join(a: &[u8], b: &[u8]) -> Vec<u8> {
+    if a.is_empty() {
+        return b.to_vec();
+    }
+    if b.is_empty() {
+        return a.to_vec();
+    }
+    let mut out = a.to_vec();
+    out.push(b'/');
+    out.extend_from_slice(b);
+    out
+}
+
+fn last_name(path: &[u8]) -> Vec<u8> {
+    path.rsplit(|b| *b == b'/').next().unwrap_or(b"").to_vec()
+}
+
+fn parent_of(path: &[u8]) -> Vec<u8> {
+    match path.iter().rposition(|b| *b == b'/') {
+        Some(i) => path[..i].to_vec(),
+        None => Vec::new(),
+    }
+}
+
+/// "Photos › 2019" for sentences.
+fn shown(path: &[u8]) -> String {
+    lossy(path).replace('/', " › ")
+}
+
+/// One file to copy. Paths are below the root, as hex.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Item {
+    pub from: String,
+    pub to: String,
+    pub size: i64,
+    pub mtime_ns: i64,
+    /// The full hash from the scan, when the scan read the file whole.
+    pub hash: Option<String>,
+    /// The file came in under another name, because the place had a different file.
+    pub renamed: bool,
+}
+
+impl Item {
+    fn source_path(&self) -> Vec<u8> {
+        hex::decode(&self.from).unwrap_or_default()
+    }
+    fn dest_path(&self) -> Vec<u8> {
+        hex::decode(&self.to).unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CopyPlan {
+    /// "gather" or "merge".
+    pub kind: String,
+    /// The folder the files come from (for a merge: the one that goes to the Safe Bin).
+    pub source: String,
+    /// Gather: the Main folder. Merge: the folder that stays.
+    pub target: String,
+    /// The folder the files land in: "From …" inside the Main folder, or the folder that stays.
+    pub dest: String,
+    pub items: Vec<Item>,
+    pub bytes: i64,
+    pub free: i64,
+    /// Files whose content is in the target already.
+    pub already: i64,
+    /// Of `already`, those whose content is only twice in the folder that goes (merge).
+    #[serde(default)]
+    pub twins: i64,
+    /// Empty files: copied (merge, when the name is free) or left (gather).
+    pub empty: i64,
+    pub hidden: i64,
+    pub renamed: Vec<String>,
+    pub recent: Vec<String>,
+    /// Merge: files of the other folder changed in the last day. The Safe Bin leaves them.
+    #[serde(default)]
+    pub fresh: i64,
+    pub source_files: i64,
+    pub target_files: i64,
+    /// Merge: the name the folder that stays has at the end, and the Safe Bin's days.
+    pub new_name: Option<String>,
+    pub retention_days: i64,
+    pub button: String,
+    pub typed: bool,
+    /// Why MOVE must be typed, in one sentence for the page.
+    #[serde(default)]
+    pub typed_why: String,
+    /// Plain sentences for the Plan.
+    pub lines: Vec<String>,
+    /// For the page: the two folders' names and what else could be the name.
+    pub source_name: String,
+    pub target_name: String,
+    pub names: Vec<String>,
+}
+
+impl CopyPlan {
+    fn source_bytes(&self) -> Vec<u8> {
+        hex::decode(&self.source).unwrap_or_default()
+    }
+    fn target_bytes(&self) -> Vec<u8> {
+        hex::decode(&self.target).unwrap_or_default()
+    }
+    fn dest_bytes(&self) -> Vec<u8> {
+        hex::decode(&self.dest).unwrap_or_default()
+    }
+}
+
+/// Who asked, kept with the job so the worker acts for the same person.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WhoSaved {
+    key: String,
+    name: String,
+    id: i64,
+    folders: Vec<String>,
+}
+
+fn save_who(who: &Who, owner: &str) -> WhoSaved {
+    match who {
+        Who::Family { id, name, folders } => WhoSaved {
+            key: who.key(),
+            name: name.clone(),
+            id: *id,
+            folders: folders.iter().map(hex::encode).collect(),
+        },
+        _ => WhoSaved {
+            key: who.key(),
+            name: who.name(owner),
+            id: 0,
+            folders: Vec::new(),
+        },
+    }
+}
+
+fn load_who(s: &WhoSaved) -> Who {
+    if s.key.starts_with("family:") {
+        Who::Family {
+            id: s.id,
+            name: s.name.clone(),
+            folders: s
+                .folders
+                .iter()
+                .filter_map(|f| hex::decode(f).ok())
+                .collect(),
+        }
+    } else {
+        Who::Owner
+    }
+}
+
+struct FileRow {
+    id: i64,
+    path: Vec<u8>,
+    size: i64,
+    mtime_ns: i64,
+    hash: Option<Vec<u8>>,
+    ok: bool,
+    group: Option<i64>,
+}
+
+fn done_generation(conn: &Connection, root_id: i64) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT coalesce(max(generation),0) FROM runs WHERE state='done' AND root_id=?1",
+        [root_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// Every file in a folder, however deep, with the set of copies it belongs to.
+fn files_below(conn: &Connection, paths: &mut Paths, dir: i64, done: i64) -> Result<Vec<FileRow>> {
+    let rows: Vec<(i64, i64, Vec<u8>, i64, i64, Option<Vec<u8>>, String, Option<i64>)> = conn
+        .prepare(
+            "WITH RECURSIVE b(id) AS (SELECT ?1 UNION ALL SELECT d.id FROM dirs d JOIN b ON d.parent_id=b.id WHERE d.generation>=?2)
+             SELECT f.id,f.dir_id,f.name,f.size,f.mtime_ns,f.full_hash,f.status,
+                    (SELECT m.group_id FROM group_members m JOIN groups g ON g.id=m.group_id AND g.kind='file' WHERE m.item_id=f.id)
+               FROM b JOIN files f ON f.dir_id=b.id WHERE f.generation>=?2 AND f.status<>'gone' ORDER BY f.dir_id,f.name",
+        )?
+        .query_map(params![dir, done], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (id, fdir, name, size, mtime_ns, hash, status, group) in rows {
+        out.push(FileRow {
+            id,
+            path: paths.bytes(conn, fdir, Some(&name))?,
+            size,
+            mtime_ns,
+            hash,
+            ok: status == "ok",
+            group,
+        });
+    }
+    Ok(out)
+}
+
+/// The other files with the same content: their paths, when the scan read them well.
+fn members(
+    conn: &Connection,
+    paths: &mut Paths,
+    group: i64,
+    not: i64,
+) -> Result<Vec<(i64, Vec<u8>)>> {
+    let rows: Vec<(i64, Vec<u8>)> = conn
+        .prepare_cached(
+            // CROSS JOIN keeps SQLite from walking every file with status 'ok' first.
+            "SELECT f.dir_id,f.name FROM group_members m CROSS JOIN files f ON f.id=m.item_id
+              WHERE m.group_id=?1 AND f.id<>?2 AND f.status='ok'",
+        )?
+        .query_map(params![group, not], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut out = Vec::new();
+    for (d, n) in rows {
+        out.push((d, paths.bytes(conn, d, Some(&n))?));
+    }
+    Ok(out)
+}
+
+/// Whether something has that path on the disk now.
+fn on_disk(root: &Folder, path: &[u8]) -> bool {
+    let (above, name) = split(path);
+    if name.is_empty() {
+        return true;
+    }
+    match root.open_names(&above) {
+        Ok(dir) => !matches!(dir.stat_maybe(&name), Ok(None)),
+        Err(rustix::io::Errno::NOENT) | Err(rustix::io::Errno::NOTDIR) => false,
+        Err(_) => true,
+    }
+}
+
+/// "photo.jpg" becomes "photo (from Old phone).jpg", then "photo (from Old phone 2).jpg".
+fn other_name(name: &[u8], from: &str, n: usize) -> Vec<u8> {
+    // The name as text first: a name that is not UTF-8 reads with U+FFFD, as it always has here.
+    let text = String::from_utf8_lossy(name);
+    let tag = if n == 0 {
+        from.to_string()
+    } else {
+        format!("{from} {}", n + 1)
+    };
+    with_tag(text.as_bytes(), &format!("from {tag}"), false)
+}
+
+/// A name for the two folders together: "Mira phone 2021-2023" from "Mira phone 2021" and
+/// "Mira phone 2023", when they differ only in a number at the end.
+pub fn combined_name(a: &str, b: &str) -> Option<String> {
+    let split_num = |s: &str| {
+        let digits = s.chars().rev().take_while(|c| c.is_ascii_digit()).count();
+        let (head, tail) = s.split_at(s.len() - digits);
+        (head.to_string(), tail.to_string())
+    };
+    let (ha, na) = split_num(a.trim());
+    let (hb, nb) = split_num(b.trim());
+    if na.is_empty() || nb.is_empty() || ha != hb || na == nb {
+        return None;
+    }
+    let (lo, hi) = if na.parse::<u64>().ok()? <= nb.parse::<u64>().ok()? {
+        (na, nb)
+    } else {
+        (nb, na)
+    };
+    Some(format!("{ha}{lo}-{hi}"))
+}
+
+fn check_new_name(name: &str) -> Result<()> {
+    let n = name.trim();
+    if n.is_empty()
+        || n.len() > 200
+        || n == "."
+        || n == ".."
+        || n.contains('/')
+        || n.contains('\0')
+        || n.starts_with('.')
+    {
+        return refuse(
+            "A folder name of 1 to 200 letters, without \"/\" and not starting with a dot.",
+        );
+    }
+    Ok(())
+}
+
+impl Engine {
+    fn folder_path(
+        &self,
+        conn: &Connection,
+        root_id: i64,
+        dir: i64,
+        paths: &mut Paths,
+    ) -> Result<Vec<u8>> {
+        let row: Option<i64> = conn
+            .query_row(
+                "SELECT parent_id FROM dirs WHERE id=?1 AND root_id=?2",
+                params![dir, root_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match row {
+            None => refuse("That folder is not in the index any more. Scan again."),
+            Some(0) => refuse("Choose a folder inside the top folder."),
+            Some(_) => Ok(paths.bytes(conn, dir, None)?),
+        }
+    }
+
+    fn may_change(&self, who: &Who, path: &[u8]) -> Result<()> {
+        if who.may_touch(path) {
+            return Ok(());
+        }
+        Err(self.not_yours())
+    }
+}
+
+/// The start of the names of this job's part-files. Copy and Merge have their own prefix, so no
+/// other kind of job ever takes one of theirs for its own.
+fn part_prefix(job: i64) -> Vec<u8> {
+    transfer::prefix("copy", job)
+}
+
+/// ".tidydrive-part-copy-<job>-<n>", or with "-2", "-3" when a part-file of an earlier try that
+/// could not be taken away has the name; up to 100 names.
+fn free_part_name(parent: &Folder, job: i64, n: usize) -> Result<Vec<u8>> {
+    let base = [part_prefix(job), n.to_string().into_bytes()].concat();
+    transfer::free_name(
+        parent,
+        &base,
+        "-",
+        "no free name for a part-file of the copy",
+    )
+}
+
+fn other_name_for(rel: &[u8], from: &str, n: usize) -> Vec<u8> {
+    other_name(&last_name(rel), from, n)
+}
+
+/// Jobs for the pages: the latest first.
+pub fn jobs(conn: &Connection, who: &Who, limit: i64) -> Result<Vec<Value>> {
+    let rows: Vec<(i64, String, String, String, String, String, i64, Option<i64>, Option<i64>, i64, i64, i64, String, String)> = conn
+        .prepare(
+            "SELECT id,kind,who,state,step,plan,created,started,finished,done_files,done_bytes,cloned_bytes,message,result
+               FROM copy_jobs WHERE state<>'planned' ORDER BY id DESC LIMIT ?1",
+        )?
+        .query_map([limit], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    let mut out = Vec::new();
+    for (
+        id,
+        kind,
+        by,
+        state,
+        step,
+        plan,
+        created,
+        started,
+        finished,
+        done_files,
+        done_bytes,
+        cloned,
+        message,
+        result,
+    ) in rows
+    {
+        let by: WhoSaved = serde_json::from_str(&by)?;
+        if !who.is_owner() && by.key != who.key() {
+            continue;
+        }
+        let plan: CopyPlan = serde_json::from_str(&plan)?;
+        let result: Value = serde_json::from_str(&result).unwrap_or_default();
+        out.push(job_json(
+            id, &kind, &by.name, &state, &step, &plan, created, started, finished, done_files,
+            done_bytes, cloned, &message, &result,
+        ));
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn job_json(
+    id: i64,
+    kind: &str,
+    by: &str,
+    state: &str,
+    step: &str,
+    plan: &CopyPlan,
+    created: i64,
+    started: Option<i64>,
+    finished: Option<i64>,
+    done_files: i64,
+    done_bytes: i64,
+    cloned: i64,
+    message: &str,
+    result: &Value,
+) -> Value {
+    let source = plan.source_bytes();
+    let target = plan.target_bytes();
+    json!({
+        "id": id, "kind": kind, "by": by, "state": state, "step": step,
+        "source": lossy(&source), "target": lossy(&target), "dest": lossy(&plan.dest_bytes()),
+        "sourceName": plan.source_name, "targetName": plan.target_name, "newName": plan.new_name,
+        "files": plan.items.len(), "bytes": plan.bytes, "doneFiles": done_files, "doneBytes": done_bytes,
+        "clonedBytes": cloned, "created": created, "started": started, "finished": finished,
+        "message": message, "batch": result.get("batch"), "undone": result.get("undone").is_some(),
+        "renamed": result.get("renamed").and_then(|v| v.as_str()).and_then(|h| hex::decode(h).ok()).map(|p| lossy(&p)),
+    })
+}
+
+/// One job, for the page that follows it.
+pub fn job(conn: &Connection, who: &Who, id: i64) -> Result<Option<Value>> {
+    Ok(jobs(conn, who, 200)?.into_iter().find(|j| j["id"] == id))
+}
+
+/// The plan of a job, for the page.
+pub fn plan_json(id: i64, plan: &CopyPlan) -> Value {
+    json!({
+        "id": id, "kind": plan.kind, "source": lossy(&plan.source_bytes()), "target": lossy(&plan.target_bytes()),
+        "dest": lossy(&plan.dest_bytes()), "sourceName": plan.source_name, "targetName": plan.target_name,
+        "files": plan.items.iter().filter(|i| i.size > 0).count(), "bytes": plan.bytes, "free": plan.free,
+        "already": plan.already, "twins": plan.twins, "empty": plan.empty, "hidden": plan.hidden,
+        "renamed": plan.renamed, "recent": plan.recent.iter().take(20).collect::<Vec<_>>(), "recentCount": plan.recent.len(), "fresh": plan.fresh,
+        "sourceFiles": plan.source_files, "targetFiles": plan.target_files,
+        "after": plan.target_files + plan.items.len() as i64,
+        "newName": plan.new_name, "names": plan.names, "retention": plan.retention_days,
+        "button": plan.button, "typed": plan.typed, "typedWhy": plan.typed_why, "lines": plan.lines,
+        "sample": plan.items.iter().filter(|i| i.size > 0).take(8).map(|i| json!({"from": lossy(&i.source_path()), "to": lossy(&i.dest_path()), "size": i.size})).collect::<Vec<_>>(),
+    })
+}
+
+/// On start: a job that was running goes on.
+pub fn unfinished(conn: &Connection) -> Result<Vec<i64>> {
+    Ok(conn
+        .prepare("SELECT id FROM copy_jobs WHERE state IN ('waiting','running') ORDER BY id")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names() {
+        assert_eq!(
+            combined_name("Mira phone 2021", "Mira phone 2023").as_deref(),
+            Some("Mira phone 2021-2023")
+        );
+        assert_eq!(
+            combined_name("Mira phone 2023", "Mira phone 2021").as_deref(),
+            Some("Mira phone 2021-2023")
+        );
+        assert_eq!(combined_name("A", "B"), None);
+        assert_eq!(other_name(b"photo.jpg", "Old", 0), b"photo (from Old).jpg");
+        assert_eq!(other_name(b"notes", "Old", 1), b"notes (from Old 2)");
+        assert_eq!(other_name(b".bashrc", "Old", 0), b".bashrc (from Old)");
+        assert_eq!(
+            rename_path(b"A/B/c", b"A/B", b"A/X"),
+            Some(b"A/X/c".to_vec())
+        );
+        assert_eq!(rename_path(b"A/BC", b"A/B", b"A/X"), None);
+    }
+
+    /// Stage 0 NIT: part-file names of a copy stop at a limit, as those of Copy to Archive do,
+    /// instead of looking for ever.
+    #[test]
+    fn part_file_names_stop_at_a_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Folder::open_path(tmp.path()).unwrap();
+        assert_eq!(
+            free_part_name(&dir, 7, 3).unwrap(),
+            b".tidydrive-part-copy-7-3"
+        );
+        std::fs::write(tmp.path().join(".tidydrive-part-copy-7-3"), b"").unwrap();
+        for k in 2..=99 {
+            std::fs::write(
+                tmp.path().join(format!(".tidydrive-part-copy-7-3-{k}")),
+                b"",
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            free_part_name(&dir, 7, 3).unwrap(),
+            b".tidydrive-part-copy-7-3-100"
+        );
+        std::fs::write(tmp.path().join(".tidydrive-part-copy-7-3-100"), b"").unwrap();
+        let e = free_part_name(&dir, 7, 3).unwrap_err();
+        assert!(e.to_string().contains("no free name"), "{e}");
+    }
+}

@@ -343,7 +343,8 @@ pub fn copy_new(
 
 /// As copy_new, and `made` is told the new file's device and inode as soon as it exists, before
 /// anything is written into it, so a cut part-way can find this file again and only this one.
-/// When `made` fails, the new file is taken away and nothing is copied.
+/// When `made` or the copy fails, the new file is taken away, and only while its name still
+/// holds that very file (same device and inode); whatever else has the name by then stays.
 pub fn copy_new_noted(
     src: &OwnedFd,
     dir: &Folder,
@@ -359,13 +360,12 @@ pub fn copy_new_noted(
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::from_raw_mode(0o600),
     )?;
-    rustix::fs::fstat(&out)
-        .map(|st| stat_of(&st))
-        .and_then(|st| made(&st))
+    // Without its device and inode the file cannot be told from another one: it then stays.
+    let st = stat_of(&rustix::fs::fstat(&out)?);
+    made(&st)
         .and_then(|()| copy_written(&out, src, dir, mode, mtime_ns))
         .inspect_err(|_| {
-            // The file is our own, made just now (EXCL): a half-written one is taken away.
-            let _ = rustix::fs::unlinkat(&dir.fd, &*c, AtFlags::empty());
+            let _ = remove_if_same(dir, name, &st);
         })
 }
 
@@ -497,6 +497,26 @@ pub fn make_part_file(dir: &Folder, name: &[u8]) -> Result<(OwnedFd, Stat), Errn
     Ok((out, st))
 }
 
+/// How many names a part-file may try before the copy gives up.
+const PART_NAME_TRIES: u32 = 100;
+
+/// The first free name for a part-file in `dir`: `base`, then `base` with `sep` and 2, 3 and so
+/// on, up to 100 names in all. EXIST when every one is in use. A name that cannot be looked at
+/// (no permission, a disk error) gives that error: it is never taken to be in use.
+pub fn free_part_name(dir: &Folder, base: &[u8], sep: &str) -> Result<Vec<u8>, Errno> {
+    if !base.starts_with(crate::scan::walk::PART_FILE) {
+        return Err(Errno::INVAL);
+    }
+    let mut name = base.to_vec();
+    for k in 2..=PART_NAME_TRIES + 1 {
+        if dir.stat_maybe(&name)?.is_none() {
+            return Ok(name);
+        }
+        name = [base, format!("{sep}{k}").as_bytes()].concat();
+    }
+    Err(Errno::EXIST)
+}
+
 /// Fills a file made by `make_part_file` with the content of `src`. It first asks the file
 /// system to share the source's blocks (FICLONE, a ZFS block clone or a reflink), and writes the
 /// bytes out when it will not. The file gets the source's mode, modified time and, where
@@ -547,8 +567,26 @@ pub fn remove_own_part(dir: &Folder, name: &[u8], dev: i64, ino: i64) -> Result<
     if !name.starts_with(crate::scan::walk::PART_FILE) {
         return Err(Errno::INVAL);
     }
+    remove_if_same(
+        dir,
+        name,
+        &Stat {
+            kind: Kind::File,
+            dev,
+            ino,
+            ..Stat::default()
+        },
+    )
+}
+
+/// Takes away the file at `name` only while it is the very file `made` says (a plain file of
+/// the same device and inode). False when something else has the name: that is left alone.
+/// Linux cannot remove by open file, so another program could still swap the name between the
+/// look and the removal; use this only for names a person would not use or for a file this
+/// program made a moment before.
+fn remove_if_same(dir: &Folder, name: &[u8], made: &Stat) -> Result<bool, Errno> {
     match dir.stat_maybe(name)? {
-        Some(st) if st.kind == Kind::File && st.dev == dev && st.ino == ino => {
+        Some(st) if st.kind == Kind::File && st.dev == made.dev && st.ino == made.ino => {
             rustix::fs::unlinkat(&dir.fd, &*c_name(name)?, AtFlags::empty())?;
             Ok(true)
         }
@@ -563,27 +601,6 @@ fn clone_into(out: &OwnedFd, src: &OwnedFd) -> bool {
     const FICLONE: libc::c_ulong = 0x4004_9409;
     // SAFETY: an ioctl between two descriptors we hold; no memory is passed.
     unsafe { libc::ioctl(out.as_raw_fd(), FICLONE as _, src.as_raw_fd()) == 0 }
-}
-
-/// Takes away a folder only when it is empty; the file system itself refuses otherwise.
-pub fn remove_empty_folder(dir: &Folder, name: &[u8]) -> Result<(), Errno> {
-    rustix::fs::unlinkat(&dir.fd, &*c_name(name)?, AtFlags::REMOVEDIR)
-}
-
-/// Takes away an empty file, and only when an empty file of the same name stands in `twin`:
-/// nothing is lost, as an empty file holds nothing.
-pub fn remove_empty_file_with_twin(
-    dir: &Folder,
-    name: &[u8],
-    twin: &Folder,
-    twin_name: &[u8],
-) -> Result<(), Errno> {
-    let st = dir.stat(name)?;
-    let other = twin.stat(twin_name)?;
-    if st.kind != Kind::File || st.size != 0 || other.kind != Kind::File || other.size != 0 {
-        return Err(Errno::NOTEMPTY);
-    }
-    rustix::fs::unlinkat(&dir.fd, &*c_name(name)?, AtFlags::empty())
 }
 
 /// The space this program may still write on the folder's file system.
@@ -626,5 +643,52 @@ mod tests {
             Err(Errno::INVAL)
         );
         assert!(tmp.path().join("photo.jpg").exists());
+    }
+
+    /// Stage 0 NIT: a copy that fails part-way takes away only the very file it made (same
+    /// device and inode), never whatever has its name by then.
+    #[test]
+    fn a_failed_copy_takes_away_only_the_file_it_made() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Folder::open_path(tmp.path()).unwrap();
+        std::fs::write(tmp.path().join("source"), b"what is copied").unwrap();
+        let src = dir.open_file(b"source").unwrap();
+        // A source that cannot be read: the copy fails while it is written.
+        let unreadable: OwnedFd = std::fs::OpenOptions::new()
+            .write(true)
+            .open(tmp.path().join("source"))
+            .unwrap()
+            .into();
+        let name = b"photo (restored).jpg";
+        let path = tmp.path().join(std::str::from_utf8(name).unwrap());
+        let other = tmp.path().join("someone else's");
+        // While the copy is made, someone puts another file at its name (a new inode).
+        let swap = |_: &Stat| {
+            std::fs::write(&other, b"someone else's file").unwrap();
+            std::fs::rename(&other, &path).unwrap();
+            Ok(())
+        };
+
+        // A write error after the swap: the other file stays.
+        let got = copy_new_noted(&unreadable, &dir, name, 0o644, 0, &mut |st| swap(st));
+        assert!(got.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"someone else's file");
+        std::fs::remove_file(&path).unwrap();
+
+        // The note fails after the swap: the other file stays.
+        let got = copy_new_noted(&src, &dir, name, 0o644, 0, &mut |st| {
+            swap(st)?;
+            Err(Errno::IO)
+        });
+        assert_eq!(got, Err(Errno::IO));
+        assert_eq!(std::fs::read(&path).unwrap(), b"someone else's file");
+        std::fs::remove_file(&path).unwrap();
+
+        // Nothing swapped: the half-made file is our own, and it goes.
+        assert!(copy_new(&unreadable, &dir, name, 0o644, 0).is_err());
+        assert!(!path.exists());
+        // And a good copy is made as before.
+        copy_new(&src, &dir, name, 0o644, 0).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"what is copied");
     }
 }

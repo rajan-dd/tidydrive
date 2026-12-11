@@ -701,6 +701,49 @@ fn plan_and_overview_leave_out_what_is_in_the_safe_bin() {
     assert_eq!(server.get("/api/home", &owner).json()["space"], 0);
 }
 
+/// Panel 3b: after the next full scan the binned files are out of the index, so `binned` is 0.
+/// The empty Plan must still know that Main folders exist, so it does not say "Choose Main
+/// folders" to someone who has.
+#[test]
+fn an_empty_plan_after_the_next_scan_knows_main_folders_exist() {
+    let place = Place::new();
+    for i in 0..3 {
+        place.put(&format!("Work/{i}.bin"), &noise(4700 + i, 4000));
+        place.put(&format!("Work copy/{i}.bin"), &noise(4700 + i, 4000));
+    }
+    let (server, config) = serve(&place, "data", "", &safety_extra(""));
+    let owner = server.login();
+    server.scan(&owner);
+    assert_eq!(server.get("/api/plan", &owner).json()["mains"], 0);
+    let r = server.post(
+        "/api/main/set",
+        &owner,
+        &json!({"dir": dir_id(&config, "Work"), "main": true}).to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    let made = server
+        .post(
+            "/api/cleanup/plan",
+            &owner,
+            &json!({"ask": {"kind": "sure"}, "days": 30}).to_string(),
+        )
+        .json();
+    let run = server.post(
+        "/api/cleanup/run",
+        &owner,
+        &json!({"plan": made["id"], "confirm": made["button"], "typed": "MOVE"}).to_string(),
+    );
+    assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));
+    server.scan(&owner);
+    let plan = server.get("/api/plan", &owner).json();
+    assert_eq!(plan["total"], 0, "{plan}");
+    assert_eq!(
+        plan["binned"], 0,
+        "the next scan no longer lists them: {plan}"
+    );
+    assert_eq!(plan["mains"], 1, "{plan}");
+}
+
 /// Hunt-ui 7: a History line offers Put back only while something of its batch waits in the
 /// Safe Bin.
 #[test]
@@ -834,4 +877,176 @@ fn the_engine_refuses_family_a_gather_from_a_folder_they_may_not_see() {
     engine
         .plan_gather(&conn, &tidydrive::safe::Who::Owner, old, mine)
         .expect("the owner may");
+}
+
+/// Stage 1 panel (security 1): the proof of a folder on the way to someone's own lists only the
+/// Safe Bin batches, files and bytes inside what that person may see, never other people's.
+#[test]
+fn the_proof_of_a_folder_lists_only_safe_bin_items_the_person_may_see() {
+    let (place, server, config, owner) = album_twins();
+    place.put("Kids/Ravi/diary/salary.xlsx", &noise(4300, 3000));
+    place.put("Kids/Ravi/diary/b.xlsx", &noise(4100, 3000));
+    server.scan(&owner);
+    for main in ["Owner/Private", "Kids/Asha"] {
+        let r = server.post(
+            "/api/main/set",
+            &owner,
+            &json!({"dir": dir_id(&config, main), "main": true}).to_string(),
+        );
+        assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    }
+    // The owner bins a folder of their own below Kids, as one item of 2 files.
+    let plan = server.post(
+        "/api/cleanup/plan",
+        &owner,
+        &json!({"ask": {"kind": "folder", "dir": dir_id(&config, "Kids/Ravi/diary")}, "days": 30})
+            .to_string(),
+    );
+    assert_eq!(plan.code, 200, "{}", String::from_utf8_lossy(&plan.body));
+    let plan = plan.json();
+    let run = server.post(
+        "/api/cleanup/run",
+        &owner,
+        &json!({"plan": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
+    );
+    assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));
+    // Asha bins her own copy.
+    let mine = pairs(&place, &owner, &server, "Kids/Asha/holiday.jpg");
+    let ask = json!({"ask": {"kind": "members", "members": mine}}).to_string();
+    let asha = family_login(&server, "Asha", "asha's own password");
+    let plan = server.post("/api/cleanup/plan", &asha, &ask).json();
+    let run = server.post(
+        "/api/cleanup/run",
+        &asha,
+        &json!({"plan": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
+    );
+    assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));
+    let neha = family_login(&server, "Neha", "neha's own password");
+    let kids = dir_id(&config, "Kids");
+    let bin_of = |cookie: &str| {
+        let p = server.get(&format!("/api/tree/{kids}/proof"), cookie);
+        assert_eq!(p.code, 200, "{}", String::from_utf8_lossy(&p.body));
+        let v = p.json();
+        let rows = v["bin"].as_array().cloned().unwrap_or_default();
+        let files: i64 = rows.iter().map(|r| r["files"].as_i64().unwrap()).sum();
+        let bytes: i64 = rows.iter().map(|r| r["bytes"].as_i64().unwrap()).sum();
+        (rows.len(), files, bytes)
+    };
+    assert_eq!(bin_of(&owner), (2, 3, 9000), "the owner sees every batch");
+    assert_eq!(bin_of(&asha), (1, 1, 3000), "Asha sees only her own");
+    assert_eq!(
+        bin_of(&neha),
+        (1, 1, 3000),
+        "a viewer of Kids/Asha sees only that"
+    );
+}
+
+/// Stage 1 panel round 2 (UI 1): "Put back N files" on the proof of one folder puts back only
+/// what of the batch is in that folder, the N it shows; the rest of the move stays in the Safe Bin.
+#[test]
+fn put_back_from_a_folder_proof_returns_only_that_folder() {
+    let (place, server, config, owner) = album_twins();
+    // Two folders that each hold something of their own, so their copies are found file by file.
+    for (folder, seed) in [("More", 4600), ("Other", 4700)] {
+        for i in 0..2 {
+            place.put(
+                &format!("Kids/Asha/{folder}/{i}.jpg"),
+                &noise(4000 + i, 3000),
+            );
+        }
+        place.put(&format!("Kids/Asha/{folder}/own.txt"), &noise(seed, 3000));
+    }
+    server.scan(&owner);
+    let mut members = pairs(&place, &owner, &server, "Kids/Asha/More/");
+    members.extend(pairs(&place, &owner, &server, "Kids/Asha/Other/"));
+    assert_eq!(members.len(), 4, "{members:?}");
+    let plan = server
+        .post(
+            "/api/cleanup/plan",
+            &owner,
+            &json!({"ask": {"kind": "members", "members": members}}).to_string(),
+        )
+        .json();
+    let run = server.post(
+        "/api/cleanup/run",
+        &owner,
+        &json!({"plan": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
+    );
+    assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));
+    let more = dir_id(&config, "Kids/Asha/More");
+    let proof = server
+        .get(&format!("/api/tree/{more}/proof"), &owner)
+        .json();
+    let bin = proof["bin"].as_array().unwrap();
+    assert_eq!(bin.len(), 1, "{proof}");
+    assert_eq!(bin[0]["files"], 2, "{proof}");
+    let back = server.post(
+        "/api/safebin/put-back",
+        &owner,
+        &json!({"batch": bin[0]["batch"], "dir": more}).to_string(),
+    );
+    assert_eq!(back.code, 200, "{}", String::from_utf8_lossy(&back.body));
+    let text = back.json()["text"].as_str().unwrap().to_string();
+    assert!(text.starts_with("Put back 2 files."), "{text}");
+    for i in 0..2 {
+        assert!(
+            place
+                .root()
+                .join(format!("Kids/Asha/More/{i}.jpg"))
+                .exists()
+        );
+        assert!(
+            !place
+                .root()
+                .join(format!("Kids/Asha/Other/{i}.jpg"))
+                .exists(),
+            "the rest of the move stays in the Safe Bin"
+        );
+    }
+    // A family member: a folder not shown to her answers as one that is not there, with
+    // nothing written to History; a folder on the way to her own works.
+    let asha = family_login(&server, "Asha", "asha's own password");
+    let history_before = server.get("/api/history", &owner).body.len();
+    for hidden in ["Owner", "Owner/Old", "Owner/Private"] {
+        let r = server.post(
+            "/api/safebin/put-back",
+            &asha,
+            &json!({"batch": bin[0]["batch"], "dir": dir_id(&config, hidden)}).to_string(),
+        );
+        assert_eq!(
+            r.code,
+            404,
+            "{hidden}: {}",
+            String::from_utf8_lossy(&r.body)
+        );
+        assert!(
+            String::from_utf8_lossy(&r.body).contains("This folder is not in the list any more."),
+            "{hidden}"
+        );
+    }
+    assert_eq!(
+        server.get("/api/history", &owner).body.len(),
+        history_before
+    );
+    let r = server.post(
+        "/api/safebin/put-back",
+        &asha,
+        &json!({"batch": bin[0]["batch"], "dir": dir_id(&config, "Kids")}).to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    for i in 0..2 {
+        assert!(
+            place
+                .root()
+                .join(format!("Kids/Asha/Other/{i}.jpg"))
+                .exists()
+        );
+    }
+    // A folder of another root, or one not in the index, is refused.
+    let r = server.post(
+        "/api/safebin/put-back",
+        &owner,
+        &json!({"batch": bin[0]["batch"], "dir": 999_999}).to_string(),
+    );
+    assert_eq!(r.code, 404, "{}", String::from_utf8_lossy(&r.body));
 }

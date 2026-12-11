@@ -350,6 +350,8 @@
     pending = "copy";
     try {
       await send("/api/drives/copy", { id: plan.id });
+      // A copy pressed here: its end is said even when it ends before the page first sees it run.
+      lastCopyState = "pressed";
       say(plan.scanned ? `Copying ${plural(plan.files, "file", "files")} into ${plan.target}.` : `Copying into ${plan.target}. Each file is read once.`);
       plan = null;
       await load();
@@ -849,17 +851,14 @@
   .small { font-size: 0.85rem; }
   .warnline { display: flex; gap: 0.45rem; align-items: center; color: var(--extra-solid); font-weight: 650; }
   .btns { display: flex; gap: 0.5rem; justify-content: flex-end; flex-wrap: wrap; }
-  .ib { display: inline-flex; align-items: center; justify-content: center; gap: 0.4rem; min-height: 2.25rem; padding: 0 0.75rem; border: 1px solid var(--line); border-radius: 10px; background: var(--card); color: var(--ink); font-weight: 650; font-size: 0.9rem; white-space: nowrap; }
-  .ib:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); filter: none; }
-  .ib.pri { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
-  .ib.pri:hover:not(:disabled) { color: var(--on-accent); filter: brightness(1.08); }
-  .ib:disabled { opacity: 0.55; cursor: not-allowed; }
+  /* The small buttons are in app.css. Here they are a little wider, as narrow as their words
+     allow, and Eject says why it is blocked in its title only, with no bubble. */
+  .ib { min-width: auto; padding: 0 0.75rem; }
+  .ib[data-tip]:hover::after { content: none; }
   .meter-row { display: flex; align-items: center; gap: 0.6rem; }
   .meter-row .bar { flex: 1; }
   .num { font-variant-numeric: tabular-nums; font-weight: 750; min-width: 2.8rem; text-align: right; }
-  .spin { width: 0.85rem; height: 0.85rem; border-radius: 999px; border: 2px solid var(--accent-soft); border-top-color: var(--accent); animation: spin 0.9s linear infinite; }
   .spin.light { border-color: rgb(255 255 255 / 0.35); border-top-color: #fff; }
-  @keyframes spin { to { transform: rotate(360deg); } }
   @keyframes popin { from { opacity: 0; transform: translateY(4px); } }
   .inside { background: var(--card); border: 1px solid var(--line); padding: 0; gap: 0; overflow: hidden; }
   .inside > p { padding: 0.5rem 0.9rem; }

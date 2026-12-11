@@ -5,7 +5,7 @@
 use super::back::restored_name;
 use super::disk::{self, Folder, Kind};
 use super::verify;
-use super::{Engine, Refusal, Who, count, date_words, lossy, refuse, size_words};
+use super::{Engine, Lock, Refusal, Who, count, date_words, lossy, refuse, size_words};
 use anyhow::{Result, anyhow};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
@@ -453,7 +453,21 @@ impl Engine {
         rel: &[u8],
     ) -> Result<String> {
         self.only_owner(who)?;
-        let _lock = self.lock()?;
+        let lock = self.lock()?;
+        self.copy_back_locked(&lock, conn, who, name, rel)
+    }
+
+    /// As `copy_back`, for a caller that holds the Safe Bin lock already. Ruling M1: the lock is
+    /// taken once per action, and nothing under it ever takes it again.
+    pub fn copy_back_locked(
+        &self,
+        _lock: &Lock,
+        conn: &Connection,
+        who: &Who,
+        name: &str,
+        rel: &[u8],
+    ) -> Result<String> {
+        self.only_owner(who)?;
         let names = Self::rel_names(rel)?;
         let Some((file, above)) = names.split_last() else {
             return refuse("Name a file.");
