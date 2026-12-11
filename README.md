@@ -33,8 +33,8 @@ same and ask you to tick boxes. What a person actually wants to know is simpler:
 > *"Is `Backup 2019/Photos` just an old copy of `Photos`? Can it go? What would I lose?"*
 
 TidyDrive was built to answer exactly that, on a home server, for people who are not technical, with
-safety taken more seriously than speed. It started on a family Proxmox server with a ZFS pool full of
-old backups, and grew through many rounds of design reviews into what it is now.
+safety taken more seriously than speed. It started on a family home server with years of hand-made backups,
+and grew through many rounds of design reviews into what it is now.
 
 ## What you gain
 
