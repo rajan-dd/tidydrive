@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { key } from "../keytable";
   import { get, placeQuery, problemText, type PlaceList, type PlaceRow } from "../api";
   import { hexKey, keyHex } from "../selection.svelte";
   import { Rules } from "../ticks";
@@ -104,7 +105,7 @@
   <ul class="plain choose">{@render level("", 0)}</ul>
   {#if problem}<Notice text={problem} />{/if}
   <div class="buttons end">
-    <button type="button" class="quiet" data-key="Esc" onclick={() => dialog?.close()}>Cancel</button>
+    <button type="button" class="quiet" data-key={key("dialog-close")} onclick={() => dialog?.close()}>Cancel</button>
     <button disabled={nothing} title={nothing ? "Tick at least one file or folder" : "Copy what is ticked"} onclick={use}><Icon name="check" />Use these</button>
   </div>
 </dialog>

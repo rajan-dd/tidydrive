@@ -1,7 +1,7 @@
 //! Copy to Archive, the job: the worker goes through the job's own list of the drive, file by
 //! file, writing down what became of each, and goes on after a restart where it was.
 
-use super::file::{clean_parts, make_folders, one_file};
+use super::file::{Maker, clean_parts, deepest_there, one_file};
 use super::landing::Landing;
 use super::lists::{Lists, archive_paths_for, list_path, write_lists};
 use super::*;
@@ -271,22 +271,43 @@ pub(super) fn copy_steps(
         )
         .into());
     };
-    let mut landing = Landing::load(conn, engine, &planner)?;
-    landing = if row.picked {
-        landing.picked(&row.target)
-    } else {
-        landing.made_by_copy(&row.target)
-    };
-    landing.target(&row.target, !row.picked)?;
     // This job's part-file left by a cut (a crash, a power cut) goes first.
     clean_parts(conn, &root, id, &row.target)?;
-    let target = make_folders(&root, &row.target, None)?;
+    // A picked folder is found again by its index id (3a must-fix b): followed when TidyDrive
+    // renamed or moved it, refused when it is gone; never made again at its old path.
+    let target_path = if row.picked {
+        super::plan::refind_target(conn, engine, id)?
+    } else {
+        row.target.clone()
+    };
+    let mut landing = Landing::load(conn, engine, &planner)?.made_by(conn, id)?;
+    if row.picked {
+        landing = landing.picked(&target_path);
+    }
+    landing.target(&target_path, !row.picked)?;
+    if row.picked {
+        super::plan::set_target(conn, id, &target_path)?;
+    }
+    // Nothing is made yet: part-files wait in the deepest folder of the target that is there,
+    // and the target is made when the first file arrives (3a must-fix d).
+    let (mut park, mut park_path) = deepest_there(&root, &target_path)?;
+    conn.execute(
+        "UPDATE drive_copies SET part_dir=?2 WHERE id=?1",
+        params![id, park_path],
+    )?;
+    let maker = Maker {
+        conn,
+        job: id,
+        root: &root,
+    };
     let parts = Parts { conn, job: id };
     let lists = Lists {
         parts: &parts,
-        target: &target,
+        root: &root,
+        target: &target_path,
         paths: archive_paths_for(conn, &row.who_key)?,
         data: row.picked.then(|| list_path(&engine.config, id)),
+        kept: list_path(&engine.config, id),
     };
     // 1. The job's own list of the drive. It is kept as a scan of the drive, so the next copy
     // or scan can use the fingerprints this one makes.
@@ -458,7 +479,7 @@ pub(super) fn copy_steps(
         })
         .map(|it| it.size)
         .sum();
-    let free = free_space(&target).unwrap_or(i64::MAX);
+    let free = free_space(&park).unwrap_or(i64::MAX);
     if free < worst.saturating_add(KEEP_FREE) {
         return Err(Refusal::not_allowed(format!(
             "the Archive has {} free, and this copy may need up to {} and 1 GB to spare. Scan the drive first to see how much of it is new, or make room",
@@ -483,7 +504,7 @@ pub(super) fn copy_steps(
         }
         // Every file is checked where it arrives: never below a hidden prefix for anyone but
         // the owner, never in a protected or left-alone folder (MUST 1).
-        if let Some((reason, by_name)) = landing.file(&crate::paths::join(&row.target, &it.rel)) {
+        if let Some((reason, by_name)) = landing.file(&crate::paths::join(&target_path, &it.rel)) {
             if by_name {
                 kept_by_name += 1;
             }
@@ -493,11 +514,22 @@ pub(super) fn copy_steps(
             pending.push(outcome);
             continue;
         }
+        // Once the target is made, the part-files go into it, as they always did.
+        if park_path != target_path
+            && let Ok((there, path)) = deepest_there(&root, &target_path)
+            && path == target_path
+        {
+            conn.execute(
+                "UPDATE drive_copies SET part_dir=?2 WHERE id=?1",
+                params![id, path],
+            )?;
+            (park, park_path) = (there, path);
+        }
         let outcome = one_file(
             &drive,
-            &root,
-            &target,
-            &row.target,
+            &park,
+            &target_path,
+            &maker,
             &parts,
             it,
             known.get(&it.rel),
@@ -558,21 +590,32 @@ pub(super) fn copy_steps(
             t.how.full
         ],
     )?;
-    let mut text = format!(
-        "Copied {} ({}) from {} into {}; {} already in the Archive.",
-        count(t.copied, "file", "files"),
-        size_words(t.copied_bytes),
-        row.label,
-        target_words(engine, &row.target),
-        count(t.skipped, "file was", "files were"),
-    );
+    // A copy that brought nothing made no folder (3a must-fix d); its lists are kept by
+    // TidyDrive and offered on the Drives page.
+    let made = super::plan::on_disk(&root, &target_path) || target_path.is_empty();
+    let mut text = if made {
+        format!(
+            "Copied {} ({}) from {} into {}; {} already in the Archive.",
+            count(t.copied, "file", "files"),
+            size_words(t.copied_bytes),
+            row.label,
+            target_words(engine, &target_path),
+            count(t.skipped, "file was", "files were"),
+        )
+    } else {
+        format!(
+            "Nothing new came from {}: {} already in the Archive, so no folder was made. The lists are on the Drives page.",
+            row.label,
+            count(t.skipped, "file was", "files were"),
+        )
+    };
     text.push(' ');
     text.push_str(&drive_match::words(&t.how));
     if t.failed > 0 {
         text.push_str(&format!(
             " {} could not be copied; {}.",
             count(t.failed, "file", "files"),
-            if row.picked {
+            if row.picked || !made {
                 "the list of files not copied is on the Drives page"
             } else {
                 "see not-copied.csv there"
@@ -587,7 +630,7 @@ pub(super) fn copy_steps(
             "DELETE FROM settings WHERE key=?1 AND value=?2",
             params![
                 format!("drive_target:{}", row.drive),
-                hex::encode(&row.target)
+                hex::encode(&target_path)
             ],
         )?;
         text.push_str(&format!(

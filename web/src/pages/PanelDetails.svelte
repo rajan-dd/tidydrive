@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { keyWords } from "../keytable";
   import { get, problemText, type FileFacts, type PanelRow } from "../api";
   import { LABELS, place, plural, size, when } from "../words";
   import Badge from "./Badge.svelte";
@@ -59,6 +60,6 @@
       {/if}
     </dl>
     {#if problem}<p class="muted">{problem}</p>{/if}
-    {#if row.kind === "file" && row.view}<p class="muted">Preview (F3) shows it.</p>{/if}
+    {#if row.kind === "file" && row.view}<p class="muted">Preview ({keyWords("preview")}) shows it.</p>{/if}
   </div>
 {/if}

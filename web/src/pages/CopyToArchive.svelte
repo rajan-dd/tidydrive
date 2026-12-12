@@ -28,11 +28,14 @@
     failed: number;
     message: string;
     picked?: boolean;
+    /** The lists are kept by TidyDrive: a picked folder, or a copy that made no folder. */
+    listsKept?: boolean;
   }
   export type Choice = { include: string[]; exclude: string[] };
 </script>
 
 <script lang="ts">
+  import { key, tip } from "../keytable";
   import { problemText, send, type Me } from "../api";
   import { tick } from "svelte";
   import { plural, size } from "../words";
@@ -141,7 +144,7 @@
     }
   }
 
-  const ended = $derived(!plan && !!copy?.picked && ["done", "stopped", "failed"].includes(copy.state) ? copy : null);
+  const ended = $derived(!plan && !!(copy?.picked || copy?.listsKept) && ["done", "stopped", "failed"].includes(copy.state) ? copy : null);
 </script>
 
 {#if plan && planFor === part.key}
@@ -150,7 +153,7 @@
     <div class="choice">
       <div class="cl">
         <span class="cw"><b>To:</b> <span class="path">{plan.targetShown}</span></span>
-        <button class="ib sm" data-key="Alt+E" title="Pick the folder it goes into · Alt+E" onclick={() => (picking = true)} disabled={!!pending}><Icon name="folder" />Change</button>
+        <button class="ib sm" data-key={key("copy-change")} title={tip("copy-change", "Pick the folder it goes into")} onclick={() => (picking = true)} disabled={!!pending}><Icon name="folder" />Change</button>
         {#if into && !mustPick}
           <button class="ib sm" title={me.owner ? "Back to a new dated folder in Drives" : "Back to the folder it goes into by itself"} onclick={() => { into = null; void makePlan(); }} disabled={!!pending}><Icon name="back" />{me.owner ? "A new dated folder" : "The usual folder"}</button>
         {:else if plan.lastTarget}

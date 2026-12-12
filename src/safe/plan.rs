@@ -13,6 +13,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
+/// The `ask` of a Plan the engine makes itself for the Undo of a new folder or file (it is
+/// never a word a page can send): the 24-hour rule does not hold for it, as the person points
+/// at the very thing they just made (03 section 6).
+pub const UNDO_MADE: &str = "undo_made";
+
 /// How long a Plan can be used after it was made.
 pub const PLAN_SECONDS: i64 = 3600;
 /// Up to this many files, with nothing else unusual, a short notice is enough to confirm.
@@ -79,6 +84,10 @@ pub struct PlanBody {
     pub folder: Option<String>,
     #[serde(default)]
     pub kept_in: Vec<String>,
+    /// The Undo of a new folder or file (`UNDO_MADE`): its History line, and the words of
+    /// what goes, for the line this run writes (UI review 3a U5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_of: Option<(i64, String)>,
 }
 
 /// What a person asks the engine to plan.
@@ -596,10 +605,11 @@ impl Engine {
             typed_why: String::new(),
             folder: None,
             kept_in: Vec::new(),
+            undo_of: None,
         }
     }
 
-    pub(super) fn store_plan(&self, conn: &Connection, body: PlanBody) -> Result<PlanAnswer> {
+    pub(crate) fn store_plan(&self, conn: &Connection, body: PlanBody) -> Result<PlanAnswer> {
         let id = hex::encode(rand::random::<[u8; 16]>());
         let now = self.now();
         let expires = now + PLAN_SECONDS;

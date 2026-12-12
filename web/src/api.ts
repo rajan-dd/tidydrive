@@ -534,6 +534,51 @@ export interface HistoryLine {
   detail: unknown;
   /** The line's button (Put back, Undo merge) still has something to do. */
   open: boolean;
+  /** A file action's line (new folder, new file, rename, move): whether Undo can be pressed
+   *  now, and why not. */
+  undo?: { seq: number; can: boolean; why: string };
+}
+
+// ---- The file actions (04 E): the engine makes a Plan, the page shows it and presses it ----
+
+/** How the page names a thing to the server (03 section 3). */
+export interface FileRef {
+  place: string;
+  id?: string;
+  rel?: string;
+}
+
+/** What `/api/files/plan` is asked. */
+export interface FilesAsk {
+  action: "new_folder" | "new_file" | "rename" | "move";
+  things?: FileRef[];
+  pick?: { base: FileRef; include: FileRef[]; exclude: FileRef[] };
+  to?: FileRef;
+  /** Hex of the name. */
+  name?: string;
+}
+
+export interface FilesPlan {
+  id: number;
+  action: string;
+  instant: boolean;
+  needsDialog: boolean;
+  typed: boolean;
+  button: string;
+  lines: string[];
+  files: number;
+  bytes: number;
+  counting: boolean;
+  /** Why the button is off; "" when it is on. */
+  problem: string;
+  leftOut: string[];
+  expires: number;
+}
+
+export interface FilesDone {
+  ok: boolean;
+  text: string;
+  seq: number | null;
 }
 
 export interface RestorePoint {

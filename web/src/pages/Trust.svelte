@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { key } from "../keytable";
   import { get, problemText, send, type TrustRule } from "../api";
   import { plural, when } from "../words";
   import Chip from "./Chip.svelte";
@@ -74,7 +75,7 @@
             </span>
             <span class="tools text">
               {#if r.state !== "trusted" && (r.enough || r.state === "running")}
-                <button class="small" data-key="Alt+S" title={button(r)} onclick={() => start(r)}><Icon name="play" />{r.state === "running" ? "Go on" : r.state === "none" ? "Test" : "Test again"}</button>
+                <button class="small" data-key={key("trust-test")} title={button(r)} onclick={() => start(r)}><Icon name="play" />{r.state === "running" ? "Go on" : r.state === "none" ? "Test" : "Test again"}</button>
               {/if}
             </span>
           </li>

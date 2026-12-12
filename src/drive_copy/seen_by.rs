@@ -1,7 +1,8 @@
 //! The drives list as one person may read it (UI review 2b round 2, R2-2 and R2-3; rulings
-//! "UI round 2" and I). The list is made once for everyone; before it goes out:
-//! - family never sees another person's copy: its job, its folder, its words; they see the
-//!   newest copy of their own. The owner sees the newest copy of anyone (every folder);
+//! "UI round 2" and I). The list shared by everyone holds only facts of the drives (design
+//! review 2b R3, NIT A); this adds what is the person's own before it goes out:
+//! - the newest copy they may see: family their own newest copy, never another person's (its
+//!   job, its folder, its words); the owner the newest copy of anyone (every folder);
 //! - each drive says where a copy of this person would go by default (ruling N1).
 //!
 //! A scan is about the drive, not a person's folder, and carries no path, so it stays: Look
@@ -25,10 +26,14 @@ pub fn for_person(conn: &Connection, engine: &Engine, seen: &Seen, list: &mut Va
             let label = shown_name(part);
             // Family sees only their own copies: the newest one they made, even when someone
             // else copied the drive after them (design review 2b round 3, NIT B).
-            if !seen.is_owner() {
-                let key = part_key(part);
-                part["copy"] = crate::drives::last_copy_by(conn, &key, &me)?.unwrap_or(Value::Null);
+            let key = part_key(part);
+            part["copy"] = if seen.is_owner() {
+                crate::drives::last_copy(conn, &key)?
+            } else {
+                crate::drives::last_copy_by(conn, &key, &me)?
             }
+            .unwrap_or(Value::Null);
+            shown_copy(seen, &mut part["copy"]);
             let dated = format!("{}/{}/{}", dated_root, folder_name(&label), day);
             part["copyTo"] = match plan::default_target(seen, &dated, &label, &day) {
                 Ok(path) => json!({"path": lossy(&path), "pick": false}),
@@ -37,4 +42,18 @@ pub fn for_person(conn: &Connection, engine: &Engine, seen: &Seen, list: &mut Va
         }
     }
     Ok(())
+}
+
+/// A copy as this person may read it: its folder named only when they may see it (security
+/// review 3a MUST 2, the "UI round 2" rule: no answer names a path its reader may not see).
+pub fn shown_copy(seen: &Seen, copy: &mut Value) {
+    if seen.access == crate::web_safe::Access::Owner {
+        return;
+    }
+    if let Some(target) = copy.get("target").and_then(Value::as_str) {
+        let path = target.as_bytes();
+        if !seen.inside(path) || seen.hidden_for_me(path) {
+            copy["target"] = json!(crate::access::OUTSIDE);
+        }
+    }
 }

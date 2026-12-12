@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { match } from "../keytable";
   import { get, problemText, send, type Me } from "../api";
   import { tick } from "svelte";
   import { count, plural, size, when } from "../words";
@@ -453,7 +454,7 @@
           tabindex="0"
           onclick={() => (chosen = r.part?.key ?? r.drive.id)}
           onkeydown={(e) => {
-            if (e.key === "Enter" || e.key === " ") {
+            if (match(e, "drives") === "drive-choose") {
               e.preventDefault();
               chosen = r.part?.key ?? r.drive.id;
             }
@@ -585,7 +586,7 @@
           <CopyToArchive bind:this={copier} bind:plan bind:pending {me} {part} label={name(drive, part)} {copy} {say} reload={load} {pressed} mustPick={!!part.copyTo?.pick} />
         {/if}
         {#if notice && !viewer && !scanning && !copying}
-          <div class="box plan copy-tip" role="dialog" aria-labelledby="notice-title" aria-describedby="notice-text" tabindex="-1" onkeydown={(e) => e.key === "Escape" && (notice = false)}>
+          <div class="box plan copy-tip" role="dialog" aria-labelledby="notice-title" aria-describedby="notice-text" tabindex="-1" onkeydown={(e) => match(e, "drives") === "drive-note" && (notice = false)}>
             <h3 id="notice-title"><Icon name="gather" />Copy to Archive is the quicker choice</h3>
             <p id="notice-text">
               To spot duplicates, a scan has to read every file in full. Copy to Archive reads each file just once: it keeps what is new and skips
@@ -702,7 +703,7 @@
                 <div><strong class="path">One of your folders</strong><span>you pick it when you copy</span></div>
               {/if}
             </div>
-            <p class="small muted">{scan.byCopy ? "Last copied" : "Scanned"} {when(scan.finished)}. Matched by content, never by name. You get a list of every skipped file and where its copy is.</p>
+            <p class="small muted">{scan.byCopy ? "Last copied" : "Scanned"} {when(scan.finished)}. Matched by content, never by name.{viewer ? "" : " You get a list of every skipped file and where its copy is."}</p>
             {@render decided(scan.by)}
             {#if lastCopy && !lastCopy.picked}
               <p class={["small", lastCopy.state === "failed" ? "bad" : "muted"]}>Last copy: {lastCopy.message}</p>

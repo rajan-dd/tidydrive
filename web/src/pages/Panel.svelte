@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { key as keyOf, match, tip, type KeyId } from "../keytable";
   import { tick } from "svelte";
   import { tri } from "../tribox";
   import { get, placeQuery, problemText, type CopiesOf, type PanelRow, type PanelSlice, type PlaceList, type PlaceRow } from "../api";
@@ -30,12 +31,12 @@
   // One line for each row; taller where a finger does the pointing.
   const ROW = matchMedia("(max-width: 760px)").matches ? 44 : 36;
   const SLICE = 60;
-  const MODES: { mode: Mode; name: string; icon: IconName; key: string }[] = [
-    { mode: "list", name: "List", icon: "copies", key: "Alt+L" },
-    { mode: "tree", name: "Tree", icon: "tree", key: "Alt+T" },
-    { mode: "details", name: "Details", icon: "file", key: "Alt+I" },
-    { mode: "copies", name: "Copies", icon: "both", key: "Alt+C" },
-    { mode: "preview", name: "Preview", icon: "look", key: "F3" },
+  const MODES: { mode: Mode; name: string; icon: IconName; key: KeyId }[] = [
+    { mode: "list", name: "List", icon: "copies", key: "mode-list" },
+    { mode: "tree", name: "Tree", icon: "tree", key: "mode-tree" },
+    { mode: "details", name: "Details", icon: "file", key: "mode-details" },
+    { mode: "copies", name: "Copies", icon: "both", key: "mode-copies" },
+    { mode: "preview", name: "Preview", icon: "look", key: "preview" },
   ];
   const SORTS: { by: SortBy; name: string }[] = [
     { by: "name", name: "Name" },
@@ -375,55 +376,54 @@
     if (event.ctrlKey || event.metaKey || event.altKey) return;
     const done = () => event.preventDefault();
     const page = Math.max(1, Math.floor(height / ROW) - 1);
-    switch (event.key) {
-      case "ArrowDown":
+    switch (match(event, "list")) {
+      case "list-next":
         done();
         return move(cursor + 1);
-      case "ArrowUp":
+      case "list-prev":
         done();
         return move(cursor - 1);
-      case "PageDown":
+      case "list-page-down":
         done();
         return move(cursor + page);
-      case "PageUp":
+      case "list-page-up":
         done();
         return move(cursor - page);
-      case "Home":
+      case "list-first":
         done();
         return move(0);
-      case "End":
+      case "list-last":
         done();
         return move(total - 1);
-      case "Enter":
+      case "list-open":
         done();
         return enter(rows[cursor]);
-      case "Backspace":
+      case "list-back":
         done();
         if (me.name) me.name = me.name.slice(0, -1);
         else up();
         return;
-      case " ":
+      case "list-mark":
         done();
         if (rows[cursor]) toggle(rows[cursor]!);
         return move(cursor + 1);
-      case "Tab": {
+      case "list-side": {
         done();
         const o = p.other(i);
         p.active = o;
         void tick().then(() => document.querySelectorAll<HTMLElement>("[data-panel] .scroller")[o]?.focus());
         return;
       }
-      case "Escape":
+      case "list-all":
         if (me.name) {
           done();
           me.name = "";
         }
         return;
-    }
-    // Typing a name shows only what has it.
-    if (event.key.length === 1) {
-      done();
-      me.name += event.key.toLowerCase();
+      // Typing a name shows only what has it.
+      case "list-type":
+        done();
+        me.name += event.key.toLowerCase();
     }
   }
 
@@ -472,7 +472,7 @@
     <div class="panel-line">
       <div class="modes" role="group" aria-label="How this panel shows">
         {#each MODES as m (m.mode)}
-          <button class="small quiet" aria-pressed={me.mode === m.mode} aria-label={m.name} title={`${m.name} · ${m.key}`} data-key={m.key} onclick={() => p.setMode(i, m.mode)}>
+          <button class="small quiet" aria-pressed={me.mode === m.mode} aria-label={m.name} title={tip(m.key, m.name)} data-key={keyOf(m.key)} onclick={() => p.setMode(i, m.mode)}>
             <Icon name={m.icon} /><span class="mode-name">{m.name}</span>
           </button>
         {/each}
@@ -494,14 +494,14 @@
       {#if me.mode === "list"}
         <span class="grow"></span>
         {#if me.back.length}
-          <button class="small quiet tool" title="Back to where this panel was · Alt+R" aria-label="Back" data-key="Alt+R" onclick={() => p.goBack(i)}><Icon name="back" /></button>
+          <button class="small quiet tool" title={tip("panel-back")} aria-label="Back" data-key={keyOf("panel-back")} onclick={() => p.goBack(i)}><Icon name="back" /></button>
         {/if}
         {#if archive && me.step && me.step.list.length > 1}
           <span class="stepper">copy {me.step.at + 1} of {me.step.list.length}</span>
-          <button class="small quiet tool" title="Next copy · Alt+N" aria-label="Next copy" data-key="Alt+N" onclick={next}><Icon name="next" /></button>
+          <button class="small quiet tool" title={tip("next-copy", "Next copy")} aria-label="Next copy" data-key={keyOf("next-copy")} onclick={next}><Icon name="next" /></button>
         {/if}
         {#if archive}
-          <button class={["chip-button", "tool", me.only && "on"]} aria-pressed={me.only} title="Only what exists only here · Alt+M" aria-label="Only what exists only here" data-key="Alt+M" onclick={() => { me.only = !me.only; p.save(); }}>
+          <button class={["chip-button", "tool", me.only && "on"]} aria-pressed={me.only} title={tip("only-here", "Only what exists only here")} aria-label="Only what exists only here" data-key={keyOf("only-here")} onclick={() => { me.only = !me.only; p.save(); }}>
             <Icon name="one" /><span class="mode-name">Only here</span>
           </button>
         {/if}
@@ -547,7 +547,7 @@
             {o.name}{#if on}<span class="arrow" aria-label={sorted.desc ? "high to low" : "low to high"}>{sorted.desc ? "↓" : "↑"}</span>{/if}
           </button>
         {/each}
-        {#if mayTick}<button class="small quiet tick-all" data-key="Alt+A" aria-label={filtered ? "Tick all shown" : "Tick all"} title={filtered ? "Tick every row shown · Alt+A" : "Tick everything here · Alt+A"} onclick={tickAll}><Icon name="checks" /><span class="tick-word">{filtered ? "Tick all shown" : "Tick all"}</span></button>{/if}
+        {#if mayTick}<button class="small quiet tick-all" data-key={keyOf("tick-all")} aria-label={filtered ? "Tick all shown" : "Tick all"} title={filtered ? tip("tick-all", "Tick every row shown") : tip("tick-all", "Tick everything here")} onclick={tickAll}><Icon name="checks" /><span class="tick-word">{filtered ? "Tick all shown" : "Tick all"}</span></button>{/if}
       </div>
       {#if archive && labels && head && !head.top}
         {#key head.id}<LabelButtons dir={head.id} path={head.path ?? ""} now={head.own ?? (head.label ? null : "undecided")} done={() => p.open(i, me.dir)} />{/key}
@@ -605,8 +605,8 @@
               </span>
               <span class="pacts">
                 {#if row.copies > 1}
-                  <button class="small quiet" title="Show every copy in the other panel" data-key={at === cursor && active ? "Alt+X" : undefined} onclick={(e) => { e.stopPropagation(); move(at); p.setMode(p.other(i), "copies"); }}>×{row.copies}</button>
-                  <button class="small quiet" title="Show where this copy lives" data-key={at === cursor && active ? "Alt+W" : undefined} onclick={(e) => { e.stopPropagation(); move(at); void showWhere(row); }}><Icon name="look" /><span class="wide-only">Where</span></button>
+                  <button class="small quiet" title="Show every copy in the other panel" data-key={at === cursor && active ? keyOf("row-copies") : undefined} onclick={(e) => { e.stopPropagation(); move(at); p.setMode(p.other(i), "copies"); }}>×{row.copies}</button>
+                  <button class="small quiet" title="Show where this copy lives" data-key={at === cursor && active ? keyOf("row-where") : undefined} onclick={(e) => { e.stopPropagation(); move(at); void showWhere(row); }}><Icon name="look" /><span class="wide-only">Where</span></button>
                 {/if}
               </span>
             {:else}
@@ -619,7 +619,7 @@
   {:else if me.mode === "tree"}
     {#if them.place !== "bin"}
       <div class="tree-head">
-        <button class="small quiet tick-all" data-key={active ? "Alt+A" : undefined} aria-label="Tick all" title={`Tick the folder the other panel shows · Alt+A`} onclick={tickTree}><Icon name="checks" /><span class="tick-word">Tick all</span></button>
+        <button class="small quiet tick-all" data-key={active ? keyOf("tick-all") : undefined} aria-label="Tick all" title={tip("tick-all", "Tick the folder the other panel shows")} onclick={tickTree}><Icon name="checks" /><span class="tick-word">Tick all</span></button>
       </div>
     {/if}
     <div class="scroller tree-box">

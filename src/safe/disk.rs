@@ -609,6 +609,129 @@ pub fn free_bytes(dir: &Folder) -> Result<i64, Errno> {
     Ok((st.f_bavail as i64).saturating_mul(st.f_frsize as i64))
 }
 
+/// Names this module makes only for TidyDrive itself: the Safe Bin, a part-file, `.zfs`. A file
+/// or folder a person names never gets one of them (the places refuse them first).
+fn our_own(name: &[u8]) -> bool {
+    name == crate::scan::walk::SAFE_BIN
+        || name == b".zfs"
+        || name.starts_with(crate::scan::walk::PART_FILE)
+}
+
+/// Makes a new, empty folder, and fails with EXIST when anything has the name (ruling M6): for
+/// folders a person names and folders a copy makes. `Folder::make_folder`, which takes a folder
+/// that is there already, stays for the engine's own folders. No set-id or sticky bit is given.
+pub fn make_new_folder(dir: &Folder, name: &[u8], mode: u32) -> Result<(), Errno> {
+    if our_own(name) {
+        return Err(Errno::INVAL);
+    }
+    failpoint::hit("make_new_folder");
+    rustix::fs::mkdirat(&dir.fd, &*c_name(name)?, Mode::from_raw_mode(mode & 0o777))?;
+    dir.sync()
+}
+
+/// Makes an empty new file, never replacing one (O_EXCL, no link followed), with `mode` without
+/// set-id or sticky bits, on the disk before this returns.
+pub fn make_empty_file(dir: &Folder, name: &[u8], mode: u32) -> Result<(), Errno> {
+    if our_own(name) {
+        return Err(Errno::INVAL);
+    }
+    failpoint::hit("make_empty_file");
+    let fd = rustix::fs::openat(
+        &dir.fd,
+        &*c_name(name)?,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )?;
+    rustix::fs::fchmod(&fd, Mode::from_raw_mode(mode & 0o777))?;
+    rustix::fs::fsync(&fd)?;
+    dir.sync()
+}
+
+/// A new part-file being filled from a stream (an upload): made with O_EXCL and mode 0600,
+/// fingerprinted as it is written. `finish` gives it its mode and time and says its BLAKE3; the
+/// caller reads it back, names it with `rename_new`, or takes it away with `remove_own_part`.
+pub struct NewFile {
+    fd: OwnedFd,
+    dir: Folder,
+    hasher: blake3::Hasher,
+    made: Stat,
+}
+
+/// Makes a new part-file `name` in `dir` to fill from a stream. Only a part-file name is made
+/// here, and never over anything (EXCL); `made()` says which file it is, to be written down
+/// before anything goes into it (ruling M2).
+pub fn new_file(dir: &Folder, name: &[u8]) -> Result<NewFile, Errno> {
+    if !name.starts_with(crate::scan::walk::PART_FILE) {
+        return Err(Errno::INVAL);
+    }
+    failpoint::hit("new_file");
+    let fd = rustix::fs::openat(
+        &dir.fd,
+        &*c_name(name)?,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )?;
+    let made = stat_of(&rustix::fs::fstat(&fd)?);
+    Ok(NewFile {
+        fd,
+        dir: dir.open_self()?,
+        hasher: blake3::Hasher::new(),
+        made,
+    })
+}
+
+impl NewFile {
+    /// The file as it was made: its device and inode name it for a clean-up.
+    pub fn made(&self) -> Stat {
+        self.made
+    }
+
+    /// Adds `bytes` at the end.
+    pub fn write(&mut self, bytes: &[u8]) -> Result<(), Errno> {
+        let mut done = 0;
+        while done < bytes.len() {
+            match rustix::io::write(&self.fd, &bytes[done..]) {
+                Ok(0) => return Err(Errno::IO),
+                Ok(n) => done += n,
+                Err(Errno::INTR) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.hasher.update(bytes);
+        Ok(())
+    }
+
+    /// Gives the file `mode` (without set-id or sticky bits) and, when known, the modified time
+    /// it had; puts it on the disk; returns the BLAKE3 of everything written.
+    pub fn finish(self, mode: u32, mtime_ns: Option<i64>) -> Result<Vec<u8>, Errno> {
+        failpoint::hit("new_file_written");
+        rustix::fs::fchmod(&self.fd, Mode::from_raw_mode(mode & 0o777))?;
+        if let Some(t) = mtime_ns {
+            let when = Timespec {
+                tv_sec: t.div_euclid(1_000_000_000),
+                tv_nsec: t.rem_euclid(1_000_000_000) as _,
+            };
+            rustix::fs::futimens(
+                &self.fd,
+                &Timestamps {
+                    last_access: when,
+                    last_modification: when,
+                },
+            )?;
+        }
+        rustix::fs::fsync(&self.fd)?;
+        self.dir.sync()?;
+        Ok(self.hasher.finalize().as_bytes().to_vec())
+    }
+}
+
+/// Opens the one named folder inside `parent` without following a link: a drive's folder in
+/// the place for drives, to write to it. Whether it is a mount of its own (another device than
+/// `parent`) is the caller's check, as places does it for reading.
+pub fn open_mount(parent: &Folder, name: &[u8]) -> Result<Folder, Errno> {
+    parent.open(name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

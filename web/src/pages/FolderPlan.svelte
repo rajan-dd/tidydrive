@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { key } from "../keytable";
   import { problemText, send, type Me, type MoveOutcome, type MovePlan, type Proof } from "../api";
   import { count, dateWords, plural, size } from "../words";
   import Icon from "./Icon.svelte";
@@ -162,7 +163,7 @@
     </div>
 
     <footer class="bar">
-      <button type="button" class="quiet" data-key="Esc" onclick={() => dialog?.close()}>Not now</button>
+      <button type="button" class="quiet" data-key={key("dialog-close")} onclick={() => dialog?.close()}>Not now</button>
       <button class="go" disabled={busy || making || !plan || !typedOk}>
         <Icon name="bin" />{busy ? "Moving… each file is read once more" : (plan?.button ?? `Move ${what} to the Safe Bin`)}
       </button>

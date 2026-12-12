@@ -1,0 +1,428 @@
+//! The file actions engine (handover 04 E): copy, move, rename, delete, new folder, new file
+//! and upload, each first a Plan the engine makes and then a run of that Plan.
+//!
+//! One `file_jobs` row is both the Plan and, once started, the job (as `copy_jobs` is):
+//! `planned -> waiting -> running -> done | failed | stopped`, with `stopping` while a stop is
+//! asked. Instant actions (new, rename, a small move inside one place) run in the request under
+//! the engine lock; the others are jobs on the one worker (`Job::Files`), with a journal, Stop,
+//! and a resume after a restart.
+//!
+//! This is the base the actions are built on (Stage 3 base). No action does anything on the
+//! disk yet: a step that has work to do refuses in words until its stage brings it.
+
+pub mod guard;
+pub mod instant;
+pub mod job;
+pub mod kinds;
+mod lines;
+pub mod overlap;
+mod pick;
+pub mod plan;
+pub mod recover;
+pub mod refs;
+pub mod undo;
+
+use super::{Engine, Refusal, Who};
+use crate::safe::copy::{WhoSaved, save_who};
+use anyhow::Result;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// The table of file jobs, made at every start (`db::create`) like the drives' tables.
+pub const TABLES: &str = "
+CREATE TABLE IF NOT EXISTS file_jobs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT NOT NULL, who TEXT NOT NULL, state TEXT NOT NULL,
+  step TEXT NOT NULL DEFAULT '', body TEXT NOT NULL, result TEXT NOT NULL DEFAULT '{}',
+  place_from TEXT NOT NULL DEFAULT '', place_to TEXT NOT NULL DEFAULT '',
+  drive_from TEXT NOT NULL DEFAULT '', drive_to TEXT NOT NULL DEFAULT '',
+  created INTEGER NOT NULL, expires INTEGER NOT NULL, started INTEGER, finished INTEGER,
+  files INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0,
+  done_files INTEGER NOT NULL DEFAULT 0, done_bytes INTEGER NOT NULL DEFAULT 0,
+  skipped INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT '', seq INTEGER);
+CREATE INDEX IF NOT EXISTS file_jobs_state ON file_jobs(state);
+";
+
+/// What a person asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    Copy,
+    Move,
+    Delete,
+    Rename,
+    NewFolder,
+    NewFile,
+    Upload,
+}
+
+impl Action {
+    pub const ALL: [Action; 7] = [
+        Action::Copy,
+        Action::Move,
+        Action::Delete,
+        Action::Rename,
+        Action::NewFolder,
+        Action::NewFile,
+        Action::Upload,
+    ];
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Action::Copy => "copy",
+            Action::Move => "move",
+            Action::Delete => "delete",
+            Action::Rename => "rename",
+            Action::NewFolder => "new_folder",
+            Action::NewFile => "new_file",
+            Action::Upload => "upload",
+        }
+    }
+
+    pub fn parse(word: &str) -> Option<Action> {
+        Action::ALL.into_iter().find(|a| a.word() == word)
+    }
+}
+
+/// Where a file job is. `waiting`, `running` and `stopping` are busy (`BUSY`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    /// A Plan, not started; it expires after an hour.
+    Planned,
+    Waiting,
+    Running,
+    /// A stop was asked; the job ends after the file it is on.
+    Stopping,
+    Done,
+    Failed,
+    Stopped,
+}
+
+impl State {
+    pub const ALL: [State; 7] = [
+        State::Planned,
+        State::Waiting,
+        State::Running,
+        State::Stopping,
+        State::Done,
+        State::Failed,
+        State::Stopped,
+    ];
+
+    pub fn word(self) -> &'static str {
+        match self {
+            State::Planned => "planned",
+            State::Waiting => "waiting",
+            State::Running => "running",
+            State::Stopping => "stopping",
+            State::Done => "done",
+            State::Failed => "failed",
+            State::Stopped => "stopped",
+        }
+    }
+
+    pub fn parse(word: &str) -> Option<State> {
+        State::ALL.into_iter().find(|s| s.word() == word)
+    }
+
+    /// The job holds its things and its drives: Eject, Read-only and overlapping actions wait.
+    pub fn busy(self) -> bool {
+        matches!(self, State::Waiting | State::Running | State::Stopping)
+    }
+
+    /// The job is over and changes no more.
+    pub fn ended(self) -> bool {
+        matches!(self, State::Done | State::Failed | State::Stopped)
+    }
+}
+
+/// The busy states, for SQL.
+pub const BUSY: &str = "('waiting','running','stopping')";
+
+/// The steps of a job, in order (03 section 7). A step that does not apply is skipped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// Walk the chosen things, count files and bytes, check names and free space; refuse
+    /// before anything is written.
+    Count,
+    /// A restore point of the Archive, when the Archive changes.
+    Snapshot,
+    /// Each file into a part-file, fingerprinted, read back, then named without replacing.
+    Copy,
+    /// Every made file is there with the size written down.
+    Check,
+    /// The sources of a move between places, or the things deleted, go to their Safe Bin.
+    Bin,
+    /// The index learns of the change (`reindex`).
+    Index,
+    /// History, and the settling scan.
+    End,
+}
+
+impl Step {
+    pub const ALL: [Step; 7] = [
+        Step::Count,
+        Step::Snapshot,
+        Step::Copy,
+        Step::Check,
+        Step::Bin,
+        Step::Index,
+        Step::End,
+    ];
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Step::Count => "count",
+            Step::Snapshot => "snapshot",
+            Step::Copy => "copy",
+            Step::Check => "check",
+            Step::Bin => "bin",
+            Step::Index => "index",
+            Step::End => "end",
+        }
+    }
+
+    pub fn parse(word: &str) -> Option<Step> {
+        Step::ALL.into_iter().find(|s| s.word() == word)
+    }
+
+    /// The failpoint just before the step's work, for the crash tests.
+    pub fn failpoint(self) -> &'static str {
+        match self {
+            Step::Count => "files_count",
+            Step::Snapshot => "files_snapshot",
+            Step::Copy => "files_copy",
+            Step::Check => "files_check",
+            Step::Bin => "files_bin",
+            Step::Index => "files_index",
+            Step::End => "files_end",
+        }
+    }
+}
+
+/// One row of `file_jobs`.
+#[derive(Debug, Clone)]
+pub struct FileJob {
+    pub id: i64,
+    pub action: Action,
+    /// The person, as saved when the Plan was made.
+    pub who: WhoSaved,
+    pub state: State,
+    pub step: String,
+    /// The Plan, as JSON (`Plan`).
+    pub body: Value,
+    pub result: Value,
+    pub place_from: String,
+    pub place_to: String,
+    pub drive_from: String,
+    pub drive_to: String,
+    pub created: i64,
+    pub expires: i64,
+    pub started: Option<i64>,
+    pub finished: Option<i64>,
+    pub files: i64,
+    pub bytes: i64,
+    pub done_files: i64,
+    pub done_bytes: i64,
+    pub skipped: i64,
+    pub message: String,
+    pub seq: Option<i64>,
+}
+
+/// One file job by id; None when there is no such row.
+pub fn load(conn: &Connection, id: i64) -> Result<Option<FileJob>> {
+    let row = conn
+        .query_row(
+            "SELECT id,action,who,state,step,body,result,place_from,place_to,drive_from,drive_to,
+                    created,expires,started,finished,files,bytes,done_files,done_bytes,skipped,message,seq
+               FROM file_jobs WHERE id=?1",
+            [id],
+            |r| {
+                Ok((
+                    (
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                    ),
+                    (
+                        r.get::<_, String>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, String>(9)?,
+                        r.get::<_, String>(10)?,
+                    ),
+                    (
+                        r.get::<_, i64>(11)?,
+                        r.get::<_, i64>(12)?,
+                        r.get::<_, Option<i64>>(13)?,
+                        r.get::<_, Option<i64>>(14)?,
+                    ),
+                    (
+                        r.get::<_, i64>(15)?,
+                        r.get::<_, i64>(16)?,
+                        r.get::<_, i64>(17)?,
+                        r.get::<_, i64>(18)?,
+                        r.get::<_, i64>(19)?,
+                        r.get::<_, String>(20)?,
+                        r.get::<_, Option<i64>>(21)?,
+                    ),
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        (id, action, who, state, step, body, result),
+        (place_from, place_to, drive_from, drive_to),
+        (created, expires, started, finished),
+        (files, bytes, done_files, done_bytes, skipped, message, seq),
+    )) = row
+    else {
+        return Ok(None);
+    };
+    let bad = |what: &str| anyhow::anyhow!("file job {id} has an unknown {what}");
+    Ok(Some(FileJob {
+        id,
+        action: Action::parse(&action).ok_or_else(|| bad("action"))?,
+        who: serde_json::from_str(&who)?,
+        state: State::parse(&state).ok_or_else(|| bad("state"))?,
+        step,
+        body: serde_json::from_str(&body)?,
+        result: serde_json::from_str(&result).unwrap_or_default(),
+        place_from,
+        place_to,
+        drive_from,
+        drive_to,
+        created,
+        expires,
+        started,
+        finished,
+        files,
+        bytes,
+        done_files,
+        done_bytes,
+        skipped,
+        message,
+        seq,
+    }))
+}
+
+/// What a new row holds: the Plan and where it reads and writes.
+pub struct NewJob<'a> {
+    pub action: Action,
+    pub body: &'a Value,
+    pub place_from: &'a str,
+    pub place_to: &'a str,
+    pub drive_from: &'a str,
+    pub drive_to: &'a str,
+    pub files: i64,
+    pub bytes: i64,
+}
+
+/// A Plan is good for this long (seconds), like every other Plan.
+pub const PLAN_LIFE: i64 = 3600;
+
+impl Engine {
+    /// Keeps a new Plan as a `planned` row and gives its id. Plans past their hour go first.
+    pub fn store_files_plan(&self, conn: &Connection, who: &Who, job: &NewJob) -> Result<i64> {
+        let now = self.now();
+        conn.execute(
+            "DELETE FROM file_jobs WHERE state='planned' AND expires<?1",
+            [now],
+        )?;
+        conn.execute(
+            "INSERT INTO file_jobs(action,who,state,body,place_from,place_to,drive_from,drive_to,
+                                   created,expires,files,bytes)
+             VALUES(?1,?2,'planned',?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            params![
+                job.action.word(),
+                serde_json::to_string(&save_who(who, self.owner()))?,
+                serde_json::to_string(job.body)?,
+                job.place_from,
+                job.place_to,
+                job.drive_from,
+                job.drive_to,
+                now,
+                now + PLAN_LIFE,
+                job.files,
+                job.bytes,
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Asks a job to stop: the owner or the person who started it. A job still waiting stops at
+    /// once; a running one ends after the file it is on. Nothing done is undone by a stop.
+    pub fn stop_files_job(&self, conn: &Connection, who: &Who, id: i64) -> Result<()> {
+        let Some(job) = load(conn, id)? else {
+            return Err(Refusal::new("There is no such job.").into());
+        };
+        if !who.is_owner() && job.who.key != who.key() {
+            return Err(Refusal::not_allowed("That job was started by someone else.").into());
+        }
+        let changed = match job.state {
+            State::Waiting => conn.execute(
+                "UPDATE file_jobs SET state='stopped', finished=?2,
+                   message='Stopped before it began. Nothing was done.'
+                 WHERE id=?1 AND state='waiting'",
+                params![id, self.now()],
+            )?,
+            State::Running => conn.execute(
+                "UPDATE file_jobs SET state='stopping' WHERE id=?1 AND state='running'",
+                [id],
+            )?,
+            State::Stopping => 1,
+            _ => 0,
+        };
+        if changed == 0 {
+            return Err(Refusal::new("That job is not running.").into());
+        }
+        Ok(())
+    }
+}
+
+/// On start: jobs that were waiting, running or asked to stop, oldest first. The worker takes
+/// them again after `Engine::recover` and `Engine::recover_files`.
+pub fn unfinished(conn: &Connection) -> Result<Vec<i64>> {
+    Ok(conn
+        .prepare(&format!(
+            "SELECT id FROM file_jobs WHERE state IN {BUSY} ORDER BY id"
+        ))?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?)
+}
+
+/// Whether a busy file job reads or writes the drive with this key (for `drives::busy_on`).
+pub fn busy_on_drive(conn: &Connection, key: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT EXISTS(SELECT 1 FROM file_jobs WHERE state IN {BUSY}
+               AND ?1<>'' AND (drive_from=?1 OR drive_to=?1))"
+        ))?
+        .query_row([key], |r| r.get(0))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_go_both_ways() {
+        for a in Action::ALL {
+            assert_eq!(Action::parse(a.word()), Some(a));
+            // The JSON word is the same as the column's.
+            assert_eq!(serde_json::to_value(a).unwrap(), a.word());
+        }
+        for s in State::ALL {
+            assert_eq!(State::parse(s.word()), Some(s));
+            assert_eq!(BUSY.contains(&format!("'{}'", s.word())), s.busy());
+            assert!(!(s.busy() && s.ended()));
+        }
+        for s in Step::ALL {
+            assert_eq!(Step::parse(s.word()), Some(s));
+        }
+        assert_eq!(Action::parse("copied"), None);
+    }
+}

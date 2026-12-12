@@ -19,6 +19,13 @@ impl Journal {
         }
     }
 
+    /// The journals of file jobs (`safe::ops`).
+    pub fn jobs(data_dir: &Path) -> Journal {
+        Journal {
+            dir: data_dir.join("jobs"),
+        }
+    }
+
     fn path(&self, id: i64) -> PathBuf {
         self.dir.join(format!("{id}.log"))
     }

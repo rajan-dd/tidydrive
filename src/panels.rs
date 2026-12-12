@@ -409,6 +409,7 @@ impl View<'_> {
     /// or above it is a tick; an untick never widens the selection.
     pub fn selection(
         &mut self,
+        owner: bool,
         away: &Away,
         files: &[i64],
         dirs: &[i64],
@@ -445,8 +446,11 @@ impl View<'_> {
                 )?
                 .execute([file, &done])?;
         }
+        // Nothing at or below a hidden prefix, also a file ticked by its id inside a hidden
+        // folder (3a must-fix c).
         self.conn.execute(
-            "DELETE FROM sel WHERE id IN (SELECT id FROM hidden_files)",
+            "DELETE FROM sel WHERE id IN (SELECT id FROM hidden_files)
+                OR id IN (SELECT f.id FROM files f JOIN hidden_dirs h ON h.id=f.dir_id)",
             [],
         )?;
         // The nearest rule decides: a file's own, else its folder's, else the folder above.
@@ -541,7 +545,7 @@ impl View<'_> {
             let kept = match kept_for.get(hash) {
                 Some(known) => *known,
                 None => {
-                    let known = self.kept_elsewhere(away, hash, done)?;
+                    let known = self.kept_elsewhere(owner, away, hash, done)?;
                     kept_for.insert(hash.clone(), known);
                     known
                 }
@@ -569,14 +573,18 @@ impl View<'_> {
     }
 
     /// True when a copy of this content stays outside the selection, in a place that counts.
-    fn kept_elsewhere(&mut self, away: &Away, hash: &[u8], done: i64) -> Result<bool> {
+    /// For anyone but the owner, a copy below a hidden prefix does not count: it would tell
+    /// what the hidden folder holds (3a must-fix c).
+    fn kept_elsewhere(&mut self, owner: bool, away: &Away, hash: &[u8], done: i64) -> Result<bool> {
         let rows: Vec<(i64, Vec<u8>)> = self
             .conn
             .prepare_cached(
                 "SELECT dir_id,name FROM files WHERE full_hash=?1 AND generation>=?2 AND +status='ok'
-                   AND id NOT IN (SELECT id FROM sel)",
+                   AND id NOT IN (SELECT id FROM sel)
+                   AND (?3 OR (dir_id NOT IN (SELECT id FROM hidden_dirs)
+                               AND id NOT IN (SELECT id FROM hidden_files)))",
             )?
-            .query_map(params![hash, done], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map(params![hash, done, owner], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
         for (dir, name) in rows {
             let path = self.paths.bytes(self.conn, dir, Some(&name))?;

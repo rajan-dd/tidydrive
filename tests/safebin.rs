@@ -1728,7 +1728,6 @@ fn the_binned_ids_follow_a_folder_renamed_in_the_index() {
         rusqlite::params![b, b"A".to_vec()],
     )
     .unwrap();
-    tidydrive::safe::mirror::index_renamed();
     let (_, files) = tidydrive::safe::mirror::in_bin_ids(&conn, root).unwrap();
     assert!(files.contains(&bx) && !files.contains(&ax), "{files:?}");
 }

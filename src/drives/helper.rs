@@ -77,10 +77,12 @@ fn list_and(conn: &Connection, config: &Config, forget: bool) -> Result<Value> {
                             busy.push(job["what"].clone());
                         }
                     }
+                    // Only facts of the drive go into the list that every person's answer
+                    // is made from; a copy is a person's, and `drive_copy::for_person` adds
+                    // the one each person may see (design review 2b R3, NIT A).
                     if let Some(o) = part.as_object_mut() {
                         o.insert("key".into(), json!(key));
                         o.insert("scan".into(), scan.unwrap_or(Value::Null));
-                        o.insert("copy".into(), copy.unwrap_or(Value::Null));
                     }
                 }
             }
@@ -314,12 +316,15 @@ pub(super) fn copy_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "step": r.get::<_, String>(14)?, "copiedBytes": r.get::<_, i64>(15)?,
         "by": {"size": r.get::<_, i64>(16)?, "quick": r.get::<_, i64>(17)?, "full": r.get::<_, i64>(18)?},
         "picked": r.get::<_, bool>(19)?,
+        // The lists are kept by TidyDrive, not in the folder: a picked folder, or a copy that
+        // made no folder because nothing arrived (3a must-fix d).
+        "listsKept": r.get::<_, bool>(19)? || r.get::<_, bool>(20)?,
     }))
 }
 
-pub(super) const COPY_COLS: &str = "id,state,created,finished,target,files,bytes,done_files,done_bytes,copied,skipped,failed,message,scan,step,copied_bytes,by_size,by_quick,by_full,picked";
+pub(super) const COPY_COLS: &str = "id,state,created,finished,target,files,bytes,done_files,done_bytes,copied,skipped,failed,message,scan,step,copied_bytes,by_size,by_quick,by_full,picked,lists_kept";
 
-pub(super) fn last_copy(conn: &Connection, key: &str) -> Result<Option<Value>> {
+pub fn last_copy(conn: &Connection, key: &str) -> Result<Option<Value>> {
     Ok(conn
         .query_row(
             &format!(
@@ -396,6 +401,8 @@ pub(super) fn forget_old(conn: &Connection, config: &Config, here: &[String]) ->
         .collect::<Result<_, _>>()?;
     for id in gone {
         conn.execute("DELETE FROM drive_copies WHERE id=?1", [id])?;
+        // The record of the folders it made goes with it (design review 3a #5).
+        conn.execute("DELETE FROM drive_copy_folders WHERE copy=?1", [id])?;
         // Its lists go with it: they are in TidyDrive's data folder, never in the Archive
         // (safety review 2b NIT 6, security review 2b NIT 6).
         let lists = crate::drive_copy::list_path(config, id);
@@ -430,6 +437,9 @@ pub fn busy_on(conn: &Connection, keys: &[String]) -> Result<Option<String>> {
             .optional()?;
         if copy.is_some() {
             return Ok(Some("Stop Copy to Archive first.".into()));
+        }
+        if crate::safe::ops::busy_on_drive(conn, key)? {
+            return Ok(Some("Stop the copy on this drive first.".into()));
         }
     }
     Ok(None)

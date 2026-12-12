@@ -1,0 +1,83 @@
+/** The file actions of the pages (Stage 3a: new folder, new file, rename, a move inside the
+ *  Archive): what is asked now, for the one dialog (OpsDialog.svelte), and the last action's
+ *  words with its Undo, for the bar below. The page never decides anything about files: the
+ *  engine makes a Plan, the page shows its words and presses its button (05 section 0). */
+import type { FileRef, FilesAsk } from "./api";
+import { selection } from "./selection.svelte";
+
+export interface OpsWant {
+  action: FilesAsk["action"];
+  /** What the action is on, or the tick selection. */
+  things?: FileRef[];
+  pick?: FilesAsk["pick"];
+  /** The folder to make in, or to move into (a move may start without one: it is picked). */
+  to?: FileRef;
+  /** The thing's words for a rename or a move: "'notes.txt'", "3 ticked things". */
+  words: string;
+  /** The folder's words ("Archive > Photos"); asked of the server when not given. */
+  toWords?: string;
+  /** Rename: the old name, filled in with the part before the extension chosen. */
+  name?: string;
+  /** Move: the Archive folder the folder picker opens on. */
+  start?: number;
+  /** After it was done: the page reads what changed, and lights these names. */
+  after?: (names: string[]) => void;
+}
+
+class Ops {
+  want = $state<OpsWant | null>(null);
+  /** The last action's sentence, and the History line Undo acts on (null: no Undo). */
+  last = $state<{ text: string; seq: number | null } | null>(null);
+
+  ask(want: OpsWant) {
+    this.want = want;
+  }
+}
+
+export const ops = new Ops();
+
+/** An Archive file or folder by its index id. */
+export function archiveRef(kind: "file" | "folder", id: number): FileRef {
+  return { place: "archive", id: `${kind === "file" ? "f" : "d"}${id}` };
+}
+
+/** What an action works on: the things, or the tick selection, with their words. */
+export interface Chosen {
+  things?: FileRef[];
+  pick?: FilesAsk["pick"];
+  n: number;
+  words: string;
+  /** The one thing's name (a rename fills it in). */
+  name: string;
+}
+
+/** What is ticked, as an action takes it (10 A): null when nothing is ticked, "elsewhere" when
+ *  the ticks are in a place that does not change in this version. Both pages use this one rule
+ *  (design review 3a #4); each adds its own fallback (the thing shown, the cursor row). */
+export function fromTicks(): Chosen | "elsewhere" | null {
+  void selection.version;
+  if (selection.count === 0) return null;
+  if (selection.place !== "archive") return "elsewhere";
+  const list = selection.list().filter((x) => x.ref.id !== undefined);
+  const on = list.filter((x) => x.on);
+  const off = list.filter((x) => !x.on);
+  const refs = (xs: typeof list) => xs.map((x) => archiveRef(x.ref.kind, x.ref.id!));
+  const words = on.length === 1 ? `'${on[0]!.ref.name}'` : `${on.length} ticked things`;
+  const name = on[0]?.ref.name ?? "";
+  return off.length
+    ? { pick: { base: archiveRef("folder", 0), include: refs(on), exclude: refs(off) }, n: on.length, words, name }
+    : { things: refs(on), n: on.length, words, name };
+}
+
+/** Why Move and Rename cannot be pressed now ("" when they can). */
+export function whyNot(chosen: Chosen | null, nothing: string): { move: string; rename: string } {
+  return {
+    move: chosen ? "" : nothing,
+    rename: !chosen ? nothing : chosen.n !== 1 ? "Tick one thing to rename it." : "",
+  };
+}
+
+/** The ask of a move or a rename of what is chosen. */
+export function thingsOf(chosen: Chosen): Pick<OpsWant, "things" | "pick"> {
+  return chosen.pick ? { pick: chosen.pick } : { things: chosen.things };
+}

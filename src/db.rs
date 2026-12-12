@@ -120,8 +120,42 @@ CREATE TABLE IF NOT EXISTS copy_jobs(
   message TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT '{}');
 ";
 
+/// A count of every change to the rows of `dirs` and `files`, kept by SQLite itself, so that
+/// whatever is worked out from those rows and kept (`mirror::in_bin_ids`) is known to be out of
+/// date after any insert, update or delete, by this program or any other connection. It is read
+/// in the same transaction as the rows, so an old read snapshot sees the count that goes with
+/// its own rows. `made` is a random stamp of this index file, set at its first change. The
+/// statements run at every start, so an index made by an earlier version gets them too.
+const COUNTED: &str = "
+CREATE TABLE IF NOT EXISTS index_changes(
+  id INTEGER PRIMARY KEY CHECK(id = 1), n INTEGER NOT NULL, made BLOB NOT NULL);
+CREATE TRIGGER IF NOT EXISTS dirs_added AFTER INSERT ON dirs BEGIN
+  INSERT INTO index_changes(id,n,made) VALUES(1,1,randomblob(8)) ON CONFLICT(id) DO UPDATE SET n=n+1; END;
+CREATE TRIGGER IF NOT EXISTS dirs_changed AFTER UPDATE ON dirs BEGIN
+  INSERT INTO index_changes(id,n,made) VALUES(1,1,randomblob(8)) ON CONFLICT(id) DO UPDATE SET n=n+1; END;
+CREATE TRIGGER IF NOT EXISTS dirs_removed AFTER DELETE ON dirs BEGIN
+  INSERT INTO index_changes(id,n,made) VALUES(1,1,randomblob(8)) ON CONFLICT(id) DO UPDATE SET n=n+1; END;
+CREATE TRIGGER IF NOT EXISTS files_added AFTER INSERT ON files BEGIN
+  INSERT INTO index_changes(id,n,made) VALUES(1,1,randomblob(8)) ON CONFLICT(id) DO UPDATE SET n=n+1; END;
+CREATE TRIGGER IF NOT EXISTS files_changed AFTER UPDATE ON files BEGIN
+  INSERT INTO index_changes(id,n,made) VALUES(1,1,randomblob(8)) ON CONFLICT(id) DO UPDATE SET n=n+1; END;
+CREATE TRIGGER IF NOT EXISTS files_removed AFTER DELETE ON files BEGIN
+  INSERT INTO index_changes(id,n,made) VALUES(1,1,randomblob(8)) ON CONFLICT(id) DO UPDATE SET n=n+1; END;
+";
+
+/// The change count of `dirs` and `files` (`COUNTED`) with the index file's stamp, as seen by
+/// this connection's current read.
+pub fn index_changes(conn: &Connection) -> Result<(i64, Vec<u8>)> {
+    Ok(conn
+        .query_row("SELECT n, made FROM index_changes WHERE id=1", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?
+        .unwrap_or_default())
+}
+
 /// Columns that indexes made by an earlier version do not have yet.
-const ADDED: [(&str, &str, &str); 29] = [
+const ADDED: [(&str, &str, &str); 33] = [
     ("sessions", "who", "INTEGER NOT NULL DEFAULT 0"),
     ("groups", "rule", "TEXT NOT NULL DEFAULT ''"),
     ("groups", "confidence", "TEXT NOT NULL DEFAULT ''"),
@@ -151,6 +185,10 @@ const ADDED: [(&str, &str, &str); 29] = [
     ("drive_copies", "who_key", "TEXT NOT NULL DEFAULT ''"),
     ("drive_copies", "picked", "INTEGER NOT NULL DEFAULT 0"),
     ("drive_copies", "pick", "TEXT"),
+    ("drive_copies", "target_dir", "INTEGER"),
+    ("drive_copies", "target_new", "TEXT"),
+    ("drive_copies", "part_dir", "BLOB"),
+    ("drive_copies", "lists_kept", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 pub fn open(path: &Path) -> Result<Connection> {
@@ -169,7 +207,11 @@ pub fn create(path: &Path) -> Result<Connection> {
     let conn = open(path)?;
     conn.execute_batch(SCHEMA)
         .context("cannot set up the index")?;
+    conn.execute_batch(COUNTED)
+        .context("cannot set up the index")?;
     conn.execute_batch(crate::drives::TABLES)
+        .context("cannot set up the index")?;
+    conn.execute_batch(crate::safe::ops::TABLES)
         .context("cannot set up the index")?;
     for (table, column, kind) in ADDED {
         let there: bool = conn.query_row(

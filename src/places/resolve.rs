@@ -13,19 +13,12 @@ fn archive_access(cx: &Ctx, path: &[u8], folder: bool, need: Need) -> Result<()>
         // a file may be shown only inside.
         Need::See if folder => seen.may_see(path),
         Need::See => seen.inside(path),
-        Need::Change => match seen.access {
-            Access::Owner => true,
-            Access::Family => {
-                seen.may_decide(path)
-                    && !seen.in_shared(path)
-                    && !seen.own.iter().any(|f| f.as_slice() == path)
-            }
-            Access::Viewer { .. } => false,
-        },
+        Need::Change => seen.may_change(path),
+        Need::Into => seen.may_write_into(path),
     };
     if ok {
         Ok(())
-    } else if need == Need::Change {
+    } else if need != Need::See {
         Err(not_allowed("Only your own folders can be changed."))
     } else {
         Err(not_allowed("That is outside your folders."))
@@ -97,7 +90,7 @@ fn dev_of(folder: &fsread::Folder) -> Result<i64> {
 /// Finds a thing named by the browser and opens it, after every check for this person.
 pub fn resolve(cx: &Ctx, r: &Ref, need: Need) -> Result<Open> {
     let place = r.place();
-    let act = if need == Need::Change {
+    let act = if need != Need::See {
         Act::Change
     } else {
         Act::Look
@@ -261,7 +254,7 @@ pub fn open_drive_top(config: &Config, part: &Part) -> Result<(fsread::Folder, i
 
 fn resolve_drive(cx: &Ctx, key: &str, names: &[Vec<u8>], need: Need) -> Result<Open> {
     let part = find_part(cx.conn, cx.config, key)?;
-    if need == Need::Change {
+    if need != Need::See {
         if part.state != "mounted-rw" {
             return Err(refused(
                 if part.info["can_allow_changes"] == Value::Bool(false) {
@@ -320,7 +313,7 @@ pub(super) fn bin_item(cx: &Ctx, batch: &str, n: u32) -> Result<BinItem> {
 }
 
 fn resolve_binned(cx: &Ctx, batch: &str, n: u32, names: &[Vec<u8>], need: Need) -> Result<Open> {
-    if need == Need::Change {
+    if need != Need::See {
         return Err(refused("The Safe Bin only puts things back."));
     }
     if fsread::plain_name(batch.as_bytes()).is_none() {

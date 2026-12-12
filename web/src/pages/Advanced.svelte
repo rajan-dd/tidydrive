@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { key } from "../keytable";
   import { get, problemText, type Copy, type Run, type Skipped } from "../api";
   import { count, plural, REASONS, size, when } from "../words";
   import Icon from "./Icon.svelte";
@@ -61,7 +62,7 @@
       <form class="toolbar" onsubmit={showHashes}>
         <b>Hashes of one finding</b>
         <label class="inline">Number <input type="number" min="1" required placeholder="from its address" bind:value={wanted} /></label>
-        <button class="small" data-key="Enter">Show</button>
+        <button class="small" data-key={key("hashes-show")}>Show</button>
       </form>
       {#if hashes}
         <div class="scroll shown">
@@ -98,10 +99,10 @@
       <p class="foot muted">
         <span>{count(shown)} in all{skipped.hidden ? ` · ${plural(skipped.hidden, "entry is", "entries are")} hidden (private folders)` : ""}</span>
         <span class="pager">
-          {#if page > 0}<button class="quiet small" data-key="Alt+B" onclick={() => (page -= 1)}><Icon name="back" />Back</button>{/if}
+          {#if page > 0}<button class="quiet small" data-key={key("page-back")} onclick={() => (page -= 1)}><Icon name="back" />Back</button>{/if}
           <span>Page {page + 1} of {Math.max(1, Math.ceil(shown / skipped.pageSize))}</span>
           {#if (page + 1) * skipped.pageSize < shown}
-            <button class="quiet small" data-key="Alt+N" onclick={() => (page += 1)}>Next<Icon name="next" /></button>
+            <button class="quiet small" data-key={key("page-next")} onclick={() => (page += 1)}>Next<Icon name="next" /></button>
           {/if}
         </span>
       </p>

@@ -18,7 +18,7 @@ pub use lists::list_path;
 pub use pick::Pick;
 pub use plan::{CopyAsk, Into, MOST_NEW, plan_copy, start_copy};
 pub use run::run_copy;
-pub use seen_by::for_person;
+pub use seen_by::{for_person, shown_copy};
 
 use crate::access::Seen;
 use crate::db;

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { key } from "../keytable";
   import type { Label } from "../api";
   import { labelButton, LABELS } from "../words";
   import Icon from "./Icon.svelte";
@@ -17,7 +18,7 @@
 
   let chosen = $state<Label | null>(null);
 
-  const KEYS: Record<Label, string> = { home: "Alt+H", old: "Alt+O", undecided: "Alt+N" };
+  const KEYS: Record<Label, string> = { home: key("label-main"), old: key("label-old"), undecided: key("label-none") };
   const all: Label[] = ["home", "old", "undecided"];
   const offered = $derived(
     all.filter((l) => l !== now).sort((a, b) => Number(b === first) - Number(a === first)),

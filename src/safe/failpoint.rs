@@ -33,3 +33,38 @@ pub fn hit(step: &str) {
 #[cfg(not(feature = "testing"))]
 #[inline(always)]
 pub fn hit(_step: &str) {}
+
+/// In a test build, TIDYDRIVE_FAILSTEP=<step>:<n> makes the n-th look at that step fail, as if
+/// the thing were taken away in that instant (a crash test cannot reach it otherwise). Always
+/// false in a release build.
+#[cfg(feature = "testing")]
+pub fn fails(step: &str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+    let Ok(want) = std::env::var("TIDYDRIVE_FAILSTEP") else {
+        return false;
+    };
+    let Some((name, n)) = want.split_once(':') else {
+        return false;
+    };
+    let Ok(n) = n.parse::<u64>() else {
+        return false;
+    };
+    if name != step {
+        return false;
+    }
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let count = seen
+        .get_or_insert_with(HashMap::new)
+        .entry(step.into())
+        .or_insert(0);
+    *count += 1;
+    *count == n
+}
+
+#[cfg(not(feature = "testing"))]
+#[inline(always)]
+pub fn fails(_step: &str) -> bool {
+    false
+}

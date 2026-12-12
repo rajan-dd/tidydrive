@@ -46,6 +46,7 @@ impl Badge {
 fn status_words(status: &str) -> &'static str {
     match status {
         "fresh" => "it changed minutes before the scan",
+        "added" => "it was added after the last scan",
         "changed" => "it changed while it was read",
         "no_permission" => "no permission to read it",
         "gone" => "the last scan did not find it any more",

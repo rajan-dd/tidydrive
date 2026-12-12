@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { key } from "../keytable";
   import { get, problemText, send, type Copy, type Finding, type Me, type MoveOutcome, type PutBackOutcome } from "../api";
   import { amount, day, isCopyOf, leaveWords, markWords, plural, ROLES, size, STATUS, when } from "../words";
   import Chip from "./Chip.svelte";
@@ -68,7 +69,7 @@
   }
 </script>
 
-{#if !embedded}<p class="top"><button class="quiet small" data-key="Alt+B" onclick={() => history.back()}><Icon name="back" />Back</button></p>{/if}
+{#if !embedded}<p class="top"><button class="quiet small" data-key={key("finding-back")} onclick={() => history.back()}><Icon name="back" />Back</button></p>{/if}
 {#if problem}<Notice text={problem} again={load} />{/if}
 {#if finding}
   <section class="card summary">
@@ -137,7 +138,7 @@
           {#if copy.bin}
             <button class="quiet small text" title="Put it back where it was" onclick={() => putBack(copy)}><Icon name="undo" />Put back</button>
           {:else}
-          <button class="quiet small protect" data-key="Alt+P" title="Protect: never suggest removing this copy" onclick={() => (chosen = copy)}><Icon name="lock" /><span class="word">Protect</span></button>
+          <button class="quiet small protect" data-key={key("protect-copy")} title="Protect: never suggest removing this copy" onclick={() => (chosen = copy)}><Icon name="lock" /><span class="word">Protect</span></button>
           {/if}
           {#if !copy.bin && me?.owner && copy.role !== "keep" && !copy.mark && !copy.leave}
             <button class="quiet small" title="Move to Safe Bin" onclick={() => finding && (moving = [[finding.id, copy.item]])}><Icon name="bin" /><span class="word">Move to Safe Bin</span></button>

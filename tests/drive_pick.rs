@@ -1371,3 +1371,116 @@ fn audit_stopped_failed_and_running_copies_name_no_other_persons_folder() {
         assert_eq!(part_of(&owner)["copy"]["state"], state, "the owner sees it");
     }
 }
+
+/// Security review 3a MUST 2: the picked folder found again by its id is checked for the person
+/// before anything is written. The owner moves Asha's picked folder into a hidden folder: her
+/// press is refused and nothing names the hidden path to her, at the press, at the job's start,
+/// and after the owner's Undo.
+#[test]
+fn audit_a_picked_folder_moved_where_family_may_not_see_is_never_named_to_them() {
+    let b = bench_root("hidden_prefixes=['Owner/Private']", |place, drive| {
+        place.put("Kids/Asha/Album/a.jpg", &noise(1, 1000));
+        place.put("Owner/Private/p.jpg", &noise(2, 1000));
+        put_on(drive, "b.jpg", &noise(5, 1000));
+    });
+    let asha = b.server.person(&b.owner, "Asha", "family", &["Kids/Asha"]);
+    let album = b.dir("Kids/Asha/Album");
+    let plan = b.plan(&asha, json!({"into": {"dir": album}}));
+    assert_eq!(plan.code, 200);
+    let id = plan.json()["id"].as_i64().unwrap();
+    // A second Plan of hers waits for its turn when the folder goes.
+    let owner_move = |b: &Bench| -> i64 {
+        let rel = |p: &str| json!({"place": "archive", "rel": hex_of(p.as_bytes())});
+        let plan = b.server.post(
+            "/api/files/plan",
+            &b.owner,
+            &json!({"action": "move", "things": [rel("Kids/Asha/Album")], "to": rel("Owner/Private")}).to_string(),
+        );
+        assert_eq!(plan.code, 200, "{}", String::from_utf8_lossy(&plan.body));
+        let plan = plan.json();
+        let ran = b.server.post(
+            "/api/files/run",
+            &b.owner,
+            &json!({"id": plan["id"], "confirm": plan["button"]}).to_string(),
+        );
+        assert_eq!(ran.code, 200, "{}", String::from_utf8_lossy(&ran.body));
+        ran.json()["seq"].as_i64().unwrap()
+    };
+    let seq = owner_move(&b);
+    let pressed = b.press(&asha, id);
+    assert_eq!(
+        pressed.code,
+        403,
+        "{}",
+        String::from_utf8_lossy(&pressed.body)
+    );
+    let hidden = |what: &str, reply: &Reply| {
+        let body = String::from_utf8_lossy(&reply.body);
+        assert!(
+            !body.contains("Private"),
+            "{what} names the hidden folder: {body}"
+        );
+    };
+    hidden("the press", &pressed);
+    hidden(
+        "her copy",
+        &b.server.get(&format!("/api/drives/copy/{id}"), &asha),
+    );
+    hidden("the Drives page", &b.server.get("/api/drives", &asha));
+    // The owner's Undo of that move would take the folder out of the hidden one, which only a
+    // move with its dialog does (ruling S(ii)): the owner moves it back so.
+    let undo = b.server.post(
+        "/api/files/undo",
+        &b.owner,
+        &json!({"seq": seq}).to_string(),
+    );
+    assert_eq!(undo.code, 409, "{}", String::from_utf8_lossy(&undo.body));
+    let rel = |p: &str| json!({"place": "archive", "rel": hex_of(p.as_bytes())});
+    let back = b.server.post(
+        "/api/files/plan",
+        &b.owner,
+        &json!({"action": "move", "things": [rel("Owner/Private/Album")], "to": rel("Kids/Asha")})
+            .to_string(),
+    );
+    assert_eq!(back.code, 200, "{}", String::from_utf8_lossy(&back.body));
+    let back = back.json();
+    assert_eq!(back["needsDialog"], true);
+    let ran = b.server.post(
+        "/api/files/run",
+        &b.owner,
+        &json!({"id": back["id"], "confirm": back["button"]}).to_string(),
+    );
+    assert_eq!(ran.code, 200, "{}", String::from_utf8_lossy(&ran.body));
+    let copy = b.server.get(&format!("/api/drives/copy/{id}"), &asha);
+    hidden("her copy after the Undo", &copy);
+    assert_eq!(
+        copy.json()["target"],
+        "Kids/Asha/Album",
+        "{}",
+        String::from_utf8_lossy(&copy.body)
+    );
+    // At the job's start: the job waits, the folder goes again, the job is refused.
+    let plan = b.plan(&asha, json!({"into": {"dir": album}}));
+    let job = plan.json()["id"].as_i64().unwrap();
+    let conn = b.conn();
+    conn.execute("UPDATE drive_copies SET state='waiting' WHERE id=?1", [job])
+        .unwrap();
+    owner_move(&b);
+    let (state, message) = run_here(&b, &conn, job);
+    assert_eq!(state, "failed", "{message}");
+    assert!(!message.contains("Private"), "{message}");
+    hidden(
+        "her waiting copy",
+        &b.server.get(&format!("/api/drives/copy/{job}"), &asha),
+    );
+    hidden("the Drives page after", &b.server.get("/api/drives", &asha));
+    let target: Vec<u8> = conn
+        .query_row("SELECT target FROM drive_copies WHERE id=?1", [job], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        target, b"Kids/Asha/Album",
+        "nothing written before the check"
+    );
+}

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { key } from "../keytable";
   import { get, problemText, send, type Mark, type MarkKind, type ProtectAnswer } from "../api";
   import { MARKS, markState, plural, when } from "../words";
   import Chip from "./Chip.svelte";
@@ -84,7 +85,7 @@
     <select id="protect-kind" bind:value={kind} title={MARKS[kind].help}>
       {#each KINDS as k (k)}<option value={k}>{MARKS[k].name}</option>{/each}
     </select>
-    <button class="small protect" data-key="Enter" disabled={busy}><Icon name="lock" />Protect</button>
+    <button class="small protect" data-key={key("protect-add")} disabled={busy}><Icon name="lock" />Protect</button>
     <span class="hint muted">{MARKS[kind].help}</span>
     {#if formProblem}<Notice text={formProblem} />{/if}
   </form>
@@ -98,7 +99,7 @@
           {:else if m.state === "fewer"}<Chip icon="warn" tone="warning" text="Some missing" />{/if}
           <span class="name"><b class="path">{m.path}</b> <span class="muted">{MARKS[m.kind].name} · {markState(m).replace(/\.$/, "")} · set by {m.setBy}, {when(m.created)}</span></span>
           <span class="tools">
-            <button class="quiet small danger" data-key="Alt+R" title="Remove this mark. It asks first; no file is changed." onclick={() => ask(m)}><Icon name="unlock" /><span class="word">Remove</span></button>
+            <button class="quiet small danger" data-key={key("mark-remove")} title="Remove this mark. It asks first; no file is changed." onclick={() => ask(m)}><Icon name="unlock" /><span class="word">Remove</span></button>
           </span>
         </li>
       {/each}
@@ -124,8 +125,8 @@
     {/if}
     <p>Copies it covers may be suggested for removal again. No file is changed.</p>
     <div class="buttons end">
-      <button class="quiet" data-key="Esc" value="keep">Keep it protected</button>
-      <button type="button" class="danger" data-key="Alt+Y" disabled={busy} onclick={remove}>Remove the mark</button>
+      <button class="quiet" data-key={key("dialog-close")} value="keep">Keep it protected</button>
+      <button type="button" class="danger" data-key={key("mark-remove-yes")} disabled={busy} onclick={remove}>Remove the mark</button>
     </div>
   </form>
 </dialog>

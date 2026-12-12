@@ -215,3 +215,25 @@ export function startLive(): void {
   };
   setInterval(remember, 700);
 }
+
+/** Lights the rows whose name is one of `names`, once they are on the page (05 section 0: every
+ *  change flashes the rows it touched). */
+export function lightNames(names: string[]): void {
+  if (!names.length) return;
+  const want = new Set(names);
+  let tries = 0;
+  const look = () => {
+    // The rows of the lists, and those of Two panels (`.prow`, the name in `b.path`).
+    const hits = [
+      ...document.querySelectorAll<HTMLElement>("[data-row] .n, [data-row] .nm, [data-row] .name, .prow .pname b.path"),
+    ].filter((el) => want.has((el.textContent ?? "").trim()));
+    if (hits.length) {
+      for (const el of hits) {
+        const row = el.closest("[data-row], .prow");
+        if (row) again(row, "lit");
+      }
+      hits[0]!.closest("[data-row], .prow")?.scrollIntoView({ block: "nearest" });
+    } else if ((tries += 1) < 20) setTimeout(look, 100);
+  };
+  setTimeout(look, 150);
+}

@@ -37,6 +37,7 @@ pub mod web_drives;
 pub mod web_files;
 pub mod web_folders;
 pub mod web_login;
+pub mod web_ops;
 pub mod web_panels;
 pub mod web_people;
 pub mod web_plan;

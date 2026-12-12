@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { key } from "../keytable";
   import { get, hexOf, problemText, send, type PointEntry, type RestorePoint } from "../api";
   import { day, plural, size, when } from "../words";
   import Empty from "./Empty.svelte";
@@ -140,7 +141,7 @@
     <p class="typed-state" role="status">{typed.trim() === WORDS ? "The words match. The button is ready." : typed ? "Not the same words yet." : ""}</p>
     {#if removeProblem}<Notice text={removeProblem} />{/if}
     <div class="buttons end">
-      <button type="button" class="quiet" data-key="Esc" onclick={() => dialog?.close()}>Cancel</button>
+      <button type="button" class="quiet" data-key={key("dialog-close")} onclick={() => dialog?.close()}>Cancel</button>
       <button class="danger" disabled={typed.trim() !== WORDS}><Icon name="bin" />Remove now</button>
     </div>
   </form>

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { key, keyWords, nth } from "../keytable";
   import { get, problemText, send, type PickAnswer, type Question } from "../api";
   import { folderOf, place, plural, size, when } from "../words";
   import Icon from "./Icon.svelte";
@@ -46,7 +47,7 @@
   }
 </script>
 
-<p class="lead">TidyDrive hides its own suggestion. Pick the copy you would keep; the number keys 1 and 2 pick too. 20 of 20 the same as TidyDrive make the rule trusted, and one miss locks it. You can leave and go on later.</p>
+<p class="lead">TidyDrive hides its own suggestion. Pick the copy you would keep; the number keys {keyWords("trust-pick")} pick too. 20 of 20 the same as TidyDrive make the rule trusted, and one miss locks it. You can leave and go on later.</p>
 {#if problem}<Notice text={problem} />{/if}
 {#if end}
   <p class="top"><a class="back" href="#/trust"><Icon name="back" />All rules</a></p>
@@ -77,14 +78,14 @@
           <PathText path={place(c.path)} />
           <p class="muted">{size(c.size)}{c.files > 1 ? `, ${plural(c.files, "file", "files")}` : ""}, modified {when(c.modified)}</p>
         </div>
-        <button data-key={String(n + 1)} disabled={busy} onclick={() => pick(c.item)}>
+        <button data-key={nth("trust-pick", n)} disabled={busy} onclick={() => pick(c.item)}>
           <Icon name="check" /><span class="path">{keepWords(c.path)}</span>
         </button>
       </li>
     {/each}
   </ul>
   <div class="buttons unsure">
-    <button class="quiet" data-key="0" disabled={busy} onclick={() => pick(null)}>Not sure (counts as a miss)</button>
+    <button class="quiet" data-key={key("trust-unsure")} disabled={busy} onclick={() => pick(null)}>Not sure (counts as a miss)</button>
   </div>
 {:else if !problem}
   <Loading rows={3} />

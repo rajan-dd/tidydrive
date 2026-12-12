@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { key } from "../keytable";
   import { problemText, send, type Ask, type Me, type MoveOutcome, type MovePlan } from "../api";
   import { plural, size } from "../words";
   import Icon from "./Icon.svelte";
@@ -81,7 +82,7 @@
       <p class="muted">Everything moved can be put back from the Safe Bin page.</p>
       <div class="buttons end">
         <a class="button-link" href="#/safebin">Open the Safe Bin</a>
-        <button type="button" data-key="Esc" onclick={() => dialog?.close()}>Close</button>
+        <button type="button" data-key={key("dialog-close")} onclick={() => dialog?.close()}>Close</button>
       </div>
     {:else}
       {#if plan}
@@ -124,7 +125,7 @@
       </p>
       {#if problem}<p class="notice" role="alert">{problem}</p>{/if}
       <div class="buttons end">
-        <button type="button" class="quiet" data-key="Esc" onclick={() => dialog?.close()}>Cancel</button>
+        <button type="button" class="quiet" data-key={key("dialog-close")} onclick={() => dialog?.close()}>Cancel</button>
         <button disabled={busy || making || !plan}><Icon name="bin" />{busy ? "Moving…" : (plan?.button ?? "Move to the Safe Bin")}</button>
       </div>
     {/if}
@@ -135,9 +136,7 @@
   dialog { width: min(40rem, calc(100vw - 2rem)); }
   .plan { transition: opacity 160ms; }
   .plan.making { opacity: 0.45; }
-  .small-list { margin: 0.4rem 0; display: grid; gap: 0; max-height: min(16rem, 34dvh); overflow: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--sunk); }
-  .small-list li { display: grid; padding: 0.25rem 0.6rem !important; border-bottom: 1px solid var(--line); font-size: 0.92rem; }
-  .small-list li:last-child { border-bottom: 0; }
+  .small-list li { display: grid; }
   .small-list .muted { font-size: 0.82rem; }
   .lead-in { margin: 0.4rem 0 0.25rem; font-size: 1.02rem; }
   .button-link { align-self: center; }

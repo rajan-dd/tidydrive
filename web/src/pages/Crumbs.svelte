@@ -1,4 +1,5 @@
 <script lang="ts" generics="T">
+  import { match, pressName } from "../keytable";
   // One crumb row for every screen (Drives > Look inside, Two panels, Folders). It stays one
   // line and never shrinks. The first crumb and the current (last) one always show; when the
   // row does not fit, the folders between them fold into one "…" button whose small menu
@@ -106,7 +107,9 @@
   function menuKeys(e: KeyboardEvent) {
     const all = [...(menu?.querySelectorAll<HTMLElement>("button") ?? [])];
     const at = all.indexOf(document.activeElement as HTMLElement);
-    const to = e.key === "ArrowDown" ? at + 1 : e.key === "ArrowUp" ? at - 1 : e.key === "Home" ? 0 : e.key === "End" ? all.length - 1 : null;
+    const k = match(e, "fold");
+    const down = pressName(e) === "Down arrow" || pressName(e) === "End";
+    const to = k === "fold-step" ? (down ? at + 1 : at - 1) : k === "fold-ends" ? (down ? all.length - 1 : 0) : null;
     if (to === null || all.length === 0) return;
     e.preventDefault();
     all[(to + all.length) % all.length]?.focus();

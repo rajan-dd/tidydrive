@@ -17,6 +17,8 @@ pub enum Job {
     DriveScan(i64),
     /// Copy to Archive from a USB drive.
     DriveCopy(i64),
+    /// A file job: copy, a move between places, a big delete or move, upload (safe::ops).
+    Files(i64),
 }
 
 pub struct Worker {
@@ -57,6 +59,18 @@ impl Worker {
         for id in copies {
             sender.send(Job::DriveCopy(id))?;
         }
+        // Part-files a file job was making go first, matched by name, device and inode.
+        for note in engine.recover_files(&conn)? {
+            tracing::warn!(note = %note, "file jobs at start");
+        }
+        for id in crate::safe::ops::unfinished(&conn)? {
+            tracing::info!(job = id, "going on with the file job that was cut short");
+            sender.send(Job::Files(id))?;
+        }
+        // The program stopped between an action and its settling scan.
+        if scan::unfinished(&conn)?.is_none() && crate::safe::reindex::scan_wanted(&conn)? {
+            sender.send(Job::Scan(scan::begin(&conn, &config)?))?;
+        }
         let thread = std::thread::Builder::new()
             .name("worker".into())
             .spawn(move || work(&config, &gate, &engine, &receiver))?;
@@ -78,11 +92,26 @@ fn work(config: &Config, gate: &Gate, engine: &Engine, jobs: &Receiver<Job>) {
     loop {
         let job = match jobs.recv_timeout(std::time::Duration::from_millis(300)) {
             Ok(job) => job,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !gate.stopping() => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !gate.stopping() => {
+                // The settling scan, 60 seconds after the last instant change of the Archive.
+                if engine.settle_due()
+                    && let Err(e) =
+                        db::open(&config.db_path()).and_then(|conn| settle(&conn, config, gate))
+                    && !e.is::<Stopped>()
+                {
+                    tracing::error!(problem = %e, "the settling scan failed");
+                }
+                continue;
+            }
             Err(_) => return,
         };
         let result = db::open(&config.db_path()).and_then(|conn| match job {
-            Job::Scan(run) => scan::run(conn, config, gate, run),
+            Job::Scan(run) => {
+                scan::run(conn, config, gate, run).and_then(|()| {
+                    // An action during the scan asks for one more.
+                    settle(&db::open(&config.db_path())?, config, gate)
+                })
+            }
             Job::Export(id) => export::run(conn, config, gate, id),
             Job::Copy(id) => engine.run_copy_job(&conn, gate, id),
             Job::DriveScan(id) => crate::drives::run_scan(&conn, config, gate, id),
@@ -96,6 +125,9 @@ fn work(config: &Config, gate: &Gate, engine: &Engine, jobs: &Receiver<Job>) {
                     Ok(())
                 })
             }
+            Job::Files(id) => engine
+                .run_files_job(&conn, gate, id)
+                .and_then(|()| settle(&conn, config, gate)),
         });
         match result {
             Ok(()) => {}
@@ -108,4 +140,15 @@ fn work(config: &Config, gate: &Gate, engine: &Engine, jobs: &Receiver<Job>) {
             return;
         }
     }
+}
+
+/// The settling scan (03 section 8, 04 E): an action that changed the Archive asked for one
+/// (`reindex::want_scan`); it runs when a file job or a scan ends, or 60 seconds after the last
+/// instant action (`Engine::settle_due`), and no scan is unfinished.
+fn settle(conn: &rusqlite::Connection, config: &Config, gate: &Gate) -> Result<()> {
+    if crate::safe::reindex::scan_wanted(conn)? && scan::unfinished(conn)?.is_none() {
+        let run = scan::begin(conn, config)?;
+        scan::run(db::open(&config.db_path())?, config, gate, run)?;
+    }
+    Ok(())
 }

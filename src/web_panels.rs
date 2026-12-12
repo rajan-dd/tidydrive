@@ -148,8 +148,12 @@ struct Marked {
     ex_dirs: Vec<i64>,
 }
 
+/// What a tick selection would mean in the Plan. The middleware lets only the owner and a
+/// viewer of everything ask (`viewer_may_use`); below a hidden prefix nothing counts for anyone
+/// but the owner (3a must-fix c).
 async fn selection(
     State(app): Shared,
+    axum::extract::Extension(access): axum::extract::Extension<crate::web_safe::Access>,
     m: Result<Json<Marked>, axum::extract::rejection::JsonRejection>,
 ) -> Answer {
     // A body over the limit is too many ticks too, in the same words (design review 2b #7).
@@ -169,6 +173,7 @@ async fn selection(
         }
         let away = Away::new(&app.config.root);
         Ok(Json(view(conn, app)?.selection(
+            access == crate::web_safe::Access::Owner,
             &away,
             &m.files,
             &m.dirs,

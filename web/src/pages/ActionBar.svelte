@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { key, tip } from "../keytable";
   import { problemText, send, type Me, type Selected } from "../api";
   import { putBackItems } from "../safebin";
   import { flash } from "../live";
@@ -7,11 +8,15 @@
   import { plural, size } from "../words";
   import DeleteNowDialog from "./DeleteNowDialog.svelte";
   import Icon from "./Icon.svelte";
+  import { ops } from "../ops.svelte";
+  import type { Snippet } from "svelte";
 
   // What is ticked, in words, and what can be done with it here: in the Archive what it would
   // mean in the Plan; on a drive, Copy to Archive of just that; in the Safe Bin, Put back and
   // (for the owner) Delete for good, by the Safe Bin page's own rules (ruling J).
-  let { me = null, acted }: { me?: Me | null; acted?: (text: string) => void } = $props();
+  // Two panels hands in its file actions (`tools`): the bar is then always drawn (05 section
+  // 2.3). The last file action's words stay here with their Undo until the next one.
+  let { me = null, acted, tools, hint = "Nothing ticked: an action works on the row you are on." }: { me?: Me | null; acted?: (text: string) => void; tools?: Snippet; hint?: string } = $props();
 
   let said = $state<Selected | null>(null);
   let problem = $state("");
@@ -29,7 +34,10 @@
   $effect(() => {
     void selection.version;
     problem = "";
-    if (!ticked || where !== "archive") {
+    // The figures of the Plan are for whoever sees every folder (the owner, a viewer of
+    // everything): the route is theirs only. Family and viewers of some folders see the
+    // words of what is ticked, without figures (3a must-fix c).
+    if (!ticked || where !== "archive" || !me?.everything) {
       said = null;
       return;
     }
@@ -83,16 +91,41 @@
     location.hash = "#/drives";
   }
 
+  /** Undo of the last file action, from the bar (04 I: the same Undo as on its History line). */
+  async function undoLast() {
+    const seq = ops.last?.seq;
+    if (busy || seq == null) return;
+    busy = true;
+    try {
+      const out = await send<{ ok: boolean; text: string }>("/api/files/undo", { seq });
+      ops.last = { text: out.text, seq: null };
+      acted?.(out.text);
+    } catch (e) {
+      ops.last = { text: problemText(e), seq: null };
+    }
+    busy = false;
+    flash(".action-bar", "swapped");
+  }
+
   const deleteWhy = $derived(
     !me?.owner ? `Only ${me?.ownerName ?? "the owner"} can delete for good.` : mayAct.length !== 1 ? "Tick one item to delete it for good: each asks for its own words." : "",
   );
 </script>
 
-{#if ticked}
-  <div class="action-bar" role="region" aria-label="Ticked">
+{#snippet lastDone()}
+  {#if ops.last}
+    <p class="muted fine last-done" role="status">
+      <span class="last-words">{ops.last.text}</span>
+      {#if ops.last.seq != null && me?.owner}<button class="small quiet" disabled={busy} title="Put it back as it was before" onclick={undoLast}><Icon name="undo" />Undo</button>{/if}
+    </p>
+  {/if}
+{/snippet}
+
+{#if ticked || tools}
+  <div class="action-bar" role="region" aria-label={ticked ? "Ticked" : "Actions"}>
     <p role="status">
-      <b class="act-count">{selection.words(places.name(where))}</b>
-      {#if where === "archive"}
+      {#if ticked}<b class="act-count">{selection.words(places.name(where))}</b>{:else}<span class="muted hint">{hint}</span>{/if}
+      {#if ticked && where === "archive" && me?.everything}
         {#if said}
           <span class={["counted", counting && "counting"]}>· {plural(said.files, "file", "files")} · would free {size(said.frees)}
           · {#if said.without === 0}<span class="ok-word"><Icon name="shield" />every file still has a copy kept</span>{:else}<span class="bad-word"><Icon name="warn" />{plural(said.without, "file has", "files have")} no other copy</span>{/if}
@@ -108,7 +141,10 @@
       {/if}
     </p>
     <div class="buttons">
-      {#if where === "bin" && me?.role !== "viewer"}
+      {#if tools}<span class="file-tools">{@render tools()}</span>{/if}
+      {#if !ticked}
+        <!-- Nothing more to do here. -->
+      {:else if where === "bin" && me?.role !== "viewer"}
         <button class="small" disabled={busy || mayAct.length === 0} title={mayAct.length ? "Put back where it was" : "None of these is in your folders"} onclick={putBack}><Icon name="undo" />Put back</button>
         {#if me?.owner}
           <button class="small quiet danger" disabled={!!deleteWhy} title={deleteWhy || "Delete for good. It asks you to type a confirmation."} onclick={() => (deleting = { batch: mayAct[0]!.ref.batch!, n: mayAct[0]!.ref.n!, path: mayAct[0]!.ref.name })}><Icon name="bin" />Delete for good…</button>
@@ -116,14 +152,19 @@
       {:else if where.startsWith("drive:") && me?.role !== "viewer"}
         <button class="small" title="Copy what is ticked to the Archive: only what the Archive does not have yet" onclick={copyChosen}><Icon name="copies" />Copy to Archive…</button>
       {/if}
-      <button class="small quiet" data-key="Alt+U" title="Clear ticks · Alt+U" onclick={() => selection.clear()}><Icon name="close" />Clear ticks</button>
+      {#if ticked}<button class="small quiet" data-key={key("clear-marks")} title={tip("clear-marks")} onclick={() => selection.clear()}><Icon name="close" />Clear ticks</button>{/if}
     </div>
-    {#if where === "archive"}<p class="muted fine">This shows what it would mean in the Plan. Nothing is moved.</p>{/if}
+    {#if ticked && where === "archive" && me?.everything}<p class="muted fine figures-note">The figures are what a move to the Safe Bin would mean.{me?.owner ? " Nothing moves until a button is pressed." : ""}</p>{/if}
+    {@render lastDone()}
     {#if where === "bin" && me?.owner && mayAct.length > 1}<p class="muted fine">{deleteWhy}</p>{/if}
     {#if done}<p class="muted fine" role="status">{done}</p>{/if}
   </div>
-{:else if done}
-  <div class="action-bar" role="status"><p>{done}</p><div class="buttons"><button class="small quiet" onclick={() => (done = "")}><Icon name="check" />OK</button></div></div>
+{:else if done || ops.last}
+  <div class="action-bar" role="status">
+    {#if done}<p>{done}</p>{/if}
+    {@render lastDone()}
+    <div class="buttons"><button class="small quiet" onclick={() => { done = ""; ops.last = null; }}><Icon name="check" />OK</button></div>
+  </div>
 {/if}
 
 {#if deleting}
@@ -139,3 +180,19 @@
     }}
   />
 {/if}
+
+<style>
+  .file-tools { display: contents; }
+  .last-done { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; margin: 0.25rem 0 0; }
+  /* On a phone the file actions are their icons, each at least 44 px (05 section 12). */
+  @media (max-width: 760px) {
+    .file-tools :global(.word) { display: none; }
+    .file-tools :global(button), .last-done button { min-width: 44px; min-height: 44px; justify-content: center; }
+    /* The bar stays small on a phone (UI review 3a R2-3): the hint is the buttons' own, the
+       figures note stays on the desk, and Undo sits beside the last action's words. */
+    .hint, .figures-note { display: none; }
+    .last-done { flex-wrap: nowrap; }
+    .last-words { flex: 1 1 0; min-width: 0; }
+    .last-done button { flex: none; }
+  }
+</style>

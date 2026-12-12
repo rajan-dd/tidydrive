@@ -98,7 +98,7 @@ impl Engine {
 
     /// Writes a rename beside the Safe Bin batches, so that their kept copies are found under
     /// the new name (on the disk before this returns).
-    pub(super) fn note_rename(&self, from: &[u8], to: &[u8]) -> Result<()> {
+    pub(crate) fn note_rename(&self, from: &[u8], to: &[u8]) -> Result<()> {
         let root = self.root()?;
         let Some(bin) = self.bin(&root, false)? else {
             return Ok(());
@@ -107,6 +107,7 @@ impl Engine {
             at: self.now(),
             from: hex::encode(from),
             to: hex::encode(to),
+            pos: 0,
         })?;
         disk::append_line(&bin, crate::safe::manifest::RENAMES, &line)
             .map_err(|e| anyhow!("cannot write beside the Safe Bin: {e}"))?;
@@ -423,78 +424,7 @@ pub(super) fn rename_everywhere(
             "UPDATE dirs SET name=?2 WHERE id=?1",
             params![dir, last_name(to)],
         )?;
-        crate::safe::mirror::index_renamed();
     }
-    // The kept copies of things in the Safe Bin, as the pages show them.
-    let kept: Vec<(String, i64, Vec<u8>)> = conn
-        .prepare("SELECT batch,n,keeper FROM bin_items WHERE keeper IS NOT NULL")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<Result<_, _>>()?;
-    for (batch, n, k) in kept {
-        if let Some(p) = rename_path(&k, from, to) {
-            conn.execute(
-                "UPDATE bin_items SET keeper=?3 WHERE batch=?1 AND n=?2",
-                params![batch, n, p],
-            )?;
-        }
-    }
-    // Proposals are made again at the next scan; the old ones would name a folder that is gone.
-    let proposals: Vec<Vec<u8>> = conn
-        .prepare("SELECT path FROM label_proposals")?
-        .query_map([], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
-    for p in proposals {
-        if rename_path(&p, from, b"").is_some() {
-            conn.execute("DELETE FROM label_proposals WHERE path=?1", [p])?;
-        }
-    }
-    for table in ["folder_labels", "protect_marks", "leave_marks"] {
-        let rows: Vec<(i64, Vec<u8>)> = conn
-            .prepare(&format!("SELECT rowid,path FROM {table}"))?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<Result<_, _>>()?;
-        for (rowid, p) in rows {
-            if let Some(n) = rename_path(&p, from, to) {
-                conn.execute(
-                    &format!("UPDATE {table} SET path=?2 WHERE rowid=?1"),
-                    params![rowid, n],
-                )?;
-            }
-        }
-    }
-    let text_from = String::from_utf8_lossy(from).into_owned();
-    let text_to = String::from_utf8_lossy(to).into_owned();
-    let move_text = |s: &str| -> String {
-        rename_path(
-            s.trim_matches('/').as_bytes(),
-            text_from.as_bytes(),
-            text_to.as_bytes(),
-        )
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
-        .unwrap_or_else(|| s.to_string())
-    };
-    let people: Vec<(i64, String)> = conn
-        .prepare("SELECT id,folders FROM people")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<Result<_, _>>()?;
-    for (pid, folders) in people {
-        let list: Vec<String> = serde_json::from_str(&folders).unwrap_or_default();
-        let new: Vec<String> = list.iter().map(|f| move_text(f)).collect();
-        if new != list {
-            conn.execute(
-                "UPDATE people SET folders=?2 WHERE id=?1",
-                params![pid, serde_json::to_string(&new)?],
-            )?;
-        }
-    }
-    let shared = rollup::shared_folders(conn)?;
-    let new: Vec<String> = shared.iter().map(|f| move_text(f)).collect();
-    if new != shared {
-        db::set_setting(conn, "shared_folders", &serde_json::to_string(&new)?)?;
-    }
-    crate::homes::save_labels(conn, config)?;
-    crate::marks::save_marks(conn, config)?;
-    crate::leave::save_leave(conn, config)?;
-    crate::marks::raise_version(conn)?;
-    Ok(())
+    // Everything kept by path follows (the same as after any rename or move of the Archive).
+    crate::safe::reindex::follow_path(conn, config, from, to)
 }

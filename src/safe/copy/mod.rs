@@ -24,7 +24,9 @@ use super::verify::split;
 use super::{Engine, Refusal, Who, count, lossy, refuse, size_words};
 use crate::db::{self, Paths};
 use crate::gate::{Gate, Stopped};
-use crate::paths::{join, rename_path, with_tag, within};
+#[cfg(test)]
+use crate::paths::rename_path;
+use crate::paths::{join, with_tag, within};
 use crate::rollup::{self, Scope};
 use crate::shield::Shield;
 use anyhow::{Result, anyhow};
@@ -144,14 +146,14 @@ impl CopyPlan {
 
 /// Who asked, kept with the job so the worker acts for the same person.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct WhoSaved {
-    key: String,
-    name: String,
+pub struct WhoSaved {
+    pub key: String,
+    pub name: String,
     id: i64,
     folders: Vec<String>,
 }
 
-fn save_who(who: &Who, owner: &str) -> WhoSaved {
+pub(crate) fn save_who(who: &Who, owner: &str) -> WhoSaved {
     match who {
         Who::Family { id, name, folders } => WhoSaved {
             key: who.key(),

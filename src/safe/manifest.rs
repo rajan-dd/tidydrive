@@ -19,13 +19,25 @@ pub struct Rename {
     /// Paths below the root, as hex of the raw bytes.
     pub from: String,
     pub to: String,
+    /// Where its line begins in the renames file (not written: read from the file). A batch
+    /// follows exactly the renames written after it was made (safety review 3a R2-3).
+    #[serde(skip)]
+    pub pos: u64,
 }
 
-/// The renames in a renames file; a line that cannot be read is left out.
+/// The renames in a renames file, each with where its line begins; a line that cannot be read
+/// is left out.
 pub fn read_renames(text: &[u8]) -> Vec<Rename> {
-    text.split(|b| *b == b'\n')
-        .filter_map(|raw| serde_json::from_slice::<Rename>(raw).ok())
-        .collect()
+    let mut out = Vec::new();
+    let mut pos = 0u64;
+    for raw in text.split(|b| *b == b'\n') {
+        if let Ok(mut r) = serde_json::from_slice::<Rename>(raw) {
+            r.pos = pos;
+            out.push(r);
+        }
+        pos += raw.len() as u64 + 1;
+    }
+    out
 }
 
 pub const VERSION: u32 = 1;
@@ -107,6 +119,10 @@ pub enum Line {
         by: String,
         plan: String,
         root_dev: i64,
+        /// How long the renames file was when the batch was made: the renames after it are
+        /// the ones it follows, in exact order (older batches: by time, whole seconds).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        renames_at: Option<u64>,
     },
     Item(Item),
     Moving {
@@ -217,19 +233,34 @@ pub struct Batch {
     /// Lines that could not be read: a torn last line after a power cut, or damage.
     pub bad_lines: usize,
     pub closed: bool,
+    /// The length of the renames file when the batch was made (`Line::Batch`).
+    pub renames_at: Option<u64>,
 }
 
 impl Batch {
-    /// Kept copies follow the folders renamed after this batch was made, in order.
+    /// Kept copies, and each item's own place, follow the folders renamed after this batch was
+    /// made, in order.
     pub fn follow_renames(&mut self, renames: &[Rename]) {
         for r in renames {
-            if r.at < self.created {
+            let before = match self.renames_at {
+                Some(at) => r.pos < at,
+                None => r.at < self.created,
+            };
+            if before {
                 continue;
             }
             let (Ok(from), Ok(to)) = (hex::decode(&r.from), hex::decode(&r.to)) else {
                 continue;
             };
             for s in self.items.values_mut() {
+                // The item's own place follows a folder renamed or moved above it, so Put back
+                // lands at the new place and never makes the old folder again (06 #12).
+                let at = s.item.path_bytes();
+                if at != from
+                    && let Some(n) = rename_path(&at, &from, &to)
+                {
+                    s.item.path = hex::encode(n);
+                }
                 if let Some(k) = s.item.keeper_bytes()
                     && let Some(n) = rename_path(&k, &from, &to)
                 {
@@ -265,6 +296,7 @@ impl Batch {
                         by,
                         plan,
                         root_dev,
+                        renames_at,
                         ..
                     },
                 ) => {
@@ -277,6 +309,7 @@ impl Batch {
                         items: BTreeMap::new(),
                         bad_lines: 0,
                         closed: false,
+                        renames_at,
                     })
                 }
                 (Some(b), line) => b.apply(&line),
@@ -433,6 +466,7 @@ mod tests {
                 by: "owner".into(),
                 plan: "p".into(),
                 root_dev: 1,
+                renames_at: None,
             },
             Line::Item(item(0)),
             Line::Moving { n: 0, at: 5 },

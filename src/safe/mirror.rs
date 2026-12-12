@@ -6,7 +6,6 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 fn rank(state: &str) -> i32 {
     match state {
@@ -128,33 +127,31 @@ fn insert(conn: &Connection, batch: &str, by: &str, s: &ItemState) -> Result<()>
 /// Looking each binned path up in the index takes long for a big Safe Bin, and the Overview
 /// and the Plan ask on every load (Stage 0 panel, design 5). So the answer is kept, and worked
 /// out again as soon as anything it comes from may have changed: the binned paths themselves
-/// (read every time, so any change of the Safe Bin counts), rows added to the index (the
-/// highest ids), a finished scan, a folder renamed in the index (`index_renamed`, and the
-/// shield version raised after it), or another index file.
+/// (read every time, so any change of the Safe Bin counts), and the change count of `dirs` and
+/// `files` that SQLite keeps by triggers (`db::index_changes`), so a rename, a delete or a new
+/// row by any connection counts. The paths, the count and the rows are read in one read
+/// transaction: an old snapshot reads its own count and never keeps or gets the answer of
+/// another. An answer is kept only from a read that holds no change of its own, which a
+/// rollback could take back.
 pub fn in_bin_ids(conn: &Connection, root_id: i64) -> Result<(HashSet<i64>, HashSet<i64>)> {
+    // One snapshot for everything below; the caller's own transaction when it has one.
+    let own = if conn.is_autocommit() {
+        Some(conn.unchecked_transaction()?)
+    } else {
+        None
+    };
     let paths = in_bin_paths(conn)?;
     // An index in memory has no name to tell it from another one: nothing is kept for it.
     let db = match conn.path() {
         Some(p) if !p.is_empty() => p.to_string(),
         _ => return look_up_ids(conn, root_id, &paths),
     };
-    let (top_dir, top_file, version, done): (i64, i64, String, i64) = conn.query_row(
-        "SELECT coalesce((SELECT max(id) FROM dirs),0), coalesce((SELECT max(id) FROM files),0),
-                coalesce((SELECT value FROM settings WHERE key='shield_version'),'0'),
-                (SELECT coalesce(max(generation),0) FROM runs WHERE state='done' AND root_id=?1)",
-        [root_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-    )?;
+    let (changes, made) = crate::db::index_changes(conn)?;
     let key = BinnedKey {
         db,
         root_id,
-        stamp: (
-            top_dir,
-            top_file,
-            version,
-            done,
-            RENAMED.load(Ordering::SeqCst),
-        ),
+        changes,
+        made,
         paths,
     };
     if let Some((k, ids)) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
@@ -163,7 +160,14 @@ pub fn in_bin_ids(conn: &Connection, root_id: i64) -> Result<(HashSet<i64>, Hash
         return Ok(ids.clone());
     }
     let ids = look_up_ids(conn, root_id, &key.paths)?;
-    *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, ids.clone()));
+    // Only a read with no change of its own pending may be kept: a change a transaction made
+    // and then rolls back would leave its count to the next change, with other rows.
+    let clean =
+        own.is_some() || conn.transaction_state(Some("main"))? != rusqlite::TransactionState::Write;
+    drop(own);
+    if clean {
+        *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, ids.clone()));
+    }
     Ok(ids)
 }
 
@@ -172,20 +176,14 @@ pub fn in_bin_ids(conn: &Connection, root_id: i64) -> Result<(HashSet<i64>, Hash
 struct BinnedKey {
     db: String,
     root_id: i64,
-    /// Highest folder and file ids, the shield version, the last finished scan, renames.
-    stamp: (i64, i64, String, i64, u64),
+    /// The change count of `dirs` and `files`, and the index file's stamp.
+    changes: i64,
+    made: Vec<u8>,
     paths: HashSet<Vec<u8>>,
 }
 
 type BinnedIds = (HashSet<i64>, HashSet<i64>);
 static KEPT: Mutex<Option<(BinnedKey, BinnedIds)>> = Mutex::new(None);
-static RENAMED: AtomicU64 = AtomicU64::new(0);
-
-/// Called right after a folder was renamed in the index, so the kept binned ids are not used
-/// again: the same path may now be another folder.
-pub fn index_renamed() {
-    RENAMED.fetch_add(1, Ordering::SeqCst);
-}
 
 fn look_up_ids(
     conn: &Connection,

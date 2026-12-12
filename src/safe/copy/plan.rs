@@ -476,7 +476,7 @@ impl Engine {
             .map(|s| s.trim_matches('/').as_bytes().to_vec())
             .collect();
         let earlier: i64 = conn.query_row(
-            "SELECT count(*) FROM history WHERE kind IN ('moved','merged') AND who=?1",
+            "SELECT count(*) FROM history WHERE kind IN ('moved','merged') AND who=?1 AND coalesce(json_extract(detail,'$.undo'),0)=0",
             [who.name(self.owner())],
             |r| r.get(0),
         )?;

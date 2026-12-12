@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { key } from "../keytable";
   import Icon from "./Icon.svelte";
 
   let { text, label = "Copy path" }: { text: string; label?: string } = $props();
@@ -29,7 +30,7 @@
   }
 </script>
 
-<button class="quiet small" type="button" data-key="Alt+V" title={label} onclick={copy} aria-live="polite">
+<button class="quiet small" type="button" data-key={key("copy-text")} title={label} onclick={copy} aria-live="polite">
   <Icon name={said === "Copied" ? "check" : "copies"} /><span class="word">{said || label}</span>
 </button>
 <textarea bind:this={spare} hidden aria-hidden="true" tabindex="-1" class="offscreen"></textarea>

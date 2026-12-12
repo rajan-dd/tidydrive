@@ -325,39 +325,73 @@ pub fn check_name(name: &[u8], fs: FsKind) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// THE rule of a free name (ruling N2; design review 3a #3): which name in `names` takes
+/// `name`, the same name or one that differs only in capitals (Windows sees those as one).
+/// `except` is the thing's own name (a rename of capitals only). None when it is free.
+pub fn taken_by<'a>(names: &'a [Vec<u8>], name: &[u8], except: Option<&[u8]>) -> Option<&'a [u8]> {
+    let key = db::name_key(name);
+    names
+        .iter()
+        .filter(|there| Some(there.as_slice()) != except)
+        .find(|there| there.as_slice() == name || db::name_key(there) == key)
+        .map(Vec::as_slice)
+}
+
+/// A name for a rename or a move must be free in its folder, in any capitals; the words quote
+/// the name that is there.
+pub fn taken_name(names: &[Vec<u8>], name: &[u8], except: Option<&[u8]>) -> Result<(), Refusal> {
+    match taken_by(names, name, except) {
+        None => Ok(()),
+        Some(there) if there == name => Err(Refusal::new(format!(
+            "'{}' is there already.",
+            db::lossy(there)
+        ))),
+        Some(there) => Err(Refusal::new(format!(
+            "'{}' is there already. Names that differ only in capitals cannot be told apart by Windows.",
+            db::lossy(there)
+        ))),
+    }
+}
+
 /// Whether a new name may be made in `dir`: not when something there has that name, nor a
 /// name that differs only in capitals (ruling N2; Windows sees those as one name).
 pub fn name_is_free(dir: &fsread::Folder, name: &[u8]) -> Result<(), Refusal> {
     let names = dir
         .names_up_to(MOST_NAMES)
-        .map_err(|e| Refusal::new(format!("The folder cannot be read ({e}).")))?
+        .map_err(|_| Refusal::new("The folder cannot be read now."))?
         .ok_or_else(|| Refusal::new("The folder holds too many names to check the new one."))?;
-    let key = db::name_key(name);
-    for (there, kind) in names {
-        if there == name {
-            return Err(Refusal::new(match kind {
-                Some(fsread::Kind::Folder) => format!(
-                    "{} is there already. Open it instead of making it as a new folder.",
-                    db::lossy(name)
-                ),
-                _ => format!("There is already a file named {} there.", db::lossy(name)),
-            }));
+    let list: Vec<Vec<u8>> = names.iter().map(|(n, _)| n.clone()).collect();
+    let Some(there) = taken_by(&list, name, None) else {
+        return Ok(());
+    };
+    let kind = names
+        .iter()
+        .find(|(n, _)| n.as_slice() == there)
+        .and_then(|(_, k)| *k);
+    Err(Refusal::new(if there == name {
+        match kind {
+            Some(fsread::Kind::Folder) => format!(
+                "{} is there already. Open it instead of making it as a new folder.",
+                db::lossy(name)
+            ),
+            _ => format!("There is already a file named {} there.", db::lossy(name)),
         }
-        if db::name_key(&there) == key {
-            return Err(Refusal::new(format!(
-                "{} is there already. Names that differ only in capitals cannot be told apart from Windows.",
-                db::lossy(&there)
-            )));
-        }
-    }
-    Ok(())
+    } else {
+        format!(
+            "{} is there already. Names that differ only in capitals cannot be told apart by Windows.",
+            db::lossy(there)
+        )
+    }))
 }
 
 /// What a person needs to do there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Need {
     See,
+    /// Change the thing itself: rename, move or delete it.
     Change,
+    /// Write into the folder: a target of a copy or a move, a new folder or file, an upload.
+    Into,
 }
 
 /// What a route does in a place, for the one role check.

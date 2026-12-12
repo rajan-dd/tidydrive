@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { key, keyWords } from "../keytable";
   import { get, problemText, send, type SpotCheck } from "../api";
   import { plural, size } from "../words";
   import CopyButton from "./CopyButton.svelte";
@@ -49,12 +50,12 @@
 <h1>Spot-check</h1>
 <p class="lead">
   50 random file findings and 10 random folder findings. Check each on the server with the command
-  shown, then mark it OK or Wrong. On the row you are on, Alt+O marks OK and Alt+W marks Wrong.
+  shown, then mark it OK or Wrong. On the row you are on, {keyWords("spot-ok")} marks OK and {keyWords("spot-wrong")} marks Wrong.
 </p>
 {#if problem}<Notice text={problem} again={load} />{/if}
 <section class="card stack fill">
   <div class="toolbar">
-    <button class="small" data-key="Alt+K" onclick={pick}>{rows?.length ? "Pick a new random set" : "Pick a random set"}</button>
+    <button class="small" data-key={key("spot-pick")} onclick={pick}>{rows?.length ? "Pick a new random set" : "Pick a random set"}</button>
     {#if rows?.length}
       <span role="status"><b>{marked} of {rows.length} marked</b>, {wrong} wrong</span>
       <progress class="grow" max={rows.length} value={marked} aria-label="Checks marked"></progress>
@@ -74,8 +75,8 @@
             {#if row.list}
               <span class="tools text">
                 {#if row.command}<CopyButton text={row.command} label="Copy command" />{/if}
-                <button class="small" data-key="Alt+O" class:quiet={row.mark !== "ok"} aria-pressed={row.mark === "ok"} onclick={() => mark(row, "ok")}><Icon name="check" />OK</button>
-                <button class="small danger" data-key="Alt+W" class:quiet={row.mark !== "wrong"} aria-pressed={row.mark === "wrong"} onclick={() => mark(row, "wrong")}><Icon name="close" />Wrong</button>
+                <button class="small" data-key={key("spot-ok")} class:quiet={row.mark !== "ok"} aria-pressed={row.mark === "ok"} onclick={() => mark(row, "ok")}><Icon name="check" />OK</button>
+                <button class="small danger" data-key={key("spot-wrong")} class:quiet={row.mark !== "wrong"} aria-pressed={row.mark === "wrong"} onclick={() => mark(row, "wrong")}><Icon name="close" />Wrong</button>
               </span>
             {/if}
           </p>

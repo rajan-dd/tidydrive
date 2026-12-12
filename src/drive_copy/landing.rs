@@ -6,9 +6,12 @@
 //!
 //! Ruling Q(a): a backup must be whole. The rule guards only what is in the Archive already:
 //! nothing arrives inside an existing protected or left-alone folder, nor below a hidden prefix
-//! the person may not use. Folders the copy makes itself (the dated folder and all below it,
-//! new folders below a picked one) take their files, also when a leave-alone *name* rule would
-//! match them (a drive's .git). What is kept out is named in not-copied.csv with the reason.
+//! the person may not use. Folders the copy makes itself take their files, also when a
+//! leave-alone *name* rule would match them (a drive's .git). Which folders those are is
+//! written down with the copy as it makes them (path, device, inode; ruling Q(f) term 2), so it
+//! holds after a restart too; any other folder found in the Archive, also inside the default
+//! target, counts as there before (ruling Q(g)). What is kept out is named in not-copied.csv
+//! with the reason.
 
 use super::*;
 use crate::shield::{Shield, folder_word, upwards};
@@ -21,8 +24,10 @@ pub(super) struct Landing<'a> {
     /// The place for drives ("Drives"), where the dated folder is made.
     drives: Vec<u8>,
     root: Folder,
-    /// A folder the copy makes as a whole, with everything below it: the default target.
-    ours: Option<Vec<u8>>,
+    /// The folders this copy made, written down with it (path, device, inode): they are its
+    /// own, also after a restart (3a must-fix a, ruling Q(f) term 2 and Q(g)). Any other
+    /// folder found in the Archive counts as there before the copy.
+    made: HashMap<Vec<u8>, (i64, i64)>,
     /// The folder the person picked, for the words of ruling Q(f).
     picked: Option<Vec<u8>>,
     /// Whether a folder was in the Archive before the copy came to it: answered from the disk
@@ -48,7 +53,7 @@ impl<'a> Landing<'a> {
                 .as_bytes()
                 .to_vec(),
             root: engine.root()?,
-            ours: None,
+            made: HashMap::new(),
             picked: None,
             existed: RefCell::new(HashMap::new()),
         })
@@ -60,22 +65,37 @@ impl<'a> Landing<'a> {
         self
     }
 
-    /// The default target is made by the copy, with everything below it (ruling Q(a)).
-    pub(super) fn made_by_copy(mut self, target: &[u8]) -> Self {
-        self.ours = Some(target.to_vec());
-        self
+    /// The folders copy `id` made before, from its record (`Maker`). Only one written down
+    /// with its device and inode counts: a folder whose making was cut before that is not
+    /// known to be the copy's own, so it counts as there before (the safer way).
+    pub(super) fn made_by(mut self, conn: &Connection, id: i64) -> Result<Self> {
+        let rows: Vec<(Vec<u8>, i64, i64)> = conn
+            .prepare(
+                "SELECT path,dev,ino FROM drive_copy_folders
+                  WHERE copy=?1 AND dev IS NOT NULL AND ino IS NOT NULL",
+            )?
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        self.made = rows.into_iter().map(|(p, d, i)| (p, (d, i))).collect();
+        Ok(self)
     }
 
+    /// Whether a folder was in the Archive before the copy came to it. A folder this copy
+    /// made, still the very one (same device and inode), was not; any other folder found on
+    /// the disk was. Asked of the disk the first time a path is asked about, and kept.
     fn existed(&self, path: &[u8]) -> bool {
         if path.is_empty() {
             return true;
         }
-        if self
-            .ours
-            .as_deref()
-            .is_some_and(|o| crate::paths::within(path, o) && !o.is_empty())
-        {
-            return false;
+        if let Some(&(dev, ino)) = self.made.get(path) {
+            let ours = self
+                .root
+                .open_names(&split_all(path))
+                .and_then(|f| f.stat_self())
+                .is_ok_and(|st| (st.dev, st.ino) == (dev, ino));
+            if ours {
+                return false;
+            }
         }
         *self
             .existed
@@ -219,7 +239,7 @@ mod tests {
             shield: Shield::default(),
             drives: b"Drives".to_vec(),
             root: Folder::open_path(std::path::Path::new("/")).unwrap(),
-            ours: None,
+            made: HashMap::new(),
             picked: None,
             existed: RefCell::new(HashMap::new()),
         }

@@ -1,4 +1,9 @@
 <script lang="ts">
+  import { key, keyWords, tip } from "../keytable";
+  import Icon from "./Icon.svelte";
+  import { archiveRef, fromTicks, ops, thingsOf, type Chosen } from "../ops.svelte";
+  import { lightNames } from "../live";
+  import FileTools from "./FileTools.svelte";
   import type { CopyJob, Found, Me } from "../api";
   import CopyPlan from "./CopyPlan.svelte";
   import { flash } from "../live";
@@ -48,25 +53,33 @@
   }
 
   const commands = $derived<Command[]>([
-    { name: "Show as a list", key: "Alt+L", run: () => mode("list") },
-    { name: "Show as a tree", key: "Alt+T", run: () => mode("tree") },
-    { name: "Show the details of the other side", key: "Alt+I", run: () => mode("details") },
-    { name: "Show every copy of the row opposite", key: "Alt+C", run: () => mode("copies") },
-    { name: "Preview the file opposite", key: "F3", run: () => mode("preview") },
-    { name: "Swap sides", key: "Alt+S", run: () => { p.swap(); flash("[data-panel]", "swapped"); } },
-    { name: "Same folder both sides", key: "Alt+B", run: () => { p.sameFolder(); flash("[data-panel]:not([data-active])", "swapped"); } },
+    { name: "Show as a list", key: keyWords("mode-list"), run: () => mode("list") },
+    { name: "Show as a tree", key: keyWords("mode-tree"), run: () => mode("tree") },
+    { name: "Show the details of the other side", key: keyWords("mode-details"), run: () => mode("details") },
+    { name: "Show every copy of the row opposite", key: keyWords("mode-copies"), run: () => mode("copies") },
+    { name: "Preview the file opposite", key: keyWords("preview"), run: () => mode("preview") },
+    { name: "Swap sides", key: keyWords("swap"), run: () => { p.swap(); flash("[data-panel]", "swapped"); } },
+    { name: "Same folder both sides", key: keyWords("same-folder"), run: () => { p.sameFolder(); flash("[data-panel]:not([data-active])", "swapped"); } },
     {
       name: "Only what exists only here",
-      key: "Alt+M",
+      key: keyWords("only-here"),
       run: () => {
         p.sides[p.active].only = !p.sides[p.active].only;
         p.save();
       },
     },
-    ...(mayMerge ? [{ name: "Merge this side's folder into the one opposite", key: "Shift+F5", run: merge }] : []),
+    ...(mayMerge ? [{ name: "Merge this side's folder into the one opposite", key: keyWords("merge"), run: merge }] : []),
+    ...(me?.owner && p.sides[p.active].place === "archive"
+      ? [
+          { name: "Move what is ticked, or the row you are on", key: keyWords("file-move"), run: moveIt },
+          { name: "Rename the row you are on", key: keyWords("file-rename"), run: renameIt },
+          { name: "New folder", key: keyWords("new-folder"), run: () => makeNew("new_folder") },
+          { name: "New file", key: keyWords("new-file"), run: () => makeNew("new_file") },
+        ]
+      : []),
     { name: "Go to the top folder", run: () => p.open(p.active, 0) },
-    { name: "Tick all", key: "Alt+A", run: () => document.querySelector<HTMLButtonElement>("[data-panel][data-active] .tick-all")?.click() },
-    { name: "Clear ticks", key: "Alt+U", run: () => selection.clear() },
+    { name: "Tick all", key: keyWords("tick-all"), run: () => document.querySelector<HTMLButtonElement>("[data-panel][data-active] .tick-all")?.click() },
+    { name: "Clear ticks", key: keyWords("clear-marks"), run: () => selection.clear() },
     { name: "Open the Plan", run: () => (location.hash = "#/plan") },
     { name: "Go to Main folders", run: () => (location.hash = "#/homes") },
     { name: "Go to Findings", run: () => (location.hash = "#/findings") },
@@ -77,13 +90,57 @@
 
   const help = byFolder
     ? "Each file has one badge: KEEP, EXTRA, ONLY COPY, PLEASE CHECK or BOTH. A hollow badge means probably."
-    : "One badge for each row, and a grey word for where else it is. A diamond before a folder: everything inside is an only copy. The picker at the top of a panel opens the Archive, a drive or the Safe Bin. Space ticks, Tab goes to the other side, typing a name shows only rows with it, F3 previews the file opposite. It only reads.";
+    : `One badge for each row, and a grey word for where else it is. A diamond before a folder: everything inside is an only copy. The picker at the top of a panel opens the Archive, a drive or the Safe Bin. ${keyWords("list-mark")} ticks, ${keyWords("list-side")} goes to the other side, typing a name shows only rows with it, ${keyWords("preview")} previews the file opposite, ${keyWords("file-move")} moves what is ticked to the other side, ${keyWords("file-rename")} renames, ${keyWords("new-folder")} makes a new folder; each can be undone. ${keyWords("help")} shows every key.`;
+
+  // ---- The file actions (05 section 2.3): on the ticks, else on the row under the cursor ----
+  const side = $derived(p.sides[p.active]);
+  const there = $derived(p.sides[p.other(p.active)]);
+  const mayChange = $derived(!!me?.owner && side.place === "archive");
+  /** What an action works on: the Archive's ticks, else the cursor row; null when nothing. */
+  const chosen = $derived.by((): Chosen | null => {
+    const ticks = fromTicks();
+    if (ticks === "elsewhere") return null;
+    if (ticks) return ticks;
+    const c = side.current;
+    if (!c || side.place !== "archive") return null;
+    return { things: [archiveRef(c.kind, c.id)], n: 1, words: `'${c.name}'`, name: c.name };
+  });
+  /** Lights the rows an action touched, in both panels (05 section 0). */
+  function lit(names: string[]) {
+    p.reload();
+    lightNames(names);
+  }
+  function moveIt() {
+    if (!chosen) return;
+    ops.ask({
+      action: "move",
+      ...thingsOf(chosen),
+      to: there.place === "archive" ? archiveRef("folder", there.dir) : undefined,
+      words: chosen.words,
+      start: there.place === "archive" ? there.dir : side.dir,
+      after: (names) => {
+        selection.clear();
+        lit(names);
+      },
+    });
+  }
+  function renameIt() {
+    if (!chosen || chosen.n !== 1) return;
+    ops.ask({ action: "rename", ...thingsOf(chosen), words: chosen.words, name: chosen.name, after: lit });
+  }
+  function makeNew(action: "new_folder" | "new_file") {
+    ops.ask({ action, to: archiveRef("folder", side.dir), words: "", after: lit });
+  }
 
   function found(f: Found) {
     if (f.kind === "folder") p.open(p.active, f.id, "", true);
     else p.open(p.active, f.dir, `f${f.id}`, true);
   }
 </script>
+
+{#snippet fileTools()}
+  <FileTools {chosen} nothing="Tick something, or put the cursor on a row." moveWords={there.place === "archive" ? "Move to the other side" : "Move into a folder you pick"} move={moveIt} rename={renameIt} make={makeNew} />
+{/snippet}
 
 <div class="panels-page">
   <h1 class="offscreen">{byFolder ? "By folder" : "Two panels"}</h1>
@@ -100,7 +157,7 @@
     {#if !narrow || p.active === 1}<Panel {p} i={1} counts={byFolder} labels={byFolder} />{/if}
   </div>
   <StatusLine {p} />
-  <ActionBar {me} acted={() => p.reload()} />
+  <ActionBar {me} acted={() => p.reload()} tools={mayChange ? fileTools : undefined} />
 </div>
 
 {#if merging && me}

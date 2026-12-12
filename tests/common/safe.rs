@@ -273,6 +273,7 @@ pub fn plant_binned(
         by: "owner".into(),
         plan: "fixture".into(),
         root_dev: std::fs::metadata(&root).unwrap().dev() as i64,
+        renames_at: None,
     }];
     let mut moves = Vec::new();
     for (n, path) in paths.iter().enumerate() {

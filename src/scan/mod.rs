@@ -115,7 +115,8 @@ pub fn run(conn: Connection, config: &Config, gate: &Gate, run_id: i64) -> Resul
         last_commit: Instant::now(),
     };
     match scan.all_phases(&config.root) {
-        Ok(()) => Ok(()),
+        // A settling scan asked for before this one began is now done.
+        Ok(()) => crate::safe::reindex::scan_finished(&scan.conn, run_id),
         Err(e) => {
             let stopped =
                 e.is::<Stopped>() || e.downcast_ref::<ReadError>() == Some(&ReadError::Stopped);

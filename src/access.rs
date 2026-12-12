@@ -123,6 +123,36 @@ impl Seen {
             OUTSIDE.into()
         }
     }
+    /// THE rule for changing a thing in the Archive (03 section 10, 04 B; design review F9): the
+    /// owner anywhere; family at or below one of their own folders (`Who::may_touch`, where a
+    /// folder given as the top counts as none), never one of those folders itself (the top of
+    /// their own list), never in a shared folder, never below a hidden prefix; viewers never.
+    /// Every action asks this one function, through `places::resolve` with `Need::Change` (or
+    /// `may_write_into`, its part for targets, with `Need::Into`).
+    pub fn may_change(&self, path: &[u8]) -> bool {
+        match (self.access, &self.who) {
+            (Access::Owner, _) => true,
+            (Access::Family, Who::Family { folders, .. }) => {
+                self.may_write_into(path)
+                    && !folders.iter().any(|f| crate::safe::trim_slashes(f) == path)
+            }
+            _ => false,
+        }
+    }
+
+    /// The rule for writing into a folder of the Archive (the target of a copy or a move, a new
+    /// folder or file, an upload): `may_change` without its last part, as family may write into
+    /// the top of one of their own folders, though not rename, move or delete it.
+    pub fn may_write_into(&self, path: &[u8]) -> bool {
+        match (self.access, &self.who) {
+            (Access::Owner, _) => true,
+            (Access::Family, Who::Family { .. }) => {
+                self.who.may_touch(path) && !self.in_shared(path) && !self.hidden_for_me(path)
+            }
+            _ => false,
+        }
+    }
+
     /// The person may decide about this folder: the owner anywhere, family in their own folders.
     pub(crate) fn may_decide(&self, path: &[u8]) -> bool {
         match self.access {
@@ -132,6 +162,98 @@ impl Seen {
                     && in_folders(self.own.iter().map(Vec::as_slice), path, Top::Everything)
             }
             Access::Viewer { .. } => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seen(access: Access, folders: &[&[u8]], shared: &[&[u8]]) -> Seen {
+        let who = match access {
+            Access::Owner => Who::Owner,
+            _ => Who::Family {
+                id: 7,
+                name: "Asha".into(),
+                folders: folders.iter().map(|f| f.to_vec()).collect(),
+            },
+        };
+        let own = own_folders(&who);
+        let shared: Vec<Vec<u8>> = shared.iter().map(|f| f.to_vec()).collect();
+        let scope = match access {
+            Access::Owner | Access::Viewer { everything: true } => Scope(None),
+            _ => scope_from(&own, &shared),
+        };
+        Seen {
+            scope,
+            who,
+            access,
+            own,
+            shared,
+            hidden: vec![crate::db::prefix_keys("Owner/Private")],
+        }
+    }
+
+    /// The one change rule (design review F9), for every role.
+    #[test]
+    fn may_change_is_the_one_rule_for_changes() {
+        let owner = seen(Access::Owner, &[], &[b"Shared"]);
+        for p in [
+            &b""[..],
+            b"Kids/Asha",
+            b"Shared/a.jpg",
+            b"Owner/Private/notes.txt",
+        ] {
+            assert!(owner.may_change(p), "{p:?}");
+        }
+        let asha = seen(
+            Access::Family,
+            &[b"Kids/Asha/", b"Shared/Asha", b"Work"],
+            &[b"Shared"],
+        );
+        assert!(asha.may_change(b"Kids/Asha/Album"));
+        assert!(asha.may_change(b"Work/a.jpg"));
+        // She writes into the top of her own folders, but does not rename, move or delete it.
+        assert!(asha.may_write_into(b"Kids/Asha"));
+        assert!(asha.may_write_into(b"Work"));
+        for p in [&b"Kids"[..], b"", b"Shared", b"Shared/Asha", b"Work copy"] {
+            assert!(!asha.may_write_into(p), "{p:?}");
+        }
+        assert!(asha.may_change(b"Kids/Asha/Album/a.jpg"));
+        for p in [
+            // The top of her own list, however it was written.
+            &b"Kids/Asha"[..],
+            // Above, beside, or a name that only starts the same.
+            b"Kids",
+            b"",
+            b"Kids/Ravi/a.jpg",
+            b"Work copy/a.jpg",
+            // Her own folder inside a shared one is still shared.
+            b"Shared/Asha/a.jpg",
+            b"Shared/a.jpg",
+        ] {
+            assert!(!asha.may_change(p), "{:?}", String::from_utf8_lossy(p));
+        }
+        // A hidden prefix inside her own folder stays the owner's, in any letter case.
+        let ravi = seen(Access::Family, &[b"Owner"], &[]);
+        assert!(ravi.may_change(b"Owner/Album/a.jpg"));
+        assert!(!ravi.may_change(b"Owner/Private/notes.txt"));
+        assert!(!ravi.may_change(b"Owner/PRIVATE/notes.txt"));
+        // A folder given as the top, or as "/", counts as none.
+        let top = seen(Access::Family, &[b"", b"/"], &[]);
+        for p in [&b""[..], b"Kids/Asha/a.jpg"] {
+            assert!(!top.may_change(p), "{p:?}");
+        }
+        // A name that is not UTF-8: the top of her list is still hers to keep.
+        let raw = seen(Access::Family, &[b"Kids/\xff"], &[]);
+        assert!(raw.may_change(b"Kids/\xff/a.jpg"));
+        assert!(!raw.may_change(b"Kids/\xff"));
+        // Viewers never change anything.
+        for everything in [true, false] {
+            let v = seen(Access::Viewer { everything }, &[b"Kids/Asha"], &[]);
+            assert!(!v.may_change(b"Kids/Asha/a.jpg"));
+            assert!(!v.may_write_into(b"Kids/Asha"));
         }
     }
 }

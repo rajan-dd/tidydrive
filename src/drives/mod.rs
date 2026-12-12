@@ -28,7 +28,7 @@ pub use browse::browse;
 pub(crate) use helper::folder_name;
 pub use helper::{
     Away, ask, busy_on, call, copy_by_id, find_part, forget_list, fresh_list, fresh_list_to_look,
-    last_copy_by, list, listed_part, part_key, shown_name,
+    last_copy, last_copy_by, list, listed_part, part_key, shown_name,
 };
 pub(crate) use scan::list_into;
 pub use scan::{new_scan, run_scan, stop, unfinished};
@@ -97,7 +97,11 @@ CREATE TABLE IF NOT EXISTS drive_copies(
   copied_bytes INTEGER NOT NULL DEFAULT 0, own_scan INTEGER, by_size INTEGER NOT NULL DEFAULT 0,
   by_quick INTEGER NOT NULL DEFAULT 0, by_full INTEGER NOT NULL DEFAULT 0,
   part_name BLOB, part_dev INTEGER, part_ino INTEGER, who_key TEXT NOT NULL DEFAULT '',
-  picked INTEGER NOT NULL DEFAULT 0, pick TEXT);
+  picked INTEGER NOT NULL DEFAULT 0, pick TEXT, target_dir INTEGER, target_new TEXT,
+  part_dir BLOB, lists_kept INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS drive_copy_folders(
+  copy INTEGER NOT NULL, path BLOB NOT NULL, dev INTEGER, ino INTEGER,
+  PRIMARY KEY(copy, path)) WITHOUT ROWID;
 ";
 
 /// Said by the places, Scan and Copy to Archive alike when a drive's mount folder is a link:

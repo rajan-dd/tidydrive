@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { key } from "../keytable";
   import { get, hexOf, problemText, type Me, type TreeAnswer, type TreeNode } from "../api";
   import Chip from "./Chip.svelte";
   import Crumbs from "./Crumbs.svelte";
@@ -9,10 +10,17 @@
   // person sees them, one level at a time, and new folders below the one shown. A new folder is
   // only a name here: it is made when the copy starts, so Cancel leaves nothing behind. The
   // server checks every choice again.
-  let { me, start = 0, done, close }: {
+  let { me, start = 0, done, close, title = "Copy into which folder?", note = "", fresh: mayAdd = true, word = "Copy into" }: {
     me: Me;
     /** The Archive folder to open first (0 is the top). */
     start?: number;
+    title?: string;
+    /** The line under the title; by default the words of Copy to Archive. */
+    note?: string;
+    /** Whether new folders may be added below (Copy to Archive makes them when it starts). */
+    fresh?: boolean;
+    /** The tooltip of "Use this folder": "Copy into", "Move into". */
+    word?: string;
     done: (pick: { dir: number; shown: string; new: string[]; newHex: string[] }) => void;
     close: () => void;
   } = $props();
@@ -93,8 +101,8 @@
 </script>
 
 <dialog bind:this={dialog} onclose={close} closedby="any" aria-labelledby="pick-title">
-  <h1 id="pick-title"><Icon name="folder" />Copy into which folder?</h1>
-  <p class="small muted">{me.owner ? "Any folder of the Archive." : "One of your own folders."} New folders are made only when the copy starts.</p>
+  <h1 id="pick-title"><Icon name="folder" />{title}</h1>
+  <p class="small muted">{me.owner ? "Any folder of the Archive." : "One of your own folders."} {note || "New folders are made only when the copy starts."}</p>
   {#if here}
     <Crumbs class="crumbs small-crumbs" label="Where" title={shown} items={trail} name={(c) => c.name} go={(c) => { if (!c.fresh) at = c.id; }}>
       {#snippet sep()}<span class="muted" aria-hidden="true">›</span>{/snippet}
@@ -130,15 +138,15 @@
         {/if}
         <div class="buttons"><button type="button" class="small quiet" onclick={() => { naming = false; taken = null; }}><Icon name="close" />Cancel</button><button class="small" disabled={!name}><Icon name="plus" />Add</button></div>
       </form>
-    {:else if mayUse}
+    {:else if mayUse && mayAdd}
       <button class="small quiet" onclick={startName}><Icon name="plus" />New folder in {fresh.at(-1) ?? (here.top ? here.root : here.folder.name)}</button>
       {#if fresh.length}<button class="small quiet" onclick={() => (fresh = fresh.slice(0, -1))}><Icon name="back" />Not this new folder</button>{/if}
     {/if}
   {/if}
   {#if problem}<Notice text={problem} />{/if}
   <div class="buttons end">
-    <button type="button" class="quiet" data-key="Esc" onclick={() => dialog?.close()}>Cancel</button>
-    <button disabled={!mayUse} title={mayUse ? `Copy into ${shown}` : "Open one of your own folders first"} onclick={use}><Icon name="check" />Use this folder</button>
+    <button type="button" class="quiet" data-key={key("dialog-close")} onclick={() => dialog?.close()}>Cancel</button>
+    <button disabled={!mayUse} title={mayUse ? `${word} ${shown}` : "Open one of your own folders first"} onclick={use}><Icon name="check" />Use this folder</button>
   </div>
 </dialog>
 

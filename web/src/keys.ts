@@ -1,6 +1,9 @@
 /** Every button prints its key; this makes the keys work. A letter always goes with Alt, so
  *  that typing a name never runs a command; digits, Enter and Esc work alone. A key acts in
- *  the open dialog, else in the active panel, then on the row in focus, then on the page. */
+ *  the open dialog, else in the active panel, then on the row in focus, then on the page.
+ *  Which key does what is written once, in keytable.ts; the help (F1) is drawn from it. */
+
+import { KEYS, match } from "./keytable";
 
 const TYPING = "input:not([type='checkbox'], [type='radio']), textarea, select, [contenteditable]";
 
@@ -30,33 +33,57 @@ export function keyName(event: KeyboardEvent): string | null {
   if (event.ctrlKey || event.metaKey) return letter ? `Ctrl+${letter}` : null;
   if (event.altKey) return letter ? `Alt+${letter}` : null;
   if (event.key.length === 1 && /[0-9]/.test(event.key)) return event.key;
+  if (event.key === "?") return "?";
   return null;
 }
 
+/** The keys of the file actions, claimed on the file screens. */
+const FILE_KEYS: readonly string[] = (["file-move", "file-rename", "new-folder", "new-file"] as const).flatMap((id) => KEYS[id].keys);
+
+/** The help is asked for (F1 or "?"); App.svelte opens it. */
+export const HELP_EVENT = "td:help";
+
+/** Whether a keyboard was used: a phone's help shows its keys only then. */
+export const keyboard = { seen: false };
+
 export function onKey(event: KeyboardEvent) {
-  if (event.repeat || event.defaultPrevented) return;
   const target = event.target as HTMLElement;
+  if (event.key !== "Unidentified" && !target.matches(TYPING)) keyboard.seen = true;
+  if (event.repeat || event.defaultPrevented) return;
   const dialog = document.querySelector<HTMLElement>("dialog[open]");
   const scope: ParentNode = dialog ?? document;
   const plain = !event.ctrlKey && !event.metaKey && !event.altKey;
-  if (plain && (event.key === "ArrowDown" || event.key === "ArrowUp") && !dialog) {
+  const row = plain ? match(event, "rows") : null;
+  if (row && !dialog) {
     if (target.matches("input, summary") || target.closest("[data-panel]")) return;
-    if (target.closest("[data-row]") && step(scope, event.key === "ArrowDown" ? 1 : -1)) event.preventDefault();
+    if (target.closest("[data-row]") && step(scope, row === "rows-next" ? 1 : row === "rows-prev" ? -1 : 0)) event.preventDefault();
     return;
   }
   const name = keyName(event);
+  // The help, on every screen and over a dialog, but never while something is typed; F1
+  // never opens the browser's own help.
+  if (name && (KEYS.help.keys as readonly string[]).includes(name)) {
+    if (/^F/.test(name)) event.preventDefault();
+    if (target.matches(TYPING)) return;
+    event.preventDefault();
+    window.dispatchEvent(new CustomEvent(HELP_EVENT));
+    return;
+  }
   // Digits alone never interrupt typing.
   if (!name || (/^[0-9]$/.test(name) && target.matches(TYPING))) return;
   // F3 is Preview on the file screens: the browser's own Find never opens there, even when the
   // button cannot be pressed.
-  if (name === "F3" && document.querySelector("[data-panel]")) event.preventDefault();
+  if ((KEYS.preview.keys as readonly string[]).includes(name) && document.querySelector("[data-panel]")) event.preventDefault();
+  // The file actions' F-keys never do the browser's own thing on the file screens (F6 the
+  // address bar, F7 caret browsing), also when their button cannot be pressed (05 section 1).
+  if (FILE_KEYS.includes(name) && !target.matches(TYPING) && document.querySelector("[data-panel], .fold-page")) event.preventDefault();
   const hits = [...scope.querySelectorAll<HTMLButtonElement>("button[data-key]")].filter(
-    (b) => b.dataset.key === name && !b.disabled && seen(b),
+    (b) => (b.dataset.key ?? "").split(" ").includes(name) && !b.disabled && seen(b),
   );
-  const row = document.activeElement?.closest("[data-row]");
+  const on = document.activeElement?.closest("[data-row]");
   const hit =
     hits.find((b) => b.closest("[data-active]")) ??
-    hits.find((b) => row?.contains(b)) ??
+    hits.find((b) => on?.contains(b)) ??
     hits.find((b) => !b.closest("[data-row]") && !b.closest("[data-panel]")) ??
     hits[0];
   if (!hit) return;

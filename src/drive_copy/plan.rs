@@ -347,8 +347,9 @@ pub fn plan_copy(
         [&key],
     )?;
     conn.execute(
-        "INSERT INTO drive_copies(scan,drive,part,label,path,who,who_key,state,target,created,files,bytes,picked,pick)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,'planned',?8,?9,?10,?11,?12,?13)",
+        "INSERT INTO drive_copies(scan,drive,part,label,path,who,who_key,state,target,created,files,bytes,picked,pick,
+                                  target_dir,target_new)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,'planned',?8,?9,?10,?11,?12,?13,?14,?15)",
         params![
             scan_id,
             key,
@@ -362,7 +363,11 @@ pub fn plan_copy(
             new_files,
             need,
             picked,
-            ask.pick.map(serde_json::to_string).transpose()?
+            ask.pick.map(serde_json::to_string).transpose()?,
+            // The picked folder by its index id, so the copy finds it again when it starts,
+            // also after a rename (3a must-fix b); the new folders below it by their names.
+            ask.into.map(|i| i.dir),
+            ask.into.map(|i| serde_json::to_string(&i.new)).transpose()?
         ],
     )?;
     let id = conn.last_insert_rowid();
@@ -489,12 +494,91 @@ pub fn start_copy(conn: &Connection, engine: &Engine, seen: &Seen, id: i64) -> R
     if busy_on(conn, std::slice::from_ref(&drive))?.is_some() {
         return refuse("TidyDrive is busy with this drive already.");
     }
+    let target = if picked {
+        refind_target(conn, engine, id)?
+    } else {
+        target
+    };
     may_copy_into(conn, engine, seen, &target, !picked)?;
+    if picked {
+        set_target(conn, id, &target)?;
+    }
     conn.execute("UPDATE drive_copies SET state='waiting' WHERE id=?1", [id])?;
     // A picked folder is offered again for this drive: "Same folder as last time".
     if picked {
         db::set_setting(conn, &format!("drive_target:{drive}"), &hex::encode(target))?;
     }
+    Ok(())
+}
+
+/// Said when the folder picked for a copy is not there any more when the copy starts.
+pub const PICKED_GONE: &str = "The folder picked for this copy is not there any more: it was moved, removed, or renamed outside TidyDrive. Nothing was copied; make a new Plan and pick the folder again.";
+
+/// The folder picked for a copy, found again by its index id (3a must-fix b): where it is now,
+/// with the new folders of the Plan below it. A folder renamed or moved by TidyDrive is found
+/// at its new place and the copy goes there; one that is gone, or is not where the index has
+/// it (removed, or renamed outside TidyDrive before a scan), refuses the copy, so nothing is
+/// ever made again at the old path. The caller checks the person on it, then writes it down
+/// (`set_target`) before anything is made.
+pub(super) fn refind_target(conn: &Connection, engine: &Engine, id: i64) -> Result<Vec<u8>> {
+    let (dir, new, root_id): (Option<i64>, Option<String>, i64) = conn.query_row(
+        "SELECT target_dir,target_new,(SELECT id FROM roots LIMIT 1) FROM drive_copies WHERE id=?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    // A copy planned before this version wrote no id: it keeps its path.
+    let Some(dir) = dir else {
+        return Ok(
+            conn.query_row("SELECT target FROM drive_copies WHERE id=?1", [id], |r| {
+                r.get(0)
+            })?,
+        );
+    };
+    // Only where the folder is now is asked here, as the owner sees it; whether this person
+    // may copy there is the one rule of `Landing::target`, asked right after.
+    let everyone = Seen::of(conn, Who::Owner, crate::web_safe::Access::Owner)?;
+    let cx = crate::places::Ctx {
+        conn,
+        config: &engine.config,
+        root_id,
+        seen: &everyone,
+    };
+    let r = crate::places::Ref::Id {
+        place: crate::places::Place::Archive,
+        file: false,
+        id: dir,
+    };
+    let open = match crate::places::resolve(&cx, &r, crate::places::Need::See) {
+        Ok(open) => open,
+        Err(e) => match e.downcast::<Refusal>() {
+            Ok(_) => return refuse(PICKED_GONE),
+            Err(e) => return Err(e),
+        },
+    };
+    if crate::safe::mirror::in_bin_paths(conn)?.contains(&open.path) {
+        return refuse(PICKED_GONE);
+    }
+    let mut path = open.path;
+    let names: Vec<String> = new
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()?
+        .unwrap_or_default();
+    for hex_name in names {
+        let name =
+            hex::decode(hex_name).map_err(|_| Refusal::new("That folder name cannot be read."))?;
+        path = crate::paths::join(&path, &name);
+    }
+    Ok(path)
+}
+
+/// Writes down where a copy goes now, once the person's rule allowed it (security review 3a
+/// MUST 2: nothing is written before that check, so a refused place is never kept).
+pub(super) fn set_target(conn: &Connection, id: i64, path: &[u8]) -> Result<()> {
+    conn.execute(
+        "UPDATE drive_copies SET target=?2 WHERE id=?1",
+        params![id, path],
+    )?;
     Ok(())
 }
 

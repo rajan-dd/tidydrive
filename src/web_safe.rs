@@ -64,7 +64,8 @@ pub fn family_may_use(path: &str) -> bool {
                 | "/api/places"
                 | "/api/place/list"
                 | "/api/place/tree"
-                | "/api/view"
+                | "/api/view" // Not the file actions (/api/files/*, `web_ops::ROUTES`): they are the owner's
+                              // until family write access comes in its own stage (03 section 10).
         )
         || path.starts_with("/api/history/kept/")
         || path.starts_with("/api/tree/")
@@ -88,6 +89,10 @@ pub fn viewer_may_use(path: &str, get: bool, everything: bool) -> bool {
     // Bin's list; never a drive) is decided by `places::query_allows` for every role.
     if crate::places::ROUTES.contains(&path) {
         return true;
+    }
+    // The file actions change things: never a viewer's, whatever the method.
+    if path.starts_with("/api/files/") {
+        return false;
     }
     // Of the drives, a viewer sees the list only.
     if path.starts_with("/api/drives/") {
@@ -496,11 +501,18 @@ async fn history_page(
         lines.truncate(100);
         let check = if who.is_owner() { app.engine.history.read_all().map(|r| r.1.problems).unwrap_or_default() } else { Vec::new() };
         let mut out = Vec::new();
-        for l in &lines {
-            out.push(json!({
+        let done = crate::safe::ops::undo::undone_map(conn)?;
+        let undo = app.engine.undo_states(conn, &who, &lines, &done);
+        for (l, st) in lines.iter().zip(undo) {
+            let mut row = json!({
                 "seq": l.seq, "at": l.at, "who": l.who, "kind": l.kind, "batch": l.batch, "text": l.text, "detail": l.detail,
                 "open": still_open(conn, l)?,
-            }));
+            });
+            // Undo of a file action (04 I): whether it can be pressed now, and why not.
+            if let Some(st) = st {
+                row["undo"] = json!({"seq": l.seq, "can": st.can, "why": st.why});
+            }
+            out.push(row);
         }
         Ok(Json(json!({
             "lines": out,

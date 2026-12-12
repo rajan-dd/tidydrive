@@ -1,0 +1,132 @@
+/** What the mouse does, beside the table of keys (keytable.ts), for the help ("Keys and
+ *  mouse", F1). Only what this build does. `touch` is how a phone says it: left out, the
+ *  same words; null, not on a phone (or `mouse` null: only on a phone). */
+
+import type { Part, Who } from "./keytable";
+
+export interface MouseRow {
+  mouse: string | null;
+  touch?: string | null;
+  what: string;
+  parts: readonly Part[];
+  page?: string;
+  who?: Who;
+}
+
+export const MOUSE: readonly MouseRow[] = [
+  // ---- Everywhere ----
+  { mouse: "Click a tab in the top bar", touch: "Tap a tab in the top bar", what: "Go to that screen", parts: ["everywhere"] },
+  { mouse: "Click ? in the top bar", touch: "Tap ? in the top bar", what: "Open this help", parts: ["everywhere"] },
+  { mouse: "Point at an icon button", touch: null, what: "Its name and its key show", parts: ["everywhere"] },
+  { mouse: "Point at ? in the top bar", touch: null, what: "What this page is for", parts: ["everywhere"] },
+  { mouse: "Click the shield line in the top bar", touch: "Tap the shield line in the top bar", what: "Open the Safe Bin", parts: ["everywhere"] },
+  { mouse: "Click Drives in the top bar", touch: "Tap Drives in the top bar", what: "Open the Drives page; it shows while a USB drive is connected", parts: ["everywhere"] },
+  { mouse: "Click … in a long path", touch: "Tap … in a long path", what: "Show the folders in between; pick one to go there", parts: ["everywhere"] },
+  { mouse: "Click a folder in a path", touch: "Tap a folder in a path", what: "Go to that folder", parts: ["everywhere"] },
+  { mouse: "Click Try again", touch: "Tap Try again", what: "Ask again, after something could not be read", parts: ["everywhere"] },
+  { mouse: "Click the door at the right of the top bar", touch: "Tap the door at the right of the top bar", what: "Log out", parts: ["everywhere"] },
+
+  // ---- Folders ----
+  { mouse: "Click a folder in the tree or the list", touch: "Tap a folder in the tree or the list", what: "Open it, and see on the right why it has its mark", parts: ["folders"] },
+  { mouse: "Click the arrow before a folder", touch: "Tap the arrow before a folder", what: "Show or hide the folders inside, without opening it", parts: ["folders"] },
+  { mouse: "Click a file", touch: "Tap a file", what: "Show it on the right, with its preview", parts: ["folders"] },
+  { mouse: "Click All, To decide, Copies or Only here", touch: "Tap All, To decide, Copies or Only here", what: "Show only those folders in the tree", parts: ["folders"] },
+  { mouse: "Click the sort button above the tree", touch: "Tap the sort button above the tree", what: "Sort by the size of the copies, or by name", parts: ["folders"] },
+  { mouse: "Click the magnifier above the tree", touch: "Tap the magnifier above the tree", what: "Find a folder or a file by its name", parts: ["folders"], who: "whole" },
+  { mouse: "Click a drive below the tree", touch: "Tap a drive below the tree", what: "Look at its folders and files; TidyDrive only reads them", parts: ["folders"], who: "changes" },
+  { mouse: "Click Decide", touch: "Tap Decide", what: "See what would change if it were the Main folder; nothing moves", parts: ["folders"], who: "own" },
+  { mouse: "Click Merge with another folder…, then a folder", touch: "Tap Merge with another folder…, then a folder", what: "Compare the two and see the Plan of a merge", parts: ["folders"], who: "own" },
+  { mouse: "Ctrl+click a folder in the tree", touch: null, what: "The same, in one step: compare it with the folder that is open", parts: ["folders"], who: "own" },
+  { mouse: "Click Next: decide …", touch: "Tap Next: decide …", what: "Go to the next folder to decide", parts: ["folders"], who: "changes" },
+  { mouse: "Click Move … to the Safe Bin…", touch: "Tap Move … to the Safe Bin…", what: "See the Plan first; nothing moves until you press its button", parts: ["folders"], who: "own" },
+  { mouse: "Click See both side by side", touch: "Tap See both side by side", what: "Open the copy and its Main folder in Two panels", parts: ["folders"], who: "whole" },
+
+  { mouse: "Click New folder or New file in the bar below", touch: "Tap New folder or New file in the bar below", what: "Make one in the folder shown; you type its name", parts: ["folders"], who: "owner" },
+  { mouse: "Click Rename… in the bar below", touch: "Tap Rename… in the bar below", what: "Rename what is ticked; with nothing ticked, the file shown on the right, else the folder shown", parts: ["folders"], who: "owner" },
+  { mouse: "Click Move… in the bar below", touch: "Tap Move… in the bar below", what: "Pick the folder it goes into and see the Plan; nothing moves until you press its button", parts: ["folders"], who: "owner" },
+  { mouse: "Click Undo in the bar below", touch: "Tap Undo in the bar below", what: "Put the last action back: a rename or a move goes back, something new goes to the Safe Bin", parts: ["folders", "panels"], who: "owner" },
+
+  // ---- Two panels ----
+  { mouse: "Click a row", touch: "Tap a row", what: "Put the cursor on it", parts: ["panels"] },
+  { mouse: "Double-click a row", touch: null, what: "Open the folder; on a file with copies, show where this copy lives", parts: ["panels"] },
+  { mouse: "Click the tick box on a row", touch: "Tap the tick box on a row", what: "Tick the row, or untick it; a box ticked for part of a folder ticks all of it, and the next click unticks it", parts: ["panels", "folders"] },
+  { mouse: "Click Tick all", touch: "Tap Tick all", what: "Tick everything in the folder shown; with a name typed or Only here, every row shown", parts: ["panels", "folders"] },
+  { mouse: "Click Put back in the bar below", touch: "Tap Put back in the bar below", what: "In a Safe Bin: put back what is ticked, by the Safe Bin's own rules", parts: ["panels"], who: "changes" },
+  { mouse: "Click Delete for good… in the bar below", touch: "Tap Delete for good… in the bar below", what: "In a Safe Bin: delete the one ticked item for good; it asks you to type a confirmation", parts: ["panels"], who: "owner" },
+  { mouse: "Click Copy to Archive… in the bar below", touch: "Tap Copy to Archive… in the bar below", what: "On a drive: make a Plan to copy just what is ticked", parts: ["panels", "folders"], who: "changes" },
+  { mouse: "Click Move…, Rename…, New folder or New file in the bar below", touch: "Tap Move…, Rename…, New folder or New file in the bar below", what: "As their keys do: on what is ticked, else on the row you are on; a move goes to the other side", parts: ["panels"], who: "owner" },
+  { mouse: "Click Name, Size or Modified above the list", touch: "Tap Name, Size or Modified above the list", what: "Sort by it, folders first; again to reverse", parts: ["panels"] },
+  { mouse: "Click List, Tree, Details, Copies or Preview", touch: "Tap List, Tree, Details, Copies or Preview", what: "Change what the panel shows", parts: ["panels"] },
+  { mouse: "Choose in the picker at the top of a panel", touch: "Tap the picker at the top of a panel", what: "Show the Archive, a drive or a Safe Bin there", parts: ["panels"] },
+  { mouse: "Click ×2 (the number of copies) on a row", touch: "Tap ×2 (the number of copies) on a row", what: "Show every copy in the other panel", parts: ["panels"] },
+  { mouse: "Click Where on a row", touch: "Tap the eye on a row", what: "Show where this copy lives", parts: ["panels"] },
+  { mouse: "Click a folder in a panel's tree", touch: "Tap a folder in a panel's tree", what: "Open it in the other panel", parts: ["panels"] },
+  { mouse: "Click in a panel", touch: null, what: "Make it the active side; the keys act there", parts: ["panels"] },
+  { mouse: null, touch: "Tap a dot above the panels", what: "Show the other panel", parts: ["panels"] },
+  { mouse: "Click the magnifier on the middle rail", touch: "Tap the magnifier between the panels", what: "Commands and names", parts: ["panels"] },
+  { mouse: "Click Swap sides on the middle rail", touch: "Tap Swap sides between the panels", what: "Swap sides", parts: ["panels"] },
+  { mouse: "Click Same folder both sides on the middle rail", touch: "Tap Same folder both sides between the panels", what: "Open this side's folder on the other side too", parts: ["panels"] },
+  { mouse: "Click Merge on the middle rail", touch: "Tap Merge between the panels", what: "Join this side's folder into the one opposite; you see the Plan first", parts: ["panels"], who: "changes" },
+  { mouse: "Click ? on the middle rail", touch: "Tap ? between the panels", what: "What the badges and words of the panels mean", parts: ["panels"] },
+  { mouse: "Click a command or a name in Commands and names", touch: "Tap a command or a name in Commands and names", what: "Run it, or open it", parts: ["panels", "folders"] },
+  { mouse: "Click Clear ticks", touch: "Tap Clear ticks", what: "Clear ticks", parts: ["panels", "folders"] },
+
+  // ---- Preview ----
+  { mouse: "Click the picture", touch: "Tap the picture", what: "Real size, or fit to the pane again", parts: ["preview"] },
+  { mouse: "Click play on a video or a sound", touch: "Tap play on a video or a sound", what: "Play it; nothing plays by itself", parts: ["preview"] },
+  { mouse: "Click Open in a new tab", touch: "Tap Open in a new tab", what: "Open the file in a tab of its own", parts: ["preview"] },
+  { mouse: "Click Download", touch: "Tap Download", what: "Save a copy of the file on this device", parts: ["preview"] },
+
+  // ---- Plan ----
+  { mouse: "Click Only what is Sure, or Sure and Probably", touch: "Tap Only what is Sure, or Sure and Probably", what: "Choose what the Plan holds", parts: ["plan"] },
+  { mouse: "Click Please check or Both stay", touch: "Tap Please check or Both stay", what: "See the findings that stay", parts: ["plan"] },
+  { mouse: "Click Move … to the Safe Bin…", touch: "Tap Move … to the Safe Bin…", what: "See what goes first; nothing moves until you confirm", parts: ["plan"] },
+  { mouse: "Click Show on a row", touch: "Tap Show on a row", what: "Open that finding", parts: ["plan"] },
+  { mouse: "Click Back or Next", touch: "Tap Back or Next", what: "The page before, or the next page", parts: ["plan", "safebin"] },
+
+  // ---- Safe Bin ----
+  { mouse: "Click the shield line", touch: "Tap the shield line", what: "Show or hide what it is based on", parts: ["safebin"] },
+  { mouse: "Click Put back on a row", touch: "Tap Put back on a row", what: "Put it back where it was", parts: ["safebin"], who: "changes" },
+  { mouse: "Click Put back all of these", touch: "Tap Put back all of these", what: "Put back everything that went at that time", parts: ["safebin"], who: "changes" },
+  { mouse: "Click Show me the kept one", touch: "Tap Show me the kept one", what: "Open the copy that was kept", parts: ["safebin"], who: "changes" },
+  { mouse: "Click Delete now on a row", touch: "Tap Delete now on a row", what: "Delete it for good; it asks you to type a confirmation", parts: ["safebin"], who: "owner" },
+
+  // ---- Drives ----
+  { mouse: "Click a drive in the list", touch: "Tap a drive in the list", what: "Choose it; its facts and buttons show", parts: ["drives"] },
+  { mouse: "Click ? beside Decided by", touch: "Tap ? beside Decided by", what: "Say what size alone, quick check and full fingerprint mean", parts: ["drives"] },
+  { mouse: "Click Scan", touch: "Tap Scan", what: "Read the drive and find what the Archive lacks", parts: ["drives"], who: "changes" },
+  { mouse: "Click Copy to Archive", touch: "Tap Copy to Archive", what: "Make a Plan of what would be copied; nothing is copied until you press Copy", parts: ["drives"], who: "changes" },
+  { mouse: "Click Look inside", touch: "Tap Look inside", what: "See the drive's folders, and where the Archive has each file", parts: ["drives"], who: "changes" },
+  { mouse: "Click Change beside To:", touch: "Tap Change beside To:", what: "Pick the folder the copy goes into; a new folder is only a name until the copy starts", parts: ["drives"], who: "changes" },
+  { mouse: "Click Same folder as last time", touch: "Tap Same folder as last time", what: "Copy into the folder picked for this drive last time", parts: ["drives"], who: "changes" },
+  { mouse: "Click Choose… beside What:", touch: "Tap Choose… beside What:", what: "Tick the folders and files of the drive to copy", parts: ["drives"], who: "changes" },
+  { mouse: "Click Everything beside What:", touch: "Tap Everything beside What:", what: "Copy everything on the drive again, not only what was chosen", parts: ["drives"], who: "changes" },
+  { mouse: "Click Tick all or Tick none in Choose…", touch: "Tap Tick all or Tick none in Choose…", what: "Tick every folder and file of the drive, or none", parts: ["drives"], who: "changes" },
+  { mouse: "Click a list below a finished copy", touch: "Tap a list below a finished copy", what: "Save the list of copied files, of files the Archive had already, or of files not copied", parts: ["drives"], who: "changes" },
+  { mouse: "Click Stop", touch: "Tap Stop", what: "Stop the scan or the copy", parts: ["drives"], who: "changes" },
+  { mouse: "Click Allow changes", touch: "Tap Allow changes", what: "Let TidyDrive change a Windows drive, or only read it again", parts: ["drives"], who: "owner" },
+  { mouse: "Click Eject", touch: "Tap Eject", what: "Remove the drive safely", parts: ["drives"], who: "changes" },
+
+  // ---- History ----
+  { mouse: "Click a line", touch: "Tap a line", what: "Show the whole line, or fold it again", parts: ["history"] },
+  { mouse: "Click Put back on a line", touch: "Tap Put back on a line", what: "Put back everything that clean-up moved", parts: ["history"], who: "changes" },
+  { mouse: "Click Undo merge on a line", touch: "Tap Undo merge on a line", what: "Rename back, then put back the folder that went to the Safe Bin", parts: ["history"], who: "changes" },
+  { mouse: "Click Undo on a line", touch: "Tap Undo on a line", what: "Put that new folder, new file, rename or move back, while nothing changed since; a greyed Undo says why not", parts: ["history"], who: "owner" },
+  { mouse: "Click Older lines", touch: "Tap Older lines", what: "Show the lines before", parts: ["history"] },
+
+  // ---- Dialogs ----
+  { mouse: "Click Cancel, Close or Not now", touch: "Tap Cancel, Close or Not now", what: "Close the dialog; nothing is done", parts: ["dialogs"] },
+  { mouse: "Click the dialog's main button", touch: "Tap the dialog's main button", what: "Do what it says; this is the step that changes something", parts: ["dialogs"] },
+  { mouse: "Click outside Commands and names", touch: "Tap outside Commands and names", what: "Close it", parts: ["dialogs"] },
+  { mouse: "Click Change… in a move", touch: "Tap Change… in a move", what: "Pick another folder for it to go into; a new Plan is made", parts: ["dialogs"], who: "owner" },
+  { mouse: "Click the two arrows in a merge", touch: "Tap the two arrows in a merge", what: "Switch which folder stays", parts: ["dialogs"], who: "changes" },
+
+  // ---- More pages ----
+  { mouse: "Click a page in More", touch: "Tap a page in More", what: "Open it", parts: ["more"], page: "More" },
+  { mouse: "Click Scan now, Pause now or Resume", touch: "Tap Scan now, Pause now or Resume", what: "Start, pause or go on with the scan", parts: ["more"], page: "Overview" },
+  { mouse: "Click Protect on a copy", touch: "Tap Protect on a copy", what: "Never suggest removing that copy", parts: ["more"], page: "A finding" },
+  { mouse: "Click the copy button", touch: "Tap the copy button", what: "Copy the path, the link or the command beside it", parts: ["more"], page: "A finding, People, Spot-check" },
+  { mouse: "Click OK or Wrong on a row", touch: "Tap OK or Wrong on a row", what: "Mark the finding checked by hand", parts: ["more"], page: "Spot-check" },
+  { mouse: "Click the copy you would keep", touch: "Tap the copy you would keep", what: "Pick it", parts: ["more"], page: "Trust test" },
+  { mouse: "Click Remove on a row", touch: "Tap Remove on a row", what: "Remove the mark (it asks first)", parts: ["more"], page: "Protected, Leave alone" },
+];

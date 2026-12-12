@@ -22,9 +22,11 @@ pub mod journal;
 pub mod leftovers;
 pub mod manifest;
 pub mod mirror;
+pub mod ops;
 pub mod plan;
 pub mod purge;
 pub mod recover;
+pub mod reindex;
 pub mod run;
 pub mod snap;
 pub mod spot;
@@ -119,7 +121,7 @@ impl Who {
     }
 }
 
-fn trim_slashes(p: &[u8]) -> &[u8] {
+pub(crate) fn trim_slashes(p: &[u8]) -> &[u8] {
     let start = p.iter().position(|b| *b != b'/').unwrap_or(p.len());
     let end = p.iter().rposition(|b| *b != b'/').map_or(start, |e| e + 1);
     &p[start..end.max(start)]
@@ -168,7 +170,25 @@ pub struct Engine {
     pub config: Config,
     pub clock: Arc<dyn Clock>,
     pub history: History,
+    /// When the settling scan is due after the last instant change of the Archive (03 section
+    /// 8, 04 E): 60 seconds after it, in the engine's clock; 0 when none is due.
+    settle_at: std::sync::atomic::AtomicI64,
+    /// What holds the lock in this program now, for the words of a refusal (security review
+    /// 3a NIT 5): "the change", "the Undo"; none for a Safe Bin run.
+    holder: std::sync::Mutex<Option<&'static str>>,
 }
+
+/// While it lives, the lock's holder is named (`Engine::holding`).
+pub struct Holding<'a>(&'a Engine);
+
+impl Drop for Holding<'_> {
+    fn drop(&mut self) {
+        *self.0.holder.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// The settling scan follows the last instant change of the Archive after this many seconds.
+pub const SETTLE_AFTER: i64 = 60;
 
 /// Held while anything in the Safe Bin changes, by this program or another on the same index.
 pub struct Lock {
@@ -181,7 +201,47 @@ impl Engine {
             history: History::new(&config.data_dir),
             config: config.clone(),
             clock,
+            settle_at: std::sync::atomic::AtomicI64::new(0),
+            holder: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Names what holds the lock now, until the guard is let go.
+    pub fn holding(&self, what: &'static str) -> Holding<'_> {
+        *self.holder.lock().unwrap_or_else(|e| e.into_inner()) = Some(what);
+        Holding(self)
+    }
+
+    /// The words when the lock is held by something else.
+    pub fn busy_words(&self) -> String {
+        match *self.holder.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some(what) => {
+                format!("Wait for {what} TidyDrive is making now to finish, then try again.")
+            }
+            None => "Wait for the move to the Safe Bin to finish, then try again.".into(),
+        }
+    }
+
+    /// An instant action changed the Archive: the settling scan is due `SETTLE_AFTER` seconds
+    /// from now, unless another action comes first and moves it on.
+    pub fn changed_now(&self) {
+        self.settle_at.store(
+            self.now() + SETTLE_AFTER,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+
+    /// Whether the settling scan of instant actions is due now; it is then no longer due (the
+    /// caller queues it). A later action makes it due again.
+    pub fn settle_due(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        let at = self.settle_at.load(Ordering::SeqCst);
+        at > 0
+            && self.now() >= at
+            && self
+                .settle_at
+                .compare_exchange(at, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
     }
 
     pub fn now(&self) -> i64 {
@@ -202,15 +262,30 @@ impl Engine {
         Refusal::not_allowed(format!("That is not in your folders. {}", self.ask_owner())).into()
     }
 
-    pub fn lock(&self) -> Result<Lock> {
+    fn lock_file(&self) -> Result<std::fs::File> {
         let path: PathBuf = self.config.data_dir.join("safebin.lock");
-        let file = std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)
-            .context("cannot open the Safe Bin lock")?;
+            .context("cannot open the Safe Bin lock")
+    }
+
+    pub fn lock(&self) -> Result<Lock> {
+        let file = self.lock_file()?;
         rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)?;
         Ok(Lock { _file: file })
+    }
+
+    /// The lock, when nothing else holds it now; None when something does (design review of
+    /// the handover #15: an instant action never waits behind a long Safe Bin run).
+    pub fn try_lock(&self) -> Result<Option<Lock>> {
+        let file = self.lock_file()?;
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(Some(Lock { _file: file })),
+            Err(rustix::io::Errno::WOULDBLOCK) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// The index, when it opens and reads; None when it is damaged. A lost index is made

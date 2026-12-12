@@ -15,7 +15,7 @@ cargo clippy --locked --bins -- -D warnings
 say "release build"; cargo build --release --locked --examples --bins
 say "tests"; cargo test --locked --features testing
 say "a release build has no test clock and no failpoints"
-if grep -qa 'TIDYDRIVE_FAILPOINT\|TIDYDRIVE_FAKE_NOW_FILE\|TIDYDRIVE_FAKE_FREE\|TIDYDRIVE_FAKE_MOUNT\|TIDYDRIVE_TEST_ABORT\|TIDYDRIVE_NO_CLONE\|failpoint ' target/release/tidydrive; then echo "PROBLEM: test hooks in the release build"; exit 1; fi
+if grep -qa 'TIDYDRIVE_FAILPOINT\|TIDYDRIVE_FAKE_NOW_FILE\|TIDYDRIVE_FAKE_FREE\|TIDYDRIVE_FAKE_MOUNT\|TIDYDRIVE_TEST_ABORT\|TIDYDRIVE_NO_CLONE\|TIDYDRIVE_FAILSTEP\|failpoint ' target/release/tidydrive; then echo "PROBLEM: test hooks in the release build"; exit 1; fi
 echo "release build: ok"
 say "snapshot helper"; sh scripts/test-snapshot-helper.sh deploy/tidydrive-snap
 say "read-only mount"; scripts/test-ro-mount.sh target/release/examples/plant target/release/tidydrive

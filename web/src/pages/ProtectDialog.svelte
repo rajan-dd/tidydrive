@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { key } from "../keytable";
   import { get, problemText, send, type Copy, type MarkKind, type ProtectAnswer } from "../api";
   import { MARKS } from "../words";
   import Icon from "./Icon.svelte";
@@ -70,7 +71,7 @@
     {/if}
     {#if problem}<p class="notice" role="alert">{problem}</p>{/if}
     <div class="buttons end">
-      <button type="button" class="quiet" data-key="Esc" onclick={() => dialog?.close()}>Cancel</button>
+      <button type="button" class="quiet" data-key={key("dialog-close")} onclick={() => dialog?.close()}>Cancel</button>
       <button class="protect" disabled={busy}><Icon name="lock" />{busy ? "Protecting..." : "Protect"}</button>
     </div>
   </form>

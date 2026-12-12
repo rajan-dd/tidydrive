@@ -639,6 +639,7 @@ header .safety span { overflow: hidden; text-overflow: ellipsis; }
 button.bar-button { position: relative; width: 2.3rem; min-height: 2.3rem; padding: 0; flex: none; color: var(--ink); }
 button.bar-button[data-key]::after, button.bar-button::after { content: attr(data-tip); position: absolute; top: calc(100% + 0.4rem); right: 0; z-index: 9; display: none; width: max-content; max-width: min(24rem, 80vw); padding: 0.45rem 0.65rem; border: 0; border-radius: 8px; background: var(--ink); color: var(--card); font: 600 0.82rem/1.4 system-ui, sans-serif; text-align: left; white-space: normal; opacity: 1; pointer-events: none; }
 button.bar-button:hover::after, button.bar-button:focus-visible::after { display: block; }
+button.bar-button[aria-expanded="true"]::after { display: none; }
 button.rail[data-key]::after { content: attr(data-tip); }
 main { max-width: none; width: 100%; padding: 0.5rem 0.75rem 1rem; }
 main .lead { display: none; }
@@ -922,6 +923,14 @@ button.ib.sm { min-height: 1.9rem; padding: 0 0.55rem; font-size: 0.84rem; borde
 button.ib.q { border-color: transparent; background: none; color: var(--accent); }
 button.ib:disabled { opacity: 0.55; cursor: not-allowed; }
 button.ib[data-tip]:hover::after { content: attr(data-tip); position: absolute; top: calc(100% + 0.35rem); right: 0; z-index: 9; width: max-content; padding: 0.35rem 0.55rem; border-radius: 8px; background: var(--ink); color: var(--card); font-size: 0.8rem; }
+/* An icon button with a key says its key in its tooltip (from keytable.ts), not beside the icon. */
+button.ib[data-key]::after { content: none; }
+button.ib[data-key][data-tip]:hover::after { content: attr(data-tip); border: 0; opacity: 1; font: 600 0.8rem/1.35 system-ui, sans-serif; }
 button.ib[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
 .spin { width: 0.85rem; height: 0.85rem; border-radius: 999px; border: 2px solid var(--accent-soft); border-top-color: var(--accent); animation: spin 0.9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+
+/* A short list inside a dialog or a Plan (one copy for every page). */
+.small-list { margin: 0.4rem 0; display: grid; gap: 0; max-height: min(16rem, 34dvh); overflow: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--sunk); }
+.small-list li { padding: 0.25rem 0.6rem !important; border-bottom: 1px solid var(--line); font-size: 0.92rem; }
+.small-list li:last-child { border-bottom: 0; }

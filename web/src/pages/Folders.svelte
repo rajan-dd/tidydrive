@@ -1,6 +1,7 @@
 <script lang="ts">
+  import { aria, key, match, tip, keyWords } from "../keytable";
   import { get, placeQuery, problemText, send, type PlaceList, type PlaceRow, type PlaceTree, type CopyJob, type CopyPlanAnswer, type MainPreview, type MainSet, type MarkWord, type Me, type MoveOutcome, type PersonNote, type Proof, type Roll, type TreeAnswer, type TreeFile, type TreeNode, type TreeRow, type TreeRows } from "../api";
-  import { light } from "../live";
+  import { light, lightNames } from "../live";
   import { count, dateWords, folderSaid, markName, place, plural, said, size } from "../words";
   import { copying, ended, pickUp, STEP_WORDS } from "../copyjob.svelte";
   import CopyPlan from "./CopyPlan.svelte";
@@ -15,6 +16,8 @@
   import { otherChanges } from "../decide";
   import { archiveKey, hexKey, selection, type TickRef } from "../selection.svelte";
   import { leftWords, places, stateWords } from "../places.svelte";
+  import { archiveRef, fromTicks, ops, thingsOf, type Chosen } from "../ops.svelte";
+  import FileTools from "./FileTools.svelte";
 
   // The first screen: the tree with one mark for each folder on the left, what is in the folder
   // in the middle, and the proof on the right. One line at the bottom says what just happened
@@ -186,6 +189,34 @@
     location.hash = `#/folders/${id}`;
   }
 
+  // ---- The file actions (Stage 3a): on the ticks, else the file shown, else the folder shown ----
+  const mayChange = $derived(me.owner && placeId === null && !!current);
+  const chosen = $derived.by((): Chosen | null => {
+    const ticks = fromTicks();
+    if (ticks === "elsewhere") return null;
+    if (ticks) return ticks;
+    if (file && file.state !== "binned") return { things: [archiveRef("file", file.id)], n: 1, words: `'${file.name}'`, name: file.name };
+    if (current && !current.top) return { things: [archiveRef("folder", current.folder.id)], n: 1, words: `'${current.folder.name}'`, name: current.folder.name };
+    return null;
+  });
+  /** After an action: the folders on screen are read again; the file shown may have gone. */
+  function changed(names: string[] = []) {
+    file = null;
+    void again().then(() => lightNames(names));
+  }
+  function moveIt() {
+    if (!chosen || !current) return;
+    ops.ask({ action: "move", ...thingsOf(chosen), words: chosen.words, start: current.folder.id, after: (names) => { selection.clear(); changed(names); } });
+  }
+  function renameIt() {
+    if (!chosen || chosen.n !== 1) return;
+    ops.ask({ action: "rename", ...thingsOf(chosen), words: chosen.words, name: chosen.name, after: (names) => { selection.clear(); changed(names); } });
+  }
+  function makeNew(action: "new_folder" | "new_file") {
+    if (!current) return;
+    ops.ask({ action, to: archiveRef("folder", current.folder.id), words: "", toWords: current.top ? places.name("archive") : current.crumbs.map((c) => c.name).join(" > "), after: changed });
+  }
+
   // ---- Copy into a Main folder, and Merge ----
 
   /** A second folder, chosen with Ctrl+click or after "Merge with another folder…". */
@@ -315,10 +346,11 @@
   });
 
   function onTreeKey(event: KeyboardEvent, n: TreeNode) {
-    if (event.key === "ArrowRight" && n.more && !open.has(n.id)) {
+    const k = match(event, "tree");
+    if (k === "tree-show" && n.more && !open.has(n.id)) {
       toggle(n.id);
       event.preventDefault();
-    } else if (event.key === "ArrowLeft" && open.has(n.id)) {
+    } else if (k === "tree-hide" && open.has(n.id)) {
       toggle(n.id);
       event.preventDefault();
     }
@@ -557,8 +589,9 @@
 
   /** A row's keys: Enter opens it, Space ticks it (10 A). */
   function rowKey(e: KeyboardEvent, open: (() => void) | null, tickIt?: () => void) {
-    if (e.key === "Enter" && open) open();
-    else if (e.key === " " && tickIt) {
+    const k = match(e, "tree");
+    if (k === "tree-open" && open) open();
+    else if (k === "tree-tick" && tickIt) {
       e.preventDefault();
       tickIt();
     }
@@ -633,10 +666,11 @@
   }
 
   function onPageKey(event: KeyboardEvent) {
-    if (event.key === "Escape" && decide) {
+    const stop = match(event, "folders") === "folders-stop";
+    if (stop && decide) {
       decide = null;
       event.preventDefault();
-    } else if (event.key === "Escape" && (picking || pair) && !copyFor) {
+    } else if (stop && (picking || pair) && !copyFor) {
       picking = false;
       pair = null;
       event.preventDefault();
@@ -653,8 +687,12 @@
   Nothing moves without a Plan.
 </p>
 
+{#snippet fileTools()}
+  <FileTools {chosen} nothing="Tick something, or open a folder or a file." moveWords={`Move ${chosen?.words ?? ""} into a folder you pick`} move={moveIt} rename={renameIt} make={makeNew} />
+{/snippet}
+
 {#snippet tickAllButton()}
-  <button class="small quiet tick-all" data-key="Alt+A" aria-label="Tick all" title="Tick everything in this folder · Alt+A" onclick={tickAll}><Icon name="checks" /><span class="tick-word">Tick all</span></button>
+  <button class="small quiet tick-all" data-key={key("tick-all")} aria-label="Tick all" title={tip("tick-all", "Tick everything in this folder")} onclick={tickAll}><Icon name="checks" /><span class="tick-word">Tick all</span></button>
 {/snippet}
 
 {#each notes as n (n.id)}
@@ -676,7 +714,7 @@
       </div>
       <span class="sp"></span>
       <button class="ib" aria-pressed={bySize} data-tip={bySize ? "Sorted by size of copies" : "Sorted by name"} aria-label={bySize ? "Sort by name" : "Sort by size of copies"} onclick={() => { bySize = !bySize; save(); }}><Icon name="tools" /></button>
-      {#if me.everything}<button class="ib" data-tip="Find a folder or file · Ctrl+K" aria-label="Find a folder or file" onclick={() => (palette = true)}><Icon name="search" /></button>{/if}
+      {#if me.everything}<button class="ib" data-key={key("find")} data-tip={tip("find", "Find a folder or file")} aria-label="Find a folder or file" aria-keyshortcuts={aria("find")} onclick={() => (palette = true)}><Icon name="search" /></button>{/if}
     </div>
     {#if summary}
       <div class="prog">
@@ -708,7 +746,7 @@
           data-node={n.id}
           style:padding-left={`${0.4 + l.depth * 1.35}rem`}
           onclick={(e) => onRow(n, e)}
-          onkeydown={(e) => { if (e.key === "Enter") go(n.id); else onTreeKey(e, n); }}
+          onkeydown={(e) => { if (match(e, "tree") === "tree-open") go(n.id); else onTreeKey(e, n); }}
         >
           <button class="cv" tabindex="-1" aria-label={open.has(n.id) ? "Close" : "Open"} disabled={!n.more} onclick={(e) => toggle(n.id, e)}>
             {#if n.more}<svg viewBox="0 0 24 24" aria-hidden="true"><path d={open.has(n.id) ? "M6 9l6 6 6-6" : "M9 6l6 6-6 6"} /></svg>{/if}
@@ -743,7 +781,7 @@
           title={d.open ? `${d.name}${d.writable ? "" : " · read-only"}` : stateWords(d) || "It cannot be opened now."}
           style:padding-left="0.4rem"
           onclick={() => d.open && goDrive(d.id)}
-          onkeydown={(e) => { if (e.key === "Enter" && d.open) goDrive(d.id); else if ((e.key === "ArrowRight" && !driveOpen[k]) || (e.key === "ArrowLeft" && driveOpen[k])) { if (d.open) toggleDrive(d.id, ""); e.preventDefault(); } }}
+          onkeydown={(e) => { const t = match(e, "tree"); if (t === "tree-open" && d.open) goDrive(d.id); else if ((t === "tree-show" && !driveOpen[k]) || (t === "tree-hide" && driveOpen[k])) { if (d.open) toggleDrive(d.id, ""); e.preventDefault(); } }}
         >
           <button class="cv" tabindex="-1" aria-label={driveOpen[k] ? "Close" : "Open"} disabled={!d.open} onclick={(e) => toggleDrive(d.id, "", e)}>
             {#if d.open}<svg viewBox="0 0 24 24" aria-hidden="true"><path d={driveOpen[k] ? "M6 9l6 6 6-6" : "M9 6l6 6-6 6"} /></svg>{/if}
@@ -766,7 +804,7 @@
               data-row
               style:padding-left={`${0.4 + l.depth * 1.35}rem`}
               onclick={() => { if (l.more && !driveOpen[lk]) toggleDrive(d.id, l.rel); goDrive(d.id, l.rel); }}
-              onkeydown={(e) => { if (e.key === "Enter") goDrive(d.id, l.rel); else if (l.more && ((e.key === "ArrowRight" && !driveOpen[lk]) || (e.key === "ArrowLeft" && driveOpen[lk]))) { toggleDrive(d.id, l.rel); e.preventDefault(); } }}
+              onkeydown={(e) => { const t = match(e, "tree"); if (t === "tree-open") goDrive(d.id, l.rel); else if (l.more && ((t === "tree-show" && !driveOpen[lk]) || (t === "tree-hide" && driveOpen[lk]))) { toggleDrive(d.id, l.rel); e.preventDefault(); } }}
             >
               <button class="cv" tabindex="-1" aria-label={driveOpen[lk] ? "Close" : "Open"} disabled={!l.more} onclick={(e) => toggleDrive(d.id, l.rel, e)}>
                 {#if l.more}<svg viewBox="0 0 24 24" aria-hidden="true"><path d={driveOpen[lk] ? "M6 9l6 6 6-6" : "M9 6l6 6-6 6"} /></svg>{/if}
@@ -1133,7 +1171,7 @@
   </aside>
 </div>
 
-<ActionBar {me} acted={() => void again()} />
+<ActionBar {me} acted={() => void again()} tools={mayChange ? fileTools : undefined} hint={chosen ? `Nothing ticked: Rename and Move work on ${chosen.words}.` : "Nothing ticked: open a folder or a file to rename or move it."} />
 
 <div class="st">
   {#if summary?.next && !viewer && !onDrive}
@@ -1193,7 +1231,7 @@
 {/if}
 
 {#if palette}
-  <Palette commands={[{ name: "Tick all", key: "Alt+A", run: tickAll }, { name: "Clear ticks", key: "Alt+U", run: () => selection.clear() }]} found={(f) => { palette = false; go(f.kind === "folder" ? f.id : f.dir); }} close={() => (palette = false)} />
+  <Palette commands={[{ name: "Tick all", key: keyWords("tick-all"), run: tickAll }, { name: "Clear ticks", key: keyWords("clear-marks"), run: () => selection.clear() }]} found={(f) => { palette = false; go(f.kind === "folder" ? f.id : f.dir); }} close={() => (palette = false)} />
 {/if}
 
 <style>

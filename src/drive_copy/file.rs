@@ -9,9 +9,9 @@ use super::*;
 #[allow(clippy::too_many_arguments)]
 pub(super) fn one_file(
     drive: &Folder,
-    root: &Folder,
-    target: &Folder,
+    park: &Folder,
     target_path: &[u8],
+    maker: &Maker,
     parts: &Parts,
     it: &Item,
     known: Option<&Known>,
@@ -76,7 +76,7 @@ pub(super) fn one_file(
             Err(e) => return refuse(format!("{shown}: cannot be read ({e})")),
         }
     };
-    let free = free_space(target).unwrap_or(i64::MAX);
+    let free = free_space(park).unwrap_or(i64::MAX);
     if free < st.size.saturating_add(KEEP_FREE) {
         return Err(Refusal::not_allowed(format!(
             "the Archive is nearly full ({} free)",
@@ -84,10 +84,11 @@ pub(super) fn one_file(
         ))
         .into());
     }
-    let file_mode = target.stat_self().map(|s| s.mode & 0o666).unwrap_or(0o644) | 0o600;
-    // The part-file sits at the top of the job's folder; folders are made only for a keeper.
-    let (part, written) = match parts.make(&src, target, &it.n.to_string(), file_mode, st.mtime_ns)
-    {
+    let file_mode = park.stat_self().map(|s| s.mode & 0o666).unwrap_or(0o644) | 0o600;
+    // The part-file sits in the deepest folder of the target that is there already; the
+    // target and the folders below it are made only for a file that is kept, as it is about
+    // to arrive (3a must-fix d): a copy that brings nothing makes no folder.
+    let (part, written) = match parts.make(&src, park, &it.n.to_string(), file_mode, st.mtime_ns) {
         Ok(made) => made,
         Err(e) if e.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOSPC) => {
             return Err(Refusal::not_allowed("the Archive is full").into());
@@ -95,7 +96,7 @@ pub(super) fn one_file(
         Err(e) => return Err(anyhow!("{shown}: cannot be copied ({e})")),
     };
     let gone = |why: String| -> Result<Outcome> {
-        parts.drop(target, &part);
+        parts.drop(park, &part);
         refuse(why)
     };
     let after = from_dir.stat(&name).ok();
@@ -119,12 +120,12 @@ pub(super) fn one_file(
         let found = match archive.find(st.size, &written, among.as_ref(), gate) {
             Ok(f) => f,
             Err(e) => {
-                parts.drop(target, &part);
+                parts.drop(park, &part);
                 return Err(e);
             }
         };
         if let Some(at) = found {
-            parts.drop(target, &part);
+            parts.drop(park, &part);
             return Ok(Outcome {
                 n: it.n,
                 state: "have",
@@ -135,14 +136,14 @@ pub(super) fn one_file(
         }
     }
     // New: the copy is read back from the Archive and compared before it gets its name.
-    let back = match part.open(target) {
+    let back = match part.open(park) {
         Ok(fd) => fd,
         Err(e) => return gone(format!("{shown}: cannot read the copy back ({e})")),
     };
     let got = match hash_fd(&back, gate) {
         Ok(h) => h,
         Err(e) => {
-            parts.drop(target, &part);
+            parts.drop(park, &part);
             return Err(e);
         }
     };
@@ -152,10 +153,10 @@ pub(super) fn one_file(
         ));
     }
     let dir_rel = above.join(&b'/');
-    let dir = match make_folders(root, &dir_rel, Some(target)) {
+    let dir = match maker.folder(&crate::paths::join(target_path, &dir_rel)) {
         Ok(d) => d,
         Err(e) => {
-            parts.drop(target, &part);
+            parts.drop(park, &part);
             return Err(e);
         }
     };
@@ -174,7 +175,7 @@ pub(super) fn one_file(
                         .and_then(|fd| hash_fd(&fd, gate).ok())
                         .is_some_and(|h| h == written);
                     if same {
-                        parts.drop(target, &part);
+                        parts.drop(park, &part);
                         // In the job's own new folder it is this file, copied before a
                         // restart. In a folder the person picked it may be theirs: it is
                         // counted as there already, not as copied (safety review 2b NIT 5).
@@ -199,8 +200,8 @@ pub(super) fn one_file(
             }
         }
     }
-    if let Err(e) = part.name_as(target, &dir, &final_name, "drive_copy_rename") {
-        parts.drop(target, &part);
+    if let Err(e) = part.name_as(park, &dir, &final_name, "drive_copy_rename") {
+        parts.drop(park, &part);
         return Err(anyhow!("{shown}: cannot be named ({e})"));
     }
     Ok(Outcome {
@@ -225,16 +226,20 @@ pub(super) fn one_file(
 /// be opened or the file system refuses, the note stays and this is an error, so the next
 /// start tries again (safety review 2b #3).
 pub(super) fn clean_parts(conn: &Connection, root: &Folder, id: i64, target: &[u8]) -> Result<()> {
-    let (name, dev, ino): (Option<Vec<u8>>, Option<i64>, Option<i64>) = conn.query_row(
-        "SELECT part_name,part_dev,part_ino FROM drive_copies WHERE id=?1",
+    let (name, dev, ino, at): (Option<Vec<u8>>, Option<i64>, Option<i64>, Option<Vec<u8>>) = conn
+        .query_row(
+        "SELECT part_name,part_dev,part_ino,part_dir FROM drive_copies WHERE id=?1",
         [id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
     if let (Some(name), Some(dev), Some(ino)) = (name, dev, ino) {
-        let dir = root.open_names(&split_all(target)).map_err(|e| {
+        // The folder the part-file was made in, as written down; a copy from before this
+        // version made it at the top of its target.
+        let folder = at.as_deref().unwrap_or(target);
+        let dir = root.open_names(&split_all(folder)).map_err(|e| {
             anyhow!(
                 "the folder {} cannot be opened ({e}), and a part-file of TidyDrive may still be in it",
-                lossy(target)
+                lossy(folder)
             )
         })?;
         Part { name, dev, ino }
@@ -270,24 +275,73 @@ pub fn clean_left_parts(conn: &Connection, engine: &Engine) -> Result<()> {
     Ok(())
 }
 
-/// Makes the folders of `path` below the root that are missing, each like the folder above it.
-pub(super) fn make_folders(root: &Folder, path: &[u8], start: Option<&Folder>) -> Result<Folder> {
-    let names = split_all(path);
-    let mut at = match start {
-        Some(f) => f.open_self(),
-        None => root.open_self(),
-    }
-    .map_err(|e| anyhow!("cannot open the Archive: {e}"))?;
-    for name in names {
-        if at.stat_maybe(&name).map_err(|e| anyhow!("{e}"))?.is_none() {
-            let st = at.stat_self().map_err(|e| anyhow!("{e}"))?;
-            at.make_folder(&name, st.mode | 0o700)
-                .map_err(|e| anyhow!("cannot make the folder {}: {e}", lossy(&name)))?;
-            let _ = at.set_folder_owner_mode(&name, st.mode & 0o7777, st.uid, st.gid);
+/// Makes the folders of a copy's target that are missing, each written down with the copy:
+/// its path before it is made, its device and inode once it is there (3a must-fix a, ruling
+/// Q(f) term 2), so they are the copy's own also after a restart (`Landing::made_by`). A name
+/// someone else made meanwhile is used, never taken for the copy's own (M6: EEXIST is an
+/// error of `make_new_folder`). The record is not in `dirs` or `files`.
+pub(super) struct Maker<'a> {
+    pub(super) conn: &'a Connection,
+    pub(super) job: i64,
+    pub(super) root: &'a Folder,
+}
+
+impl Maker<'_> {
+    pub(super) fn folder(&self, path: &[u8]) -> Result<Folder> {
+        let mut at = self
+            .root
+            .open_self()
+            .map_err(|e| anyhow!("cannot open the Archive: {e}"))?;
+        let mut so_far: Vec<u8> = Vec::new();
+        for name in split_all(path) {
+            so_far = crate::paths::join(&so_far, &name);
+            if at.stat_maybe(&name).map_err(|e| anyhow!("{e}"))?.is_none() {
+                let st = at.stat_self().map_err(|e| anyhow!("{e}"))?;
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO drive_copy_folders(copy,path,dev,ino) VALUES(?1,?2,NULL,NULL)",
+                    params![self.job, so_far],
+                )?;
+                match disk::make_new_folder(&at, &name, st.mode | 0o700) {
+                    Ok(()) => {
+                        let _ = at.set_folder_owner_mode(&name, st.mode & 0o7777, st.uid, st.gid);
+                        let made = at.stat(&name).map_err(|e| anyhow!("{e}"))?;
+                        self.conn.execute(
+                            "UPDATE drive_copy_folders SET dev=?3, ino=?4 WHERE copy=?1 AND path=?2",
+                            params![self.job, so_far, made.dev, made.ino],
+                        )?;
+                    }
+                    // Made by someone else just now: it is used, but it is not the copy's own.
+                    Err(rustix::io::Errno::EXIST) => {}
+                    Err(e) => {
+                        return Err(anyhow!("cannot make the folder {}: {e}", lossy(&name)));
+                    }
+                }
+            }
+            at = at
+                .open(&name)
+                .map_err(|e| anyhow!("cannot open the folder {}: {e}", lossy(&name)))?;
         }
-        at = at
-            .open(&name)
-            .map_err(|e| anyhow!("cannot open the folder {}: {e}", lossy(&name)))?;
+        Ok(at)
     }
-    Ok(at)
+}
+
+/// The deepest folder at or above `path` that is there now, and its path: where a copy's
+/// part-files wait while the target itself may not be made yet (3a must-fix d).
+pub(super) fn deepest_there(root: &Folder, path: &[u8]) -> Result<(Folder, Vec<u8>)> {
+    let names = split_all(path);
+    let mut at = root
+        .open_self()
+        .map_err(|e| anyhow!("cannot open the Archive: {e}"))?;
+    let mut so_far: Vec<u8> = Vec::new();
+    for name in names {
+        match at.open(&name) {
+            Ok(next) => {
+                at = next;
+                so_far = crate::paths::join(&so_far, &name);
+            }
+            Err(rustix::io::Errno::NOENT) => break,
+            Err(e) => return Err(anyhow!("cannot open the folder {}: {e}", lossy(&name))),
+        }
+    }
+    Ok((at, so_far))
 }

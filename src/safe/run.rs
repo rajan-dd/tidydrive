@@ -209,6 +209,12 @@ impl Engine {
             Err(e) => return not_begun(e),
         };
         bin.sync().ok();
+        // Where the renames file ends now: the renames after this are the batch's to follow.
+        let renames_at = match bin.stat(manifest::RENAMES) {
+            Ok(st) => Some(st.size as u64),
+            Err(rustix::io::Errno::NOENT) => Some(0),
+            Err(_) => None,
+        };
         let mut bd = BatchDir {
             dir,
             batch: manifest::Batch {
@@ -220,6 +226,7 @@ impl Engine {
                 items: Default::default(),
                 bad_lines: 0,
                 closed: false,
+                renames_at,
             },
         };
         // The whole Plan goes into the manifest before anything moves. When that cannot be
@@ -232,6 +239,7 @@ impl Engine {
                 by: who.key(),
                 plan: plan_id.into(),
                 root_dev,
+                renames_at,
             })?;
             let mut n: u32 = 0;
             let mut numbered = Vec::new();
@@ -392,7 +400,7 @@ impl Engine {
                 }
                 let look = Look {
                     now: self.now(),
-                    not_recent: true,
+                    not_recent: body.ask != plan::UNDO_MADE,
                     not_in_use: true,
                     shield: Some((&shield, path.clone())),
                     dev: Some(root_dev),
@@ -518,6 +526,11 @@ impl Engine {
         if body.only_copy {
             text.push_str(" It was the only copy, so it stays until it is deleted by hand.");
         }
+        if let Some((_, what)) = &body.undo_of {
+            text = format!(
+                "{who_name} undid making {what}: it is in the Safe Bin, until it is deleted by hand. Put back makes it again."
+            );
+        }
         out.text = text.clone();
         self.log(
             Some(conn),
@@ -532,6 +545,9 @@ impl Engine {
                 "bytes": out.bytes,
                 "retention_days": body.retention_days,
                 "restore_point": out.restore_point,
+                // The Undo of something made: not one of the person's moves (safety NIT 9).
+                "undo": body.ask == plan::UNDO_MADE,
+                "of": body.undo_of.as_ref().map(|u| u.0),
             }),
         )?;
         // After the History line: a stop between the two gives the line twice, never not at all.

@@ -105,6 +105,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(crate::web_copy::routes())
         .merge(crate::web_drives::routes())
         .merge(crate::web_files::routes())
+        .merge(crate::web_ops::routes())
         .merge(crate::web_safe::routes())
         .route("/api/spotcheck", get(spot_checks))
         .route("/api/spotcheck/new", post(new_spot_checks))

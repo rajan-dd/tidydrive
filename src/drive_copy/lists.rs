@@ -6,11 +6,16 @@ use super::*;
 /// planned the copy may read in them.
 pub(super) struct Lists<'a> {
     pub(super) parts: &'a Parts<'a>,
-    pub(super) target: &'a Folder,
+    pub(super) root: &'a Folder,
+    /// The folder the copy goes into, below the root.
+    pub(super) target: &'a [u8],
     pub(super) paths: ArchivePaths,
     /// For a picked folder: the lists go to this folder of the data folder instead, so nothing
     /// unexpected appears among the person's files (03 section 13).
     pub(super) data: Option<std::path::PathBuf>,
+    /// Where the lists go when the copy made no folder, as nothing arrived (3a must-fix d):
+    /// the same folder of the data folder, offered on the Drives page.
+    pub(super) kept: std::path::PathBuf,
 }
 
 /// Where the lists of a copy into a picked folder are kept: `<data_dir>/drive-copies/<id>/`.
@@ -20,13 +25,33 @@ pub fn list_path(config: &crate::config::Config, id: i64) -> std::path::PathBuf 
 
 /// One list, into the tree or the data folder.
 fn put(lists: &Lists, name: &str, text: &str) -> Result<()> {
+    let in_data = |dir: &std::path::Path| -> Result<()> {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(dir.join(name), text)?;
+        Ok(())
+    };
     match &lists.data {
-        Some(dir) => {
-            std::fs::create_dir_all(dir)?;
-            std::fs::write(dir.join(name), text)?;
-            Ok(())
-        }
-        None => write_list(lists.parts, lists.target, name, text),
+        Some(dir) => in_data(dir),
+        None => match lists.root.open_names(&split_all(lists.target)) {
+            Ok(target) => {
+                // Lists kept before a restart, when the folder was not made yet, no longer hold.
+                lists.parts.conn.execute(
+                    "UPDATE drive_copies SET lists_kept=0 WHERE id=?1",
+                    [lists.parts.job],
+                )?;
+                write_list(lists.parts, &target, name, text)
+            }
+            // No folder was made, as nothing arrived: the lists are not a reason to make one.
+            Err(rustix::io::Errno::NOENT) => {
+                in_data(&lists.kept)?;
+                lists.parts.conn.execute(
+                    "UPDATE drive_copies SET lists_kept=1 WHERE id=?1",
+                    [lists.parts.job],
+                )?;
+                Ok(())
+            }
+            Err(e) => Err(anyhow!("cannot open the folder of the copy: {e}")),
+        },
     }
 }
 

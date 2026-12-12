@@ -297,7 +297,7 @@ impl Engine {
             count(body.files, "file", "files")
         );
         let earlier: i64 = conn.query_row(
-            "SELECT count(*) FROM history WHERE kind='moved' AND who=?1",
+            "SELECT count(*) FROM history WHERE kind='moved' AND who=?1 AND coalesce(json_extract(detail,'$.undo'),0)=0",
             [who.name(self.owner())],
             |r| r.get(0),
         )?;

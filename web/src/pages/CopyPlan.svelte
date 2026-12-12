@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { key, match } from "../keytable";
   import { get, problemText, send, type CopyJob, type CopyPlanAnswer, type MainChoice, type Me } from "../api";
   import { copying, ended, follow, STEP_WORDS, stepsOf } from "../copyjob.svelte";
   import { count, dateWords, plural, said, size } from "../words";
@@ -226,7 +227,7 @@
                 {/each}
                 {#if naming}
                   <!-- svelte-ignore a11y_autofocus -->
-                  <input class="own" bind:value={custom} autofocus placeholder="A new name" aria-label="A new name" onkeydown={(e) => { if (e.key === "Enter") { e.preventDefault(); useCustom(); } else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); naming = false; } }} onblur={useCustom} />
+                  <input class="own" bind:value={custom} autofocus placeholder="A new name" aria-label="A new name" onkeydown={(e) => { if (match(e, "name") === "name-use") { e.preventDefault(); useCustom(); } else if (match(e, "name") === "name-stop") { e.preventDefault(); e.stopPropagation(); naming = false; } }} onblur={useCustom} />
                 {:else}
                   <button type="button" class="chip quiet" onclick={() => { custom = wanted; naming = true; }}>Another name…</button>
                 {/if}
@@ -333,7 +334,7 @@
       </div>
 
       <footer class="bar">
-        <button type="button" class="quiet" data-key="Esc" onclick={() => dialog?.close()}>Not now</button>
+        <button type="button" class="quiet" data-key={key("dialog-close")} onclick={() => dialog?.close()}>Not now</button>
         <button class="go" disabled={busy || making || !plan || !typedOk || (plan?.files === 0 && !merge)}>
           <Icon name={merge ? "merge" : "gather"} />{busy ? "Starting…" : plan?.files === 0 && !merge ? "Nothing to copy" : (plan?.button ?? (merge ? "Merge" : "Copy"))}
         </button>

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { key } from "../keytable";
   import { get, problemText, send, type LeftAlone, type ProtectAnswer } from "../api";
   import { place, plural, ruleWords, size, when } from "../words";
   import Chip from "./Chip.svelte";
@@ -88,7 +89,7 @@
     {#if formProblem}<Notice text={formProblem} />{/if}
     <div class="toolbar foot-form">
       <label class="inline">Why <input required maxlength="40" placeholder="program data" bind:value={label} /></label>
-      <button class="small grow" data-key="Enter" disabled={busy || !chosen}>
+      <button class="small grow" data-key={key("leave-add")} disabled={busy || !chosen}>
         <Icon name="leave" /><span class="path">{chosen ? `Leave ${place(chosen.path)} alone` : "Choose a folder above"}</span>
       </button>
     </div>
@@ -104,7 +105,7 @@
               {#if !r.there}<Chip icon="warn" tone="bad" text="Not found any more" />{/if}
               <span class="name"><b class="path">{place(r.path)}</b> <span class="muted">{plural(r.files, "file", "files")}, {size(r.bytes)} · set by {r.setBy}, {when(r.created)}</span></span>
               <span class="tools">
-                <button class="quiet small danger" data-key="Alt+R" title="No longer leave it alone. It asks first; no file is changed." onclick={() => ask(r)}><Icon name="unlock" /><span class="word">Remove</span></button>
+                <button class="quiet small danger" data-key={key("mark-remove")} title="No longer leave it alone. It asks first; no file is changed." onclick={() => ask(r)}><Icon name="unlock" /><span class="word">Remove</span></button>
               </span>
             </li>
           {/each}
@@ -134,8 +135,8 @@
     {#if leaving}<p class="path"><b>{place(leaving.path)}</b> ({leaving.label})</p>{/if}
     <p>Copies in it may be suggested for removal again. No file is changed.</p>
     <div class="buttons end">
-      <button class="quiet" data-key="Esc" value="keep">Keep leaving it alone</button>
-      <button type="button" class="danger" data-key="Alt+Y" disabled={busy} onclick={remove}>
+      <button class="quiet" data-key={key("dialog-close")} value="keep">Keep leaving it alone</button>
+      <button type="button" class="danger" data-key={key("mark-remove-yes")} disabled={busy} onclick={remove}>
         <span class="path">Remove from {leaving ? place(leaving.path) : ""}</span>
       </button>
     </div>

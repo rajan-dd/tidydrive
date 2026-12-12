@@ -201,7 +201,7 @@ fn read_folder(
     Ok(())
 }
 
-fn extension(name: &[u8]) -> String {
+pub(crate) fn extension(name: &[u8]) -> String {
     let text = String::from_utf8_lossy(name);
     match text.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() && ext.len() <= 12 => ext.to_lowercase(),

@@ -54,7 +54,19 @@
     }
   }
 
+  /** Undo of a file action (04 I): the same Undo as in the bar below, while it can still act. */
+  async function undo(seq: number) {
+    try {
+      const out = await send<{ ok: boolean; text: string }>("/api/files/undo", { seq });
+      said = out.text;
+      tries += 1;
+    } catch (e) {
+      said = problemText(e);
+    }
+  }
+
   const ICON: Record<string, IconName> = {
+    made: "plus", renamed_to: "pencil", moved_to: "next", copied_to: "copies", uploaded: "save", undone: "undo",
     merged: "merge", merge_undone: "undo", copied: "gather", copy: "gather",
     moved: "bin", put_back: "undo", purged: "warn", held: "warn", refused: "lock", restore_point: "camera",
     copied_back: "undo", recovered: "tools", records: "warn", announced: "clock",
@@ -80,10 +92,13 @@
           <span class="tools">
             {#if l.kind === "merged" && l.open}
               <button class="quiet small" title="Rename back, then put back the folder that went to the Safe Bin" onclick={(e) => { e.stopPropagation(); void undoMerge(l.detail); }}><Icon name="undo" /><span class="word">Undo merge</span></button>
+            {:else if l.undo}
+              <button class="quiet small" disabled={!l.undo.can} title={l.undo.can ? "Put this back as it was before" : l.undo.why} onclick={(e) => { e.stopPropagation(); void undo(l.undo!.seq); }}><Icon name="undo" /><span class="word">Undo</span></button>
             {:else if l.kind === "moved" && l.batch && l.open}
               <button class="quiet small" title="Put back everything this clean-up moved" onclick={(e) => { e.stopPropagation(); void putBack(l.batch); }}><Icon name="undo" /><span class="word">Put back</span></button>
             {/if}
           </span>
+          {#if l.undo && !l.undo.can && l.undo.why}<span class="why-not muted fine">{l.undo.why}</span>{/if}
         </li>
       {/each}
     </ol>
@@ -95,3 +110,10 @@
 {:else if !problem}
   <Loading rows={5} />
 {/if}
+
+<style>
+  /* Why Undo cannot be pressed: the tooltip on a desktop, words on a phone (UI review 3a U7),
+     as the row's last line, under its text, so the date keeps its own line (UI review R2-4). */
+  .why-not { display: none; }
+  @media (max-width: 760px) { .why-not { display: block; flex-basis: 100%; order: 5; } }
+</style>

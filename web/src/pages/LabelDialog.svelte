@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { key } from "../keytable";
   import { tick } from "svelte";
   import { problemText, send, type Label, type LabelPreview } from "../api";
   import { labelButton, LABELS, place, size } from "../words";
@@ -91,8 +92,8 @@
     {/if}
     {#if problem}<p class="notice" role="alert">{problem}</p>{/if}
     <div class="buttons end">
-      <button type="button" class="quiet" data-key="Esc" onclick={() => dialog?.close()}>Cancel</button>
-      <button bind:this={go} data-key="Enter" disabled={busy || !shown}>
+      <button type="button" class="quiet" data-key={key("dialog-close")} onclick={() => dialog?.close()}>Cancel</button>
+      <button bind:this={go} data-key={key("dialog-go")} disabled={busy || !shown}>
         <Icon name={LABELS[label].icon} /><span class="path">{labelButton(label, path)}</span>
       </button>
     </div>

@@ -197,14 +197,16 @@ async fn copy(
 async fn copy_job(
     State(app): Shared,
     Extension(caller): Extension<Caller>,
+    Extension(access): Extension<Access>,
     Path(id): Path<i64>,
 ) -> Answer {
     with_db(&app, move |conn, _| {
-        let who = who(conn, caller)?;
-        drives::copy_by_id(conn, &who, id)
+        let seen = crate::access::seen(conn, caller, access)?;
+        let mut copy = drives::copy_by_id(conn, &seen.who, id)
             .map_err(answer)?
-            .map(Json)
-            .ok_or_else(|| problem(StatusCode::NOT_FOUND, "There is no such copy."))
+            .ok_or_else(|| problem(StatusCode::NOT_FOUND, "There is no such copy."))?;
+        drive_copy::shown_copy(&seen, &mut copy);
+        Ok(Json(copy))
     })
     .await
 }

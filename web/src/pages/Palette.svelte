@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { match, pressName } from "../keytable";
   import { get, type Found } from "../api";
   import { place } from "../words";
   import Icon from "./Icon.svelte";
@@ -57,9 +58,9 @@
   }
 
   function onkeydown(event: KeyboardEvent) {
-    if (event.key === "ArrowDown") at = Math.min(total - 1, at + 1);
-    else if (event.key === "ArrowUp") at = Math.max(0, at - 1);
-    else if (event.key === "Enter") run(at);
+    const k = match(event, "palette");
+    if (k === "palette-step") at = pressName(event) === "Down arrow" ? Math.min(total - 1, at + 1) : Math.max(0, at - 1);
+    else if (k === "palette-run") run(at);
     else return;
     event.preventDefault();
   }

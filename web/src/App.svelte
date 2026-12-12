@@ -22,7 +22,13 @@
   import Trust from "./pages/Trust.svelte";
   import TwoPanels from "./pages/TwoPanels.svelte";
   import TrustTest from "./pages/TrustTest.svelte";
-  import { onKey } from "./keys";
+  import { HELP_EVENT, onKey } from "./keys";
+  import { key, tip } from "./keytable";
+  import { partOf } from "./help";
+  import type { Part } from "./keytable";
+  import KeysHelp from "./pages/KeysHelp.svelte";
+  import OpsDialog from "./pages/OpsDialog.svelte";
+  import { ops } from "./ops.svelte";
 
   const OWNER_TABS: { at: string; name: string; icon: IconName }[] = [
     { at: "", name: "Folders", icon: "tree" },
@@ -199,6 +205,18 @@
     return () => clearTimeout(timer);
   });
 
+  // "Keys and mouse": the "?" in the bar, F1 or "?" (keys.ts). It opens on this screen's part,
+  // or on Dialogs over a dialog.
+  let keysHelp = $state<Part | null>(null);
+  function openHelp() {
+    readHelp();
+    keysHelp = partOf(parts[0] ?? "", !!document.querySelector("dialog[open]"));
+  }
+  $effect(() => {
+    window.addEventListener(HELP_EVENT, openHelp);
+    return () => window.removeEventListener(HELP_EVENT, openHelp);
+  });
+
   async function logOut() {
     await send("/api/logout").catch(() => null);
     location.replace("/login");
@@ -229,10 +247,8 @@
   {#if line && line.items > 0}
     <a class={["safety", line.keepers_missing || line.held ? "bad" : "good"]} href="#/safebin" title={line.text}><Icon name="shield" /><span>{line.text}</span></a>
   {/if}
-  {#if help}
-    <button class="quiet small bar-button" data-tip={help} aria-label={`About this page: ${help}`} onpointerenter={readHelp} onfocus={readHelp}><Icon name="help" /></button>
-  {/if}
-  <button class="quiet small bar-button" data-key="Alt+Q" data-tip="Log out · Alt+Q" aria-label="Log out" onclick={logOut}><Icon name="out" /></button>
+  <button class="quiet small bar-button" data-key={key("help")} data-tip={help ? `${help} ${tip("help", "Keys and mouse")}` : tip("help", "Keys and mouse")} aria-label={help ? `Keys and mouse. About this page: ${help}` : "Keys and mouse"} aria-haspopup="dialog" aria-expanded={!!keysHelp} onpointerenter={readHelp} onfocus={readHelp} onclick={openHelp}><Icon name="help" /></button>
+  <button class="quiet small bar-button" data-key={key("logout")} data-tip={tip("logout")} aria-label="Log out" onclick={logOut}><Icon name="out" /></button>
 </header>
 
 <main bind:this={main} tabindex="-1">
@@ -293,3 +309,11 @@
     </div>
   {/key}
 </main>
+
+{#if ops.want && me}
+  {#key ops.want}<OpsDialog want={ops.want} {me} />{/key}
+{/if}
+
+{#if keysHelp}
+  <KeysHelp part={keysHelp} {me} about={help} close={() => (keysHelp = null)} />
+{/if}
