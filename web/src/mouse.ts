@@ -44,7 +44,10 @@ export const MOUSE: readonly MouseRow[] = [
   { mouse: "Click New folder or New file in the bar below", touch: "Tap New folder or New file in the bar below", what: "Make one in the folder shown; you type its name", parts: ["folders"], who: "owner" },
   { mouse: "Click Rename… in the bar below", touch: "Tap Rename… in the bar below", what: "Rename what is ticked; with nothing ticked, the file shown on the right, else the folder shown", parts: ["folders"], who: "owner" },
   { mouse: "Click Move… in the bar below", touch: "Tap Move… in the bar below", what: "Pick the folder it goes into and see the Plan; nothing moves until you press its button", parts: ["folders"], who: "owner" },
+  { mouse: "Click Make Main folder or Remove Main folder on the right", touch: "Tap Make Main folder or Remove Main folder on the right", what: "Make the folder shown a Main folder, or take that back; you see what changes first, nothing moves, and Undo puts it back", parts: ["folders"], who: "own" },
+  { mouse: "Click Delete… in the bar below", touch: "Tap Delete… in the bar below", what: "See the Plan of what goes to the Safe Bin, what keeps a copy and where, and what is an only copy; nothing moves until you press its button", parts: ["folders", "panels"], who: "owner" },
   { mouse: "Click Undo in the bar below", touch: "Tap Undo in the bar below", what: "Put the last action back: a rename or a move goes back, something new goes to the Safe Bin", parts: ["folders", "panels"], who: "owner" },
+  { mouse: "Click Put back beside the last action's words", touch: "Tap Put back beside the last action's words", what: "After a delete: bring back everything it moved to the Safe Bin", parts: ["folders", "panels"], who: "owner" },
 
   // ---- Two panels ----
   { mouse: "Click a row", touch: "Tap a row", what: "Put the cursor on it", parts: ["panels"] },

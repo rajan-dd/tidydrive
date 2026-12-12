@@ -865,7 +865,9 @@ fn a_name_taken_after_the_plan_that_changes_the_crossing_stops_the_move() {
     );
     assert_eq!(
         e.text,
-        "Something changed since this was asked. Nothing was changed; please try again."
+        // One sentence for "it changed under the lock", the exact words of ruling Z (3b
+        // design review round 2, NIT D).
+        "Something changed since this was asked. Nothing was changed."
     );
     assert!(w.at("Work/Private/b.txt").is_file());
     assert!(!w.at("Owner/Private (2)").exists() && !w.at("Owner/private (2)").exists());

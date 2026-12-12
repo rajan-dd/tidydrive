@@ -95,7 +95,7 @@
             {:else if l.undo}
               <button class="quiet small" disabled={!l.undo.can} title={l.undo.can ? "Put this back as it was before" : l.undo.why} onclick={(e) => { e.stopPropagation(); void undo(l.undo!.seq); }}><Icon name="undo" /><span class="word">Undo</span></button>
             {:else if l.kind === "moved" && l.batch && l.open}
-              <button class="quiet small" title="Put back everything this clean-up moved" onclick={(e) => { e.stopPropagation(); void putBack(l.batch); }}><Icon name="undo" /><span class="word">Put back</span></button>
+              <button class="quiet small" title="Put back everything this line moved to the Safe Bin" onclick={(e) => { e.stopPropagation(); void putBack(l.batch); }}><Icon name="undo" /><span class="word">Put back</span></button>
             {/if}
           </span>
           {#if l.undo && !l.undo.can && l.undo.why}<span class="why-not muted fine">{l.undo.why}</span>{/if}

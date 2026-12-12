@@ -96,6 +96,7 @@ export const KEYS = {
   "file-rename": { keys: ["F2", "Shift+F6"], what: "Rename what is ticked, or the row you are on", parts: ["folders", "panels"], who: "owner" },
   "new-folder": { keys: ["F7"], what: "Make a new folder in the folder shown", parts: ["folders", "panels"], who: "owner" },
   "new-file": { keys: ["Shift+F4"], what: "Make a new, empty file in the folder shown", parts: ["folders", "panels"], who: "owner" },
+  "file-delete": { keys: ["F8", "Delete"], what: "Delete what is ticked, or the row you are on: it goes to the Safe Bin, and Put back brings it back. The Plan always shows first; an only copy stays there until you delete it by hand", parts: ["folders", "panels"], who: "owner" },
   "tick-all": { keys: ["Alt+A"], what: "Tick everything in the folder shown; with a name typed or Only here, every row shown", parts: ["panels", "folders"] },
   "clear-marks": { keys: ["Alt+U"], what: "Clear ticks", parts: ["panels", "folders"] },
 

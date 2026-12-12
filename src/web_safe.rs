@@ -45,6 +45,9 @@ pub fn family_may_use(path: &str) -> bool {
                 | "/api/history"
                 | "/api/main/preview"
                 | "/api/main/set"
+                // Labels by the one path of every label, under today's rule of who decides
+                // (handover 12 section Y, corrected): family in their own folders.
+                | "/api/homes/set"
                 | "/api/copy/plan"
                 | "/api/copy/run"
                 | "/api/copy/jobs"
@@ -112,7 +115,13 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/me", get(me))
         .route("/api/safebin", get(safebin))
         .route("/api/safety-line", get(safety_line))
-        .route("/api/cleanup/plan", post(make_plan))
+        // A delete names up to 10,000 things: the body limit of /api/files/plan (04 E).
+        .route(
+            "/api/cleanup/plan",
+            post(make_plan).layer(axum::extract::DefaultBodyLimit::max(
+                crate::safe::ops::plan::MOST_BODY,
+            )),
+        )
         .route("/api/cleanup/run", post(run_plan))
         .route("/api/safebin/put-back", post(put_back))
         .route("/api/safebin/delete-words/{batch}/{n}", get(delete_words))
@@ -275,8 +284,16 @@ async fn make_plan(
     State(app): Shared,
     Extension(caller): Extension<Caller>,
     Extension(access): Extension<Access>,
-    Json(form): Json<PlanForm>,
+    got: Result<Json<PlanForm>, axum::extract::rejection::JsonRejection>,
 ) -> Answer {
+    // A body too big is said in words (security NIT 2), as /api/files/plan says it.
+    let Json(form) = got.map_err(|e| {
+        if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            problem(StatusCode::BAD_REQUEST, crate::drive_copy::pick::TOO_MANY)
+        } else {
+            problem(StatusCode::BAD_REQUEST, &e.body_text())
+        }
+    })?;
     with_db(&app, move |conn, app| {
         let seen = crate::web_folders::seen(conn, caller, access)?;
         let who = &seen.who;
@@ -292,16 +309,22 @@ async fn make_plan(
                 json!({
                     "group": g.group, "kind": t.kind, "path": String::from_utf8_lossy(&t.path_bytes()),
                     "files": t.files, "bytes": t.bytes, "confidence": g.confidence,
-                    "keep": g.keepers.first().map(|k| seen.path_words(&k.path_bytes())),
+                    "keep": g.keepers.first().map(|k| seen.path_words(&k.path_bytes())), "role": t.role,
                 })
             })
             .collect();
+        // What of the Plan goes as an only copy, kept until it is deleted by hand (a delete).
+        let only = plan.body.groups.iter().filter(|g| g.group == 0).flat_map(|g| g.extras.iter());
+        let only_files: i64 = only.clone().map(|t| t.files).sum();
+        let only_bytes: i64 = only.clone().map(|t| t.bytes).sum();
+        let only_copies = (plan.body.groups.iter().any(|g| g.group == 0))
+            .then(|| json!({"files": only_files, "bytes": only_bytes}));
         Ok(Json(json!({
-            "id": plan.id, "expires": plan.expires, "text": plan.text,
+            "id": plan.id, "expires": plan.expires, "text": plan.text, "onlyCopies": only_copies,
             "files": plan.body.files, "bytes": plan.body.bytes, "folders": plan.body.folders,
             "groups": plan.body.groups.len(), "retentionDays": plan.body.retention_days,
             "onlyCopy": plan.body.only_copy, "needsDialog": plan.body.needs_dialog, "button": plan.body.button,
-            "typed": plan.body.typed, "typedWhy": plan.body.typed_why, "keptIn": plan.body.kept_in, "ask": plan.body.ask,
+            "typed": plan.body.typed, "typedWhy": plan.body.typed_why, "keptIn": plan.body.kept_in, "ask": plan.body.ask, "notes": plan.body.notes,
             "folder": plan.body.folder.as_deref().and_then(|h| hex::decode(h).ok()).map(|p| String::from_utf8_lossy(&p).into_owned()),
             "leftOut": plan.body.left_out.iter().take(50).collect::<Vec<_>>(), "leftOutCount": plan.body.left_out.len(),
             "items": items,

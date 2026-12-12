@@ -76,6 +76,51 @@ impl Engine {
         keep_in: Option<&[u8]>,
         retention_days: i64,
     ) -> Result<PlanAnswer> {
+        let WholeCopy {
+            path,
+            shown,
+            groups,
+            left_out,
+            kept_in,
+            in_shared,
+        } = self.whole_copy(conn, who, dir, keep_in)?;
+        let ask = Ask::Folder { dir };
+        let mut body = self.finish_body(who, &ask, retention_days, false, groups, left_out);
+        body.needs_dialog = true;
+        body.button = format!(
+            "Move {} to the Safe Bin · {}",
+            shown.replace('/', " › "),
+            count(body.files, "file", "files")
+        );
+        let earlier = self.earlier_moves(conn, who)?;
+        let (first, many) = (earlier < 3, body.files > TYPED_FILES);
+        body.typed = first || many || in_shared;
+        body.typed_why = typed_why(first, many, in_shared);
+        body.folder = Some(hex::encode(&path));
+        body.kept_in = kept_in;
+        self.store_plan(conn, body)
+    }
+
+    /// The person's own moves to the Safe Bin so far, for the "first three moves" part of the
+    /// typed MOVE rule. The Safe Bin move of an Undo is not one of them (safety NIT 9).
+    pub(crate) fn earlier_moves(&self, conn: &Connection, who: &Who) -> Result<i64> {
+        Ok(conn.query_row(
+            "SELECT count(*) FROM history WHERE kind='moved' AND who=?1 AND coalesce(json_extract(detail,'$.undo'),0)=0",
+            [who.name(self.owner())],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The rules of a whole folder as a copy (today's `plan_folder`): every file in it has a
+    /// checked copy in a Main folder (or in `keep_in`), and each goes as an extra of its own
+    /// finding with those copies as the ones that stay. Refused in words when it is not.
+    pub(crate) fn whole_copy(
+        &self,
+        conn: &Connection,
+        who: &Who,
+        dir: i64,
+        keep_in: Option<&[u8]>,
+    ) -> Result<WholeCopy> {
         let root_id = crate::scan::root_id(conn, &self.config)?;
         let row: Option<i64> = conn
             .query_row(
@@ -288,32 +333,31 @@ impl Engine {
         // No two items of the Plan may be the same file under two names.
         let mut seen: HashSet<(i64, i64)> = HashSet::new();
         groups.retain(|g| seen.insert((g.extras[0].dev, g.extras[0].ino)));
-        let ask = Ask::Folder { dir };
-        let mut body = self.finish_body(who, &ask, retention_days, false, groups, left_out);
-        body.needs_dialog = true;
-        body.button = format!(
-            "Move {} to the Safe Bin · {}",
-            shown.replace('/', " › "),
-            count(body.files, "file", "files")
-        );
-        let earlier: i64 = conn.query_row(
-            "SELECT count(*) FROM history WHERE kind='moved' AND who=?1 AND coalesce(json_extract(detail,'$.undo'),0)=0",
-            [who.name(self.owner())],
-            |r| r.get(0),
-        )?;
-        let (first, many, in_shared) = (
-            earlier < 3,
-            body.files > TYPED_FILES,
-            shared.iter().any(|s| at_or_below(&path, s)),
-        );
-        body.typed = first || many || in_shared;
-        body.typed_why = typed_why(first, many, in_shared);
-        body.folder = Some(hex::encode(&path));
+        let in_shared = shared.iter().any(|s| at_or_below(&path, s));
         let mut kept: Vec<(Vec<u8>, i64)> = kept_in.into_iter().collect();
         kept.sort_by_key(|a| std::cmp::Reverse(a.1));
-        body.kept_in = kept.into_iter().map(|(m, _)| lossy(&m)).collect();
-        self.store_plan(conn, body)
+        Ok(WholeCopy {
+            path,
+            shown,
+            groups,
+            left_out,
+            kept_in: kept.into_iter().map(|(m, _)| lossy(&m)).collect(),
+            in_shared,
+        })
     }
+}
+
+/// A folder that is a whole copy, as `Engine::whole_copy` found it.
+pub(crate) struct WholeCopy {
+    pub path: Vec<u8>,
+    pub shown: String,
+    /// One finding per file, the file as its extra, its copies in Main folders as keepers.
+    pub groups: Vec<PlanGroup>,
+    pub left_out: Vec<String>,
+    /// The Main folders that hold the copies that stay, most first.
+    pub kept_in: Vec<String>,
+    /// It is at or below a shared folder.
+    pub in_shared: bool,
 }
 
 #[cfg(test)]

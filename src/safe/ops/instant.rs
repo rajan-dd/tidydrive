@@ -113,6 +113,9 @@ pub fn first_free_name(names: &[Vec<u8>], name: &[u8], folder: bool) -> Result<V
     )))
 }
 
+/// The key in the `detail` of an instant action's History line that names its `file_jobs` row.
+pub const ACTION_ID: &str = "action_id";
+
 /// The last name of a path.
 fn last_name(path: &[u8]) -> &[u8] {
     match path.iter().rposition(|b| *b == b'/') {
@@ -137,11 +140,15 @@ impl Rec<'_> {
             .add(self.id, json!({"doing": step}), self.engine.now())
     }
 
-    /// Written down as done; it counts as done also when the journal cannot be written.
+    /// Written down as done; it counts as done also when the journal cannot be written. The
+    /// caller makes the records follow before it hands on a failure to write (`follows`).
     fn did(&mut self, d: Done) -> Result<()> {
         let line = json!({"did": d.json()});
         self.done.push(d);
         crate::safe::failpoint::hit("files_did");
+        if crate::safe::failpoint::fails("files_did_write") {
+            anyhow::bail!("cannot write the copy journal: a test made it fail");
+        }
         self.engine
             .files_journal()
             .add(self.id, line, self.engine.now())
@@ -222,12 +229,14 @@ impl Engine {
         done: &[Done],
         whole: bool,
     ) -> Result<i64> {
-        let (kind, detail) = line_of(plan, done, whole);
+        let (kind, mut detail) = line_of(plan, done, whole);
+        // The line names its action's row, so a start after a stop never writes it twice
+        // (`recover_instant`).
+        detail[ACTION_ID] = json!(id);
         let line = self
             .history
             .add(Some(conn), self.now(), who_name, kind, "", text, detail)?;
-        self.files_journal()
-            .add(id, json!({"ended": line.seq}), self.now())?;
+        crate::safe::failpoint::hit("files_ended");
         conn.execute(
             "UPDATE file_jobs SET state=?2, step='end', finished=?3, seq=?4, message=?5
               WHERE id=?1",
@@ -239,6 +248,17 @@ impl Engine {
                 said
             ],
         )?;
+        // The line and the row say it ended; the journal's own `ended` line is the last word,
+        // and one that cannot be written changes nothing of that.
+        let ended = if crate::safe::failpoint::fails("files_ended_write") {
+            Err(anyhow::anyhow!("a test made it fail"))
+        } else {
+            self.files_journal()
+                .add(id, json!({"ended": line.seq}), self.now())
+        };
+        if let Err(e) = ended {
+            tracing::warn!(problem = %format!("{e:#}"), job = id, "the end of an action could not be written in its journal");
+        }
         self.changed_now();
         Ok(line.seq)
     }
@@ -347,12 +367,15 @@ impl Engine {
             ))
         })?;
         let (st, ctime) = after_rename(&tc.parent, &new, &tc.stat);
-        rec.did(Done {
+        // The rename is done: the records follow it even when its journal line cannot be
+        // written, and only then is that failure handed on.
+        let written = rec.did(Done {
             from: Some(thing.path.clone()),
             to: to.clone(),
             stat: st,
-        })?;
+        });
         self.follows(conn, &thing.path, &to, ctime)?;
+        written?;
         Ok(match plan.undo_of {
             None => (
                 format!(
@@ -465,12 +488,15 @@ impl Engine {
                 break;
             }
             let (st, ctime) = after_rename(&target, &name, &tc.stat);
-            rec.did(Done {
+            // As for a rename: the records follow every thing moved, then a journal failure
+            // is handed on.
+            let written = rec.did(Done {
                 from: Some(thing.path.clone()),
                 to: at.clone(),
                 stat: st,
-            })?;
+            });
             self.follows(conn, &thing.path, &at, ctime)?;
+            written?;
             if name != tc.name {
                 numbered.push(format!("{} arrived as {}", quoted(&tc.name), quoted(&name)));
             }

@@ -60,6 +60,47 @@ pub(super) fn arrivals(plan: &Plan) -> Vec<(Option<Vec<u8>>, Vec<u8>, String)> {
     }
 }
 
+/// Said while a delete holds a folder.
+pub const WAIT_FOR_DELETE: &str = "Wait for the move to the Safe Bin to finish.";
+
+/// Whether a delete that is running now holds a path `hits` (given each of its chosen paths)
+/// says is in the way: its words, or None.
+pub fn running_delete_over(
+    conn: &Connection,
+    hits: &dyn Fn(&[u8]) -> bool,
+) -> Result<Option<String>> {
+    let bodies: Vec<String> = conn
+        .prepare("SELECT body FROM cleanup_plans WHERE state='running'")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for body in bodies {
+        let Ok(b) = serde_json::from_str::<crate::safe::plan::PlanBody>(&body) else {
+            continue;
+        };
+        if b.ask != crate::safe::plan::THINGS {
+            continue;
+        }
+        if b.chosen
+            .iter()
+            .filter_map(|h| hex::decode(h).ok())
+            .any(|p| hits(&p))
+        {
+            return Ok(Some(WAIT_FOR_DELETE.into()));
+        }
+    }
+    Ok(None)
+}
+
+/// For the jobs that write into the Archive and are not file actions (a Copy to Archive, a copy
+/// into a Main folder, a merge): a running delete holds these paths, at, inside or above them.
+pub fn delete_holds(conn: &Connection, paths: &[Vec<u8>]) -> Result<Option<String>> {
+    running_delete_over(conn, &|theirs: &[u8]| {
+        paths.iter().any(|p| {
+            !p.is_empty() && (crate::paths::within(p, theirs) || crate::paths::within(theirs, p))
+        })
+    })
+}
+
 impl Engine {
     /// The overlap rule (04 E): an action or a new job is refused when one of its things or its
     /// target lies inside the things or the target of a busy job; and when a thing it moves,
@@ -135,6 +176,11 @@ impl Engine {
                         || (*holds && crate::paths::within(theirs, path)))
             })
         };
+        // A delete running inside its request (3b; the job of 3c takes this over): what it
+        // holds is held (safety 6, section Z).
+        if let Some(why) = running_delete_over(conn, &hits)? {
+            return Ok(Some(why));
+        }
         let copies: Vec<Vec<u8>> = conn
             .prepare("SELECT target FROM drive_copies WHERE state IN ('running','stopping')")?
             .query_map([], |r| r.get(0))?

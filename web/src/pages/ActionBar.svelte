@@ -107,6 +107,45 @@
     flash(".action-bar", "swapped");
   }
 
+  /** Put back of the last delete, from the bar (planning ruling W(e): Undo of a delete is Put
+   *  back), in the Safe Bin's own words. */
+  async function putBackLast() {
+    const batch = ops.last?.batch;
+    if (busy || !batch) return;
+    busy = true;
+    const text = await putBackItems([{ batch }]);
+    ops.last = { text, seq: null };
+    acted?.(text);
+    busy = false;
+    flash(".action-bar", "swapped");
+  }
+
+  // On a phone the bar is fixed above the tabs and covers what is below it. It says how tall it
+  // is (--action-bar-h), so the status line of a page can stand above it, its Undo tappable
+  // (3b round 6); 0 when the bar is not fixed or not drawn.
+  let bar = $state<HTMLElement>();
+  $effect(() => {
+    const el = bar;
+    const root = document.documentElement;
+    if (!el) {
+      root.style.removeProperty("--action-bar-h");
+      return;
+    }
+    const say = () => {
+      const fixed = getComputedStyle(el).position === "fixed";
+      root.style.setProperty("--action-bar-h", fixed ? `${el.offsetHeight}px` : "0px");
+    };
+    say();
+    const watch = new ResizeObserver(say);
+    watch.observe(el);
+    addEventListener("resize", say);
+    return () => {
+      watch.disconnect();
+      removeEventListener("resize", say);
+      root.style.removeProperty("--action-bar-h");
+    };
+  });
+
   const deleteWhy = $derived(
     !me?.owner ? `Only ${me?.ownerName ?? "the owner"} can delete for good.` : mayAct.length !== 1 ? "Tick one item to delete it for good: each asks for its own words." : "",
   );
@@ -117,12 +156,13 @@
     <p class="muted fine last-done" role="status">
       <span class="last-words">{ops.last.text}</span>
       {#if ops.last.seq != null && me?.owner}<button class="small quiet" disabled={busy} title="Put it back as it was before" onclick={undoLast}><Icon name="undo" />Undo</button>{/if}
+      {#if ops.last.batch && me?.owner}<button class="small quiet" disabled={busy} title="Bring back everything this delete moved to the Safe Bin" onclick={putBackLast}><Icon name="undo" />Put back</button>{/if}
     </p>
   {/if}
 {/snippet}
 
 {#if ticked || tools}
-  <div class="action-bar" role="region" aria-label={ticked ? "Ticked" : "Actions"}>
+  <div class="action-bar" bind:this={bar} role="region" aria-label={ticked ? "Ticked" : "Actions"}>
     <p role="status">
       {#if ticked}<b class="act-count">{selection.words(places.name(where))}</b>{:else}<span class="muted hint">{hint}</span>{/if}
       {#if ticked && where === "archive" && me?.everything}
@@ -160,7 +200,7 @@
     {#if done}<p class="muted fine" role="status">{done}</p>{/if}
   </div>
 {:else if done || ops.last}
-  <div class="action-bar" role="status">
+  <div class="action-bar" bind:this={bar} role="status">
     {#if done}<p>{done}</p>{/if}
     {@render lastDone()}
     <div class="buttons"><button class="small quiet" onclick={() => { done = ""; ops.last = null; }}><Icon name="check" />OK</button></div>

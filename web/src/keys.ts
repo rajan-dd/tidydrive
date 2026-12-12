@@ -33,12 +33,14 @@ export function keyName(event: KeyboardEvent): string | null {
   if (event.ctrlKey || event.metaKey) return letter ? `Ctrl+${letter}` : null;
   if (event.altKey) return letter ? `Alt+${letter}` : null;
   if (event.key.length === 1 && /[0-9]/.test(event.key)) return event.key;
+  // Delete alone, as in a two-panel file manager (05 section 1); never inside a text field.
+  if (event.key === "Delete" && !event.shiftKey) return "Delete";
   if (event.key === "?") return "?";
   return null;
 }
 
 /** The keys of the file actions, claimed on the file screens. */
-const FILE_KEYS: readonly string[] = (["file-move", "file-rename", "new-folder", "new-file"] as const).flatMap((id) => KEYS[id].keys);
+const FILE_KEYS: readonly string[] = (["file-move", "file-rename", "new-folder", "new-file", "file-delete"] as const).flatMap((id) => KEYS[id].keys);
 
 /** The help is asked for (F1 or "?"); App.svelte opens it. */
 export const HELP_EVENT = "td:help";
@@ -69,8 +71,8 @@ export function onKey(event: KeyboardEvent) {
     window.dispatchEvent(new CustomEvent(HELP_EVENT));
     return;
   }
-  // Digits alone never interrupt typing.
-  if (!name || (/^[0-9]$/.test(name) && target.matches(TYPING))) return;
+  // Digits alone, and Delete, never interrupt typing.
+  if (!name || ((/^[0-9]$/.test(name) || name === "Delete") && target.matches(TYPING))) return;
   // F3 is Preview on the file screens: the browser's own Find never opens there, even when the
   // button cannot be pressed.
   if ((KEYS.preview.keys as readonly string[]).includes(name) && document.querySelector("[data-panel]")) event.preventDefault();

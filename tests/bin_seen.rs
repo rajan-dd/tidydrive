@@ -428,8 +428,13 @@ fn safebin_routes() -> Vec<String> {
             continue;
         }
         let text = std::fs::read_to_string(&path).unwrap();
-        for part in text.split(".route(\"").skip(1) {
-            let route = part.split('"').next().unwrap_or("");
+        // `.route(` then the path, with any space or line break between (rustfmt may break a
+        // long route onto its own lines): every route is found, however it is written.
+        for (at, _) in text.match_indices(".route(") {
+            let Some(rest) = text[at + ".route(".len()..].trim_start().strip_prefix('"') else {
+                continue;
+            };
+            let route = rest.split('"').next().unwrap_or("");
             if route.starts_with("/api/safebin") || route.starts_with("/api/cleanup") {
                 out.push(route.to_string());
             }

@@ -8,9 +8,12 @@
 //! folders. It is journaled like any action; an Undo cut part-way writes the `undone` line of
 //! what went back, and the rest can still be undone.
 //!
-//! A new folder or file goes to the Safe Bin as an only copy, never removed outside it, and
-//! only while it is still as it was made: an empty folder, an empty file (ruling U(c)). The
-//! same checks hold (overlap, marks, in use, read-only). This path is replaced by 3b's delete.
+//! A new folder or file goes to the Safe Bin by the delete's own Plan and run (`Ask::Things`,
+//! `things.rs`; ruling U(c)), so the keeper and only-copy rules hold for Undo too, with every
+//! check of a delete (overlap, rulings S and T, marks, in use, read-only), and nothing is ever
+//! removed outside the Safe Bin. Undo goes only while the thing is still as it was made, by
+//! its History line: the same device and inode, a file's size and modified time, a folder
+//! holding nothing. The 24-hour rule is not asked, as for every delete (03 section 6).
 
 use super::Action;
 use super::guard::LEAVES_HIDDEN;
@@ -22,11 +25,10 @@ use crate::access::Seen;
 use crate::places::{self, Ctx, Need, Place, Ref};
 use crate::safe::disk::Kind;
 use crate::safe::history::{self, Line};
-use crate::safe::manifest::NEVER;
-use crate::safe::plan::{PlanBody, PlanGroup, Thing};
+use crate::safe::plan::PlanBody;
+use crate::safe::run::UndoOf;
 use crate::safe::{Engine, Lock, Refusal, Who, count, reindex};
-use crate::shield::{Shield, parent};
-use crate::web_safe::Access;
+use crate::shield::parent;
 use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::Value;
@@ -155,13 +157,6 @@ pub fn undone(conn: &Connection, seq: i64) -> Result<bool> {
 }
 
 impl Engine {
-    fn owner_seen(&self, conn: &Connection) -> Result<(Seen, i64)> {
-        Ok((
-            Seen::of(conn, Who::Owner, Access::Owner)?,
-            crate::scan::root_id(conn, &self.config)?,
-        ))
-    }
-
     /// Whether this person may undo this line now, and why not, without changing anything.
     pub fn undo_state(
         &self,
@@ -365,9 +360,9 @@ impl Engine {
     }
 
     /// The checks of an Undo of something made: still there as it was made (an empty folder,
-    /// an empty file), and every check of a move of it to the Safe Bin.
-    fn made_checks(&self, conn: &Connection, cx: &Ctx, list: &[Item]) -> Result<()> {
-        let shield = Shield::load(conn, &self.config.root)?;
+    /// an empty file), by its History line; then the delete's Plan of it (`Ask::Things`) with
+    /// every check of a delete. Gives that Plan, not kept.
+    fn made_checks(&self, conn: &Connection, cx: &Ctx, list: &[Item]) -> Result<PlanBody> {
         for item in list {
             let gone = || {
                 refused(format!(
@@ -419,25 +414,16 @@ impl Engine {
                     )));
                 }
             }
-            self.may_take(conn, cx, &shield, &open, &tc)?;
         }
-        // The overlap rule, as for a move of it to the Safe Bin: a job reading, writing or
-        // waiting to make something in it or above it holds it.
-        let req = Request {
-            action: Action::Delete,
-            things: list.iter().map(|i| rel(&i.to)).collect(),
-            to: None,
-            name: None,
-            days: None,
-            pick: None,
-            undo_of: None,
-            names: Vec::new(),
-        };
-        let plan = self.make_plan(conn, cx, &req)?;
-        if !plan.problem.is_empty() {
-            return Err(refused(plan.problem));
-        }
-        Ok(())
+        // The delete of what was made, as any delete: marks, in use, the overlap rule, rulings
+        // S and T. A new folder or file has no checked copy, so it goes as an only copy.
+        let wires: Vec<RefWire> = list.iter().map(|i| rel(&i.to)).collect();
+        self.things_body(
+            conn,
+            &cx.seen.who,
+            &wires,
+            self.config.safety.default_retention_days,
+        )
     }
 
     /// Undoes a file action from its History line (`POST /api/files/undo`). Gives the words
@@ -468,11 +454,11 @@ impl Engine {
                     return Err(refused(self.busy_words()));
                 };
                 let _holding = self.holding("the Undo");
-                // Checked again under the lock, then the Safe Bin move.
-                self.made_checks(conn, &cx, &list)?;
+                // Checked again under the lock, then the delete's run.
+                let body = self.made_checks(conn, &cx, &list)?;
                 // Its one History line is the Safe Bin move's, in Undo's words, naming this line
                 // (`undone_map` reads it).
-                let said = self.undo_made(&lock, conn, who, seq, &list)?;
+                let said = self.undo_by_delete(&lock, conn, who, seq, &list, body)?;
                 self.changed_now();
                 Ok(said)
             }
@@ -495,62 +481,20 @@ impl Engine {
         }
     }
 
-    /// A new folder or file goes to the Safe Bin as an only copy, kept until it is deleted by
-    /// hand, through a Plan of the engine's own and its run (keeper and only-copy rules hold).
-    /// A Plan the run refuses is closed at once (design review 3a NIT 13).
-    fn undo_made(
+    /// A new folder or file goes to the Safe Bin by the delete's Plan (`made_checks`) and its
+    /// run, under the lock already held; it is an only copy there, kept until it is deleted by
+    /// hand. The run's History line marks it as the Undo of line `seq`, from here only. A Plan
+    /// the run refuses is closed at once (design review 3a NIT 13).
+    fn undo_by_delete(
         &self,
         lock: &Lock,
         conn: &Connection,
         who: &Who,
         seq: i64,
         list: &[Item],
+        body: PlanBody,
     ) -> Result<String> {
-        let mut extras = Vec::new();
-        for item in list {
-            let kind = if item.kind == Kind::Folder {
-                "folder"
-            } else {
-                "file"
-            };
-            extras.push(Thing {
-                path: hex::encode(&item.to),
-                kind: kind.into(),
-                size: item.size.unwrap_or(0),
-                mtime_ns: item.mtime.unwrap_or(0),
-                dev: item.dev,
-                ino: item.ino,
-                files: (item.kind == Kind::File) as i64,
-                bytes: item.size.unwrap_or(0),
-                role: "extra".into(),
-            });
-        }
-        let button = "Move it to the Safe Bin".to_string();
-        let body = PlanBody {
-            by: who.key(),
-            only_copy: true,
-            retention_days: NEVER,
-            needs_dialog: false,
-            button: button.clone(),
-            groups: vec![PlanGroup {
-                group: 0,
-                kind: extras[0].kind.clone(),
-                hash: String::new(),
-                confidence: "only".into(),
-                extras,
-                keepers: Vec::new(),
-            }],
-            files: list.iter().filter(|i| i.kind == Kind::File).count() as i64,
-            bytes: 0,
-            folders: list.iter().filter(|i| i.kind == Kind::Folder).count() as i64,
-            left_out: Vec::new(),
-            ask: crate::safe::plan::UNDO_MADE.into(),
-            typed: false,
-            typed_why: String::new(),
-            folder: None,
-            kept_in: Vec::new(),
-            undo_of: Some((seq, self.made_words(list))),
-        };
+        let button = body.button.clone();
         let plan = self.store_plan(conn, body)?;
         let close = || {
             conn.execute(
@@ -559,7 +503,11 @@ impl Engine {
             )
         };
         reindex::want_scan(conn)?;
-        let out = match self.run_locked(lock, conn, who, &plan.id, &button) {
+        let of = UndoOf {
+            seq,
+            what: self.made_words(list),
+        };
+        let out = match self.run_undo_locked(lock, conn, who, &plan.id, &button, &of) {
             Ok(out) => out,
             Err(e) => {
                 close()?;

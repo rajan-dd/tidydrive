@@ -92,6 +92,11 @@ impl Parts<'_> {
 
 /// "photo (2).jpg". A folder gets the number before its last dot too ("Photos (2).2019"), as
 /// it always has here.
+/// A folder of the Archive as the words of a copy name it: "Drives > Cam > 2026-12-12".
+pub(crate) fn folder_words(path: &[u8]) -> String {
+    lossy(path).replace('/', " > ")
+}
+
 fn with_number(name: &[u8], k: usize) -> Vec<u8> {
     crate::paths::with_tag(name, &k.to_string(), false)
 }

@@ -20,6 +20,7 @@ mod pick;
 pub mod plan;
 pub mod recover;
 pub mod refs;
+pub mod things;
 pub mod undo;
 
 use super::{Engine, Refusal, Who};

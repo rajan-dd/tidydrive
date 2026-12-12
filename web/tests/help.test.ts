@@ -67,7 +67,8 @@ test("every help row has a binding", () => {
 });
 
 test("the keys a button carries are keys the page can hear", () => {
-  const heard = /^(Alt\+[A-Z]|Ctrl\+[A-Z]|(Shift\+)?F[0-9]{1,2}|[0-9]|\?)$/;
+  // Delete alone is heard too (05 section 1: Delete goes to the Safe Bin).
+  const heard = /^(Alt\+[A-Z]|Ctrl\+[A-Z]|(Shift\+)?F[0-9]{1,2}|[0-9]|\?|Delete)$/;
   for (const [id, r] of rows) {
     if (r.group) continue;
     for (const k of r.keys) {

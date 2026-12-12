@@ -633,7 +633,7 @@ async fn proof(
                 count(count_here.only, "file", "files"),
                 count(count_here.copies, "file", "files").trim_end_matches(" files").trim_end_matches(" file")
             ),
-            Mark::Only => "Nothing in this folder exists anywhere else. TidyDrive never moves it.".into(),
+            Mark::Only => "Nothing in this folder exists anywhere else. Clean-up never moves it.".into(),
             Mark::Copies => format!(
                 "Every file here has a copy elsewhere, but not every copy is in a Main folder ({} of {}).",
                 count(count_here.in_main, "file", "files"),
@@ -715,6 +715,103 @@ fn twin_may_change(c: &Ctx, twin: &[u8]) -> Result<(), Problem> {
     ))
 }
 
+/// The checks of setting or taking back a folder's label, the same for every route and for its
+/// preview (handover 12 section Y): an Archive folder this person may see, not the top, not one
+/// of TidyDrive's own; today's rule of who decides (`may_decide`: the owner anywhere, family in
+/// their own folders, viewers never), never below a hidden prefix but for the owner; and for a
+/// Main folder, none inside another Main folder and none holding one. Gives the folder and the
+/// nearly same Main folder that would stop being one.
+fn label_checks(
+    c: &mut Ctx,
+    dir: i64,
+    home: bool,
+) -> Result<(i64, Vec<u8>, Option<Vec<u8>>), Problem> {
+    // The owner may label a folder below a hidden prefix (handover 12 section Y), which the
+    // Folders tree shows nobody; everyone else only what they may see.
+    let found = match c.open(dir)? {
+        Some(f) => Some(f),
+        None if c.seen.is_owner() && dir != 0 => {
+            let id: Option<i64> = c
+                .conn
+                .query_row(
+                    "SELECT id FROM dirs WHERE id=?1 AND root_id=?2 AND generation>=?3",
+                    params![dir, c.app.root_id, c.done],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match id {
+                Some(id) => Some((id, c.path(id)?)),
+                None => None,
+            }
+        }
+        None => None,
+    };
+    let (id, path) = found.ok_or_else(no_folder)?;
+    if path.is_empty() {
+        return Err(problem(
+            StatusCode::BAD_REQUEST,
+            "Choose a folder inside the top folder.",
+        ));
+    }
+    if path.split(|b| *b == b'/').any(crate::places::ours) {
+        return Err(problem(
+            StatusCode::BAD_REQUEST,
+            "That is TidyDrive's own folder. It cannot be a Main folder.",
+        ));
+    }
+    may_decide(c, &path)?;
+    if !c.seen.is_owner() && c.seen.hidden_for_me(&path) {
+        return Err(problem(
+            StatusCode::FORBIDDEN,
+            "That folder is kept for the owner.",
+        ));
+    }
+    if !home {
+        return Ok((id, path, None));
+    }
+    let mains = rollup::main_paths(c.conn)?;
+    let name = db::lossy(path.rsplit(|b| *b == b'/').next().unwrap_or(b""));
+    // True words for each reader (UI review round 3, R3-2): the other Main folder is named only
+    // to a reader who may see it, and "Remove that one first, or pick it instead" only to one
+    // who may change it; anyone else is told to ask the owner.
+    let nested = |m: &[u8], how: &str| -> Problem {
+        let owner = &c.app.config.safety.owner_name;
+        let text = if c.seen.inside(m) && !c.seen.hidden_for_me(m) {
+            let shown = db::lossy(m).replace('/', " > ");
+            if c.seen.may_decide(m) {
+                format!(
+                    "{name} {how} the Main folder {shown}. Remove that one first, or pick it instead."
+                )
+            } else {
+                format!("{name} {how} the Main folder {shown}. Ask {owner}.")
+            }
+        } else {
+            // Planning's words: what she can act on, naming no folder.
+            format!("Another Main folder is in the way. Ask {owner}.")
+        };
+        problem(StatusCode::CONFLICT, &text)
+    };
+    if let Some(m) = mains
+        .iter()
+        .find(|m| m.as_slice() != path && crate::paths::below(&path, m))
+    {
+        return Err(nested(m, "is inside"));
+    }
+    if let Some(m) = mains
+        .iter()
+        .find(|m| m.as_slice() != path && crate::paths::below(m, &path))
+    {
+        return Err(nested(m, "holds"));
+    }
+    let twin = homes::twin(c.conn, c.app.root_id, &path)?;
+    if let Some(t) = &twin {
+        // The twin stops being a Main folder, so it is a change there too: family may make it
+        // only when the twin is in their own folders.
+        twin_may_change(c, t)?;
+    }
+    Ok((id, path, twin))
+}
+
 async fn main_preview(
     State(app): Shared,
     Extension(caller): Extension<Caller>,
@@ -724,24 +821,8 @@ async fn main_preview(
     with_db(&app, move |conn, app| {
         let seen = seen(conn, caller, access)?;
         let mut c = Ctx::new(conn, app, seen)?;
-        let (id, path) = c.open(ask.dir)?.ok_or_else(no_folder)?;
-        if path.is_empty() {
-            return Err(problem(
-                StatusCode::BAD_REQUEST,
-                "Choose a folder inside the top folder.",
-            ));
-        }
+        let (id, path, twin) = label_checks(&mut c, ask.dir, ask.main)?;
         let mut mains = rollup::main_paths(conn)?;
-        let twin = if ask.main {
-            homes::twin(conn, app.root_id, &path)?
-        } else {
-            None
-        };
-        if let Some(t) = &twin
-            && c.seen.access == Access::Family
-        {
-            twin_may_change(&c, t)?;
-        }
         if ask.main {
             mains.retain(|m| Some(m) != twin.as_ref());
             mains.push(path.clone());
@@ -769,6 +850,132 @@ struct MainSet {
     back_to: Option<String>,
 }
 
+/// What a person asks of a folder's label: a label (None: take it back to no label at all, the
+/// Undo of a first label), and whether it is an Undo.
+pub(crate) struct LabelAsk {
+    pub dir: i64,
+    pub label: Option<Label>,
+    /// A Main folder that is nearly the same stops being one (else the answer says so).
+    pub instead: bool,
+    /// Only show what it would change.
+    pub preview: bool,
+    pub undo: bool,
+}
+
+/// What setting a label did.
+pub(crate) struct Labelled {
+    pub id: i64,
+    pub path: Vec<u8>,
+    pub change: Change,
+    pub was: Option<String>,
+    pub twin: Option<Vec<u8>>,
+    pub text: String,
+    /// The highest folders whose mark changed, as rows for the pages.
+    pub rows: Vec<Value>,
+}
+
+/// THE one way a folder's label is set or taken back (handover 12 section Y), behind
+/// /api/main/set (the Decide box, Make and Remove Main folder, Undo) and /api/homes/set (Main
+/// folders, Two panels): the same checks (`label_checks`), `homes::set` or `homes::clear`, the
+/// same History line (`label`) with what Undo gives back, and the marks at once without a
+/// scan. Nothing moves.
+pub(crate) fn label_folder(
+    conn: &Connection,
+    app: &App,
+    seen: Seen,
+    ask: LabelAsk,
+) -> Result<Labelled, Problem> {
+    let mut c = Ctx::new(conn, app, seen)?;
+    let (id, path, twin) = label_checks(&mut c, ask.dir, ask.label == Some(Label::Home))?;
+    let was = c.labels.get(&path).cloned();
+    let before = c.roll.clone();
+    let who_name = c.seen.who.name(app.engine.owner());
+    let change = match ask.label {
+        None => {
+            if !homes::clear(conn, &app.config, app.root_id, &path)? {
+                return Err(problem(
+                    StatusCode::CONFLICT,
+                    "The folder is like that already.",
+                ));
+            }
+            Change::Done { settled: true }
+        }
+        Some(label) => homes::set(
+            conn,
+            &app.config,
+            app.root_id,
+            &path,
+            homes::Wish {
+                label,
+                instead: ask.instead,
+                preview: ask.preview,
+            },
+            &who_name,
+        )?,
+    };
+    match &change {
+        Change::Same => {
+            return Err(problem(
+                StatusCode::CONFLICT,
+                "The folder is like that already.",
+            ));
+        }
+        Change::Twin(_) => {
+            return Err(problem(
+                StatusCode::CONFLICT,
+                "Another Main folder is nearly the same. Only one of them can be a Main folder.",
+            ));
+        }
+        Change::Preview { .. } => {
+            return Ok(Labelled {
+                id,
+                path,
+                change,
+                was,
+                twin,
+                text: String::new(),
+                rows: Vec::new(),
+            });
+        }
+        Change::Done { .. } => {}
+    }
+    let mains = rollup::main_paths(conn)?;
+    let after = rollup::get(conn, app.root_id, &mains, &c.seen.scope)?;
+    c.roll = after.clone();
+    let rows = change_rows(&mut c, &before, &after)?;
+    let shown = folder_word(&path);
+    let text = match (ask.undo, ask.label) {
+        (true, _) | (false, None) => {
+            format!("{who_name} took back the change to {shown}: nothing moved.")
+        }
+        (false, Some(Label::Home)) => {
+            format!("{who_name} made {shown} a Main folder. Nothing moved.")
+        }
+        (false, Some(Label::Old)) => {
+            format!("{who_name} said {shown} holds old copies. Nothing moved.")
+        }
+        _ => format!("{who_name} said {shown} is not a Main folder. Nothing moved."),
+    };
+    app.engine.log(
+        Some(conn),
+        &who_name,
+        "label",
+        "",
+        &text,
+        json!({"path": shown, "label": ask.label.map(Label::word), "was": was, "twin": twin.as_ref().map(|t| folder_word(t))}),
+    )?;
+    tracing::info!(label = ask.label.map(Label::word), "folder label set");
+    Ok(Labelled {
+        id,
+        path,
+        change,
+        was,
+        twin,
+        text,
+        rows,
+    })
+}
+
 async fn main_set(
     State(app): Shared,
     Extension(caller): Extension<Caller>,
@@ -777,71 +984,32 @@ async fn main_set(
 ) -> Answer {
     with_db(&app, move |conn, app| {
         let seen = seen(conn, caller, access)?;
-        let mut c = Ctx::new(conn, app, seen)?;
-        let (id, path) = c.open(ask.dir)?.ok_or_else(no_folder)?;
-        if path.is_empty() {
-            return Err(problem(StatusCode::BAD_REQUEST, "Choose a folder inside the top folder."));
-        }
-        may_decide(&c, &path)?;
-        let was = c.labels.get(&path).cloned();
-        let before = c.roll.clone();
-        let who_name = c.seen.who.name(app.engine.owner());
-        let (label, twin) = if ask.back_to.as_deref() == Some("none") {
-            if !homes::clear(conn, &app.config, app.root_id, &path)? {
-                return Err(problem(StatusCode::CONFLICT, "The folder is like that already."));
-            }
-            (None, None)
-        } else {
-            let label = match (&ask.back_to, ask.main) {
-                (Some(word), _) => Label::from_word(word).ok_or_else(|| problem(StatusCode::BAD_REQUEST, "There is no such label."))?,
-                (None, true) => Label::Home,
-                (None, false) => Label::Undecided,
-            };
-            let twin = if label == Label::Home { homes::twin(conn, app.root_id, &path)? } else { None };
-            // The twin stops being a Main folder, so it is a change there too: family may make it
-            // only when the twin is in their own folders.
-            if let Some(t) = &twin {
-                twin_may_change(&c, t)?;
-            }
-            let change = homes::set(
-                conn,
-                &app.config,
-                app.root_id,
-                &path,
-                homes::Wish { label, instead: true, preview: false },
-                &who_name,
-            )?;
-            match change {
-                Change::Same => {
-                    return Err(problem(StatusCode::CONFLICT, "The folder is like that already."));
-                }
-                Change::Twin(_) | Change::Preview { .. } => unreachable!("instead and no preview"),
-                Change::Done { .. } => {}
-            }
-            (Some(label), twin)
+        let label = match (&ask.back_to, ask.main) {
+            (Some(word), _) if word == "none" => None,
+            (Some(word), _) => Some(
+                Label::from_word(word)
+                    .ok_or_else(|| problem(StatusCode::BAD_REQUEST, "There is no such label."))?,
+            ),
+            (None, true) => Some(Label::Home),
+            (None, false) => Some(Label::Undecided),
         };
-        let mains = rollup::main_paths(conn)?;
-        let after = rollup::get(conn, app.root_id, &mains, &c.seen.scope)?;
-        c.roll = after.clone();
-        let rows = change_rows(&mut c, &before, &after)?;
-        let name = db::lossy(path.rsplit(|b| *b == b'/').next().unwrap_or(b""));
-        let text = match (ask.back_to.is_some(), label) {
-            (true, _) | (false, None) => format!("{who_name} took back the change to {}: nothing moved.", folder_word(&path)),
-            (false, Some(Label::Home)) => format!("{who_name} made {} a Main folder. Nothing moved.", folder_word(&path)),
-            _ => format!("{who_name} said {} is not a Main folder. Nothing moved.", folder_word(&path)),
-        };
-        app.engine.log(
-            Some(conn),
-            &who_name,
-            "label",
-            "",
-            &text,
-            json!({"path": folder_word(&path), "label": label.map(Label::word), "was": was, "twin": twin.as_ref().map(|t| folder_word(t))}),
+        let done = label_folder(
+            conn,
+            app,
+            seen,
+            LabelAsk {
+                dir: ask.dir,
+                label,
+                instead: true,
+                preview: false,
+                undo: ask.back_to.is_some(),
+            },
         )?;
+        let name = db::lossy(done.path.rsplit(|b| *b == b'/').next().unwrap_or(b""));
         tracing::info!(main = ask.main, "main folder set");
         Ok(Json(json!({
-            "ok": true, "id": id, "name": name, "was": was.unwrap_or_else(|| "none".into()),
-            "changes": rows, "text": text, "twin": twin.map(|t| folder_word(&t)),
+            "ok": true, "id": done.id, "name": name, "was": done.was.unwrap_or_else(|| "none".into()),
+            "changes": done.rows, "text": done.text, "twin": done.twin.map(|t| folder_word(&t)),
         })))
     })
     .await

@@ -1177,6 +1177,11 @@ fn no_asha(what: &str, reply: &Reply) {
         !body.contains("Kids/Asha"),
         "{what} names Asha's folder: {body}"
     );
+    // The words of a drive copy name a folder as "Kids > Asha" (handover 16 part A).
+    assert!(
+        !body.contains("Kids > Asha"),
+        "{what} names Asha's folder: {body}"
+    );
     assert!(
         !body.contains("From Test Drive"),
         "{what} names Asha's folder: {body}"
@@ -1217,7 +1222,7 @@ fn audit_the_drives_page_names_no_other_persons_folder() {
         owner["copy"]["message"]
             .as_str()
             .unwrap()
-            .contains("Kids/Asha")
+            .contains("into Kids > Asha > From Test Drive")
     );
     assert!(
         owner["copyTo"]["path"]
@@ -1263,7 +1268,7 @@ fn audit_history_names_no_other_persons_folder() {
     let (b, asha, ravi, _) = asha_copied();
     no_asha("/api/history", &b.server.get("/api/history", &ravi));
     let hers = String::from_utf8_lossy(&b.server.get("/api/history", &asha).body).into_owned();
-    assert!(hers.contains("Kids/Asha/From Test Drive"), "{hers}");
+    assert!(hers.contains("Kids > Asha > From Test Drive"), "{hers}");
 }
 
 /// The Jobs view, the status line and the safety line.

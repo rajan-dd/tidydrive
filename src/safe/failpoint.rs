@@ -68,3 +68,25 @@ pub fn fails(step: &str) -> bool {
 pub fn fails(_step: &str) -> bool {
     false
 }
+
+/// In a test build, TIDYDRIVE_SLOW=<step>:<ms> makes every pass through that step wait that
+/// long, so a test can act while a run is part-way (a client that goes away). Nothing in a
+/// release build.
+#[cfg(feature = "testing")]
+pub fn slow(step: &str) {
+    let Ok(want) = std::env::var("TIDYDRIVE_SLOW") else {
+        return;
+    };
+    let Some((name, ms)) = want.split_once(':') else {
+        return;
+    };
+    if name == step
+        && let Ok(ms) = ms.parse::<u64>()
+    {
+        std::thread::sleep(std::time::Duration::from_millis(ms.min(10_000)));
+    }
+}
+
+#[cfg(not(feature = "testing"))]
+#[inline(always)]
+pub fn slow(_step: &str) {}

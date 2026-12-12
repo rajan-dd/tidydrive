@@ -377,7 +377,12 @@ fn all_routes() -> Vec<(String, String)> {
             continue;
         }
         let text = std::fs::read_to_string(&path).unwrap();
-        for part in text.split(".route(\"").skip(1) {
+        // `.route(` then the path, with any space or line break between (rustfmt may break a
+        // long route onto its own lines): every route is found, however it is written.
+        for (at, _) in text.match_indices(".route(") {
+            let Some(part) = text[at + ".route(".len()..].trim_start().strip_prefix('"') else {
+                continue;
+            };
             let (route, rest) = part.split_once('"').unwrap();
             let head: String = rest.chars().take(200).collect();
             for method in ["get", "post"] {

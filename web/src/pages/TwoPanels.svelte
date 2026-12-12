@@ -4,6 +4,7 @@
   import { archiveRef, fromTicks, ops, thingsOf, type Chosen } from "../ops.svelte";
   import { lightNames } from "../live";
   import FileTools from "./FileTools.svelte";
+  import { whyNotDelete } from "../delete";
   import type { CopyJob, Found, Me } from "../api";
   import CopyPlan from "./CopyPlan.svelte";
   import { flash } from "../live";
@@ -77,6 +78,7 @@
           { name: "New file", key: keyWords("new-file"), run: () => makeNew("new_file") },
         ]
       : []),
+    ...(me?.owner ? [{ name: "Delete what is ticked, or the row you are on", key: keyWords("file-delete"), run: deleteIt }] : []),
     { name: "Go to the top folder", run: () => p.open(p.active, 0) },
     { name: "Tick all", key: keyWords("tick-all"), run: () => document.querySelector<HTMLButtonElement>("[data-panel][data-active] .tick-all")?.click() },
     { name: "Clear ticks", key: keyWords("clear-marks"), run: () => selection.clear() },
@@ -90,7 +92,7 @@
 
   const help = byFolder
     ? "Each file has one badge: KEEP, EXTRA, ONLY COPY, PLEASE CHECK or BOTH. A hollow badge means probably."
-    : `One badge for each row, and a grey word for where else it is. A diamond before a folder: everything inside is an only copy. The picker at the top of a panel opens the Archive, a drive or the Safe Bin. ${keyWords("list-mark")} ticks, ${keyWords("list-side")} goes to the other side, typing a name shows only rows with it, ${keyWords("preview")} previews the file opposite, ${keyWords("file-move")} moves what is ticked to the other side, ${keyWords("file-rename")} renames, ${keyWords("new-folder")} makes a new folder; each can be undone. ${keyWords("help")} shows every key.`;
+    : `One badge for each row, and a grey word for where else it is. A diamond before a folder: everything inside is an only copy. The picker at the top of a panel opens the Archive, a drive or the Safe Bin. ${keyWords("list-mark")} ticks, ${keyWords("list-side")} goes to the other side, typing a name shows only rows with it, ${keyWords("preview")} previews the file opposite, ${keyWords("file-move")} moves what is ticked to the other side, ${keyWords("file-rename")} renames, ${keyWords("new-folder")} makes a new folder; each can be undone. ${keyWords("file-delete")} goes to the Safe Bin and can be put back. ${keyWords("help")} shows every key.`;
 
   // ---- The file actions (05 section 2.3): on the ticks, else on the row under the cursor ----
   const side = $derived(p.sides[p.active]);
@@ -128,6 +130,13 @@
     if (!chosen || chosen.n !== 1) return;
     ops.ask({ action: "rename", ...thingsOf(chosen), words: chosen.words, name: chosen.name, after: lit });
   }
+  /** Delete: always the dialog, with the Plan or the reason there is none (ruling W(e)). */
+  function deleteIt() {
+    if (!me?.owner) return;
+    const ticks = fromTicks();
+    const why = whyNotDelete(ticks === null && side.place !== "archive" ? "elsewhere" : ticks, ticks === null ? side.place : selection.place, chosen, "Tick something, or put the cursor on a row.");
+    ops.del({ things: why ? undefined : chosen?.things, why, words: chosen?.words ?? "", after: () => { selection.clear(); lit([]); } });
+  }
   function makeNew(action: "new_folder" | "new_file") {
     ops.ask({ action, to: archiveRef("folder", side.dir), words: "", after: lit });
   }
@@ -139,7 +148,11 @@
 </script>
 
 {#snippet fileTools()}
-  <FileTools {chosen} nothing="Tick something, or put the cursor on a row." moveWords={there.place === "archive" ? "Move to the other side" : "Move into a folder you pick"} move={moveIt} rename={renameIt} make={makeNew} />
+  <FileTools {chosen} nothing="Tick something, or put the cursor on a row." moveWords={there.place === "archive" ? "Move to the other side" : "Move into a folder you pick"} move={moveIt} rename={renameIt} make={makeNew} del={deleteIt} />
+{/snippet}
+
+{#snippet deleteTool()}
+  <FileTools chosen={null} nothing="" moveWords="" move={() => {}} rename={() => {}} make={() => {}} del={deleteIt} onlyDelete />
 {/snippet}
 
 <div class="panels-page">
@@ -157,7 +170,7 @@
     {#if !narrow || p.active === 1}<Panel {p} i={1} counts={byFolder} labels={byFolder} />{/if}
   </div>
   <StatusLine {p} />
-  <ActionBar {me} acted={() => p.reload()} tools={mayChange ? fileTools : undefined} />
+  <ActionBar {me} acted={() => p.reload()} tools={mayChange ? fileTools : me?.owner && side.place.startsWith("drive:") ? deleteTool : undefined} />
 </div>
 
 {#if merging && me}

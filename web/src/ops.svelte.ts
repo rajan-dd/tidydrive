@@ -24,13 +24,31 @@ export interface OpsWant {
   after?: (names: string[]) => void;
 }
 
+/** A delete (03 section 6): what it is on, or why nothing can be deleted now. */
+export interface DeleteWant {
+  things?: FileRef[];
+  /** Why the dialog can only say no, in words ("" when there is something to delete). */
+  why: string;
+  words: string;
+  /** After it was done: the page reads what changed. */
+  after?: () => void;
+}
+
 class Ops {
   want = $state<OpsWant | null>(null);
-  /** The last action's sentence, and the History line Undo acts on (null: no Undo). */
-  last = $state<{ text: string; seq: number | null } | null>(null);
+  /** The delete asked now; DeleteDialog.svelte shows its Plan. */
+  deleting = $state<DeleteWant | null>(null);
+  /** The last action's sentence, and the History line Undo acts on (null: no Undo); after a
+   *  delete, its Safe Bin batch, which Put back brings back. */
+  last = $state<{ text: string; seq: number | null; batch?: string | null } | null>(null);
 
   ask(want: OpsWant) {
     this.want = want;
+  }
+
+  /** Delete opens its dialog, always: the Plan shows first (planning ruling W(e)). */
+  del(want: DeleteWant) {
+    this.deleting = want;
   }
 }
 

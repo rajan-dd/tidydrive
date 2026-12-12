@@ -13,11 +13,12 @@
   import Preview from "./Preview.svelte";
   import ActionBar from "./ActionBar.svelte";
   import { tri } from "../tribox";
-  import { otherChanges } from "../decide";
+  import { changeWords, keptWords, mainChoice, otherChanges } from "../decide";
   import { archiveKey, hexKey, selection, type TickRef } from "../selection.svelte";
   import { leftWords, places, stateWords } from "../places.svelte";
   import { archiveRef, fromTicks, ops, thingsOf, type Chosen } from "../ops.svelte";
   import FileTools from "./FileTools.svelte";
+  import { ON_A_DRIVE, whyNotDelete } from "../delete";
 
   // The first screen: the tree with one mark for each folder on the left, what is in the folder
   // in the middle, and the proof on the right. One line at the bottom says what just happened
@@ -212,6 +213,44 @@
     if (!chosen || chosen.n !== 1) return;
     ops.ask({ action: "rename", ...thingsOf(chosen), words: chosen.words, name: chosen.name, after: (names) => { selection.clear(); changed(names); } });
   }
+  /** Why a folder inside a Main folder, or holding one, cannot be one: the server's preview
+   *  says it in its own words (R2-2); `ok` when it may after all. */
+  let nested = $state<{ words: string; ok: boolean }>({ words: "", ok: false });
+  $effect(() => {
+    const n = cur;
+    nested = { words: "", ok: false };
+    if (!n || mainChoice(n, { top: !!current?.top, viewer }) !== "nested") return;
+    let late = false;
+    send<MainPreview>("/api/main/preview", { dir: n.id, main: true }, true).then(
+      () => {
+        if (!late) nested = { words: "", ok: true };
+      },
+      (e) => {
+        if (!late) nested = { words: problemText(e), ok: false };
+      },
+    );
+    return () => {
+      late = true;
+    };
+  });
+
+  /** Make or Remove Main folder on Ctrl+K, for the folder shown (handover 12 section Y). */
+  const mainCommands = $derived.by(() => {
+    const n = cur;
+    if (!n) return [];
+    const choice = mainChoice(n, { top: !!current?.top, viewer });
+    if (choice === "make") return [{ name: `Make ${n.name} a Main folder`, run: () => void askDecide(n) }];
+    if (choice === "remove") return [{ name: `Remove ${n.name} as a Main folder`, run: () => void notMain(n) }];
+    return [];
+  });
+
+  /** Delete: always the dialog, with the Plan or the reason there is none (ruling W(e)). */
+  function deleteIt() {
+    if (!me.owner) return;
+    const nothing = "Tick something, or open a folder or a file.";
+    const why = whyNotDelete(fromTicks(), selection.place, placeId === null ? chosen : null, placeId === null ? nothing : ON_A_DRIVE);
+    ops.del({ things: why ? undefined : chosen?.things, why, words: chosen?.words ?? selection.words(places.name(selection.place)), after: () => { selection.clear(); changed(); } });
+  }
   function makeNew(action: "new_folder" | "new_file") {
     if (!current) return;
     ops.ask({ action, to: archiveRef("folder", current.folder.id), words: "", toWords: current.top ? places.name("archive") : current.crumbs.map((c) => c.name).join(" > "), after: changed });
@@ -358,9 +397,10 @@
 
   // ---- Choosing a Main folder ----
 
-  async function askDecide(n: TreeNode, event: MouseEvent) {
-    event.stopPropagation();
-    const box = (event.currentTarget as HTMLElement).getBoundingClientRect();
+  /** The Decide box: from a button, beside it; from Ctrl+K, in the middle of the screen. */
+  async function askDecide(n: TreeNode, event?: MouseEvent) {
+    event?.stopPropagation();
+    const box = event ? (event.currentTarget as HTMLElement).getBoundingClientRect() : { bottom: 120, left: innerWidth / 2 - 220 };
     const top = Math.min(box.bottom + 8, innerHeight - 380);
     decide = { node: n, top: Math.max(60, top), left: Math.max(8, Math.min(box.left, innerWidth - 440)), preview: null, busy: false };
     try {
@@ -688,7 +728,11 @@
 </p>
 
 {#snippet fileTools()}
-  <FileTools {chosen} nothing="Tick something, or open a folder or a file." moveWords={`Move ${chosen?.words ?? ""} into a folder you pick`} move={moveIt} rename={renameIt} make={makeNew} />
+  <FileTools {chosen} nothing="Tick something, or open a folder or a file." moveWords={`Move ${chosen?.words ?? ""} into a folder you pick`} move={moveIt} rename={renameIt} make={makeNew} del={deleteIt} />
+{/snippet}
+
+{#snippet deleteTool()}
+  <FileTools chosen={null} nothing="" moveWords="" move={() => {}} rename={() => {}} make={() => {}} del={deleteIt} onlyDelete />
 {/snippet}
 
 {#snippet tickAllButton()}
@@ -909,14 +953,14 @@
           <span class="big"><Mark name="part" /></span>
           <div>
             <h2>{plural(r.only, "file exists", "files exist")} only here. The other {count(r.copies)} {r.chiefMain && r.inMain === r.copies ? `are also kept in ${said(r.chiefMain)}` : r.chiefMain && r.inMain > 0 ? `have copies elsewhere, ${count(r.inMain)} of them in ${said(r.chiefMain)}` : "have copies elsewhere"}{r.empty ? `; ${plural(r.empty, "file is", "files are")} empty` : ""}.</h2>
-            <p>The {r.only === 1 ? "one that is" : `${count(r.only)} that are`} only here stay where they are, whatever you do with the rest.</p>
+            <p>{r.only === 1 ? "The one that is only here stays where it is" : `The ${count(r.only)} that are only here stay where they are`}, whatever you do with the rest.</p>
             {#if gather}<div class="btns left"><button class="ib sm pri" onclick={() => (copyFor = { kind: "gather", dir: gather.id, other: gather.intoDir, job: null })}><Icon name="gather" />Copy {gather.files === 1 ? "the one file" : `the ${count(gather.files)} files`} that are not in a Main folder{gather.into ? ` into ${place(gather.into).split(" > ").at(-1)}` : ""}…</button></div>{/if}
           </div>
         </div>
       {:else if r.mark === "only"}
         <div class="ban teal">
           <span class="big"><Mark name="only" /></span>
-          <div><h2>Nothing in this folder exists anywhere else</h2><p>{plural(r.files, "file", "files")}, each the only one. TidyDrive never moves them.</p>{#if gather}<div class="btns left"><button class="ib sm pri" onclick={() => (copyFor = { kind: "gather", dir: gather.id, other: gather.intoDir, job: null })}><Icon name="gather" />Copy {gather.files === 1 ? "the one file" : `the ${count(gather.files)} files`} that are not in a Main folder{gather.into ? ` into ${place(gather.into).split(" > ").at(-1)}` : ""}…</button></div>{/if}</div>
+          <div><h2>Nothing in this folder exists anywhere else</h2><p>{plural(r.files, "file", "files")}, each the only one. Clean-up never moves them.</p>{#if gather}<div class="btns left"><button class="ib sm pri" onclick={() => (copyFor = { kind: "gather", dir: gather.id, other: gather.intoDir, job: null })}><Icon name="gather" />Copy {gather.files === 1 ? "the one file" : `the ${count(gather.files)} files`} that are not in a Main folder{gather.into ? ` into ${place(gather.into).split(" > ").at(-1)}` : ""}…</button></div>{/if}</div>
         </div>
       {:else if r.mark === "main" && cur}
         <div class="ban teal">
@@ -1157,6 +1201,25 @@
             {#if r.mark === "binned"}<p class="fine"><a href="#/safebin">Open the Safe Bin</a> to see every file, or press Put back.</p>{/if}
           </div>
         {/if}
+        {#if mainChoice(cur, { top: !!current?.top, viewer })}
+          {@const choice = mainChoice(cur, { top: !!current?.top, viewer })}
+          <!-- Any folder may become a Main folder from here (handover 12 section Y); the row's
+               and the banner's Decide stay as they are. A setting only: nothing moves. -->
+          <div class="card main-choice">
+            {#if choice === "nested"}
+              <!-- Inside a Main folder, or holding one: the server's own words, which name
+                   the other folder only when this person may see it (R2-2). -->
+              <p class="fine nested-words">{nested.words || "Looking at the Main folders around it…"}</p>
+              {#if nested.ok}<button class="ib sm pri" onclick={(e) => askDecide(cur, e)}>Make Main folder</button>{/if}
+            {:else if choice === "remove"}
+              <button class="ib sm" onclick={() => notMain(cur)}>Remove Main folder</button>
+              <p class="muted fine">Nothing moves. Undo puts it back.</p>
+            {:else}
+              <button class="ib sm pri" onclick={(e) => askDecide(cur, e)}>Make Main folder</button>
+              <p class="muted fine">Nothing moves: you see what would change first.</p>
+            {/if}
+          </div>
+        {/if}
         {#if !viewer && cur.mine && r.mark !== "binned" && !current?.top}
           <div class="card join">
             <button class="ib sm" aria-pressed={picking} onclick={() => (picking = !picking)}><Icon name="merge" />{picking ? "Now press the other folder…" : "Merge with another folder…"}</button>
@@ -1171,7 +1234,7 @@
   </aside>
 </div>
 
-<ActionBar {me} acted={() => void again()} tools={mayChange ? fileTools : undefined} hint={chosen ? `Nothing ticked: Rename and Move work on ${chosen.words}.` : "Nothing ticked: open a folder or a file to rename or move it."} />
+<ActionBar {me} acted={() => void again()} tools={mayChange ? fileTools : me.owner && placeId !== null ? deleteTool : undefined} hint={chosen ? `Nothing ticked: Rename, Move and Delete work on ${chosen.words}.` : "Nothing ticked: open a folder or a file to rename, move or delete it."} />
 
 <div class="st">
   {#if summary?.next && !viewer && !onDrive}
@@ -1199,20 +1262,20 @@
   <div class="pop" role="dialog" aria-label={`Make ${d.node.name} the Main folder?`} style:top={`${d.top}px`} style:--pop-top={`${d.top}px`} style:left={`${d.left}px`}>
     <h3 title={`Make ${d.node.name} the Main folder?`}>Make {d.node.name} the Main folder?</h3>
     <p class="ok"><Icon name="shield" /><span><b>Nothing moves.</b> You can undo this.</span></p>
+    {#if d.preview}<p class="muted fine">{keptWords(d.preview.files)}</p>{/if}
     {#if !d.preview}
       <p class="muted">Looking at what would change…</p>
     {:else}
-      <p>{d.node.suggested ? "TidyDrive suggests it. " : ""}{d.preview.changes.length > 1 ? "What would change (dashed on the left):" : "No other folder would change."}</p>
-      <ul>
-        {#each otherChanges(d.preview.changes, d.node.id).slice(0, 5) as c (c.id)}
+      {@const others = otherChanges(d.preview.changes, d.node.id)}
+      <p>{d.node.suggested ? "TidyDrive suggests it. " : ""}{others.length ? "What would change (dashed on the left):" : "No other folder would change."}</p>
+      {#if others.length}<ul>
+        {#each others.slice(0, 5) as c (c.id)}
           <li>
             <Mark name={c.after === "whole" ? "whole-q" : c.after === "partly" ? "part-q" : markName(c.after)} small />
-            <span title={c.said}>{c.said}{c.after === "whole" ? " becomes a whole copy" : c.after === "partly" ? `: ${plural(c.inMainAfter - c.inMainBefore, "of its files becomes a copy", "of its files become copies")}` : ` becomes ${MARK_WORDS[markName(c.after)]}`}</span>
+            <span title={c.said}>{c.said}{changeWords(c) ?? ` becomes ${MARK_WORDS[markName(c.after)]}`}</span>
           </li>
-        {:else}
-          <li class="muted">No other folder changes its mark.</li>
         {/each}
-      </ul>
+      </ul>{/if}
       {#if d.preview.twin}<p class="muted fine">{said(d.preview.twin)} is nearly the same and stops being a Main folder.</p>{/if}
     {/if}
     <div class="btns">
@@ -1231,7 +1294,7 @@
 {/if}
 
 {#if palette}
-  <Palette commands={[{ name: "Tick all", key: keyWords("tick-all"), run: tickAll }, { name: "Clear ticks", key: keyWords("clear-marks"), run: () => selection.clear() }]} found={(f) => { palette = false; go(f.kind === "folder" ? f.id : f.dir); }} close={() => (palette = false)} />
+  <Palette commands={[{ name: "Tick all", key: keyWords("tick-all"), run: tickAll }, { name: "Clear ticks", key: keyWords("clear-marks"), run: () => selection.clear() }, ...(me.owner ? [{ name: "Delete what is ticked, or what is shown", key: keyWords("file-delete"), run: deleteIt }] : []), ...mainCommands]} found={(f) => { palette = false; go(f.kind === "folder" ? f.id : f.dir); }} close={() => (palette = false)} />
 {/if}
 
 <style>
@@ -1374,7 +1437,9 @@
     .at-tree .mid, .at-folder .tree-pane { display: none; }
     .tree-pane, .mid { flex: none; overflow: visible; }
     .tr, .row { min-height: 2.75rem; }
-    .st { flex-wrap: wrap; position: sticky; bottom: calc(4.4rem + env(safe-area-inset-bottom)); }
+    /* Above the action bar when it is fixed on a phone (its height is --action-bar-h), so the
+       Undo here can be tapped (3b round 6). */
+    .st { flex-wrap: wrap; position: sticky; bottom: calc(4.4rem + var(--action-bar-h, 0px) + env(safe-area-inset-bottom)); }
     .st .msg { flex-basis: 100%; order: -1; }
     /* The bar stays small, so it covers little of the card behind it while it sticks: two
        lines of words at most (the whole sentence is its title), buttons side by side. */

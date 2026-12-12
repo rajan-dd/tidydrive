@@ -13,10 +13,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-/// The `ask` of a Plan the engine makes itself for the Undo of a new folder or file (it is
-/// never a word a page can send): the 24-hour rule does not hold for it, as the person points
-/// at the very thing they just made (03 section 6).
-pub const UNDO_MADE: &str = "undo_made";
+/// The `ask` of a delete (`Ask::Things`): the 24-hour rule does not hold for it, as the person
+/// points at the very things and can put them back (03 section 6).
+pub const THINGS: &str = "things";
 
 /// How long a Plan can be used after it was made.
 pub const PLAN_SECONDS: i64 = 3600;
@@ -70,7 +69,8 @@ pub struct PlanBody {
     pub folders: i64,
     /// Plain sentences about what was asked for but left out.
     pub left_out: Vec<String>,
-    /// What was asked: "sure", "probably", "groups", "members", "only_copy" or "folder".
+    /// What was asked: "sure", "probably", "groups", "members", "only_copy", "folder" or
+    /// "things".
     pub ask: String,
     /// The word MOVE must be typed as well: a person's first three moves, very large Plans,
     /// and anything in a shared folder.
@@ -84,10 +84,25 @@ pub struct PlanBody {
     pub folder: Option<String>,
     #[serde(default)]
     pub kept_in: Vec<String>,
-    /// The Undo of a new folder or file (`UNDO_MADE`): its History line, and the words of
-    /// what goes, for the line this run writes (UI review 3a U5).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub undo_of: Option<(i64, String)>,
+    /// A delete (`Ask::Things`): the paths (hex) of the things as they were chosen, for the
+    /// rules asked again at the run (rulings S and T, the overlap rule).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chosen: Vec<String>,
+    /// A delete: lines the dialog shows as they are (a Main folder that goes as an only copy,
+    /// a big delete that takes a while).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    /// The folder labels (Main folders, old copies) the Plan was made with (`labels_stamp`):
+    /// a Plan made before a label changed is refused at its run, never run on old facts
+    /// (handover 12 section Y rule 7).
+    #[serde(default)]
+    pub labels: Option<String>,
+    /// A delete: each chosen thing as the Plan found it on the disk, and the lines it crossed
+    /// (section Z), for the run to check again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub facts: Vec<crate::safe::ops::things::ChosenFact>,
+    #[serde(default)]
+    pub lines: crate::safe::ops::things::Lines,
 }
 
 /// What a person asks the engine to plan.
@@ -106,10 +121,21 @@ pub enum Ask {
     OnlyCopy { item_kind: String, item: i64 },
     /// Everything in a folder that is a whole copy of what is kept in Main folders.
     Folder { dir: i64 },
+    /// These files and folders, whatever copies exist (a delete, 03 section 6): an extra of a
+    /// finding whose copy that stays is not chosen goes as that extra; a folder that is a whole
+    /// copy goes by the folder rules; everything else goes as an only copy.
+    Things {
+        #[serde(default)]
+        things: Vec<crate::safe::ops::plan::RefWire>,
+        /// A tick selection instead of `things` (10 A). A folder ticked with things inside it
+        /// unticked is refused in 3b (planning ruling X(2)).
+        #[serde(default)]
+        pick: Option<crate::safe::ops::plan::PickWire>,
+    },
 }
 
 impl Ask {
-    fn word(&self) -> &'static str {
+    pub fn word(&self) -> &'static str {
         match self {
             Ask::Sure => "sure",
             Ask::Probably => "probably",
@@ -117,6 +143,7 @@ impl Ask {
             Ask::Members { .. } => "members",
             Ask::OnlyCopy { .. } => "only_copy",
             Ask::Folder { .. } => "folder",
+            Ask::Things { .. } => THINGS,
         }
     }
 }
@@ -271,6 +298,27 @@ impl Engine {
             );
         }
         let family = !who.is_owner();
+        if let Ask::Things { things, pick } = ask {
+            // Owner only, said before anything else about the ask (security NIT 3).
+            if family {
+                return Err(Refusal::not_allowed(format!(
+                    "Only {} can move chosen files and folders to the Safe Bin in this version. {}",
+                    self.owner(),
+                    self.ask_owner()
+                ))
+                .into());
+            }
+            let picked;
+            let things = match pick {
+                None => things,
+                Some(p) => {
+                    picked = crate::safe::ops::things::from_pick(things, p)?;
+                    &picked
+                }
+            };
+            let body = self.things_body(conn, who, things, retention_days)?;
+            return self.store_plan(conn, body);
+        }
         if let Ask::Folder { dir } = ask {
             return self.plan_folder(conn, who, *dir, retention_days);
         }
@@ -325,7 +373,7 @@ impl Engine {
                 keys.sort();
                 wanted.extend(keys.into_iter().map(|g| (g, by.remove(&g))));
             }
-            Ask::OnlyCopy { .. } | Ask::Folder { .. } => unreachable!(),
+            Ask::OnlyCopy { .. } | Ask::Folder { .. } | Ask::Things { .. } => unreachable!(),
         }
         if wanted.is_empty() {
             return refuse("There is nothing to clean up in what was asked.");
@@ -605,11 +653,16 @@ impl Engine {
             typed_why: String::new(),
             folder: None,
             kept_in: Vec::new(),
-            undo_of: None,
+            chosen: Vec::new(),
+            notes: Vec::new(),
+            labels: None,
+            facts: Vec::new(),
+            lines: Default::default(),
         }
     }
 
-    pub(crate) fn store_plan(&self, conn: &Connection, body: PlanBody) -> Result<PlanAnswer> {
+    pub(crate) fn store_plan(&self, conn: &Connection, mut body: PlanBody) -> Result<PlanAnswer> {
+        body.labels = Some(labels_stamp(conn)?);
         let id = hex::encode(rand::random::<[u8; 16]>());
         let now = self.now();
         let expires = now + PLAN_SECONDS;
@@ -717,6 +770,22 @@ fn name_for(who: &Who, path: &[u8]) -> String {
 
 fn family_refuses(who: &Who, path: &[u8]) -> bool {
     !who.may_touch(path)
+}
+
+/// The folder labels as they are now, in one word: what a Plan was made with.
+pub fn labels_stamp(conn: &Connection) -> Result<String> {
+    let mut hasher = blake3::Hasher::new();
+    let mut stmt = conn.prepare("SELECT path,label FROM folder_labels ORDER BY path")?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let path: Vec<u8> = r.get(0)?;
+        let label: String = r.get(1)?;
+        hasher.update(&(path.len() as u64).to_le_bytes());
+        hasher.update(&path);
+        hasher.update(label.as_bytes());
+        hasher.update(b"\0");
+    }
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 /// A stored Plan, if it is one the engine made, still open and not too old.

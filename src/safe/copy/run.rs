@@ -43,6 +43,14 @@ impl Engine {
         if busy > 0 {
             return refuse("Another copy is still running. Wait until it is done.");
         }
+        // A delete running over its folders holds them (3b panel, safety 6).
+        let held: Vec<Vec<u8>> = [&plan.source, &plan.target, &plan.dest]
+            .into_iter()
+            .filter_map(|h| hex::decode(h).ok())
+            .collect();
+        if let Some(why) = crate::safe::ops::overlap::delete_holds(conn, &held)? {
+            return refuse(why);
+        }
         conn.execute(
             "UPDATE copy_jobs SET state='waiting', step='snapshot' WHERE id=?1 AND state='planned'",
             [id],

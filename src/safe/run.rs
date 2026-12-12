@@ -60,7 +60,7 @@ impl Engine {
     ) -> Result<RunOutcome> {
         self.refusal_logged(conn, who, plan_id, || {
             let lock = self.lock()?;
-            self.run_inner(&lock, conn, who, plan_id, confirm)
+            self.run_inner(&lock, conn, who, plan_id, confirm, None)
         })
     }
 
@@ -75,7 +75,25 @@ impl Engine {
         confirm: &str,
     ) -> Result<RunOutcome> {
         self.refusal_logged(conn, who, plan_id, || {
-            self.run_inner(lock, conn, who, plan_id, confirm)
+            self.run_inner(lock, conn, who, plan_id, confirm, None)
+        })
+    }
+
+    /// As `run_locked`, for the Undo of a new folder or file (`ops::undo`), which made the
+    /// delete Plan itself from the History line `of`: the run's History line says it is that
+    /// Undo, so it is not one of the person's own moves and the line is undone. Only the engine
+    /// calls this; nothing a page sends reaches it.
+    pub(crate) fn run_undo_locked(
+        &self,
+        lock: &Lock,
+        conn: &Connection,
+        who: &Who,
+        plan_id: &str,
+        confirm: &str,
+        of: &UndoOf,
+    ) -> Result<RunOutcome> {
+        self.refusal_logged(conn, who, plan_id, || {
+            self.run_inner(lock, conn, who, plan_id, confirm, Some(of))
         })
     }
 
@@ -111,6 +129,7 @@ impl Engine {
         who: &Who,
         plan_id: &str,
         confirm: &str,
+        undo: Option<&UndoOf>,
     ) -> Result<RunOutcome> {
         let Some((state, expires, body)) = plan::load(conn, plan_id)? else {
             return refuse(
@@ -128,11 +147,21 @@ impl Engine {
         if body.by != who.key() {
             return Err(Refusal::not_allowed("That Plan was made by someone else.").into());
         }
+        // A Main folder set or taken back since the Plan was made changes what it keeps and
+        // what it calls a copy: never run on old facts (handover 12 section Y rule 7).
+        if body.labels.as_deref() != Some(plan::labels_stamp(conn)?.as_str()) {
+            return refuse("The Main folders changed since this Plan was made. Make a new Plan.");
+        }
         if body.needs_dialog && confirm != body.button {
             return refuse(format!(
                 "This clean-up must be confirmed in the Plan, with \"{}\".",
                 body.button
             ));
+        }
+        // A delete: the owner's, and the rules of the paths settings name and of busy jobs
+        // asked again now, under the lock.
+        if body.ask == plan::THINGS {
+            self.things_again(conn, who, &body)?;
         }
         let quick: String = conn
             .query_row("PRAGMA quick_check", [], |r| r.get(0))
@@ -296,8 +325,8 @@ impl Engine {
                 }
                 continue;
             }
-            // The copy that stays, read again now.
-            let keeper = if body.only_copy {
+            // The copy that stays, read again now. An only copy (finding 0) has none.
+            let keeper = if body.only_copy || g.group == 0 {
                 None
             } else {
                 match self.check_keepers(&root, g, &mut keeper_cache) {
@@ -398,9 +427,51 @@ impl Engine {
                     )?;
                     continue;
                 }
+                // A folder that goes whole after things of this batch inside it (a whole copy
+                // after its files): only when each of those went, so nothing that stayed for
+                // a reason is taken along with it.
+                if t.kind == "folder"
+                    && bd.batch.items.values().any(|s| {
+                        s.item.n != n
+                            && crate::paths::below(&s.item.path_bytes(), &path)
+                            && s.state != manifest::State::Moved
+                    })
+                {
+                    skip(
+                        &mut bd,
+                        &mut out,
+                        "something in it stayed, so the folder stays too".into(),
+                    )?;
+                    continue;
+                }
+                // A delete: two names of one file, looked at again at the move itself, narrowing
+                // the window after the check under the lock (safety NIT 2).
+                if body.ask == plan::THINGS {
+                    let linked = if found.stat.kind == Kind::File {
+                        found.stat.nlink > 1
+                    } else {
+                        super::ops::things::second_name(
+                            &found.parent,
+                            &found.name,
+                            &found.stat,
+                            &path,
+                        )
+                        .is_some()
+                    };
+                    if linked {
+                        skip(
+                            &mut bd,
+                            &mut out,
+                            "it has two names now, not two copies, so it stays".into(),
+                        )?;
+                        continue;
+                    }
+                }
                 let look = Look {
                     now: self.now(),
-                    not_recent: body.ask != plan::UNDO_MADE,
+                    // A delete names these very things and can be put back: the 24-hour rule
+                    // is for clean-ups by rules and findings (03 section 6).
+                    not_recent: body.ask != plan::THINGS,
                     not_in_use: true,
                     shield: Some((&shield, path.clone())),
                     dev: Some(root_dev),
@@ -469,6 +540,7 @@ impl Engine {
                     .as_ref()
                     .filter(|_| t.kind == "file")
                     .and_then(|k| k.inodes.iter().next().map(|i| i.1));
+                super::failpoint::slow("bin_move");
                 match self.move_in(&mut bd, &items, &found, &item, body.retention_days)? {
                     MoveIn::Moved => {}
                     MoveIn::Stays(why) => {
@@ -525,31 +597,38 @@ impl Engine {
         }
         if body.only_copy {
             text.push_str(" It was the only copy, so it stays until it is deleted by hand.");
+        } else if out.moved_items > 0
+            && body.groups.iter().any(|g| g.group == 0)
+            && body.retention_days != manifest::NEVER
+        {
+            text.push_str(" The only copies among them stay until they are deleted by hand.");
         }
-        if let Some((_, what)) = &body.undo_of {
+        // The Undo's own words only when something moved (design MUST 1); otherwise the run's
+        // sentence says what stayed.
+        if let Some(u) = undo.filter(|_| out.moved_items > 0) {
             text = format!(
-                "{who_name} undid making {what}: it is in the Safe Bin, until it is deleted by hand. Put back makes it again."
+                "{who_name} undid making {}: it is in the Safe Bin, until it is deleted by hand. Put back makes it again.",
+                u.what
             );
         }
         out.text = text.clone();
-        self.log(
-            Some(conn),
-            &who_name,
-            "moved",
-            &id,
-            &text,
-            json!({
-                "items": moved_detail,
-                "skipped": out.skipped.iter().take(1000).collect::<Vec<_>>(),
-                "files": out.moved_files,
-                "bytes": out.bytes,
-                "retention_days": body.retention_days,
-                "restore_point": out.restore_point,
-                // The Undo of something made: not one of the person's moves (safety NIT 9).
-                "undo": body.ask == plan::UNDO_MADE,
-                "of": body.undo_of.as_ref().map(|u| u.0),
-            }),
-        )?;
+        let mut detail = json!({
+            "items": moved_detail,
+            "skipped": out.skipped.iter().take(1000).collect::<Vec<_>>(),
+            "files": out.moved_files,
+            "bytes": out.bytes,
+            "retention_days": body.retention_days,
+            "restore_point": out.restore_point,
+        });
+        if let Some(u) = undo {
+            // The Undo of something made: not one of the person's moves (safety NIT 9), and,
+            // when it moved what was made, that History line is undone (`ops::undo`).
+            detail["undo"] = json!(true);
+            if out.moved_items > 0 {
+                detail["of"] = json!(u.seq);
+            }
+        }
+        self.log(Some(conn), &who_name, "moved", &id, &text, detail)?;
         // After the History line: a stop between the two gives the line twice, never not at all.
         bd.add(Line::Closed { at: self.now() }).ok();
         Ok(out)
@@ -652,54 +731,14 @@ impl Engine {
             purge_after: purge_date(at, days),
         })
     }
+}
 
-    /// Reads the copies that may stay, best first, until one matches the finding.
-    fn check_keepers(
-        &self,
-        root: &Folder,
-        g: &PlanGroup,
-        cache: &mut HashMap<Vec<u8>, Result<(Content, disk::Stat), String>>,
-    ) -> Result<Kept, String> {
-        let mut last = "no copy that stays was found".to_string();
-        for k in &g.keepers {
-            let path = k.path_bytes();
-            let result = cache.entry(path.clone()).or_insert_with(|| {
-                let found = verify::find(root, &path)
-                    .map_err(|_| "the copy that stays is not there any more".to_string())?;
-                let want = if g.kind == "folder" {
-                    Kind::Folder
-                } else {
-                    Kind::File
-                };
-                if found.stat.kind != want {
-                    return Err("the copy that stays was replaced".into());
-                }
-                let look = Look {
-                    now: self.now(),
-                    not_recent: false,
-                    not_in_use: true,
-                    shield: None,
-                    dev: None,
-                };
-                verify::content(&found.parent, &found.name, &found.stat, &look)
-                    .map(|c| (c, found.stat))
-                    .map_err(|why| format!("the copy that stays cannot be trusted: {why}"))
-            });
-            match result {
-                Ok((c, st)) if g.kind == "folder" || hex::encode(&c.hash) == g.hash => {
-                    return Ok(Kept {
-                        path,
-                        hash: c.hash.clone(),
-                        inodes: c.inodes.clone(),
-                        stat: *st,
-                    });
-                }
-                Ok(_) => last = "the copy that stays has changed since the scan".into(),
-                Err(why) => last = why.clone(),
-            }
-        }
-        Err(last)
-    }
+/// The Undo a run is, when the engine runs the delete of something made for its Undo: the
+/// History line of the making, and the words of what was made.
+#[derive(Debug, Clone)]
+pub(crate) struct UndoOf {
+    pub seq: i64,
+    pub what: String,
 }
 
 /// How one move into the Safe Bin ended.
@@ -709,15 +748,6 @@ pub(super) enum MoveIn {
     Stays(String),
     /// Nothing more can be moved now, for this plain reason.
     Stopped(String),
-}
-
-struct Kept {
-    path: Vec<u8>,
-    hash: Vec<u8>,
-    inodes: std::collections::HashSet<(i64, i64)>,
-    /// What the file system said of it when it was read, to see before each move that it is
-    /// still the same one.
-    stat: disk::Stat,
 }
 
 fn planned_item(n: u32, g: &PlanGroup, t: &Thing, retention_days: i64) -> Item {

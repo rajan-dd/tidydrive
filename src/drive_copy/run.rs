@@ -647,7 +647,7 @@ fn target_words(engine: &Engine, target: &[u8]) -> String {
     if target.is_empty() {
         engine.config.root.name.clone()
     } else {
-        lossy(target)
+        super::folder_words(target)
     }
 }
 

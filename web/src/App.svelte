@@ -28,6 +28,7 @@
   import type { Part } from "./keytable";
   import KeysHelp from "./pages/KeysHelp.svelte";
   import OpsDialog from "./pages/OpsDialog.svelte";
+  import DeleteDialog from "./pages/DeleteDialog.svelte";
   import { ops } from "./ops.svelte";
 
   const OWNER_TABS: { at: string; name: string; icon: IconName }[] = [
@@ -312,6 +313,10 @@
 
 {#if ops.want && me}
   {#key ops.want}<OpsDialog want={ops.want} {me} />{/key}
+{/if}
+
+{#if ops.deleting && me?.owner}
+  {#key ops.deleting}<DeleteDialog want={ops.deleting} {me} />{/key}
 {/if}
 
 {#if keysHelp}

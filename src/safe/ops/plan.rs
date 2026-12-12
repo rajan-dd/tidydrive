@@ -81,7 +81,7 @@ pub struct Request {
 }
 
 /// A tick selection as the page sends it (10 A).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PickWire {
     pub base: RefWire,

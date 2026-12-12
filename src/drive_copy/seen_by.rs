@@ -53,6 +53,11 @@ pub fn shown_copy(seen: &Seen, copy: &mut Value) {
     if let Some(target) = copy.get("target").and_then(Value::as_str) {
         let path = target.as_bytes();
         if !seen.inside(path) || seen.hidden_for_me(path) {
+            // The finished line names the folder too (handover 16 part A): "into the Archive".
+            if let Some(message) = copy.get("message").and_then(Value::as_str) {
+                let named = format!(" into {}", folder_words(path));
+                copy["message"] = json!(message.replace(&named, " into the Archive"));
+            }
             copy["target"] = json!(crate::access::OUTSIDE);
         }
     }

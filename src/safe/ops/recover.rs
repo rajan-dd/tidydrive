@@ -146,6 +146,7 @@ impl Engine {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<_, _>>()?;
         let mut notes = Vec::new();
+        let mut history: Option<Vec<crate::safe::history::Line>> = None;
         for (id, who, body) in rows {
             let Ok(plan) = serde_json::from_str::<super::plan::Plan>(&body) else {
                 continue;
@@ -157,11 +158,36 @@ impl Engine {
                 .map(|w| w.name)
                 .unwrap_or_else(|_| self.owner().to_string());
             let lines = self.files_journal().lines(id);
-            if lines.iter().any(|l| l.get("ended").is_some()) {
-                // Its line was written; only the row's end was cut.
+            // Its History line was written (it names this row), or the journal says it ended:
+            // only the row's end was cut. Never a second line for one action. The History
+            // file is the record (the index copy of a line can be missing), read once.
+            if history.is_none() {
+                history = Some(self.history.read_all()?.0);
+            }
+            let written = history.iter().flatten().find(|l| {
+                l.detail
+                    .get(super::instant::ACTION_ID)
+                    .and_then(Value::as_i64)
+                    == Some(id)
+            });
+            if written.is_some() || lines.iter().any(|l| l.get("ended").is_some()) {
+                // A line of part of the action ends the row failed, with its words (safety
+                // NIT 4).
+                let part_way = written.is_some_and(|l| {
+                    l.detail.get("partly") == Some(&Value::Bool(true))
+                        || l.detail.get("whole") == Some(&Value::Bool(false))
+                });
                 conn.execute(
-                    "UPDATE file_jobs SET state='done', finished=?2 WHERE id=?1 AND state='running'",
-                    params![id, self.now()],
+                    "UPDATE file_jobs SET state=?4, finished=?2, seq=coalesce(seq,?3),
+                       message=CASE WHEN ?4='failed' THEN ?5 ELSE message END
+                      WHERE id=?1 AND state='running'",
+                    params![
+                        id,
+                        self.now(),
+                        written.map(|l| l.seq),
+                        if part_way { "failed" } else { "done" },
+                        written.map(|l| l.text.clone()).unwrap_or_default()
+                    ],
                 )?;
                 continue;
             }

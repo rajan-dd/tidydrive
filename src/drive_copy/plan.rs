@@ -500,6 +500,11 @@ pub fn start_copy(conn: &Connection, engine: &Engine, seen: &Seen, id: i64) -> R
         target
     };
     may_copy_into(conn, engine, seen, &target, !picked)?;
+    // A delete running into, at or above the folder holds it (3b panel, safety 6).
+    if let Some(why) = crate::safe::ops::overlap::delete_holds(conn, std::slice::from_ref(&target))?
+    {
+        return refuse(why);
+    }
     if picked {
         set_target(conn, id, &target)?;
     }

@@ -35,6 +35,7 @@
 </script>
 
 <script lang="ts">
+  import { copyingFiles, copyingInto } from "../copywords";
   import { key, tip } from "../keytable";
   import { problemText, send, type Me } from "../api";
   import { tick } from "svelte";
@@ -131,7 +132,7 @@
     try {
       await send("/api/drives/copy", { id: plan.id });
       pressed(plan.id);
-      say(plan.scanned ? `Copying ${plural(plan.files, "file", "files")} into ${plan.target}.` : `Copying into ${plan.target}. Each file is read once.`);
+      say(plan.scanned ? copyingFiles(plan.files, label, plan.target) : `${copyingInto(label, plan.target)}. Each file is read once.`);
       // New folders exist once the copy starts: they are not offered as new again.
       if (into?.new.length) into = null;
       plan = null;

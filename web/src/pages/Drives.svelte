@@ -3,6 +3,7 @@
   import { get, problemText, send, type Me } from "../api";
   import { tick } from "svelte";
   import { count, plural, size, when } from "../words";
+  import { copyingInto } from "../copywords";
   import Crumbs from "./Crumbs.svelte";
   import CopyToArchive, { type CopyPlanAnswer } from "./CopyToArchive.svelte";
   import Icon from "./Icon.svelte";
@@ -606,7 +607,7 @@
           <!-- The Plan is drawn by CopyToArchive, above. -->
         {:else if copying && copy}
           <div class="box">
-            <h3>{copy.state === "waiting" ? "Waiting for the other work to finish…" : copy.step === "copy" ? `Copying into ${copy.target}` : "Listing the files on the drive"}</h3>
+            <h3>{copy.state === "waiting" ? "Waiting for the other work to finish…" : copy.step === "copy" ? copyingInto(name(drive!, part), copy.target) : "Listing the files on the drive"}</h3>
             {#if copy.step === "copy"}
               <div class="meter-row">
                 <div class="bar"><i style:width={`${pct(copy.doneBytes, copy.bytes)}%`}></i></div>

@@ -1,0 +1,27 @@
+// The words of a copy from a drive (planning, handover 16 part A): the direction is plain,
+// "Copying from <drive label> into <folder>", and the folder is named only when the reader may
+// see it (12 section I: the server sends "outside your folders" instead); otherwise "into the
+// Archive". Run: npm run -s test
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { copyingFiles, copyingInto } from "../src/copywords.ts";
+
+test("the owner reads the drive and the folder, in that order", () => {
+  assert.equal(copyingInto("Cam", "Drives/Cam/2026-12-12"), "Copying from Cam into Drives > Cam > 2026-12-12");
+  assert.equal(copyingFiles(12, "Cam", "Drives/Cam/2026-12-12"), "Copying 12 files from Cam into Drives > Cam > 2026-12-12.");
+  assert.equal(copyingFiles(1, "Cam", "Photos"), "Copying 1 file from Cam into Photos.");
+});
+
+test("a reader who may not see the folder reads 'into the Archive'", () => {
+  assert.equal(copyingInto("Cam", "outside your folders"), "Copying from Cam into the Archive");
+  assert.equal(copyingFiles(3, "Cam", "outside your folders"), "Copying 3 files from Cam into the Archive.");
+});
+
+test("no page says a drive copy goes 'into' the drive's name any more", () => {
+  for (const name of ["Drives.svelte", "CopyToArchive.svelte"]) {
+    const src = readFileSync(new URL(`../src/pages/${name}`, import.meta.url), "utf8");
+    assert.ok(!/`Copying into \$\{/.test(src), `${name} still says "Copying into <target>"`);
+    assert.ok(!/files"\)\} into \$\{plan\.target\}/.test(src), `${name} still says "Copying N files into <target>"`);
+  }
+});

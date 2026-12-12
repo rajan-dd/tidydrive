@@ -7,8 +7,9 @@ use crate::keeper::Label;
 use crate::shield::folder_word;
 use crate::trust::{self, Begin, Question};
 use crate::web::{Answer, App, Problem, Shared, problem, with_db};
+use crate::web_safe::{Access, Caller};
 use crate::{db, leave, scan};
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -176,44 +177,38 @@ struct SetLabel {
     instead: bool,
 }
 
-async fn set_label(State(app): Shared, Json(s): Json<SetLabel>) -> Answer {
+/// The labels of More > Main folders and Two panels, by the one path of every label
+/// (`web_folders::label_folder`, handover 12 section Y): the same checks, History line and Undo
+/// as Decide on Folders.
+async fn set_label(
+    State(app): Shared,
+    Extension(caller): Extension<Caller>,
+    Extension(access): Extension<Access>,
+    Json(s): Json<SetLabel>,
+) -> Answer {
     with_db(&app, move |conn, app| {
         let label = Label::from_word(&s.label)
             .ok_or_else(|| problem(StatusCode::BAD_REQUEST, "There is no such label."))?;
-        let path = chosen(conn, app, s.dir)?;
-        let twin = match label {
-            Label::Home => homes::twin(conn, app.root_id, &path)?,
-            _ => None,
-        };
-        let change = homes::set(
+        let seen = crate::access::seen(conn, caller, access)?;
+        let done = crate::web_folders::label_folder(
             conn,
-            &app.config,
-            app.root_id,
-            &path,
-            homes::Wish {
-                label,
+            app,
+            seen,
+            crate::web_folders::LabelAsk {
+                dir: s.dir,
+                label: Some(label),
                 instead: s.instead,
                 preview: s.preview,
+                undo: false,
             },
-            "admin",
         )?;
-        match change {
+        match done.change {
             Change::Preview { before, after, ready } => Ok(Json(json!({
-                "path": folder_word(&path), "before": before.json(), "after": after.json(), "ready": ready,
-                "twin": twin.map(|t| folder_word(&t)),
+                "path": folder_word(&done.path), "before": before.json(), "after": after.json(), "ready": ready,
+                "twin": done.twin.map(|t| folder_word(&t)),
             }))),
-            Change::Done { settled } => {
-                tracing::info!(label = label.word(), "folder label set");
-                Ok(Json(json!({"ok": true, "settled": settled})))
-            }
-            Change::Twin(_) => Err(problem(
-                StatusCode::CONFLICT,
-                "Another Main folder is nearly the same. Only one of them can be a Main folder.",
-            )),
-            Change::Same => Err(problem(
-                StatusCode::CONFLICT,
-                "The folder has this label already.",
-            )),
+            Change::Done { settled } => Ok(Json(json!({"ok": true, "settled": settled, "text": done.text}))),
+            Change::Twin(_) | Change::Same => unreachable!("refused by label_folder"),
         }
     })
     .await

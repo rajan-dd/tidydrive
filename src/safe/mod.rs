@@ -19,6 +19,7 @@ pub mod failpoint;
 pub mod folder;
 pub mod history;
 pub mod journal;
+mod kept;
 pub mod leftovers;
 pub mod manifest;
 pub mod mirror;

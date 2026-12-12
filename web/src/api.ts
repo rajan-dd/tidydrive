@@ -502,7 +502,11 @@ export interface MovePlan {
   ask?: string;
   leftOut: string[];
   leftOutCount: number;
-  items: { group: number; kind: "file" | "folder"; path: string; files: number; bytes: number; confidence: string; keep: string | null }[];
+  items: { group: number; kind: "file" | "folder"; path: string; files: number; bytes: number; confidence: string; keep: string | null; role?: string }[];
+  /** A delete: lines the dialog shows as they are. */
+  notes?: string[];
+  /** A delete: what of it goes as an only copy. */
+  onlyCopies?: { files: number; bytes: number } | null;
 }
 
 export interface MoveOutcome {

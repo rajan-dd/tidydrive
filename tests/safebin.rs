@@ -1280,7 +1280,13 @@ fn hi03_no_code_changes_or_removes_a_history_line() {
             .join("src")
             .as_path(),
     ) {
-        let text = std::fs::read_to_string(&entry).unwrap().to_lowercase();
+        // Any run of spaces and line breaks counts as one space, so "UPDATE\n  history" is found too.
+        let text = std::fs::read_to_string(&entry)
+            .unwrap()
+            .to_lowercase()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         for word in [
             "update history",
             "delete from history",

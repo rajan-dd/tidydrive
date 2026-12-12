@@ -237,7 +237,21 @@ impl Engine {
                 json!({}),
             )?;
         }
-        if !bd.batch.closed {
+        // The run wrote its own line before the stop that kept "closed" out of the manifest:
+        // never a second line for one clean-up (safety NIT 3).
+        let written = !bd.batch.closed
+            && self
+                .history
+                .read_all()
+                .map(|(lines, _)| {
+                    lines
+                        .iter()
+                        .any(|l| l.kind == "moved" && l.batch == bd.batch.id)
+                })
+                .unwrap_or(false);
+        if written {
+            bd.add(Line::Closed { at: self.now() }).ok();
+        } else if !bd.batch.closed {
             // The clean-up was cut off before its own History line: say what had moved.
             let moved: Vec<&ItemState> = bd
                 .batch
