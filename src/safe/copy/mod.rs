@@ -22,6 +22,7 @@ use super::journal::Journal;
 use super::transfer::{self, Part};
 use super::verify::split;
 use super::{Engine, Refusal, Who, count, lossy, refuse, size_words};
+use crate::access::Seen;
 use crate::db::{self, Paths};
 use crate::gate::{Gate, Stopped};
 #[cfg(test)]
@@ -29,6 +30,7 @@ use crate::paths::rename_path;
 use crate::paths::{join, with_tag, within};
 use crate::rollup::{self, Scope};
 use crate::shield::Shield;
+use crate::web_safe::Access;
 use anyhow::{Result, anyhow};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -339,12 +341,135 @@ impl Engine {
         }
     }
 
-    fn may_change(&self, who: &Who, path: &[u8]) -> Result<()> {
-        if who.may_touch(path) {
+    /// The person's own view (security review of group 2, MUST 1; planning AZ): Copy and
+    /// Merge ask the rules of `Seen` that every other action asks, never `Who::may_touch`
+    /// alone, which knows nothing of hidden folders, shared folders or the top of a person's
+    /// own folders.
+    pub(crate) fn seen_of(&self, conn: &Connection, who: &Who) -> Result<Seen> {
+        let access = match who {
+            Who::Family { .. } => Access::Family,
+            Who::Owner | Who::System => Access::Owner,
+        };
+        Seen::of(conn, who.clone(), access)
+    }
+
+    /// A folder a copy writes into (a Main folder, the folder a merge keeps): `may_write_into`,
+    /// and for anyone but the owner nothing hidden below it either.
+    pub(crate) fn may_write_into(&self, seen: &Seen, path: &[u8]) -> Result<()> {
+        if seen.may_write_into(path) && !holds_hidden(seen, path) {
+            return Ok(());
+        }
+        Err(self.owner_changes())
+    }
+
+    /// The words of every `may_change` and `may_write_into` refusal of Copy and Merge (planning
+    /// BD): true for a person's own folders too, and with no reason, so they never tell of a
+    /// hidden folder.
+    fn owner_changes(&self) -> anyhow::Error {
+        Refusal::not_allowed(format!("Only {} can change that folder.", self.owner())).into()
+    }
+
+    /// A folder a merge sends to the Safe Bin, or renames: `may_change` (never the top of the
+    /// person's own folders, never a shared or hidden folder), and nothing hidden below it.
+    pub(crate) fn may_change(&self, seen: &Seen, path: &[u8]) -> Result<()> {
+        if seen.may_change(path) && !holds_hidden(seen, path) {
+            return Ok(());
+        }
+        Err(self.owner_changes())
+    }
+
+    /// A folder a copy reads from: inside what the person is shown, not hidden, and nothing
+    /// hidden below it (its files would be copied into sight).
+    pub(crate) fn may_read(&self, seen: &Seen, path: &[u8]) -> Result<()> {
+        if seen.inside(path) && !seen.hidden_for_me(path) && !holds_hidden(seen, path) {
             return Ok(());
         }
         Err(self.not_yours())
     }
+
+    /// THE rule of a merge, at the Plan and at the press alike: the folder that stays is
+    /// written into, and changed too when it is renamed; the other goes to the Safe Bin, so it
+    /// must be one the person may change.
+    pub(crate) fn merge_allowed(
+        &self,
+        conn: &Connection,
+        seen: &Seen,
+        keep: &[u8],
+        other: &[u8],
+        renamed: Option<&str>,
+    ) -> Result<()> {
+        self.may_write_into(seen, keep)?;
+        if let Some(name) = renamed {
+            self.may_change(seen, keep)?;
+            self.rename_rule(conn, seen, keep, &join(&parent_of(keep), name.as_bytes()))?;
+        }
+        self.may_change(seen, other)
+    }
+
+    /// The new name of the folder a merge keeps is a new place: it is asked the rule of a plain
+    /// rename (`Rules::take`, ruling S addition 1): the same rule, the same words and the same
+    /// answer per role ("That name is kept for the owner." for family, in any capitals, whether
+    /// a folder is there or not). Asked before anything says whether that name is taken
+    /// (security review of the hotfix, MUST 1; planning BC).
+    pub(crate) fn rename_rule(
+        &self,
+        conn: &Connection,
+        seen: &Seen,
+        keep: &[u8],
+        place: &[u8],
+    ) -> Result<()> {
+        let rules = crate::safe::ops::guard::Rules::load(conn)?;
+        let cx = crate::places::Ctx {
+            conn,
+            config: &self.config,
+            root_id: crate::scan::root_id(conn, &self.config)?,
+            seen,
+        };
+        rules.take(&cx, keep, place).map(|_| ())
+    }
+
+    /// A Plan asked again at the press, for the person who presses it, by their view now.
+    pub(crate) fn copy_allowed(&self, conn: &Connection, who: &Who, plan: &CopyPlan) -> Result<()> {
+        let seen = self.seen_of(conn, who)?;
+        if plan.kind == "merge" {
+            // The Plan kept `new_name` only when it renames (`renamed_to`).
+            self.merge_allowed(
+                conn,
+                &seen,
+                &plan.target_bytes(),
+                &plan.source_bytes(),
+                plan.new_name.as_deref(),
+            )
+        } else {
+            self.may_read(&seen, &plan.source_bytes())?;
+            self.may_write_into(&seen, &plan.target_bytes())
+        }
+    }
+}
+
+/// The name a merge gives the folder that stays: the typed name, unless it is empty or the
+/// folder's own name (then nothing is renamed). One function for the Plan and the press.
+pub(crate) fn renamed_to<'a>(new_name: Option<&'a str>, keep_name: &str) -> Option<&'a str> {
+    new_name
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && *n != keep_name)
+}
+
+/// For anyone but the owner: this folder is hidden, lies below a hidden folder, or holds one
+/// (its files would be copied into sight, or it would go to the Safe Bin with it).
+fn holds_hidden(seen: &Seen, path: &[u8]) -> bool {
+    if seen.is_owner() {
+        return false;
+    }
+    let names: Vec<String> = path
+        .split(|b| *b == b'/')
+        .filter(|n| !n.is_empty())
+        .map(db::name_key)
+        .collect();
+    seen.hidden.iter().any(|h| {
+        let n = names.len().min(h.len());
+        !h.is_empty() && names[..n] == h[..n]
+    })
 }
 
 /// The start of the names of this job's part-files. Copy and Merge have their own prefix, so no

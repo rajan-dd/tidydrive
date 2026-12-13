@@ -2,6 +2,7 @@
   import { key, match } from "../keytable";
   import { get, problemText, send, type CopyJob, type CopyPlanAnswer, type MainChoice, type Me } from "../api";
   import { copying, ended, follow, STEP_WORDS, stepsOf } from "../copyjob.svelte";
+  import { noMainWords } from "../copywords";
   import { count, dateWords, plural, said, size } from "../words";
   import Icon from "./Icon.svelte";
   import Mark from "./Mark.svelte";
@@ -73,7 +74,7 @@
         if (goes === null || !mains.some((x) => x.id === goes)) goes = mains[0]?.id ?? null;
         if (goes === null) {
           making = false;
-          problem = "There is no Main folder yet. Choose one in Folders first: press Decide beside the folder that holds what you keep.";
+          problem = noMainWords(me.ownerName, me.owner);
         }
       },
       (e) => {

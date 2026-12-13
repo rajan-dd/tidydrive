@@ -45,10 +45,28 @@ async fn plan(
 ) -> Answer {
     with_db(&app, move |conn, app| {
         let who = who(conn, caller)?;
+        // A folder that is not there, one below a hidden folder, and one outside what the person
+        // is shown get ONE answer, in the Folders screen's words, before any words that could
+        // name it: so trying ids tells nothing (security review of group 2, MUST 1; of the
+        // hotfix, NIT 2; planning AZ, BC).
+        let seen = crate::web_folders::seen(conn, caller, access)?;
+        for dir in [form.dir, form.other] {
+            let exists: bool = conn.query_row(
+                "SELECT count(*) FROM dirs WHERE id=?1 AND root_id=?2",
+                [dir, app.root_id],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                return Err(crate::web_folders::no_folder());
+            }
+            let path = crate::db::Paths::default().bytes(conn, dir, None)?;
+            if seen.hidden_for_me(&path) || !seen.inside(&path) {
+                return Err(crate::web_folders::no_folder());
+            }
+        }
         let (id, plan) = match form.kind.as_str() {
             "gather" => {
                 // Copying reads the folder it copies from: family only from what they may see.
-                let seen = crate::web_folders::seen(conn, caller, access)?;
                 let exists: bool = conn.query_row(
                     "SELECT count(*) FROM dirs WHERE id=?1 AND root_id=?2",
                     [form.dir, app.root_id],
@@ -157,15 +175,21 @@ async fn undo(
     .await
 }
 
-/// The Main folders this person may copy into, for the choice in the Plan.
-async fn mains(State(app): Shared, Extension(caller): Extension<Caller>) -> Answer {
+/// The Main folders this person may copy into, for the choice in the Plan: those they may
+/// write into (`Seen::may_write_into`): never a hidden or shared one for family, none for a
+/// viewer (planning AZ).
+async fn mains(
+    State(app): Shared,
+    Extension(caller): Extension<Caller>,
+    Extension(access): Extension<Access>,
+) -> Answer {
     with_db(&app, move |conn, app| {
-        let who = who(conn, caller)?;
+        let seen = crate::web_folders::seen(conn, caller, access)?;
         let mut out = Vec::new();
         for path in crate::rollup::main_paths(conn)? {
             let path = path.as_slice();
             let path = path.strip_prefix(b"/").unwrap_or(path);
-            if !who.may_touch(path) {
+            if app.engine.may_write_into(&seen, path).is_err() {
                 continue;
             }
             if let Some(id) = crate::db::dir_at(conn, app.root_id, path)? {

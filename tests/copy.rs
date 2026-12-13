@@ -465,7 +465,10 @@ fn protected_folders_are_not_merged_and_family_stays_in_their_folders() {
             &conn,
             "Asha",
             tidydrive::auth::Role::Family,
-            &["Kids/Asha".into(), "Kids/Asha old".into()],
+            // Kids itself: the two folders merged are below the top of her own folders. A
+            // merge never sends the top of a person's own folders to the Safe Bin (planning AZ,
+            // tests/copy_seen.rs).
+            &["Kids".into()],
             Some("asha's password!"),
         )
         .unwrap();
@@ -492,7 +495,9 @@ fn protected_folders_are_not_merged_and_family_stays_in_their_folders() {
         &asha,
         &json!({"kind": "merge", "dir": a, "other": work, "days": 30}).to_string(),
     );
-    assert_eq!(r.code, 403, "{}", String::from_utf8_lossy(&r.body));
+    // A folder outside what she is shown gets the one answer of a folder not in the list
+    // (planning BC, hotfix security NIT 2), as a hidden or missing one does.
+    assert_eq!(r.code, 404, "{}", String::from_utf8_lossy(&r.body));
     let r = server.post(
         "/api/copy/plan",
         &asha,

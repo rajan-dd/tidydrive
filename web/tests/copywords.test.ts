@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { copyingFiles, copyingInto } from "../src/copywords.ts";
+import { copyingFiles, copyingInto, noMainWords } from "../src/copywords.ts";
 
 test("the owner reads the drive and the folder, in that order", () => {
   assert.equal(copyingInto("Cam", "Drives/Cam/2026-12-12"), "Copying from Cam into Drives > Cam > 2026-12-12");
@@ -24,4 +24,10 @@ test("no page says a drive copy goes 'into' the drive's name any more", () => {
     assert.ok(!/`Copying into \$\{/.test(src), `${name} still says "Copying into <target>"`);
     assert.ok(!/files"\)\} into \$\{plan\.target\}/.test(src), `${name} still says "Copying N files into <target>"`);
   }
+});
+
+test("planning BD: no Main folder the person may copy into, in true words", () => {
+  assert.equal(noMainWords("Sam", false), "There is no Main folder you can copy into. Ask Sam.");
+  // The owner chooses Main folders: told how.
+  assert.match(noMainWords("Sam", true), /^There is no Main folder yet/);
 });

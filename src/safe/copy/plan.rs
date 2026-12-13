@@ -15,14 +15,13 @@ impl Engine {
         let mut paths = Paths::default();
         let source = self.folder_path(conn, root_id, dir, &mut paths)?;
         let target = self.folder_path(conn, root_id, main_dir, &mut paths)?;
-        self.may_change(who, &target)?;
-        // Copying reads the folder it copies from: a family member only from their own and the
-        // shared folders. The web route checks this too; the engine does not rely on it.
-        if let rollup::Scope(Some(folders)) = rollup::scope_of(conn, who)?
-            && !folders.iter().any(|f| within(&source, f))
-        {
-            return Err(self.not_yours());
-        }
+        // The person's own view, before any words that name a folder (planning AZ): copying
+        // reads the folder it copies from (what they are shown, nothing hidden), and writes into
+        // the Main folder (`may_write_into`). The web route checks too; the engine does not rely
+        // on it.
+        let seen = self.seen_of(conn, who)?;
+        self.may_read(&seen, &source)?;
+        self.may_write_into(&seen, &target)?;
         if within(&target, &source) || within(&source, &target) {
             return refuse(
                 "One folder is inside the other. Choose a Main folder outside the folder you copy from.",
@@ -235,11 +234,17 @@ impl Engine {
         if keep_dir == other_dir {
             return refuse("Choose two different folders.");
         }
+        // The person's own view, before any words that name a folder (planning AZ): the folder
+        // that stays is written into (and renamed, with a new name); the other goes to the Safe
+        // Bin, so it must be one they may change: never the top of their own folders, never
+        // shared, nothing hidden in either.
+        let seen = self.seen_of(conn, who)?;
+        let keep_name = lossy(&last_name(&keep));
+        let final_name = renamed_to(new_name, &keep_name);
+        self.merge_allowed(conn, &seen, &keep, &other, final_name)?;
         if within(&keep, &other) || within(&other, &keep) {
             return refuse("One folder is inside the other, so they cannot be merged.");
         }
-        self.may_change(who, &keep)?;
-        self.may_change(who, &other)?;
         let shield = Shield::load(conn, &self.config.root)?;
         for p in [&keep, &other] {
             if shield.whole_folder(p).stays() {
@@ -267,11 +272,7 @@ impl Engine {
                 shown(&other)
             ));
         }
-        let keep_name = lossy(&last_name(&keep));
         let other_name = lossy(&last_name(&other));
-        let final_name = new_name
-            .map(str::trim)
-            .filter(|n| !n.is_empty() && *n != keep_name);
         let root = self.root()?;
         if let Some(n) = final_name {
             check_new_name(n)?;

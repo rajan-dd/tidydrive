@@ -654,9 +654,21 @@ impl Engine {
         let Some(s) = bd.batch.items.get(&n) else {
             return refuse("That item is not in this batch.");
         };
-        if !who.may_touch(&s.item.path_bytes()) {
+        // The person's own view (security review of group 2, SHOULD 5; planning AZ): an item
+        // from below a hidden folder is the owner's; every path is said only as they may see it
+        // (`Seen::path_words`), as the Safe Bin page says it.
+        let seen = self.seen_of(conn, who)?;
+        if !who.may_touch(&s.item.path_bytes()) || seen.hidden_for_me(&s.item.path_bytes()) {
             return Err(self.not_yours());
         }
+        let said = |p: &[u8]| -> (Option<String>, String) {
+            let words = seen.path_words(p);
+            if words == crate::access::OUTSIDE {
+                (None, words)
+            } else {
+                (Some(lossy(p)), lossy(p))
+            }
+        };
         let Some(keeper) = s.item.keeper_bytes() else {
             return Ok(KeptOne {
                 state: "only".into(),
@@ -670,10 +682,15 @@ impl Engine {
             Kind::File
         };
         if verify::find(&root, &keeper).is_ok_and(|f| f.stat.kind == want) {
+            let (path, words) = said(&keeper);
             return Ok(KeptOne {
                 state: "here".into(),
-                path: Some(lossy(&keeper)),
-                text: format!("The kept copy is at {}.", lossy(&keeper)),
+                text: if path.is_some() {
+                    format!("The kept copy is at {words}.")
+                } else {
+                    format!("The kept copy is {words}.")
+                },
+                path,
             });
         }
         if !s.item.is_folder()
@@ -693,13 +710,17 @@ impl Engine {
             for (dir, name) in rows {
                 let p = paths.bytes(conn, dir, Some(&name))?;
                 if p != s.item.path_bytes() && verify::find(&root, &p).is_ok() {
+                    let (path, words) = said(&p);
                     return Ok(KeptOne {
                         state: "moved".into(),
-                        path: Some(lossy(&p)),
-                        text: format!(
-                            "The kept copy moved; a copy with the same content is at {}.",
-                            lossy(&p)
-                        ),
+                        text: if path.is_some() {
+                            format!(
+                                "The kept copy moved; a copy with the same content is at {words}."
+                            )
+                        } else {
+                            format!("The kept copy moved; a copy with the same content is {words}.")
+                        },
+                        path,
                     });
                 }
             }
@@ -707,10 +728,12 @@ impl Engine {
         Ok(KeptOne {
             state: "gone".into(),
             path: None,
-            text: format!(
-                "The kept copy, {}, is gone. This item may now be the last copy.",
-                lossy(&keeper)
-            ),
+            text: match said(&keeper) {
+                (Some(_), words) => {
+                    format!("The kept copy, {words}, is gone. This item may now be the last copy.")
+                }
+                (None, _) => "The kept copy is gone. This item may now be the last copy.".into(),
+            },
         })
     }
 }

@@ -178,6 +178,7 @@ impl Engine {
         &self,
         conn: &Connection,
         id: i64,
+        who: &Who,
         name: &str,
         plan: &CopyPlan,
     ) -> Result<()> {
@@ -204,8 +205,27 @@ impl Engine {
                 st.kind == Kind::Folder && Some(st.dev) == dev && Some(st.ino) == ino
             })
         });
+        // Under the engine lock, the new place is asked the rule of a plain rename again, for
+        // the person whose job it is (security review of the hotfix, MUST 1; planning BC).
+        let _lock = if made_before {
+            None
+        } else {
+            Some(self.lock()?)
+        };
+        let rule = if made_before {
+            Ok(())
+        } else {
+            let seen = self.seen_of(conn, who)?;
+            self.rename_rule(conn, &seen, &keep, &new_path)
+        };
         let renamed = if made_before {
             Ok(())
+        } else if let Err(e) = rule {
+            Err(format!(
+                ": {}",
+                e.downcast_ref::<Refusal>()
+                    .map_or_else(|| format!("{e:#}"), |r| r.text.clone())
+            ))
         } else if on_disk(&root, &new_path) {
             Err(": something has that name".to_string())
         } else {
@@ -291,6 +311,27 @@ impl Engine {
         let keep = plan.target_bytes();
         let root = self.root()?;
         let who_name = who.name(self.owner());
+        // A folder the merge renamed that is now at or below a hidden folder, or holds one, is
+        // the owner's: family's Undo would bring what is kept there into sight (security review
+        // of the hotfix, MUST 1).
+        if !who.is_owner() {
+            let seen = self.seen_of(conn, who)?;
+            let now = result
+                .get("renamed")
+                .and_then(|v| v.as_str())
+                .and_then(|h| hex::decode(h).ok());
+            if [Some(keep.clone()), now]
+                .into_iter()
+                .flatten()
+                .any(|p| seen.hidden_for_me(&p) || holds_hidden(&seen, &p))
+            {
+                return Err(Refusal::not_allowed(format!(
+                    "This folder is hidden from family by a setting now, so only {} can undo this merge. Nothing was changed.",
+                    self.owner()
+                ))
+                .into());
+            }
+        }
         if let Some(now) = result
             .get("renamed")
             .and_then(|v| v.as_str())

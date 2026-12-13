@@ -466,7 +466,14 @@ fn refusals_to_family_name_no_path_outside_their_folders() {
     ] {
         let r = server.post(route, &asha, &ask.to_string());
         let body = String::from_utf8_lossy(&r.body).into_owned();
-        if r.code != 403 || !body.contains("Ask Sam") || body.contains("Owner") {
+        // Copy and Merge answer a folder outside her view as a folder not in the list: one
+        // answer for a missing, hidden or another person's id (planning BC, BE).
+        let (code, words) = if route == "/api/copy/plan" {
+            (404, "This folder is not in the list any more.")
+        } else {
+            (403, "Ask Sam")
+        };
+        if r.code != code || !body.contains(words) || body.contains("Owner") {
             leaks.push(format!("{route} {ask}: [{}] {body}", r.code));
         }
     }
@@ -567,7 +574,12 @@ fn family_cannot_copy_from_a_folder_they_may_not_see() {
     let ask = json!({"kind": "gather", "dir": dir_id(&config, "Owner/Old"), "other": dir_id(&config, "Kids/Asha")});
     let r = server.post("/api/copy/plan", &asha, &ask.to_string());
     let body = String::from_utf8_lossy(&r.body).into_owned();
-    assert_eq!(r.code, 403, "{body}");
+    // One answer for a folder outside her view (planning BC, BE).
+    assert_eq!(r.code, 404, "{body}");
+    assert!(
+        body.contains("This folder is not in the list any more."),
+        "{body}"
+    );
     assert!(!body.contains("Owner"), "{body}");
     let r = server.post("/api/copy/plan", &owner, &ask.to_string());
     assert_eq!(

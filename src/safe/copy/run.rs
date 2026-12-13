@@ -29,6 +29,8 @@ impl Engine {
             );
         }
         let plan: CopyPlan = serde_json::from_str(&plan)?;
+        // Asked again at the press, by the person's view now (planning AZ).
+        self.copy_allowed(conn, who, &plan)?;
         if confirm != plan.button {
             return refuse(format!(
                 "This must be confirmed in the Plan, with \"{}\".",
@@ -206,7 +208,7 @@ impl Engine {
                     self.set_step(conn, id, "rename")?;
                 }
                 "rename" => {
-                    self.merge_rename(conn, id, name, plan)?;
+                    self.merge_rename(conn, id, who, name, plan)?;
                     self.set_step(conn, id, "end")?;
                 }
                 "end" => {

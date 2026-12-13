@@ -19,3 +19,10 @@ export function copyingInto(label: string, target: string): string {
 export function copyingFiles(files: number, label: string, target: string): string {
   return `Copying ${files.toLocaleString("en-US")} ${files === 1 ? "file" : "files"} from ${label} into ${into(target)}.`;
 }
+
+/** The Copy dialog's words when the person may copy into no Main folder (planning BD; the
+ *  roll-up's offer and /api/copy/mains give one answer). */
+export function noMainWords(owner: string, isOwner: boolean): string {
+  if (isOwner) return "There is no Main folder yet. Choose one in Folders first: press Decide beside the folder that holds what you keep.";
+  return `There is no Main folder you can copy into. Ask ${owner}.`;
+}

@@ -118,7 +118,11 @@ impl<'c> Ctx<'c> {
         };
         let Some(id) = id else { return Ok(None) };
         let path = self.path(id)?;
-        let hidden = !path.is_empty() && !self.roll.visible(id) && self.seen.scope.0.is_none();
+        // Below a hidden folder: never for a person shown only some folders either (planning AS
+        // MUST 2); the whole-Archive views go by the roll-up's hidden marks.
+        let hidden = !path.is_empty()
+            && ((!self.roll.visible(id) && self.seen.scope.0.is_none())
+                || self.seen.hidden_for_me(&path));
         if hidden || !self.seen.may_see(&path) {
             return Ok(None);
         }
@@ -141,21 +145,62 @@ impl<'c> Ctx<'c> {
         }
     }
 
+    /// Whether a child folder is shown to this person: the one rule of the tree's children and
+    /// of a folder's open arrow (`more`).
+    fn child_shown(&self, child: i64, p: &[u8]) -> bool {
+        // A hidden folder is the owner's: a person shown only some folders never gets its
+        // name either (planning AS MUST 2; the whole-Archive views go by the roll-up's own
+        // hidden marks).
+        if self.seen.scope.0.is_none() {
+            self.roll.visible(child)
+        } else {
+            self.seen.may_see(p) && !self.seen.hidden_for_me(p)
+        }
+    }
+
+    /// The roll-up's facts of a folder for this person: the Main folder a copy would go into
+    /// (`chiefMainDir`) only when they may write into it, so the page never offers a copy the
+    /// server refuses (UI review of the hotfix, MUST 1).
+    fn roll_json(&self, id: i64) -> Value {
+        let mut roll = self.roll.json(id);
+        let writable = self
+            .roll
+            .chief_main(id)
+            .and_then(|(i, _)| self.roll.mains.get(i as usize))
+            .is_some_and(|m| {
+                let m = m.strip_prefix(b"/").unwrap_or(m);
+                self.app.engine.may_write_into(&self.seen, m).is_ok()
+            });
+        if !writable {
+            roll["chiefMainDir"] = Value::Null;
+        }
+        roll
+    }
+
     fn node(&mut self, id: i64, name: &[u8], path: &[u8], total: i64) -> anyhow::Result<Value> {
         let held = self.shield.whole_folder(path);
         let (suggested, twin) = self.suggestion(id, path);
-        let more: bool = self
+        // The open arrow: a child this person is shown, by the children's own rule (UI review
+        // of the hotfix, SHOULD 3).
+        let kids: Vec<(i64, Vec<u8>)> = self
             .conn
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM dirs WHERE parent_id=?1 AND generation>=?2)",
-            )?
-            .query_row([id, self.done], |r| r.get(0))?;
+            .prepare_cached("SELECT id,name FROM dirs WHERE parent_id=?1 AND generation>=?2")?
+            .query_map([id, self.done], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let more = kids.iter().any(|(child, name)| {
+            let mut p = path.to_vec();
+            if !p.is_empty() {
+                p.push(b'/');
+            }
+            p.extend(name);
+            self.child_shown(*child, &p)
+        });
         let person = self
             .people
             .iter()
             .find(|(_, folders)| folders.iter().any(|f| f.as_slice() == path))
             .map(|(n, _)| n.clone());
-        let mut roll = self.roll.json(id);
+        let mut roll = self.roll_json(id);
         roll["size"] = json!(total);
         Ok(json!({
             "id": id, "name": db::lossy(name), "path": folder_word(path), "more": more,
@@ -184,12 +229,7 @@ impl<'c> Ctx<'c> {
                 p.push(b'/');
             }
             p.extend(&name);
-            let shown = if self.seen.scope.0.is_none() {
-                self.roll.visible(child)
-            } else {
-                self.seen.may_see(&p)
-            };
-            if shown {
+            if self.child_shown(child, &p) {
                 out.push(self.node(child, &name, &p, total)?);
             }
         }
@@ -329,7 +369,7 @@ async fn tree(
     .await
 }
 
-fn no_folder() -> Problem {
+pub(crate) fn no_folder() -> Problem {
     problem(
         StatusCode::NOT_FOUND,
         "This folder is not in the list any more.",
@@ -557,7 +597,7 @@ async fn proof(
             .flatten();
         let held = c.shield.whole_folder(&path);
         let mut out = json!({
-            "id": id, "path": folder_word(&path), "said": said(&path), "roll": roll.json(id),
+            "id": id, "path": folder_word(&path), "said": said(&path), "roll": c.roll_json(id),
             "scanAt": scan_at, "retention": app.config.safety.default_retention_days,
             "leave": held.leave.as_ref().map(|r| r.label.clone()),
             "protected": held.mark.as_ref().map(|r| r.label.clone()),
