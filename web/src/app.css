@@ -936,3 +936,8 @@ button.ib[aria-pressed="true"] { background: var(--accent-soft); color: var(--ac
 .small-list { margin: 0.4rem 0; display: grid; gap: 0; max-height: min(16rem, 34dvh); overflow: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--sunk); }
 .small-list li { padding: 0.25rem 0.6rem !important; border-bottom: 1px solid var(--line); font-size: 0.92rem; }
 .small-list li:last-child { border-bottom: 0; }
+
+/* Cut rows show dimmed until they are pasted or the clipboard is cleared (05 section 2.4). */
+.prow.cut, .tr.cut, .row.cut { opacity: 0.5; }
+/* A folder a drag may be dropped on lights up with the accent; a drop never acts alone: it opens the dialog. */
+.drop-on { outline: 2px solid var(--accent); outline-offset: -2px; background: var(--accent-soft) !important; }

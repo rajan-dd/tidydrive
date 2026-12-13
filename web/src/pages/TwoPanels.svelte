@@ -1,11 +1,12 @@
 <script lang="ts">
   import { key, keyWords, tip } from "../keytable";
   import Icon from "./Icon.svelte";
-  import { archiveRef, fromTicks, ops, thingsOf, type Chosen } from "../ops.svelte";
+  import { archiveRef, fromTicks, namedTicks, ops, thingsOf, type Chosen } from "../ops.svelte";
   import { lightNames } from "../live";
   import FileTools from "./FileTools.svelte";
   import { whyNotDelete } from "../delete";
-  import type { CopyJob, Found, Me } from "../api";
+  import type { CopyJob, FileRef, Found, Me } from "../api";
+  import type { Dragging } from "../dnd";
   import CopyPlan from "./CopyPlan.svelte";
   import { flash } from "../live";
   import { Panels, type Mode } from "../panels.svelte";
@@ -15,6 +16,11 @@
   import Palette, { type Command } from "./Palette.svelte";
   import Panel from "./Panel.svelte";
   import { selection } from "../selection.svelte";
+  import { dragOf, dropped, menuSpec, type PageCtx, type RowTarget } from "../fileacts";
+  import { clip, pasteInto } from "../clipboard.svelte";
+  import { NOTHING_TO_CLIP, NOTHING_TO_PASTE } from "../clipboard";
+  import { EDIT_EVENT } from "../keys";
+  import { NOT_ARCHIVE } from "../rowmenu";
 
   // One engine for Two panels and for By folder; `dir` opens a folder in the second panel.
   let { preset, dir = null, me = null }: { preset: "panels" | "byfolder"; dir?: number | null; me?: Me | null } = $props();
@@ -72,7 +78,11 @@
     ...(mayMerge ? [{ name: "Merge this side's folder into the one opposite", key: keyWords("merge"), run: merge }] : []),
     ...(me?.owner && p.sides[p.active].place === "archive"
       ? [
+          { name: "Copy what is ticked, or the row you are on", key: keyWords("file-copy"), run: copyIt },
           { name: "Move what is ticked, or the row you are on", key: keyWords("file-move"), run: moveIt },
+          { name: "Cut what is ticked, or the row you are on", key: keyWords("edit-cut"), run: () => edit("edit-cut") },
+          { name: "Copy what is ticked, or the row you are on, to the clipboard", key: keyWords("edit-copy"), run: () => edit("edit-copy") },
+          { name: "Paste into the folder shown", key: keyWords("edit-paste"), run: pasteIt },
           { name: "Rename the row you are on", key: keyWords("file-rename"), run: renameIt },
           { name: "New folder", key: keyWords("new-folder"), run: () => makeNew("new_folder") },
           { name: "New file", key: keyWords("new-file"), run: () => makeNew("new_file") },
@@ -92,7 +102,7 @@
 
   const help = byFolder
     ? "Each file has one badge: KEEP, EXTRA, ONLY COPY, PLEASE CHECK or BOTH. A hollow badge means probably."
-    : `One badge for each row, and a grey word for where else it is. A diamond before a folder: everything inside is an only copy. The picker at the top of a panel opens the Archive, a drive or the Safe Bin. ${keyWords("list-mark")} ticks, ${keyWords("list-side")} goes to the other side, typing a name shows only rows with it, ${keyWords("preview")} previews the file opposite, ${keyWords("file-move")} moves what is ticked to the other side, ${keyWords("file-rename")} renames, ${keyWords("new-folder")} makes a new folder; each can be undone. ${keyWords("file-delete")} goes to the Safe Bin and can be put back. ${keyWords("help")} shows every key.`;
+    : `One badge for each row, and a grey word for where else it is. A diamond before a folder: everything inside is an only copy. The picker at the top of a panel opens the Archive, a drive or the Safe Bin. ${keyWords("list-mark")} ticks, ${keyWords("list-side")} goes to the other side, typing a name shows only rows with it, ${keyWords("preview")} previews the file opposite, ${keyWords("file-copy")} copies and ${keyWords("file-move")} moves what is ticked to the other side, ${keyWords("file-rename")} renames, ${keyWords("new-folder")} makes a new folder; each can be undone. ${keyWords("file-delete")} goes to the Safe Bin and can be put back. ${keyWords("help")} shows every key.`;
 
   // ---- The file actions (05 section 2.3): on the ticks, else on the row under the cursor ----
   const side = $derived(p.sides[p.active]);
@@ -126,6 +136,25 @@
       },
     });
   }
+  function copyIt() {
+    if (!chosen) return;
+    ops.ask({
+      action: "copy",
+      ...thingsOf(chosen),
+      to: there.place === "archive" ? archiveRef("folder", there.dir) : undefined,
+      words: chosen.words,
+      start: there.place === "archive" ? there.dir : side.dir,
+      flip: true,
+      after: (names) => {
+        selection.clear();
+        lit(names);
+      },
+    });
+  }
+  function manyIt() {
+    const items = namedTicks();
+    if (items && items.length > 1) ops.askMany({ items, after: (names) => { selection.clear(); lit(names); } });
+  }
   function renameIt() {
     if (!chosen || chosen.n !== 1) return;
     ops.ask({ action: "rename", ...thingsOf(chosen), words: chosen.words, name: chosen.name, after: lit });
@@ -135,11 +164,54 @@
     if (!me?.owner) return;
     const ticks = fromTicks();
     const why = whyNotDelete(ticks === null && side.place !== "archive" ? "elsewhere" : ticks, ticks === null ? side.place : selection.place, chosen, "Tick something, or put the cursor on a row.");
-    ops.del({ things: why ? undefined : chosen?.things, why, words: chosen?.words ?? "", after: () => { selection.clear(); lit([]); } });
+    ops.del({ things: why ? undefined : chosen?.things, pick: why ? undefined : chosen?.pick, why, words: chosen?.words ?? "", after: () => { selection.clear(); lit([]); } });
   }
   function makeNew(action: "new_folder" | "new_file") {
     ops.ask({ action, to: archiveRef("folder", side.dir), words: "", after: lit });
   }
+
+  // ---- The row menu (05 section 7): the same actions as the bar, on the row clicked ----
+  const ctx: PageCtx = {
+    get me() {
+      return me!;
+    },
+    placeWhy: () => (side.place === "archive" ? "" : NOT_ARCHIVE),
+    shown: () => (side.place === "archive" ? { ref: archiveRef("folder", side.dir), words: "" } : null),
+    after: (names) => {
+      selection.clear();
+      lit(names);
+    },
+    start: () => (there.place === "archive" ? there.dir : side.dir),
+    other: () => (there.place === "archive" ? { ref: archiveRef("folder", there.dir), words: "" } : null),
+  };
+  function menuFor(t: RowTarget) {
+    return me ? menuSpec(ctx, t) : null;
+  }
+  // Drag and drop (05 section 2.5): a drop opens the Copy dialog (Move with Shift), always.
+  const dragFor = (t: RowTarget) => (me?.owner ? dragOf(t) : null);
+  const dropTo = (d: Dragging, action: "copy" | "move", to: FileRef) => {
+    if (me?.owner) dropped(ctx, d, action, to);
+  };
+
+  // ---- Ctrl+C, Ctrl+X, Ctrl+V (05 section 2.4): the clipboard only remembers; Paste opens the dialog ----
+  function pasteIt() {
+    if (!me?.owner) return;
+    if (!clip.value) ops.last = { text: NOTHING_TO_PASTE, seq: null };
+    else if (side.place !== "archive") ops.last = { text: NOT_ARCHIVE, seq: null };
+    else pasteInto({ ref: archiveRef("folder", side.dir), words: "" }, ctx);
+  }
+  function edit(id: string) {
+    if (!me?.owner) return;
+    if (id === "edit-copy" || id === "edit-cut") {
+      if (chosen) clip.set(id === "edit-cut" ? "cut" : "copy", chosen);
+      else ops.last = { text: NOTHING_TO_CLIP, seq: null };
+    } else if (id === "edit-paste") pasteIt();
+  }
+  $effect(() => {
+    const hear = (event: Event) => edit((event as CustomEvent<string>).detail);
+    window.addEventListener(EDIT_EVENT, hear);
+    return () => window.removeEventListener(EDIT_EVENT, hear);
+  });
 
   function found(f: Found) {
     if (f.kind === "folder") p.open(p.active, f.id, "", true);
@@ -148,7 +220,7 @@
 </script>
 
 {#snippet fileTools()}
-  <FileTools {chosen} nothing="Tick something, or put the cursor on a row." moveWords={there.place === "archive" ? "Move to the other side" : "Move into a folder you pick"} move={moveIt} rename={renameIt} make={makeNew} del={deleteIt} />
+  <FileTools {chosen} nothing="Tick something, or put the cursor on a row." moveWords={there.place === "archive" ? "Move to the other side" : "Move into a folder you pick"} move={moveIt} copy={copyIt} copyWords={there.place === "archive" ? "Copy to the other side" : "Copy into a folder you pick"} many={manyIt} rename={renameIt} make={makeNew} del={deleteIt} />
 {/snippet}
 
 {#snippet deleteTool()}
@@ -165,12 +237,12 @@
     </div>
   {/if}
   <div class={["two", narrow && "one-at-a-time"]}>
-    {#if !narrow || p.active === 0}<Panel {p} i={0} counts={byFolder} />{/if}
+    {#if !narrow || p.active === 0}<Panel {p} i={0} counts={byFolder} {menuFor} {dragFor} {dropTo} />{/if}
     <Gap {p} search={() => (palette = true)} {help} merge={mayMerge && !byFolder ? merge : undefined} />
-    {#if !narrow || p.active === 1}<Panel {p} i={1} counts={byFolder} labels={byFolder} />{/if}
+    {#if !narrow || p.active === 1}<Panel {p} i={1} counts={byFolder} labels={byFolder} {menuFor} {dragFor} {dropTo} />{/if}
   </div>
   <StatusLine {p} />
-  <ActionBar {me} acted={() => p.reload()} tools={mayChange ? fileTools : me?.owner && side.place.startsWith("drive:") ? deleteTool : undefined} />
+  <ActionBar {me} paste={pasteIt} acted={() => p.reload()} tools={mayChange ? fileTools : me?.owner && side.place.startsWith("drive:") ? deleteTool : undefined} />
 </div>
 
 {#if merging && me}

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { get, problemText, send, type Me, type Progress, type SafetyLine } from "./api";
   import History from "./pages/History.svelte";
+  import Jobs from "./pages/Jobs.svelte";
   import RestorePoints from "./pages/RestorePoints.svelte";
   import SafeBin from "./pages/SafeBin.svelte";
   import Advanced from "./pages/Advanced.svelte";
@@ -29,6 +30,8 @@
   import KeysHelp from "./pages/KeysHelp.svelte";
   import OpsDialog from "./pages/OpsDialog.svelte";
   import DeleteDialog from "./pages/DeleteDialog.svelte";
+  import RowMenu from "./pages/RowMenu.svelte";
+  import RenameMany from "./pages/RenameMany.svelte";
   import { ops } from "./ops.svelte";
 
   const OWNER_TABS: { at: string; name: string; icon: IconName }[] = [
@@ -67,6 +70,7 @@
     "by-folder": "By folder",
     people: "People",
     drives: "Drives",
+    jobs: "Jobs",
     advanced: "Advanced",
   };
   const tab = $derived(
@@ -286,6 +290,8 @@
         {#if me}<SafeBin {me} />{/if}
       {:else if parts[0] === "history"}
         <History />
+      {:else if parts[0] === "jobs"}
+        <Jobs />
       {:else if parts[0] === "restore-points"}
         <RestorePoints />
       {:else if parts[0] === "more"}
@@ -315,9 +321,15 @@
   {#key ops.want}<OpsDialog want={ops.want} {me} />{/key}
 {/if}
 
+{#if ops.many && me?.owner}
+  {#key ops.many}<RenameMany want={ops.many} />{/key}
+{/if}
+
 {#if ops.deleting && me?.owner}
   {#key ops.deleting}<DeleteDialog want={ops.deleting} {me} />{/key}
 {/if}
+
+<RowMenu />
 
 {#if keysHelp}
   <KeysHelp part={keysHelp} {me} about={help} close={() => (keysHelp = null)} />

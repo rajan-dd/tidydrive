@@ -133,7 +133,7 @@ test("only what exists: every row is on a part, in plain words, with nothing for
   }
 });
 
-test("every row-menu item has a Mouse row; this build has no row menu", () => {
+test("every row-menu item has a Mouse row; the row menu is the one in RowMenu.svelte", () => {
   // A row menu is a right-click menu on a row. When one comes, each of its items is a Mouse row.
   const rightClick = sources.filter((s) => /oncontextmenu|contextmenu/.test(s.text)).map((s) => s.name);
   if (rightClick.length === 0) {
@@ -141,9 +141,9 @@ test("every row-menu item has a Mouse row; this build has no row menu", () => {
   } else {
     assert.ok(MOUSE.some((r) => /right-click/i.test(`${r.mouse}`)), `${rightClick.join(", ")} open a menu: add its Mouse rows`);
   }
-  // The only menu in this build is the "…" of a long path; it has its rows.
+  // The menus of this build are the "…" of a long path and the row menu (T4); each has its rows.
   const menus = sources.filter((s) => s.text.includes('role="menuitem"')).map((s) => s.name);
-  assert.deepEqual(menus, ["pages/Crumbs.svelte"]);
+  assert.deepEqual(menus.sort(), ["pages/Crumbs.svelte", "pages/RowMenu.svelte"]);
   assert.ok(MOUSE.some((r) => r.mouse?.includes("…") && r.what.includes("folders in between")));
   assert.ok(KEYS["fold-step"] && KEYS["fold-ends"]);
 });

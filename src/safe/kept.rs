@@ -58,7 +58,7 @@ impl Engine {
 }
 
 /// The copy that stays, as it was read.
-pub(super) struct Kept {
+pub struct Kept {
     pub(super) path: Vec<u8>,
     pub(super) hash: Vec<u8>,
     pub(super) inodes: std::collections::HashSet<(i64, i64)>,

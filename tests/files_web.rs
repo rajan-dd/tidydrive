@@ -87,8 +87,7 @@ fn the_file_actions_are_the_owners_and_undo_is_offered_in_history() {
     let copy = server.post(
         "/api/files/plan",
         &owner,
-        &json!({"action": "copy", "things": [rel("Keep/notes.txt")], "to": rel("Kids")})
-            .to_string(),
+        &json!({"action": "upload", "to": rel("Kids")}).to_string(),
     );
     assert_eq!(copy.code, 400);
 
@@ -715,10 +714,12 @@ fn history_lines_of_file_actions_name_no_path_a_non_owner_may_not_see() {
         let plan = server.post("/api/files/plan", &owner, &body.to_string());
         assert_eq!(plan.code, 200, "{}", String::from_utf8_lossy(&plan.body));
         let plan = plan.json();
+        // As the dialog does: its lines were shown before the press (planning BA, UI MUST 1:
+        // a Plan with a hidden-folder line is refused without that).
         let ran = server.post(
             "/api/files/run",
             &owner,
-            &json!({"id": plan["id"], "confirm": plan["button"]}).to_string(),
+            &json!({"id": plan["id"], "confirm": plan["button"], "shown": true}).to_string(),
         );
         assert_eq!(ran.code, 200, "{}", String::from_utf8_lossy(&ran.body));
         ran.json()["seq"].as_i64().unwrap()

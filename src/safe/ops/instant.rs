@@ -98,6 +98,13 @@ pub fn names_in(dir: &Folder) -> Result<Vec<Vec<u8>>> {
 /// capitals (03 section 4 rule 1; a folder gets the number at the end).
 pub fn first_free_name(names: &[Vec<u8>], name: &[u8], folder: bool) -> Result<Vec<u8>> {
     let taken: HashSet<String> = names.iter().map(|n| db::name_key(n)).collect();
+    first_free_in(&taken, name, folder)
+}
+
+/// `first_free_name` for a folder whose names are kept as keys (`db::name_key`) by the caller,
+/// who adds each name it gives: one set per folder, never one per thing (code review of group
+/// 2, SHOULD 3; planning AY 3).
+pub fn first_free_in(taken: &HashSet<String>, name: &[u8], folder: bool) -> Result<Vec<u8>> {
     if !taken.contains(&db::name_key(name)) {
         return Ok(name.to_vec());
     }
@@ -185,6 +192,9 @@ impl Engine {
                 self.make_new(conn, plan, &found, &who_name, &shield, &mut rec)
             }
             Action::Rename => self.rename_one(conn, cx, plan, &found, &who_name, &shield, &mut rec),
+            Action::RenameMany => {
+                self.rename_many(conn, cx, plan, &found, &who_name, &shield, &mut rec)
+            }
             Action::Move => self.move_into(conn, cx, plan, &found, &who_name, &shield, &mut rec),
             Action::Copy | Action::Delete | Action::Upload => {
                 return Err(refused(super::job::NOT_YET));
@@ -359,7 +369,15 @@ impl Engine {
         let to = join(&above, &new);
         reindex::want_scan(conn)?;
         rec.doing(step_of(&thing.path, &to, &tc.stat))?;
-        disk::rename_new(&tc.parent, &tc.name, &tc.parent, &new, "files_rename").map_err(|e| {
+        disk::rename_new_known(
+            &tc.parent,
+            &tc.name,
+            &tc.parent,
+            &new,
+            "files_rename",
+            (tc.stat.dev, tc.stat.ino),
+        )
+        .map_err(|e| {
             refused(format!(
                 "{} could not be renamed: {}.",
                 quoted(&tc.name),
@@ -393,6 +411,136 @@ impl Engine {
                     quoted(&new)
                 ),
                 format!("{} is {} again.", quoted(&tc.name), quoted(&new)),
+            ),
+        })
+    }
+
+    /// Rename many (file 17 section 7): things of one folder, each to its new name, as one
+    /// action. Everything is checked again whole under the lock before the first rename
+    /// (`many::check`): each thing as the person may change it, every new name free but for
+    /// the names of things in the list, a ring refused. Then each is renamed in an order that
+    /// never needs a name still taken, never replacing (`disk::rename_new`), no temporary name.
+    /// A failure in the middle stops there; what was renamed is written down (`Rec`), so it can
+    /// be undone.
+    #[allow(clippy::too_many_arguments)]
+    fn rename_many(
+        &self,
+        conn: &Connection,
+        cx: &Ctx,
+        plan: &Plan,
+        found: &Found,
+        who_name: &str,
+        shield: &Shield,
+        rec: &mut Rec,
+    ) -> Result<(String, String)> {
+        if plan.names.len() != found.things.len() || found.things.is_empty() {
+            return Err(refused("Each thing needs one name."));
+        }
+        let news: Vec<Vec<u8>> = plan
+            .names
+            .iter()
+            .map(|h| hex::decode(h).map_err(|_| refused("That name cannot be read.")))
+            .collect::<Result<_>>()?;
+        let mut checked: Vec<(&Open, ToChange)> = Vec::new();
+        for thing in &found.things {
+            let tc = refs::open_to_change(self, thing)?;
+            self.may_take(conn, cx, shield, thing, &tc)?;
+            checked.push((thing, tc));
+        }
+        let above = parent(&found.things[0].path).to_vec();
+        if found
+            .things
+            .iter()
+            .any(|t| parent(&t.path) != above.as_slice())
+        {
+            return Err(refused(super::plan::MANY_ONE_FOLDER));
+        }
+        let olds: Vec<Vec<u8>> = checked.iter().map(|(_, tc)| tc.name.clone()).collect();
+        let there = names_in(&checked[0].1.parent)?;
+        let order = match super::many::check(&there, &olds, &news)? {
+            super::many::Order::Go(order) => order,
+            super::many::Order::Ring(words) => return Err(refused(words)),
+        };
+        reindex::want_scan(conn)?;
+        let mut stopped: Option<String> = None;
+        for &i in &order {
+            let (thing, tc) = &checked[i];
+            let new = &news[i];
+            let to = join(&above, new);
+            // A test build can play this rename failing (TIDYDRIVE_FAILSTEP=files_rename_many:n).
+            if crate::safe::failpoint::fails("files_rename_many") {
+                stopped = Some(format!(
+                    "{} could not be renamed: a test made it fail",
+                    quoted(&tc.name)
+                ));
+                break;
+            }
+            rec.doing(step_of(&thing.path, &to, &tc.stat))?;
+            if let Err(e) = disk::rename_new_known(
+                &tc.parent,
+                &tc.name,
+                &tc.parent,
+                new,
+                "files_rename_many",
+                (tc.stat.dev, tc.stat.ino),
+            ) {
+                stopped = Some(format!(
+                    "{} could not be renamed: {}",
+                    quoted(&tc.name),
+                    plain(e)
+                ));
+                break;
+            }
+            let (st, ctime) = after_rename(&tc.parent, new, &tc.stat);
+            // As for a rename: the records follow each one done, then a journal failure is
+            // handed on.
+            let written = rec.did(Done {
+                from: Some(thing.path.clone()),
+                to: to.clone(),
+                stat: st,
+            });
+            self.follows(conn, &thing.path, &to, ctime)?;
+            written?;
+        }
+        if let Some(why) = stopped {
+            return Err(refused(why));
+        }
+        let n = rec.done.len() as i64;
+        let pairs: Vec<String> = rec
+            .done
+            .iter()
+            .take(5)
+            .map(|d| {
+                format!(
+                    "{} → {}",
+                    quoted(d.from.as_deref().map(last_name).unwrap_or_default()),
+                    quoted(last_name(&d.to))
+                )
+            })
+            .collect();
+        let more = if n > 5 {
+            format!(" and {} more", n - 5)
+        } else {
+            String::new()
+        };
+        Ok(match plan.undo_of {
+            None => (
+                format!(
+                    "{who_name} renamed {} in {}: {}{more}.",
+                    count(n, "thing", "things"),
+                    said(&above),
+                    pairs.join(", ")
+                ),
+                format!("Renamed {}.", count(n, "thing", "things")),
+            ),
+            Some(_) => (
+                format!(
+                    "{who_name} undid a rename of {} in {}: {}{more}.",
+                    count(n, "thing", "things"),
+                    said(&above),
+                    pairs.join(", ")
+                ),
+                format!("{} have their names again.", count(n, "thing", "things")),
             ),
         })
     }
@@ -479,7 +627,14 @@ impl Engine {
             let name = chosen[i].clone();
             let at = join(&to.path, &name);
             rec.doing(step_of(&thing.path, &at, &tc.stat))?;
-            if let Err(e) = disk::rename_new(&tc.parent, &tc.name, &target, &name, "files_move") {
+            if let Err(e) = disk::rename_new_known(
+                &tc.parent,
+                &tc.name,
+                &target,
+                &name,
+                "files_move",
+                (tc.stat.dev, tc.stat.ino),
+            ) {
                 stopped = Some(format!(
                     "{} could not be moved: {}",
                     said(&thing.path),
@@ -570,37 +725,58 @@ impl Engine {
         thing: &Open,
         tc: &ToChange,
     ) -> Result<()> {
-        let held = if tc.stat.kind == Kind::Folder {
-            shield.whole_folder(&thing.path)
+        self.may_take_at(
+            conn,
+            cx,
+            shield,
+            &thing.path,
+            &tc.parent,
+            &tc.name,
+            &tc.stat,
+        )
+    }
+
+    /// `may_take` for the thing at `path`, found as `name` in `parent` (a move job asks it of
+    /// each thing at its move, planning AS SHOULD 5).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn may_take_at(
+        &self,
+        conn: &Connection,
+        cx: &Ctx,
+        shield: &Shield,
+        path: &[u8],
+        parent: &Folder,
+        name: &[u8],
+        stat: &Stat,
+    ) -> Result<()> {
+        let held = if stat.kind == Kind::Folder {
+            shield.whole_folder(path)
         } else {
             let root_id = crate::scan::root_id(conn, &self.config)?;
-            let hash = indexed_hash(conn, root_id, &thing.path)?;
-            shield.file(&thing.path, hash.as_deref())
+            let hash = indexed_hash(conn, root_id, path)?;
+            shield.file(path, hash.as_deref())
         };
         if let Some(r) = held.mark {
             return Err(refused(format!(
                 "{} is protected ({}). {PROTECTED}",
-                said(&thing.path),
+                said(path),
                 r.label
             )));
         }
         if let Some(r) = held.leave {
             return Err(refused(format!(
                 "{} is left alone ({}). {LEFT_ALONE}",
-                said(&thing.path),
+                said(path),
                 r.label
             )));
         }
-        if !cx.seen.who.is_owner() && named_by_a_setting(conn, &thing.path)? {
+        if !cx.seen.who.is_owner() && named_by_a_setting(conn, path)? {
             return Err(Refusal::not_allowed(SETTING_NAMES).into());
         }
-        if tc.stat.kind == Kind::File {
-            let fd = tc
-                .parent
-                .open_file(&tc.name)
-                .map_err(|_| refused(CHANGED))?;
+        if stat.kind == Kind::File {
+            let fd = parent.open_file(name).map_err(|_| refused(CHANGED))?;
             if disk::open_for_writing(&fd) == Some(true) {
-                return Err(refused(format!("{}: {IN_USE}", said(&thing.path))));
+                return Err(refused(format!("{}: {IN_USE}", said(path))));
             }
         }
         Ok(())
@@ -612,7 +788,7 @@ impl Engine {
 /// the very thing it was before (device and inode do not change through a rename), so it is
 /// written down from that, and the index row keeps its change time (safety review 3a R2-2,
 /// design R2-4).
-fn after_rename(dir: &Folder, name: &[u8], before: &Stat) -> (Stat, Option<i64>) {
+pub(super) fn after_rename(dir: &Folder, name: &[u8], before: &Stat) -> (Stat, Option<i64>) {
     let looked = if crate::safe::failpoint::fails("files_stat") {
         Err(rustix::io::Errno::NOENT)
     } else {

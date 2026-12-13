@@ -7,7 +7,9 @@
 
 mod file;
 mod landing;
+mod link;
 mod lists;
+mod old;
 pub mod pick;
 mod plan;
 mod run;
@@ -15,6 +17,7 @@ mod seen_by;
 
 pub use file::clean_left_parts;
 pub use lists::list_path;
+pub use old::{names_still, start_old_names};
 pub use pick::Pick;
 pub use plan::{CopyAsk, Into, MOST_NEW, plan_copy, start_copy};
 pub use run::run_copy;

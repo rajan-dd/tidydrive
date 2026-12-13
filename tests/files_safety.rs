@@ -380,8 +380,10 @@ fn an_undo_that_fails_part_way_says_what_went_back_and_the_rest_can_still_be_und
 // ---- Rulings S and T: hidden, people's and shared folders ----
 
 #[test]
-fn a_hidden_folder_or_one_above_it_is_never_renamed_or_moved() {
-    // S(i), in any letter case and with a name that is not ASCII. Safety probe P7.
+fn a_hidden_folder_or_one_above_it_is_renamed_by_the_owner_and_stays_hidden() {
+    // S(i), in any letter case and with a name that is not ASCII (safety probe P7): refused
+    // until 3c; since T1b-2 (S item 4) the owner renames or moves it and the hidden folder
+    // follows, in any capitals, so nothing leaves hidden.
     let w = world_with(&["owner/PRIVATE", "Privé"], |p| {
         p.put("Owner/Private/a.jpg", b"pppp");
         p.put("Privé/b.jpg", b"qqqq");
@@ -391,20 +393,26 @@ fn a_hidden_folder_or_one_above_it_is_never_renamed_or_moved() {
         ("Owner", "Owner 2"),
         ("Privé", "Diary"),
     ] {
-        let e = w
+        let (_, plan) = w
             .plan(json!({"action": "rename", "things": [rel(thing)], "name": hex_of(name.as_bytes())}))
-            .unwrap_err();
-        assert!(
-            e.text.contains("hidden from family by a setting"),
-            "{thing}: {}",
-            e.text
-        );
+            .unwrap();
+        assert_eq!(plan.problem, "", "{thing}");
+        assert!(!plan.leaves_hidden, "{thing}: it stays hidden");
     }
-    let e = w
+    let (_, plan) = w
         .plan(json!({"action": "move", "things": [rel("Owner")], "to": rel("Keep")}))
-        .unwrap_err();
-    assert!(e.text.contains("hidden from family"), "{}", e.text);
-    assert!(w.at("Owner/Private/a.jpg").is_file());
+        .unwrap();
+    assert!(!plan.leaves_hidden);
+    w.act(
+        json!({"action": "rename", "things": [rel("Owner/Private")], "name": hex_of(b"Private 2")}),
+    )
+    .unwrap();
+    let hidden: String = w
+        .conn
+        .query_row("SELECT hidden_prefixes FROM roots", [], |r| r.get(0))
+        .unwrap();
+    assert!(hidden.contains("Owner/Private 2"), "{hidden}");
+    assert!(w.at("Owner/Private 2/a.jpg").is_file());
 }
 
 #[test]
@@ -487,8 +495,10 @@ fn undo_of_a_new_folder_made_in_a_hidden_folder_stays_hidden_in_the_safe_bin() {
 }
 
 #[test]
-fn a_persons_folder_a_shared_folder_and_the_folders_above_them_are_not_renamed_or_moved() {
-    // Ruling T, the stop-gap; security probe: Kids/Asha moved into Owner/Private.
+fn a_persons_folder_a_shared_folder_and_the_folders_above_them_follow_the_owners_rename() {
+    // Ruling T: the stop-gap refused these until 3c; since T1b-2 (T item 3) the owner's rename
+    // or move takes the lists along. The permanent rule stands (security probe: Kids/Asha moved
+    // into Owner/Private).
     let w = world_with(&["Owner/Private"], |p| {
         p.put("Kids/Asha/a.jpg", b"kkkk");
         p.put("Owner/Private/a.jpg", b"pppp");
@@ -510,9 +520,17 @@ fn a_persons_folder_a_shared_folder_and_the_folders_above_them_are_not_renamed_o
         json!({"action": "rename", "things": [rel("Kids")], "name": hex_of(b"Children")}),
         json!({"action": "rename", "things": [rel("Shared")], "name": hex_of(b"Ours")}),
     ] {
-        let e = w.plan(req.clone()).unwrap_err();
-        assert!(e.text.contains("in People first"), "{req}: {}", e.text);
+        let (_, plan) = w.plan(req.clone()).unwrap();
+        assert_eq!(plan.problem, "", "{req}");
     }
+    w.act(json!({"action": "rename", "things": [rel("Shared")], "name": hex_of(b"Ours")}))
+        .unwrap();
+    assert_eq!(
+        tidydrive::db::setting(&w.conn, "shared_folders")
+            .unwrap()
+            .as_deref(),
+        Some("[\"Ours\"]")
+    );
     // Inside a person's folder, things are renamed as before.
     w.act(
         json!({"action": "rename", "things": [rel("Kids/Asha/a.jpg")], "name": hex_of(b"b.jpg")}),
@@ -541,11 +559,14 @@ fn a_thing_inside_another_chosen_thing_is_refused_before_anything_moves() {
         "{}",
         e.text
     );
-    // The same through ticks.
-    let e = w
+    // Through ticks (T1b-2): a thing ticked inside a ticked folder goes with the folder, whole;
+    // the Plan names the folder only (it was refused in 3a).
+    let (_, plan) = w
         .plan(json!({"action": "move", "pick": {"base": rel("Photos"), "include": [rel("Photos/Trip 2019"), rel("Photos/Trip 2019/a.jpg")]}, "to": rel("Keep")}))
-        .unwrap_err();
-    assert!(!e.text.is_empty());
+        .unwrap();
+    assert_eq!(plan.things.len(), 1, "{plan:?}");
+    assert_eq!(plan.things[0].shown, "Photos/Trip 2019");
+    assert!(plan.layout.is_empty(), "the folder goes whole into Keep");
     assert!(w.at("Photos/Trip 2019/a.jpg").is_file());
 }
 
@@ -572,21 +593,19 @@ fn nothing_is_made_at_the_folder_a_running_copy_is_about_to_make() {
 }
 
 #[test]
-fn ticks_of_part_of_a_folder_or_of_two_folders_are_refused_but_one_rename_is_not() {
+fn ticks_of_part_of_a_folder_or_of_two_folders_keep_the_layout_and_one_rename_is_whole() {
     let w = world();
-    let words = "Tick whole folders, all in one folder, and try again.";
-    let e = w
-        .plan(json!({"action": "move", "pick": {"base": rel(""), "include": [rel("Photos/Trip 2019")], "exclude": [rel("Photos/Trip 2019/a.jpg")]}, "to": rel("Keep")}))
-        .unwrap_err();
-    assert!(
-        e.text.starts_with(words) && !e.text.contains("Plan"),
-        "{}",
-        e.text
-    );
-    let e = w
-        .plan(json!({"action": "move", "pick": {"base": rel(""), "include": [rel("Old/a.jpg"), rel("Keep/notes.txt")]}, "to": rel("Photos")}))
-        .unwrap_err();
-    assert!(e.text.starts_with(words), "{}", e.text);
+    // T1b-2 (planning AQ 3, file 17 T1): refused in 3a; now a move or a copy that keeps the
+    // layout.
+    for req in [
+        json!({"action": "move", "pick": {"base": rel(""), "include": [rel("Photos/Trip 2019")], "exclude": [rel("Photos/Trip 2019/a.jpg")]}, "to": rel("Keep")}),
+        json!({"action": "move", "pick": {"base": rel(""), "include": [rel("Old/a.jpg"), rel("Keep/notes.txt")]}, "to": rel("Photos")}),
+        json!({"action": "copy", "pick": {"base": rel(""), "include": [rel("Old/a.jpg"), rel("Keep/notes.txt")]}, "to": rel("Photos")}),
+    ] {
+        let (_, plan) = w.plan(req.clone()).unwrap();
+        assert_eq!(plan.problem, "", "{req}");
+        assert!(!plan.layout.is_empty(), "{req}");
+    }
     // A rename of one ticked folder keeps all that is inside it: unticked things do not count.
     w.act(json!({"action": "rename", "pick": {"base": rel("Photos"), "include": [rel("Photos/Trip 2019")], "exclude": [rel("Photos/Trip 2019/a.jpg")]}, "name": hex_of(b"Trip 2020")}))
         .unwrap();
@@ -594,8 +613,8 @@ fn ticks_of_part_of_a_folder_or_of_two_folders_are_refused_but_one_rename_is_not
 }
 
 #[test]
-fn a_move_of_more_than_200_things_is_refused_before_anything_changes() {
-    // Ruling U(a).
+fn a_move_of_more_than_200_things_is_a_job_and_nothing_changes_at_the_plan() {
+    // Ruling U(a) refused it in 3a; file 17 T1 (T1b-2) makes it a move job.
     let w = world_with(&[], |p| {
         for i in 0..201 {
             p.put(&format!("Old/Many/{i}.jpg"), format!("{i}").as_bytes());
@@ -609,12 +628,8 @@ fn a_move_of_more_than_200_things_is_refused_before_anything_changes() {
     let (_, plan) = w
         .plan(json!({"action": "move", "things": things, "to": rel("Keep")}))
         .unwrap();
-    assert!(
-        plan.problem.starts_with("Nothing was changed"),
-        "{}",
-        plan.problem
-    );
-    assert!(plan.problem.contains("later version"), "{}", plan.problem);
+    assert_eq!(plan.problem, "");
+    assert!(!plan.instant, "a job");
     tree_check(&w.place, &before, &[]);
     assert_eq!(index::index_rows(&w.conn), rows);
 }

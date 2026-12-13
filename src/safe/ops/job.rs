@@ -55,14 +55,14 @@ impl Engine {
         };
         match job.state {
             State::Waiting | State::Running => {}
-            State::Stopping => return self.end_files_job(conn, &job, State::Stopped, STOPPED),
+            State::Stopping => return self.finish_files_job(conn, &job, State::Stopped, STOPPED),
             _ => return Ok(()),
         }
         // The person as the index knows them now: one who is gone or lost a folder meanwhile
         // gets no more than they may do today.
         let Some(who) = Who::from_key(conn, &job.who.key)? else {
             self.files_note(id, json!({"failed": GONE}))?;
-            return self.end_files_job(conn, &job, State::Failed, GONE);
+            return self.finish_files_job(conn, &job, State::Failed, GONE);
         };
         let started = conn.execute(
             "UPDATE file_jobs SET state='running', started=coalesce(started,?2)
@@ -81,9 +81,9 @@ impl Engine {
             if gate.stopping() {
                 return Err(Stopped.into());
             }
-            if load(conn, id)?.is_some_and(|j| j.state == State::Stopping) {
+            if super::stop_asked(conn, id)? {
                 self.files_note(id, json!({"stopped": step.word()}))?;
-                return self.end_files_job(conn, &job, State::Stopped, STOPPED);
+                return self.finish_files_job(conn, &job, State::Stopped, STOPPED);
             }
             self.files_note(id, json!({"step": step.word()}))?;
             conn.execute(
@@ -94,27 +94,108 @@ impl Engine {
             match self.files_step(conn, gate, &who, &job, step) {
                 Ok(()) => {}
                 Err(e) if e.is::<Stopped>() => return Err(e),
+                // The person asked it to stop, in the middle of a step: it ends after the file
+                // it was on.
+                Err(e) if e.is::<StopAsked>() => {
+                    self.files_note(id, json!({"stopped": step.word()}))?;
+                    return self.finish_files_job(conn, &job, State::Stopped, STOPPED);
+                }
                 Err(e) => {
                     let words = match e.downcast_ref::<Refusal>() {
                         Some(r) => r.text.clone(),
                         None => format!("It could not go on: {e:#}"),
                     };
                     self.files_note(id, json!({"failed": words, "step": step.word()}))?;
-                    return self.end_files_job(conn, &job, State::Failed, &words);
+                    return self.finish_files_job(conn, &job, State::Failed, &words);
                 }
             }
         }
         self.files_note(id, json!({"done": true}))?;
-        self.end_files_job(conn, &job, State::Done, "")
+        self.finish_files_job(conn, &job, State::Done, "")
+    }
+
+    /// Ends a job, however it ends. A copy writes its one History line first (`copy_history`;
+    /// a line already written for it is used again), and the row gets that line's number and
+    /// its words, so Undo can be offered on the job.
+    fn finish_files_job(
+        &self,
+        conn: &Connection,
+        job: &FileJob,
+        state: State,
+        message: &str,
+    ) -> Result<()> {
+        // (A row whose body is not a Plan is not a copy any page asked for: nothing to say.)
+        if job.action == Action::Copy
+            && serde_json::from_value::<super::plan::Plan>(job.body.clone()).is_ok()
+        {
+            // A copy that ends early: a copy named and not yet written as made (its `made`
+            // line could not be written) is settled first, by device and inode, so the History
+            // line, its Undo, the index and the row count it (planning AX 3(b)); then the index
+            // learns at once of what it made (the settling scan, asked for before its first
+            // copy, follows anyway).
+            if state != State::Done {
+                if let Err(e) = self.settle_named_copies(job) {
+                    tracing::warn!(problem = %format!("{e:#}"), job = job.id, "the copies named before the end could not be settled");
+                }
+                if let Err(e) = self.copy_index(conn, job) {
+                    tracing::warn!(problem = %format!("{e:#}"), job = job.id, "the index did not learn of a copy cut short");
+                }
+            }
+            let (seq, text) = self.copy_history(conn, job, state, message)?;
+            conn.execute(
+                "UPDATE file_jobs SET seq=?2 WHERE id=?1 AND seq IS NULL",
+                params![job.id, seq],
+            )?;
+            // The row says what the History line says (planning AV 1, AX 3(b)).
+            if state != State::Done {
+                let (files, bytes, skipped) =
+                    super::copy_list::Replay::of(&self.files_journal().lines(job.id)).done_counts();
+                conn.execute(
+                    "UPDATE file_jobs SET done_files=?2, done_bytes=?3, skipped=?4 WHERE id=?1",
+                    params![job.id, files, bytes, skipped],
+                )?;
+            }
+            self.end_files_job(conn, job, state, &text)?;
+            self.changed_now();
+            return Ok(());
+        }
+        // A move job refused at its start (nothing begun to move) writes no "moved 0 files"
+        // line: its row says why (code review of group 2, NIT 12; planning AY).
+        if job.action == Action::Move
+            && state == State::Failed
+            && !self
+                .files_journal()
+                .lines(job.id)
+                .iter()
+                .any(|l| l.get("moving").is_some())
+        {
+            return self.end_files_job(conn, job, state, message);
+        }
+        if job.action == Action::Move
+            && super::move_job::is_inside_one_place(job)
+            && serde_json::from_value::<super::plan::Plan>(job.body.clone()).is_ok()
+        {
+            let (_, text) = self.move_history(conn, job, state, message)?;
+            self.end_files_job(conn, job, state, &text)?;
+            self.changed_now();
+            return Ok(());
+        }
+        if job.action == Action::Delete {
+            let text = self.delete_job_words(conn, job, state, message)?;
+            self.end_files_job(conn, job, state, &text)?;
+            self.changed_now();
+            return Ok(());
+        }
+        self.end_files_job(conn, job, state, message)
     }
 
     /// The work of one step. Each stage of the file actions brings its own; until then a step
     /// with something to do refuses (`NOT_YET`), and a job with nothing in it just ends.
     fn files_step(
         &self,
-        _conn: &Connection,
-        _gate: &Gate,
-        _who: &Who,
+        conn: &Connection,
+        gate: &Gate,
+        who: &Who,
         job: &FileJob,
         step: Step,
     ) -> Result<()> {
@@ -123,9 +204,19 @@ impl Engine {
             .get("things")
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
-        match step {
-            Step::End => Ok(()),
+        match (job.action, step) {
+            (_, Step::End) => Ok(()),
             _ if things == 0 && job.files == 0 => Ok(()),
+            // Copy inside the Archive (track T1a).
+            (Action::Copy, _) => self.copy_job_step(conn, gate, who, job, step),
+            // Delete (T1b-1): the clean-up run of its Plan is the Safe Bin step; it makes its
+            // own restore point and tells the index itself.
+            (Action::Delete, Step::Bin) => self.delete_job_step(conn, gate, who, job),
+            (Action::Delete, _) => Ok(()),
+            // Move inside the Archive past what an instant move takes (T1b-2).
+            (Action::Move, _) if super::move_job::is_inside_one_place(job) => {
+                self.move_job_step(conn, gate, who, job, step)
+            }
             _ => Err(Refusal::new(NOT_YET).into()),
         }
     }
@@ -146,6 +237,19 @@ impl Engine {
         Ok(())
     }
 }
+
+/// A step that saw the person's stop between two files: the job ends after the file it was
+/// on (not a failure, and not a stop of the program).
+#[derive(Debug)]
+pub struct StopAsked;
+
+impl std::fmt::Display for StopAsked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the person asked the job to stop")
+    }
+}
+
+impl std::error::Error for StopAsked {}
 
 /// Said when a job stopped because the person asked.
 pub const STOPPED: &str = "Stopped. What was done stays; nothing more was done.";

@@ -1,0 +1,22 @@
+   Compiling tidydrive v0.1.0 (/home/claude/work/tidydrive-t3)
+    Finished `test` profile [unoptimized] target(s) in 52.38s
+     Running tests/copy_queue.rs (/home/claude/work/td-ops/target-tracks/t3/debug/deps/copy_queue-4a58484f705a3321)
+
+running 1 test
+test a_file_job_that_waits_holds_its_folders_against_a_new_merge ... FAILED
+
+failures:
+
+---- a_file_job_that_waits_holds_its_folders_against_a_new_merge stdout ----
+
+thread 'a_file_job_that_waits_holds_its_folders_against_a_new_merge' (1821937) panicked at tests/copy_queue.rs:771:14:
+called `Result::unwrap_err()` on an `Ok` value: false
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    a_file_job_that_waits_holds_its_folders_against_a_new_merge
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.13s
+
+error: test failed, to rerun pass `--test copy_queue`

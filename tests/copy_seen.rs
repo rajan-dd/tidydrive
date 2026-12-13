@@ -235,6 +235,12 @@ fn family_cannot_copy_from_a_folder_that_holds_a_hidden_one() {
         !body.contains("Private") && !body.contains("notes"),
         "{body}"
     );
+    // True words about the person's own folder (code review of the hotfix, A; planning BF).
+    assert!(
+        body.contains("Only Sam can copy from that folder."),
+        "{body}"
+    );
+    assert!(!body.contains("not in your folders"), "{body}");
     assert!(!w.has("Kids/Ravi/From Owner"));
 }
 
@@ -480,6 +486,80 @@ fn the_rename_step_asks_the_rename_rule_again() {
         "renamed into a hidden name: {j}"
     );
     assert!(place.root().join("Kids/Ravi/a").exists(), "{j}");
+    // The merge itself ended well and only its rename was skipped, for the rule's reason
+    // (code review of the hotfix, NIT C); its card no longer heads with the new name (the
+    // job-card note; planning BF).
+    assert_eq!(j["state"], "done", "{j}");
+    assert_eq!(j["renameSkipped"], true, "{j}");
+    assert!(j["newName"].is_null(), "{j}");
+    // UI review of round 2, MUST 2 (planning BH): the end words say the rename was skipped and
+    // why, and the card is told the name it would have had.
+    assert_eq!(j["renameSkippedTo"], "c", "{j}");
+    let msg = j["message"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("could not be renamed to c") && msg.contains("kept for the owner"),
+        "{j}"
+    );
+    let history = String::from_utf8_lossy(&server.get("/api/history", &owner).body).into_owned();
+    assert!(history.contains("kept for the owner"), "{history}");
+}
+
+/// Security review of group 2, SHOULD 6 (planning AZ, ruling S(ii)): the owner's copy out of a
+/// hidden folder into a Main folder says family will see the copies, and does not promise the
+/// hidden folder can go to the Safe Bin in one step.
+#[test]
+fn the_owners_copy_out_of_a_hidden_folder_says_family_will_see_it() {
+    let w = world();
+    w.main("Owner/Album");
+    let private = w.id("Owner/Private");
+    let album = w.id("Owner/Album");
+    let (code, body) = w.plan(&w.owner, "gather", private, album);
+    assert_eq!(code, 200, "{body}");
+    assert!(
+        body.contains("Family and viewers will see the copies there"),
+        "{body}"
+    );
+    assert!(
+        !body.contains("can go to the Safe Bin in one step"),
+        "{body}"
+    );
+    // A folder with nothing hidden keeps its promise.
+    let (code, body) = w.plan(&w.owner, "gather", w.id("Kids/Ravi/a"), album);
+    assert_eq!(code, 200, "{body}");
+    assert!(
+        body.contains("can go to the Safe Bin in one step"),
+        "{body}"
+    );
+    assert!(!body.contains("Family and viewers will see"), "{body}");
+    // UI review of round 2, MUST 1 (planning BH): the copy's end words and its History line
+    // keep the Plan's promise, not the opposite.
+    let (_, body) = w.plan(&w.owner, "gather", private, album);
+    let plan: Value = serde_json::from_str(&body).unwrap();
+    let r = w.server.post(
+        "/api/copy/run",
+        &w.owner,
+        &json!({"id": plan["id"], "confirm": plan["button"]}).to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    let pid = plan["id"].as_i64().unwrap();
+    let j = w
+        .server
+        .wait_for(&w.owner, &format!("/api/copy/jobs/{pid}"), |j| {
+            matches!(j["state"].as_str(), Some("done" | "failed" | "stopped"))
+        });
+    assert_eq!(j["state"], "done", "{j}");
+    let msg = j["message"].as_str().unwrap_or_default();
+    assert!(!msg.contains("can go to the Safe Bin in one step"), "{j}");
+    assert!(
+        msg.contains("Family and viewers will see the copies there"),
+        "{j}"
+    );
+    let history =
+        String::from_utf8_lossy(&w.server.get("/api/history", &w.owner).body).into_owned();
+    assert!(
+        !history.contains("can go to the Safe Bin in one step"),
+        "{history}"
+    );
 }
 
 /// Planning BD (UI review of the hotfix, MUST 1 and SHOULD 3): the Folders screen offers a copy
@@ -555,4 +635,375 @@ fn the_main_folder_offer_and_the_open_arrow_follow_what_the_person_is_shown() {
         // Its only subfolder is hidden: no open arrow.
         assert_eq!(child(cookie, "Keep")["more"], false, "{who}");
     }
+}
+
+/// Safety review of the hotfix, NIT 2 (planning BB, with AX 4): a job the program finds waiting
+/// or running when it starts again is asked again, for the person as they are now. Ravi's merge
+/// stopped in the middle; the owner took Kids/Ravi from him before the program came back; the
+/// merge does not go on with his old folders, and nothing of his goes to the Safe Bin.
+#[test]
+fn a_job_resumed_after_a_restart_is_asked_again() {
+    let place = Place::new();
+    place.put("Kids/Ravi/a/x.txt", &noise(7, 3000));
+    place.put("Kids/Ravi/b/y.txt", &noise(8, 3000));
+    place.put("Kids/Other/o.txt", &noise(9, 3000));
+    let (mut server, config) = serve_root(
+        &place,
+        "hidden_prefixes=['Owner/Private']",
+        "[safety]\nsnapshots='off'\nowner_name='Sam'\n",
+        &[("TIDYDRIVE_FAILPOINT", "copy_new_file:1".into())],
+    );
+    let owner = server.login();
+    server.scan(&owner);
+    let ravi = server.person(&owner, "Ravi", "family", &["Kids/Ravi"]);
+    let conn = tidydrive::db::open(&config.db_path()).unwrap();
+    let root = tidydrive::scan::root_id(&conn, &config).unwrap();
+    let id = |p: &str| {
+        tidydrive::db::dir_at(&conn, root, p.as_bytes())
+            .unwrap()
+            .unwrap()
+    };
+    let r = server.post(
+        "/api/copy/plan",
+        &ravi,
+        &json!({"kind": "merge", "dir": id("Kids/Ravi/a"), "other": id("Kids/Ravi/b"), "days": 30})
+            .to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    let plan = r.json();
+    let r = server.post(
+        "/api/copy/run",
+        &ravi,
+        &json!({"id": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while server.child.try_wait().unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < end,
+            "the failpoint was not reached"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let port = server.port;
+    drop(server);
+    // The owner gives Ravi another folder instead, before the program starts again.
+    conn.execute(
+        "UPDATE people SET folders='[\"Kids/Other\"]' WHERE name='Ravi'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let path = place.dir.path().join("data.toml");
+    let server = launch(&path, port, &[]);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(std::time::Instant::now() < end);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let owner = server.login();
+    let pid = plan["id"].as_i64().unwrap();
+    let j = server.wait_for(&owner, &format!("/api/copy/jobs/{pid}"), |j| {
+        matches!(j["state"].as_str(), Some("done" | "failed" | "stopped"))
+    });
+    // Planning BH: a refusal at a resume ends the job "stopped", with true words and a History
+    // line, and leaves no part-file of its own (safety review of round 2, SHOULD 2).
+    assert_eq!(j["state"], "stopped", "{j}");
+    let msg = j["message"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("was stopped when TidyDrive took it up again")
+            && msg.contains("Nothing went to the Safe Bin and nothing was renamed."),
+        "{j}"
+    );
+    assert!(
+        place.root().join("Kids/Ravi/b/y.txt").exists(),
+        "nothing of b went to the Safe Bin: {j}"
+    );
+    assert!(j["batch"].is_null(), "{j}");
+    let history = String::from_utf8_lossy(&server.get("/api/history", &owner).body).into_owned();
+    assert!(
+        history.contains("was stopped when TidyDrive took it up again"),
+        "{history}"
+    );
+    assert!(no_part_files(&place), "a part-file was left");
+}
+
+/// No part-file of a copy job anywhere in the made-up Archive.
+fn no_part_files(place: &Place) -> bool {
+    fn walk(d: &std::path::Path) -> bool {
+        std::fs::read_dir(d).unwrap().flatten().all(|e| {
+            let n = e.file_name();
+            let n = n.to_string_lossy();
+            if n.starts_with(".tidydrive-part-copy-") {
+                return false;
+            }
+            !e.file_type().unwrap().is_dir()
+                || n.starts_with(".tidydrive-safebin")
+                || walk(&e.path())
+        })
+    }
+    walk(&place.root())
+}
+
+/// Safety review of round 2, MUST 1: a merge cut after its disk rename, or in the middle of its
+/// Safe Bin move, is not asked again at the restart (it must finish what it began, and the
+/// rename step asks its own rule): with the person's folders changed meanwhile, it still ends
+/// "done", with its rename and its batch written down, so Undo merge works.
+fn cut_merge_then_restart(point: &str, name: Option<&str>) -> (Value, Place) {
+    let place = Place::new();
+    place.put("Kids/Ravi/a/x.txt", &noise(17, 3000));
+    place.put("Kids/Ravi/b/y.txt", &noise(18, 3000));
+    place.put("Kids/Ravi/b/z.txt", &noise(20, 3000));
+    place.put("Kids/Other/o.txt", &noise(19, 3000));
+    let (mut server, config) = serve_root(
+        &place,
+        "hidden_prefixes=['Owner/Private']",
+        "[safety]\nsnapshots='off'\nowner_name='Sam'\n",
+        &[(
+            "TIDYDRIVE_FAILPOINT",
+            if point.contains(':') {
+                point.to_string()
+            } else {
+                format!("{point}:1")
+            },
+        )],
+    );
+    let owner = server.login();
+    server.scan(&owner);
+    let ravi = server.person(&owner, "Ravi", "family", &["Kids/Ravi"]);
+    let conn = tidydrive::db::open(&config.db_path()).unwrap();
+    let root = tidydrive::scan::root_id(&conn, &config).unwrap();
+    let id = |p: &str| {
+        tidydrive::db::dir_at(&conn, root, p.as_bytes())
+            .unwrap()
+            .unwrap()
+    };
+    let mut ask =
+        json!({"kind": "merge", "dir": id("Kids/Ravi/a"), "other": id("Kids/Ravi/b"), "days": 30});
+    if let Some(n) = name {
+        ask["name"] = json!(n);
+    }
+    let r = server.post("/api/copy/plan", &ravi, &ask.to_string());
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    let plan = r.json();
+    let r = server.post(
+        "/api/copy/run",
+        &ravi,
+        &json!({"id": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while server.child.try_wait().unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < end,
+            "the failpoint was not reached"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let port = server.port;
+    drop(server);
+    // Kids/Ravi is taken from Ravi before the program comes back.
+    conn.execute(
+        "UPDATE people SET folders='[\"Kids/Other\"]' WHERE name='Ravi'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let path = place.dir.path().join("data.toml");
+    let server = launch(&path, port, &[]);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(std::time::Instant::now() < end);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let owner = server.login();
+    let pid = plan["id"].as_i64().unwrap();
+    let j = server.wait_for(&owner, &format!("/api/copy/jobs/{pid}"), |j| {
+        matches!(j["state"].as_str(), Some("done" | "failed"))
+    });
+    (j, place)
+}
+
+#[test]
+fn a_merge_cut_after_its_rename_finishes_at_the_restart() {
+    let (j, place) = cut_merge_then_restart("merge_renamed", Some("c"));
+    assert_eq!(j["state"], "done", "{j}");
+    assert_eq!(
+        j["renamed"], "Kids/Ravi/c",
+        "the rename is written down: {j}"
+    );
+    assert!(place.root().join("Kids/Ravi/c/x.txt").exists(), "{j}");
+}
+
+#[test]
+fn a_merge_cut_in_its_safe_bin_move_finishes_at_the_restart() {
+    // b holds two files: the cut comes at the second move into the Safe Bin.
+    let (j, place) = cut_merge_then_restart("rename:2", None);
+    assert_eq!(j["state"], "done", "{j}");
+    assert!(
+        j["batch"].is_string(),
+        "its batch is written down, so Undo merge works: {j}"
+    );
+    assert!(place.root().join("Kids/Ravi/a/y.txt").exists(), "{j}");
+    assert!(place.root().join("Kids/Ravi/a/z.txt").exists(), "{j}");
+    assert!(
+        !place.root().join("Kids/Ravi/b/y.txt").exists(),
+        "the move made before the cut is written down: {j}"
+    );
+}
+
+/// Planning BH: a copy job cut right after it named a copy, then refused when the program
+/// comes back (the folders were taken from the person meanwhile), counts that copy first
+/// (from the disk against the journal), ends "stopped" with true words and a History line, and
+/// leaves no part-file.
+#[test]
+fn a_copy_cut_after_naming_counts_the_copy_and_ends_stopped_when_refused() {
+    let place = Place::new();
+    place.put("Kids/Ravi/Album/k.txt", &noise(30, 3000));
+    place.put("Kids/Ravi/old/p.txt", &noise(31, 3000));
+    place.put("Kids/Ravi/old/q.txt", &noise(32, 3000));
+    place.put("Kids/Other/o.txt", &noise(33, 3000));
+    let (mut server, config) = serve_root(
+        &place,
+        "hidden_prefixes=['Owner/Private']",
+        "[safety]\nsnapshots='off'\nowner_name='Sam'\n",
+        &[("TIDYDRIVE_FAILPOINT", "copy_named:1".into())],
+    );
+    let owner = server.login();
+    server.scan(&owner);
+    let ravi = server.person(&owner, "Ravi", "family", &["Kids/Ravi"]);
+    let conn = tidydrive::db::open(&config.db_path()).unwrap();
+    let root = tidydrive::scan::root_id(&conn, &config).unwrap();
+    let id = |p: &str| {
+        tidydrive::db::dir_at(&conn, root, p.as_bytes())
+            .unwrap()
+            .unwrap()
+    };
+    let r = server.post(
+        "/api/main/set",
+        &owner,
+        &json!({"dir": id("Kids/Ravi/Album"), "main": true}).to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    let r = server.post(
+        "/api/copy/plan",
+        &ravi,
+        &json!({"kind": "gather", "dir": id("Kids/Ravi/old"), "other": id("Kids/Ravi/Album")})
+            .to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    let plan = r.json();
+    let r = server.post(
+        "/api/copy/run",
+        &ravi,
+        &json!({"id": plan["id"], "confirm": plan["button"]}).to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while server.child.try_wait().unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < end,
+            "the failpoint was not reached"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let port = server.port;
+    drop(server);
+    conn.execute(
+        "UPDATE people SET folders='[\"Kids/Other\"]' WHERE name='Ravi'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let path = place.dir.path().join("data.toml");
+    let server = launch(&path, port, &[]);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(std::time::Instant::now() < end);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let owner = server.login();
+    let pid = plan["id"].as_i64().unwrap();
+    let j = server.wait_for(&owner, &format!("/api/copy/jobs/{pid}"), |j| {
+        matches!(j["state"].as_str(), Some("done" | "failed" | "stopped"))
+    });
+    assert_eq!(j["state"], "stopped", "{j}");
+    assert_eq!(j["doneFiles"], 1, "the named copy is counted: {j}");
+    let msg = j["message"].as_str().unwrap_or_default();
+    assert!(msg.contains("1 file had been copied into"), "{j}");
+    assert!(msg.contains("Nothing was removed."), "{j}");
+    let history = String::from_utf8_lossy(&server.get("/api/history", &owner).body).into_owned();
+    assert!(history.contains("1 file had been copied into"), "{history}");
+    assert!(no_part_files(&place), "a part-file was left");
+}
+
+/// UI review of round 2, SHOULD 4 (planning BH): the Folders screen offers "Copy into a Main
+/// folder" only when the Plan would take it, by the same function as the server's check of the
+/// folder copied from (`may_read`): never for a folder of Ravi's that holds a hidden one.
+#[test]
+fn the_copy_offer_asks_the_folder_copied_from_as_the_plan_does() {
+    let place = Place::new();
+    place.put("Owner/Keep/x.jpg", &noise(41, 3000));
+    place.put("Owner/Album/x.jpg", &noise(41, 3000));
+    place.put("Owner/Album/own.jpg", &noise(43, 3000));
+    place.put("Owner/Album/Secret/s.txt", &noise(42, 3000));
+    place.put("Owner/Trip/x.jpg", &noise(41, 3000));
+    place.put("Owner/Trip/own.jpg", &noise(44, 3000));
+    let (server, config) = serve_root(
+        &place,
+        "hidden_prefixes=['Owner/Album/Secret']",
+        "[safety]\nsnapshots='off'\nowner_name='Sam'\n",
+        &[],
+    );
+    let owner = server.login();
+    server.scan(&owner);
+    let ravi = server.person(&owner, "Ravi", "family", &["Owner"]);
+    let conn = tidydrive::db::open(&config.db_path()).unwrap();
+    let root = tidydrive::scan::root_id(&conn, &config).unwrap();
+    let id = |p: &str| {
+        tidydrive::db::dir_at(&conn, root, p.as_bytes())
+            .unwrap()
+            .unwrap()
+    };
+    let keep = id("Owner/Keep");
+    let r = server.post(
+        "/api/main/set",
+        &owner,
+        &json!({"dir": keep, "main": true}).to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    let child = |who: &str, name: &str| -> Value {
+        let tree = server
+            .get(&format!("/api/tree/{}", id("Owner")), who)
+            .json();
+        tree["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no {name} in {tree}"))
+    };
+    // A folder with nothing hidden in it: offered to Ravi, and his Plan takes it.
+    assert_eq!(child(&ravi, "Trip")["roll"]["chiefMainDir"], keep);
+    let r = server.post(
+        "/api/copy/plan",
+        &ravi,
+        &json!({"kind": "gather", "dir": id("Owner/Trip"), "other": keep}).to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    // Album holds a hidden folder: his Plan refuses it, so it is not offered either.
+    let r = server.post(
+        "/api/copy/plan",
+        &ravi,
+        &json!({"kind": "gather", "dir": id("Owner/Album"), "other": keep}).to_string(),
+    );
+    assert_eq!(r.code, 403, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(
+        child(&ravi, "Album")["roll"]["chiefMainDir"],
+        Value::Null,
+        "offered a copy the Plan refuses"
+    );
+    // The owner is offered it, and may copy it.
+    assert_eq!(child(&owner, "Album")["roll"]["chiefMainDir"], keep);
 }

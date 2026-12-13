@@ -153,7 +153,22 @@ impl<'a> View<'a> {
             params![id, kind],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
+        // Files, not names (file 15 F2): the names of one extra file are one extra copy, and
+        // the names of the kept file are no copy at all.
+        let (extra, names, kept_names): (i64, i64, i64) = if kind == "file" {
+            self.conn.query_row(
+                "SELECT count(DISTINCT CASE WHEN m.role IN ('extra','in_extra') THEN f.dev||' '||f.ino END),
+                        count(*), coalesce(sum(m.role='link'),0)
+                   FROM group_members m JOIN files f ON f.id=m.item_id WHERE m.group_id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?
+        } else {
+            (extra, 0, 0)
+        };
         out["extra"] = json!(extra);
+        out["names"] = json!(names);
+        out["keptNames"] = json!(kept_names);
         out["protected"] = json!(marked);
         out["left"] = json!(left);
         out["keep"] = json!(first.first().map(|m| db::lossy(&m.path)));

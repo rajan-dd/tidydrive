@@ -1,9 +1,10 @@
 <script lang="ts">
   import { key, match } from "../keytable";
   import { get, problemText, send, type CopyJob, type CopyPlanAnswer, type MainChoice, type Me } from "../api";
-  import { copying, ended, follow, STEP_WORDS, stepsOf } from "../copyjob.svelte";
-  import { noMainWords } from "../copywords";
-  import { count, dateWords, plural, said, size } from "../words";
+  import { copying, ended, follow, lineWords, STEP_WORDS, stepsOf, stopWaiting } from "../copyjob.svelte";
+  import { endTone, noMainWords, renameStep } from "../copywords";
+  import { reveal } from "../dialogs";
+  import { count, dateWords, phaseWords, plural, said, size } from "../words";
   import Icon from "./Icon.svelte";
   import Mark from "./Mark.svelte";
 
@@ -54,16 +55,38 @@
   // svelte-ignore state_referenced_locally
   let jobId = $state<number | null>(startJob?.id ?? null);
   let undone = $state("");
+  /** The job as it ended: the store goes on to the next in the queue, this dialog stays on it. */
+  let over = $state<CopyJob | null>(null);
+  /** The copies and merges not over when the Plan was opened: this one would wait its turn. */
+  let before = $state<CopyJob[]>([]);
 
   const merge = $derived(kind === "merge");
-  const job = $derived(jobId !== null && copying.job?.id === jobId ? copying.job : jobId !== null ? startJob : null);
+  const job = $derived(over ?? (jobId !== null && copying.job?.id === jobId ? copying.job : jobId !== null ? startJob : null));
+  /** The queue as the page shows it: the one going on first. */
+  const line = $derived(copying.line);
+  /** The first of those, the one going on. */
+  const head = $derived(before[0] ?? null);
 
   $effect(() => {
     dialog?.showModal();
   });
 
+  function ends(j: CopyJob) {
+    over = j;
+    finished(j);
+  }
+
   // svelte-ignore state_referenced_locally
-  if (startJob) follow(startJob.id, (j) => finished(j));
+  if (startJob) follow(startJob.id, ends);
+
+  // Whether a copy or merge is going on now: then this one waits its turn (16 B.1).
+  $effect(() => {
+    if (jobId !== null) return;
+    get<CopyJob[]>("/api/copy/queue", true).then(
+      (l) => (before = l),
+      () => (before = []),
+    );
+  });
 
   // Gather: the Main folders this person may copy into.
   $effect(() => {
@@ -148,7 +171,19 @@
     try {
       await send("/api/copy/run", { id: plan.id, confirm: plan.button, typed: plan.typed ? typed : "" });
       jobId = plan.id;
-      follow(plan.id, (j) => finished(j));
+      follow(plan.id, ends);
+    } catch (e) {
+      problem = problemText(e);
+    }
+    busy = false;
+  }
+
+  /** Stop for a copy or merge that waits its turn: it leaves the queue, nothing is done. */
+  async function stopOne(id: number) {
+    busy = true;
+    problem = "";
+    try {
+      await stopWaiting(id);
     } catch (e) {
       problem = problemText(e);
     }
@@ -170,7 +205,10 @@
   }
 
   const steps = $derived(job ? stepsOf(job) : []);
-  const at = $derived(job ? (ended(job) && job.state === "done" ? steps.length : steps.indexOf(job.step)) : -1);
+  const waiting = $derived(!!job && (job.state === "queued" || job.state === "stopped" || job.state === "skipped"));
+  const at = $derived(job ? (ended(job) && job.state === "done" ? steps.length : waiting ? -1 : steps.indexOf(job.step)) : -1);
+  const scanning = $derived(job && job.step === "scan" && job.state === "running" ? (job.scan ?? null) : null);
+  const reading = $derived(!!scanning && ["partial", "full"].includes(scanning.phase));
   const share = $derived(job && job.bytes > 0 ? Math.min(1, job.doneBytes / job.bytes) : job && job.files > 0 ? Math.min(1, job.doneFiles / job.files) : 0);
   const title = $derived(merge ? "Merge · join two folders into one" : "Copy into a Main folder");
 </script>
@@ -331,7 +369,11 @@
           </label>
         {/if}
 
-        {#if problem}<p class="notice" role="alert">{problem}</p>{/if}
+        {#if plan && head}
+          <p class="queue-note" role="note"><Icon name="clock" /><span>{head.kind === "merge" ? `The merge of ${head.sourceName} into ${head.newName ?? head.targetName}` : `The copy into ${head.targetName}`} is going on{before.length > 1 ? `, and ${plural(before.length - 1, "more waits", "more wait")}` : ""}. This one waits its turn. When it comes, the Plan is made again; if the folders changed, it is skipped and nothing is done.</span></p>
+        {/if}
+
+        {#if problem}<p class="notice" role="alert" use:reveal={problem}>{problem}</p>{/if}
       </div>
 
       <footer class="bar">
@@ -344,37 +386,71 @@
   {:else}
     <div class="run">
       <header class="top">
-        <h1 id="cplan-title"><Icon name={merge || job.kind === "merge" ? "merge" : "gather"} />{job.kind === "merge" ? `Merging ${job.sourceName} into ${job.newName ?? job.targetName}` : `Copying into ${job.targetName}`}</h1>
-        <span class="muted">{job.state === "done" ? "done" : job.state === "failed" ? "stopped" : "you may close this; it goes on"}</span>
+        <h1 id="cplan-title"><Icon name={merge || job.kind === "merge" ? "merge" : "gather"} />{job.kind === "merge" ? `${waiting ? "Merge" : "Merging"} ${job.sourceName} into ${job.newName ?? job.targetName}` : `${waiting ? "Copy" : "Copying"} into ${job.targetName}`}</h1>
+        <span class="muted">{job.state === "done" ? "done" : job.state === "failed" ? "stopped" : job.state === "skipped" ? "skipped" : job.state === "stopped" ? "taken out of the queue" : job.state === "queued" ? "waits its turn" : "you may close this; it goes on"}</span>
       </header>
       <div class="body">
         <ol class="steps">
           {#each steps as s, i (s)}
-            {@const state = job.state === "failed" && i === at ? "bad" : i < at ? "done" : i === at ? "now" : "later"}
+            {@const state = s === "rename" && renameStep(job).skipped && i < at ? "warn" : job.state === "failed" && i === at ? "bad" : i < at ? "done" : i === at ? "now" : "later"}
             <li class={state}>
-              <span class="dot">{#if state === "done"}<Icon name="check" />{:else if state === "bad"}<Icon name="warn" />{:else}{i + 1}{/if}</span>
-              <span>{s === "snapshot" && !me.snapshots ? "Get ready" : s === "rename" ? `Rename to ${job.newName}` : STEP_WORDS[s]}</span>
+              <span class="dot">{#if state === "done"}<Icon name="check" />{:else if state === "bad" || state === "warn"}<Icon name="warn" />{:else}{i + 1}{/if}</span>
+              <span>{s === "snapshot" && !me.snapshots ? "Get ready" : s === "rename" ? renameStep(job).label : STEP_WORDS[s]}</span>
               {#if s === "copy" && (state === "now" || state === "done")}
                 <span class="muted small">{count(job.doneFiles)} of {plural(job.files, "file", "files")} · {size(job.doneBytes)} of {size(job.bytes)}</span>
+              {:else if s === "scan" && state === "now" && scanning}
+                <span class="muted small">{plural(scanning.folders, "folder", "folders")} · {plural(scanning.files, "file", "files")} so far</span>
               {/if}
             </li>
           {/each}
         </ol>
+        {#if job.state === "queued"}
+          <p class="queue-note" role="status"><Icon name="clock" /><span><b>{lineWords(job)}.</b> When its turn comes, its Plan is made again from scratch; if its folders changed, it is skipped and nothing is done.</span></p>
+        {:else if job.state === "parked"}
+          <p class="queue-note" role="status"><Icon name="clock" /><span><b>{lineWords(job)}.</b> One scan serves both; then this one goes on first.</span></p>
+        {/if}
+        {#if scanning}
+          <div class="scan" role="status">
+            <span><b>{phaseWords(scanning.phase)}</b>{reading ? ` · ${plural(scanning.filesLeft, "file", "files")} left to read` : ""}</span>
+            <span class="fine muted">The scan lists the whole Archive, but reads only new and changed files.</span>
+          </div>
+        {/if}
         {#if job.step === "copy" && !ended(job)}
           <div class="meter" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow={Math.round(share * 100)}><i style:width={`${Math.round(share * 100)}%`}></i></div>
         {/if}
         {#if job.clonedBytes > 0}<p class="fine muted">{size(job.clonedBytes)} shares disk blocks with the originals, so it takes almost no space.</p>{/if}
         {#if undone}
           <p class="ok" role="status"><Icon name="undo" /><span>{undone}</span></p>
+        {:else if job.state === "done" && endTone(job) === "warn"}
+          <p class="notice" role="status"><Icon name="warn" /><span>{job.message}</span></p>
         {:else if job.state === "done"}
           <p class="ok" role="status"><Icon name="check" /><span>{job.message}</span></p>
-        {:else if job.state === "failed"}
+        {:else if job.state === "failed" || job.state === "skipped" || job.state === "stopped"}
           <p class="notice" role="alert">{job.message}</p>
         {/if}
-        {#if problem}<p class="notice" role="alert">{problem}</p>{/if}
+        {#if line.length > 1 || (line.length === 1 && line[0]?.id !== job.id)}
+          <section class="line" aria-label="The queue">
+            <h2>In the queue</h2>
+            <ol>
+              {#each line as j (j.id)}
+                <li class={[j.id === job.id && "me"]}>
+                  <span class="no">{j.place ?? ""}</span>
+                  <span class="ell">{j.kind === "merge" ? `Merge ${j.sourceName} into ${j.newName ?? j.targetName}` : `Copy into ${j.targetName}`}<span class="muted"> · {lineWords(j)}</span></span>
+                  {#if j.state === "queued"}
+                    <button type="button" class="quiet small" disabled={busy} onclick={() => stopOne(j.id)}>Stop</button>
+                  {/if}
+                </li>
+              {/each}
+            </ol>
+          </section>
+        {/if}
+        {#if problem}<p class="notice" role="alert" use:reveal={problem}>{problem}</p>{/if}
       </div>
       <footer class="bar">
         <button type="button" class="quiet" onclick={() => dialog?.close()}>{ended(job) ? "Close" : "Close; it goes on"}</button>
+        {#if job.state === "queued"}
+          <button type="button" class="quiet" disabled={busy} onclick={() => stopOne(job.id)}>Stop: take it out of the queue</button>
+        {/if}
         {#if job.kind === "merge" && ended(job) && job.batch && !job.undone && !undone}
           <button type="button" class="quiet" disabled={busy} onclick={undoMerge}><Icon name="undo" />{busy ? "Undoing…" : "Undo merge"}</button>
         {/if}
@@ -440,8 +516,17 @@
   .steps li.now { font-weight: 700; }
   .steps li.now .dot { border-color: var(--accent); color: var(--accent); animation: pulse 1.4s ease-in-out infinite; }
   .steps li.bad .dot { border-color: var(--danger); color: var(--danger); }
+  .steps li.warn .dot { border-color: var(--extra); color: var(--extra); }
   .steps li.later { color: var(--muted); }
   @keyframes pulse { 50% { box-shadow: 0 0 0 5px var(--accent-soft); } }
+  .queue-note { display: flex; gap: 0.55rem; align-items: flex-start; margin: 0; padding: 0.6rem 0.8rem; border-radius: 10px; background: var(--sunk); font-size: 0.9rem; }
+  .queue-note :global(.icon) { flex: none; color: var(--accent); margin-top: 0.1rem; }
+  .scan { display: grid; gap: 0.15rem; padding: 0.55rem 0.8rem; border: 1px solid var(--line); border-radius: 10px; font-size: 0.9rem; }
+  .line h2 { font-size: 0.92rem; margin: 0 0 0.35rem; }
+  .line ol { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.3rem; }
+  .line li { display: grid; grid-template-columns: 1.6rem minmax(0, 1fr) auto; gap: 0.5rem; align-items: center; padding: 0.35rem 0.6rem; border: 1px solid var(--line); border-radius: 10px; font-size: 0.9rem; }
+  .line li.me { border-color: var(--accent); background: var(--accent-soft); }
+  .line .no { color: var(--muted); font-weight: 700; text-align: center; }
   .meter { height: 0.5rem; border-radius: 999px; background: var(--sunk); overflow: hidden; }
   .meter i { display: block; height: 100%; background: var(--accent); transition: width 600ms ease; }
   .ok { display: flex; gap: 0.5rem; align-items: flex-start; margin: 0; padding: 0.6rem 0.8rem; border-radius: 10px; background: var(--accent-soft); font-size: 0.92rem; }

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { key } from "../keytable";
-  import { problemText, send, type Me, type MoveOutcome, type MovePlan } from "../api";
+  import { get, problemText, send, type DeleteJobStarted, type FileJobView, type Me, type MoveOutcome, type MovePlan } from "../api";
   import { ops, type DeleteWant } from "../ops.svelte";
   import { said, sortPlan } from "../delete";
   import { count, plural, size } from "../words";
@@ -12,6 +12,9 @@
   // copies, and only copies, kept until they are deleted by hand. The Delete key and its button
   // always open this; nothing moves before its button (planning ruling W(e)). When nothing can
   // be deleted, it says why and has no button but Close. The look is the folder Plan's.
+  // A big delete runs as a delete job (T1b-1): after its button the dialog shows how far it is,
+  // with Stop; closing the dialog does not stop it. "Take the second names out again" asks the
+  // server for the Plan of a copy (planning AM); the page never holds the list.
   let { want, me }: { want: DeleteWant; me: Me } = $props();
 
   let dialog = $state<HTMLDialogElement>();
@@ -27,6 +30,9 @@
   let changing = $state(false);
   let go = $state<HTMLButtonElement>();
   let change = $state<HTMLButtonElement>();
+  /** The delete job this dialog started, as the server says it now. */
+  let job = $state<FileJobView | null>(null);
+  let stopping = $state(false);
 
   $effect(() => {
     dialog?.showModal();
@@ -34,11 +40,15 @@
 
   $effect(() => {
     const chosenDays = days;
-    if (want.why || !want.things?.length) return;
+    if (want.why || (!want.things?.length && !want.pick && want.takeOut === undefined)) return;
     let late = false;
     making = true;
     problem = "";
-    send<MovePlan>("/api/cleanup/plan", { ask: { kind: "things", things: want.things }, days: chosenDays }, true).then(
+    const asked =
+      want.takeOut !== undefined
+        ? send<MovePlan>(`/api/drives/copy/${want.takeOut}/names/out`, { days: chosenDays }, true)
+        : send<MovePlan>("/api/cleanup/plan", { ask: want.pick ? { kind: "things", pick: want.pick } : { kind: "things", things: want.things }, days: chosenDays }, true);
+    asked.then(
       (p) => {
         if (!late) {
           plan = p;
@@ -67,12 +77,50 @@
 
   const sorted = $derived(plan ? sortPlan(plan) : null);
   const shown = $derived(plan ? plan.items.length : 0);
+  const total = $derived(plan ? (plan.itemsCount ?? plan.groups) : 0);
+  // A take-out says how many go and how many stay, from the server's count.
+  const words = $derived(
+    want.takeOut !== undefined && plan?.count !== undefined
+      ? `${plural(plan.count, "second name", "second names")} this copy made${plan.gone ? ` (${plural(plan.gone, "other is", "others are")} not that file any more and stay${plan.gone === 1 ? "s" : ""})` : ""}`
+      : want.words,
+  );
+  const jobOver = $derived(!!job && ["done", "stopped", "failed"].includes(job.state));
   const typedOk = $derived(!plan?.typed || typed === "MOVE");
   const choices = $derived(me.retention.map((d) => ({ d, text: d < 0 ? "until I delete it" : `${d} days` })));
-  const anyCopy = $derived(!!sorted && (sorted.copies.length > 0 || sorted.whole.length > 0));
+  const anyCopy = $derived(!!sorted && (sorted.copies.length > 0 || sorted.whole.length > 0 || sorted.names.length > 0));
 
   function close() {
     ops.deleting = null;
+  }
+
+  /** How far the delete job is, twice a second, until it ends (also after the dialog closed:
+   *  the bar below then says its end). */
+  async function follow(id: number) {
+    for (;;) {
+      try {
+        job = await get<FileJobView>(`/api/files/jobs/${id}`);
+      } catch (e) {
+        problem = problemText(e);
+        return;
+      }
+      if (["done", "stopped", "failed"].includes(job.state)) {
+        ops.last = { text: job.message, seq: null, batch: null };
+        want.after?.();
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  }
+
+  async function stopJob() {
+    if (!job || stopping) return;
+    stopping = true;
+    try {
+      await send("/api/files/jobs/stop", { id: job.id });
+    } catch (e) {
+      problem = problemText(e);
+    }
+    stopping = false;
   }
 
   async function submit(event: SubmitEvent) {
@@ -81,7 +129,13 @@
     busy = true;
     problem = "";
     try {
-      const o = await send<MoveOutcome>("/api/cleanup/run", { plan: plan.id, confirm: plan.button, typed: plan.typed ? typed : undefined });
+      const o = await send<MoveOutcome | DeleteJobStarted>("/api/cleanup/run", { plan: plan.id, confirm: plan.button, typed: plan.typed ? typed : undefined });
+      if ("job" in o) {
+        ops.last = { text: o.text, seq: null, batch: null };
+        await follow(o.job);
+        busy = false;
+        return;
+      }
       ops.last = { text: o.text, seq: null, batch: o.moved_items > 0 ? o.batch : null };
       want.after?.();
       dialog?.close();
@@ -96,11 +150,16 @@
   <form onsubmit={submit}>
     <header class="top">
       <h1 id="del-title"><Icon name="bin" />Delete · nothing has moved yet</h1>
-      <span class="muted ell">{want.words}</span>
+      <span class="muted ell">{words}</span>
     </header>
 
     <div class={["body", making && "making"]}>
-      {#if plan && sorted}
+      {#if job}
+        <p class="lead" role="status">
+          {#if jobOver}{job.message}{:else if job.state === "waiting"}Waiting for the job before it to finish. Closing this window does not stop it.{:else}{job.state === "stopping" ? "Stopping after the thing it is on…" : "Moving to the Safe Bin…"} {count(job.doneFiles)} of {plural(job.files, "file", "files")}{job.skipped ? `, ${count(job.skipped)} stayed` : ""}. Closing this window does not stop it.{/if}
+        </p>
+        {#if !jobOver}<progress max={Math.max(job.files, 1)} value={job.doneFiles}></progress>{/if}
+      {:else if plan && sorted}
         <p class="lead">Everything below goes to the Safe Bin. <b>Put back</b> brings it back.</p>
         {#if sorted.copies.length}
           <section>
@@ -118,6 +177,14 @@
             </ul>
           </section>
         {/if}
+        {#if sorted.names.length}
+          <section>
+            <h2><Icon name="link" />Second names · the file stays under its other name, so they free no space</h2>
+            <ul class="plain small-list">
+              {#each sorted.names as n (n.path)}<li><span class="path">{said(n.path)}</span><span class="muted">&nbsp;· its other name {n.keep} stays</span></li>{/each}
+            </ul>
+          </section>
+        {/if}
         {#if sorted.only.length}
           <section class="only">
             <h2><Icon name="warn" />Only copies · they stay in the Safe Bin until you delete them</h2>
@@ -126,7 +193,7 @@
             </ul>
           </section>
         {/if}
-        {#if shown < plan.groups && shown >= 100}<p class="muted fine">The first {count(shown)} are listed.</p>{/if}
+        {#if shown < total}<p class="muted fine">The first {count(shown)} are listed, and {count(total - shown)} more.</p>{/if}
         {#if plan.notes?.length}
           <ul class="plain notes">{#each plan.notes as n, i (i)}<li><Icon name="warn" />{n}</li>{/each}</ul>
         {/if}
@@ -159,8 +226,10 @@
     </div>
 
     <footer class="bar">
-      <button type="button" class="quiet" data-key={key("dialog-close")} onclick={() => dialog?.close()}>{plan ? "Not now" : "Close"}</button>
-      {#if plan}
+      <button type="button" class="quiet" data-key={key("dialog-close")} onclick={() => dialog?.close()}>{job ? "Close" : plan ? "Not now" : "Close"}</button>
+      {#if job}
+        {#if !jobOver}<button type="button" class="quiet" disabled={stopping || job.state === "stopping"} onclick={stopJob}>Stop</button>{/if}
+      {:else if plan}
         <button class="go" bind:this={go} data-key={key("dialog-go")} disabled={busy || making || !typedOk}>
           <Icon name="bin" />{busy ? "Moving… each file is read once more" : plan.button}
         </button>

@@ -16,6 +16,11 @@ pub(super) struct Lists<'a> {
     /// Where the lists go when the copy made no folder, as nothing arrived (3a must-fix d):
     /// the same folder of the data folder, offered on the Drives page.
     pub(super) kept: std::path::PathBuf,
+    /// The copy, for its second names (file 15 D and E).
+    pub(super) copy: i64,
+    /// Whether second names were asked for: then skipped.csv holds only what was left out,
+    /// with the reason, and linked.csv lists the second names made.
+    pub(super) names: bool,
 }
 
 /// Where the lists of a copy into a picked folder are kept: `<data_dir>/drive-copies/<id>/`.
@@ -69,7 +74,21 @@ pub(super) fn archive_paths_for(conn: &Connection, who_key: &str) -> Result<Arch
 /// list says "in the Archive".
 pub(super) fn write_lists(conn: &Connection, lists: &Lists, own: i64, why: &HashMap<i64, String>) {
     let mut copied = String::from("drive path,size,blake3,copied to\n");
-    let mut skipped = String::from("drive path,size,blake3,already in the Archive at\n");
+    let mut skipped = String::from(if lists.names {
+        "drive path,size,blake3,already in the Archive at,why it was left out\n"
+    } else {
+        "drive path,size,blake3,already in the Archive at\n"
+    });
+    let mut linked = String::from("drive path,second name made,a second name of\n");
+    let links: HashMap<i64, (String, Vec<u8>, Option<Vec<u8>>, Option<String>)> = conn
+        .prepare("SELECT n,state,path,named,why FROM drive_copy_links WHERE copy=?1")
+        .and_then(|mut stmt| {
+            stmt.query_map([lists.copy], |r| {
+                Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            })?
+            .collect()
+        })
+        .unwrap_or_default();
     let mut failed = String::from("drive path,why\n");
     let mut any_failed = false;
     let rows = conn
@@ -110,8 +129,38 @@ pub(super) fn write_lists(conn: &Connection, lists: &Lists, own: i64, why: &Hash
                 csv_field(&shown)
             ));
         };
+        let said = |p: &[u8]| {
+            if lists.paths.shows(p) {
+                lossy(p)
+            } else {
+                "in the Archive".to_string()
+            }
+        };
         match state.as_str() {
             "copied" => line(&mut copied),
+            "have" if lists.names => match links.get(&n) {
+                Some((s, made, Some(named), _)) if s == "linked" => {
+                    linked.push_str(&format!(
+                        "{},{},{}\n",
+                        csv_field(&lossy(&rel)),
+                        csv_field(&said(made)),
+                        csv_field(&said(named))
+                    ));
+                }
+                other => {
+                    let reason = other
+                        .and_then(|l| l.3.clone())
+                        .unwrap_or_else(|| "no second name was made".into());
+                    skipped.push_str(&format!(
+                        "{},{},{},{},{}\n",
+                        csv_field(&lossy(&rel)),
+                        size,
+                        hex::encode(hash.as_deref().unwrap_or_default()),
+                        csv_field(&shown),
+                        csv_field(&reason)
+                    ));
+                }
+            },
             "have" => line(&mut skipped),
             _ => {
                 any_failed = true;
@@ -132,6 +181,9 @@ pub(super) fn write_lists(conn: &Connection, lists: &Lists, own: i64, why: &Hash
     }
     let _ = put(lists, "copied.csv", &copied);
     let _ = put(lists, "skipped.csv", &skipped);
+    if lists.names {
+        let _ = put(lists, "linked.csv", &linked);
+    }
     if any_failed {
         let _ = put(lists, "not-copied.csv", &failed);
     } else if let Some(dir) = &lists.data {
@@ -165,4 +217,61 @@ pub(super) fn memory_file(text: &[u8]) -> Result<OwnedFd> {
     let mut f = std::fs::File::from(fd);
     f.write_all(text)?;
     Ok(OwnedFd::from(f))
+}
+
+/// linked.csv alone, from the record of the second names of copy `lists.copy`: for the second
+/// names made later for a copy that left files out (file 15 G). The copy's other lists stay as
+/// they were; a list of that name already there is never replaced (" (2)").
+pub(super) fn write_linked(conn: &Connection, lists: &Lists, own: i64) -> Result<()> {
+    let mut linked = String::from("drive path,second name made,a second name of\n");
+    let mut stmt = conn.prepare(
+        "SELECT f.rel,l.path,l.named FROM drive_copy_links l JOIN drive_files f ON f.scan=?2 AND f.n=l.n
+          WHERE l.copy=?1 AND l.state='linked' ORDER BY l.n",
+    )?;
+    let mut rows = stmt.query(params![lists.copy, own])?;
+    while let Some(r) = rows.next()? {
+        let rel: Vec<u8> = r.get(0)?;
+        let made: Vec<u8> = r.get(1)?;
+        let named: Option<Vec<u8>> = r.get(2)?;
+        let said = |p: &[u8]| {
+            if lists.paths.shows(p) {
+                lossy(p)
+            } else {
+                "in the Archive".to_string()
+            }
+        };
+        linked.push_str(&format!(
+            "{},{},{}\n",
+            csv_field(&lossy(&rel)),
+            csv_field(&said(&made)),
+            csv_field(&said(named.as_deref().unwrap_or_default()))
+        ));
+    }
+    put(lists, "linked.csv", &linked)
+}
+
+/// left-out.csv: the files a job of second names for an old copy left out, with the reason
+/// (file 15 G, E8). Paths of the Archive are never in it, only the drive's own.
+pub(super) fn write_left_out(conn: &Connection, lists: &Lists, own: i64, job: i64) -> Result<()> {
+    let mut out = String::from("drive path,why it was left out\n");
+    let mut stmt = conn.prepare(
+        "SELECT f.rel,l.why FROM drive_copy_links l JOIN drive_files f ON f.scan=?3 AND f.n=l.n
+          WHERE l.copy=?1 AND l.job=?2 AND l.state='left' ORDER BY l.n",
+    )?;
+    let mut rows = stmt.query(params![lists.copy, job, own])?;
+    let mut any = false;
+    while let Some(r) = rows.next()? {
+        any = true;
+        let rel: Vec<u8> = r.get(0)?;
+        let why: Option<String> = r.get(1)?;
+        out.push_str(&format!(
+            "{},{}\n",
+            csv_field(&lossy(&rel)),
+            csv_field(why.as_deref().unwrap_or("no second name was made"))
+        ));
+    }
+    if any {
+        put(lists, "left-out.csv", &out)?;
+    }
+    Ok(())
 }

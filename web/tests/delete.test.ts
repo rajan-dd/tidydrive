@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { IN_THE_BIN, ON_A_DRIVE, PARTLY, said, sortPlan, whyNotDelete } from "../src/delete.ts";
+import { IN_THE_BIN, ON_A_DRIVE, said, sortPlan, whyNotDelete } from "../src/delete.ts";
 import { KEYS, keyWords } from "../src/keytable.ts";
 
 const page = (name: string) => readFileSync(new URL(`../src/pages/${name}`, import.meta.url), "utf8");
@@ -26,11 +26,23 @@ test("a Plan is shown as copies that keep a copy, whole copies, and only copies"
   assert.equal(said("Photos/Trip 2019"), "Photos > Trip 2019");
 });
 
+test("a second name (F6) is listed as one, never as an only copy", () => {
+  const item = (group: number, kind: "file" | "folder", path: string, role: string, keep: string | null = null) => ({ group, kind, path, files: 1, bytes: 10, confidence: "chosen", keep, role });
+  const s = sortPlan({
+    items: [item(0, "file", "Spare/k.txt", "second_name", "Keep > k.txt"), item(0, "file", "Old/only.txt", "only")],
+  });
+  assert.deepEqual(s.names, [{ path: "Spare/k.txt", keep: "Keep > k.txt" }]);
+  assert.deepEqual(s.only.map((o) => o.path), ["Old/only.txt"]);
+  // The dialog lists them under their own words: the same file under another name, no space freed.
+  assert.match(page("DeleteDialog.svelte"), /Second names · the file stays under its other name, so they free no space/);
+});
+
 test("what cannot be deleted says why in words, never a dead button", () => {
   assert.equal(whyNotDelete("elsewhere", "drive:7e57d71e", null, "Tick something."), ON_A_DRIVE);
   assert.equal(whyNotDelete("elsewhere", "bin", null, "Tick something."), IN_THE_BIN);
   assert.equal(whyNotDelete(null, "archive", null, "Tick something."), "Tick something.");
-  assert.equal(whyNotDelete(null, "archive", { pick: {} }, "x"), PARTLY);
+  // Ticks on part of a folder can be deleted now (planning X(2), lifted with the delete job).
+  assert.equal(whyNotDelete(null, "archive", { pick: {} }, "x"), "");
   assert.equal(whyNotDelete(null, "archive", {}, "x"), "");
   // The Delete button is never disabled: the dialog carries the reason.
   assert.ok(!/data-key=\{key\("file-delete"\)\}[^>]*disabled/.test(page("FileTools.svelte")));

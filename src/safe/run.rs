@@ -2,6 +2,8 @@
 
 use super::back::{BatchDir, purge_date};
 use super::disk::{self, Folder, Kind};
+/// The copy that stays, as read: `pub` for `other_name_of` (T2, ruling K Q1), which tests call.
+pub use super::kept::Kept;
 use super::manifest::{self, Item, Line, Parent};
 use super::plan::{self, PlanGroup, Thing};
 use super::spot::{Place, Spot};
@@ -22,14 +24,70 @@ pub use super::leftovers::{Leftover, LeftoversOutcome};
 pub struct RunOutcome {
     pub batch: Option<String>,
     pub moved_items: i64,
+    /// Files, not names: the names of one file count once (file 15 F2).
     pub moved_files: i64,
     pub bytes: i64,
+    /// Second names of files that stay under another name (a merge's): moved, but no file
+    /// and no space (file 15 F5).
+    pub second_names: i64,
     /// Plain sentences about what stayed in its place, and why.
     pub skipped: Vec<String>,
     /// Why the clean-up stopped before the end, when it did.
     pub stopped: Option<String>,
+    /// The things of the Plan left where they were because it stopped (a Stop of its job).
+    pub not_moved: i64,
     pub restore_point: Option<String>,
     pub text: String,
+}
+
+/// The state of a delete Plan pressed to run as a job (T1b, planning AO 1), until its job
+/// starts it: confirmed at the press, in its hour; only that job may run it.
+pub const PRESSED: &str = "pressed";
+
+/// What a delete job's run looks at between things: the person's Stop, and the counts the Jobs
+/// view shows (at most twice a second).
+struct Watch {
+    job: i64,
+    last: Option<std::time::Instant>,
+}
+
+impl Watch {
+    fn new(job: i64) -> Watch {
+        Watch { job, last: None }
+    }
+
+    /// The words of a Stop, when one was asked for this job.
+    fn stop_asked(&mut self, conn: &Connection, out: &RunOutcome) -> Result<Option<String>> {
+        let state: Option<String> = conn
+            .query_row("SELECT state FROM file_jobs WHERE id=?1", [self.job], |r| {
+                r.get(0)
+            })
+            .ok();
+        if state.as_deref() == Some("stopping") {
+            self.progress(conn, out, true)?;
+            return Ok(Some("Stop was pressed".into()));
+        }
+        Ok(None)
+    }
+
+    fn progress(&mut self, conn: &Connection, out: &RunOutcome, now: bool) -> Result<()> {
+        let due = self
+            .last
+            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(500));
+        if now || due {
+            conn.execute(
+                "UPDATE file_jobs SET done_files=?2, done_bytes=?3, skipped=?4 WHERE id=?1",
+                params![
+                    self.job,
+                    out.moved_files,
+                    out.bytes,
+                    out.skipped.len() as i64 + out.not_moved
+                ],
+            )?;
+            self.last = Some(std::time::Instant::now());
+        }
+        Ok(())
+    }
 }
 
 /// The mode and owner of every folder above a path, from the top down.
@@ -60,7 +118,28 @@ impl Engine {
     ) -> Result<RunOutcome> {
         self.refusal_logged(conn, who, plan_id, || {
             let lock = self.lock()?;
-            self.run_inner(&lock, conn, who, plan_id, confirm, None)
+            self.released_on_error(&lock, conn, plan_id, || {
+                self.run_inner(&lock, conn, who, plan_id, confirm, None, None)
+            })
+        })
+    }
+
+    /// The run of a delete pressed as a job (`ops::delete_job`), on the worker: the same run as
+    /// `run`, one delete path, with every check of the run under the lock (things_again with
+    /// the job's own hold left out), the person's Stop between things and the job's counts.
+    pub(crate) fn run_job(
+        &self,
+        conn: &Connection,
+        who: &Who,
+        plan_id: &str,
+        confirm: &str,
+        job: i64,
+    ) -> Result<RunOutcome> {
+        self.refusal_logged(conn, who, plan_id, || {
+            let lock = self.lock()?;
+            self.released_on_error(&lock, conn, plan_id, || {
+                self.run_inner(&lock, conn, who, plan_id, confirm, None, Some(job))
+            })
         })
     }
 
@@ -75,7 +154,9 @@ impl Engine {
         confirm: &str,
     ) -> Result<RunOutcome> {
         self.refusal_logged(conn, who, plan_id, || {
-            self.run_inner(lock, conn, who, plan_id, confirm, None)
+            self.released_on_error(lock, conn, plan_id, || {
+                self.run_inner(lock, conn, who, plan_id, confirm, None, None)
+            })
         })
     }
 
@@ -93,12 +174,41 @@ impl Engine {
         of: &UndoOf,
     ) -> Result<RunOutcome> {
         self.refusal_logged(conn, who, plan_id, || {
-            self.run_inner(lock, conn, who, plan_id, confirm, Some(of))
+            self.released_on_error(lock, conn, plan_id, || {
+                self.run_inner(lock, conn, who, plan_id, confirm, Some(of), None)
+            })
         })
     }
 
+    /// A run that ends with an error while its Plan is `running` (a delete holds its folders
+    /// then, `overlap::delete_holds`) is finished at once from its manifest, as a start does
+    /// (`recover_locked`): the hold is let go and what moved is in the Safe Bin's books, not only
+    /// after the next start (T1b, carried from T1a). The run's own error is what is said.
+    fn released_on_error(
+        &self,
+        lock: &Lock,
+        conn: &Connection,
+        plan_id: &str,
+        run: impl FnOnce() -> Result<RunOutcome>,
+    ) -> Result<RunOutcome> {
+        let out = run();
+        if out.is_err() {
+            let running: bool = conn
+                .query_row(
+                    "SELECT state='running' FROM cleanup_plans WHERE id=?1",
+                    [plan_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if running && let Err(e) = self.recover_locked(lock) {
+                tracing::error!(problem = %format!("{e:#}"), plan = plan_id, "a clean-up that stopped with an error could not be finished from its manifest; the next start does it");
+            }
+        }
+        out
+    }
+
     /// A refused clean-up gets its History line, after the lock is let go.
-    fn refusal_logged(
+    pub(crate) fn refusal_logged(
         &self,
         conn: &Connection,
         who: &Who,
@@ -122,24 +232,24 @@ impl Engine {
         out
     }
 
-    fn run_inner(
+    /// The checks of a run before anything moves, also asked at the press of a delete that
+    /// runs as a job: the Plan is waiting (`want`), in its hour (`expires`, when asked), the
+    /// person's, made on today's Main folders, and confirmed with its button.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn may_run(
         &self,
-        _lock: &Lock,
         conn: &Connection,
         who: &Who,
-        plan_id: &str,
+        state: &str,
+        want: &str,
+        expires: Option<i64>,
+        body: &plan::PlanBody,
         confirm: &str,
-        undo: Option<&UndoOf>,
-    ) -> Result<RunOutcome> {
-        let Some((state, expires, body)) = plan::load(conn, plan_id)? else {
-            return refuse(
-                "That is not a Plan TidyDrive made. Make a Plan first; only a Plan can move files.",
-            );
-        };
-        if state != "open" {
+    ) -> Result<()> {
+        if state != want {
             return refuse("That Plan was used already. Make a new one.");
         }
-        if expires < self.now() {
+        if expires.is_some_and(|e| e < self.now()) {
             return refuse(
                 "That Plan is more than an hour old. Make a new one, as things may have changed.",
             );
@@ -158,10 +268,37 @@ impl Engine {
                 body.button
             ));
         }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_inner(
+        &self,
+        _lock: &Lock,
+        conn: &Connection,
+        who: &Who,
+        plan_id: &str,
+        confirm: &str,
+        undo: Option<&UndoOf>,
+        job: Option<i64>,
+    ) -> Result<RunOutcome> {
+        let Some((state, expires, body)) = plan::load(conn, plan_id)? else {
+            return refuse(
+                "That is not a Plan TidyDrive made. Make a Plan first; only a Plan can move files.",
+            );
+        };
+        // A delete that runs as a job (T1b, planning AO) was pressed in its hour and confirmed
+        // then; its Plan waits as `pressed` for the job, and nothing else may run it.
+        let (want, hour) = if job.is_some() {
+            (PRESSED, None)
+        } else {
+            ("open", Some(expires))
+        };
+        self.may_run(conn, who, &state, want, hour, &body, confirm)?;
         // A delete: the owner's, and the rules of the paths settings name and of busy jobs
         // asked again now, under the lock.
         if body.ask == plan::THINGS {
-            self.things_again(conn, who, &body)?;
+            self.things_again(conn, who, &body, job)?;
         }
         let quick: String = conn
             .query_row("PRAGMA quick_check", [], |r| r.get(0))
@@ -181,7 +318,7 @@ impl Engine {
             ));
         }
         conn.execute(
-            "UPDATE cleanup_plans SET state='running' WHERE id=?1 AND state='open'",
+            "UPDATE cleanup_plans SET state='running' WHERE id=?1 AND state IN ('open','pressed')",
             [plan_id],
         )?;
         let restore_point = match self.ensure_restore_point(conn) {
@@ -295,6 +432,14 @@ impl Engine {
         };
         mirror::write(conn, &bd.batch)?;
         let items = bd.items()?;
+        // The job knows its batch: a restart in the middle says what this batch moved.
+        if let Some(j) = job {
+            conn.execute(
+                "UPDATE file_jobs SET result=json_set(coalesce(nullif(result,''),'{}'),'$.batch',?2) WHERE id=?1",
+                params![j, id],
+            )?;
+        }
+        let mut watch = job.map(Watch::new);
 
         let shield = Shield::load(conn, &self.config.root)?;
         let away = Away::new(&self.config.root);
@@ -308,6 +453,31 @@ impl Engine {
             HashMap::new();
         let mut moved_detail = Vec::new();
         let mut since_write = 0;
+        // The names of each file in this batch, and whether each file may go whole: an extra
+        // with several names goes with all of them or stays whole (file 15 F4), checked again
+        // here against the link count on the disk now.
+        let mut batch_names: HashMap<(i64, i64), i64> = HashMap::new();
+        for g in &body.groups {
+            for t in g
+                .extras
+                .iter()
+                .filter(|t| t.kind == "file" && t.role != plan::SECOND_NAME)
+            {
+                *batch_names.entry((t.dev, t.ino)).or_default() += 1;
+            }
+        }
+        // Not for only-copy Plans, nor for the Undo of something made (3b: `undo`).
+        let whole_rule = !body.only_copy && undo.is_none();
+        // Everything this run takes: a second name's keeper must lie outside all of it.
+        let taken: std::collections::HashSet<Vec<u8>> = body
+            .groups
+            .iter()
+            .flat_map(|g| g.extras.iter().map(Thing::path_bytes))
+            .collect();
+        // A delete's record of names by device and inode (F6), read at each move.
+        let names_by_inode = super::ops::names::by_inode(&body.names);
+        let mut whole: HashMap<(i64, i64), Option<String>> = HashMap::new();
+        let mut moved_inodes: std::collections::HashSet<(i64, i64)> = Default::default();
         'groups: for (gi, g) in body.groups.iter().enumerate() {
             let ns: Vec<(usize, u32)> = numbered
                 .iter()
@@ -322,12 +492,34 @@ impl Engine {
                         why: "the clean-up stopped".into(),
                     })
                     .ok();
+                    out.not_moved += 1;
                 }
                 continue;
             }
-            // The copy that stays, read again now. An only copy (finding 0) has none.
-            let keeper = if body.only_copy || g.group == 0 {
+            // The copy that stays, read again now. An only copy (finding 0) has none. For a
+            // second name: the other name of the same file, proved on the disk by device and
+            // inode (ruling K Q1).
+            let names_group =
+                !g.extras.is_empty() && g.extras.iter().all(|t| t.role == plan::SECOND_NAME);
+            let keeper = if body.only_copy || (g.group == 0 && !names_group) {
                 None
+            } else if names_group {
+                match other_name_in(&root, g, &taken, &in_bin) {
+                    Ok(k) => Some(k),
+                    Err(why) => {
+                        let first = lossy(&g.extras[0].path_bytes());
+                        out.skipped.push(format!("{first} stays: {why}."));
+                        for (_, n) in &ns {
+                            bd.add(Line::NotMoved {
+                                n: *n,
+                                at: self.now(),
+                                why: why.clone(),
+                            })
+                            .ok();
+                        }
+                        continue;
+                    }
+                }
             } else {
                 match self.check_keepers(&root, g, &mut keeper_cache) {
                     Ok(k) => Some(k),
@@ -347,6 +539,24 @@ impl Engine {
                 }
             };
             for (ti, n) in ns {
+                // A delete job: the person's Stop is looked at before each thing, and what is
+                // left stays where it is (planning AO 4).
+                if out.stopped.is_none()
+                    && let Some(w) = watch.as_mut()
+                    && let Some(why) = w.stop_asked(conn, &out)?
+                {
+                    out.stopped = Some(why);
+                }
+                if out.stopped.is_some() {
+                    bd.add(Line::NotMoved {
+                        n,
+                        at: self.now(),
+                        why: "the clean-up stopped".into(),
+                    })
+                    .ok();
+                    out.not_moved += 1;
+                    continue;
+                }
                 let t = &g.extras[ti];
                 let path = t.path_bytes();
                 let shown = lossy(&path);
@@ -444,26 +654,31 @@ impl Engine {
                     )?;
                     continue;
                 }
-                // A delete: two names of one file, looked at again at the move itself, narrowing
-                // the window after the check under the lock (safety NIT 2).
-                if body.ask == plan::THINGS {
-                    let linked = if found.stat.kind == Kind::File {
-                        found.stat.nlink > 1
-                    } else {
-                        super::ops::things::second_name(
-                            &found.parent,
-                            &found.name,
-                            &found.stat,
-                            &path,
-                        )
-                        .is_some()
-                    };
-                    if linked {
-                        skip(
-                            &mut bd,
-                            &mut out,
-                            "it has two names now, not two copies, so it stays".into(),
-                        )?;
+                // A delete: the names of its files, looked at again at the move itself, narrowing
+                // the window after the check under the lock (safety NIT 2): each file with more
+                // than one name is as the Plan found it, and its other names are still that very
+                // file (F6).
+                if body.ask == plan::THINGS
+                    && let Some(why) = super::ops::names::still_as_planned(
+                        &root,
+                        &found.parent,
+                        &found.name,
+                        &found.stat,
+                        &path,
+                        &names_by_inode,
+                    )
+                {
+                    skip(&mut bd, &mut out, why)?;
+                    continue;
+                }
+                let second_name = t.role == plan::SECOND_NAME;
+                if whole_rule && !second_name && t.kind == "file" && found.stat.nlink > 1 {
+                    let inode = (found.stat.dev, found.stat.ino);
+                    if let std::collections::hash_map::Entry::Vacant(e) = whole.entry(inode) {
+                        e.insert(self.names_outside(conn, &id, &found.stat, &batch_names)?);
+                    }
+                    if let Some(why) = whole[&inode].clone() {
+                        skip(&mut bd, &mut out, why)?;
                         continue;
                     }
                 }
@@ -498,7 +713,7 @@ impl Engine {
                         )?;
                         continue;
                     }
-                    if content.hash != k.hash {
+                    if !second_name && content.hash != k.hash {
                         skip(
                             &mut bd,
                             &mut out,
@@ -506,7 +721,17 @@ impl Engine {
                         )?;
                         continue;
                     }
-                    if !content.inodes.is_disjoint(&k.inodes) {
+                    if second_name {
+                        // A second name goes only while the file stays under its other name.
+                        if content.inodes.is_disjoint(&k.inodes) {
+                            skip(
+                                &mut bd,
+                                &mut out,
+                                "its other name is not the same file any more".into(),
+                            )?;
+                            continue;
+                        }
+                    } else if !content.inodes.is_disjoint(&k.inodes) {
                         skip(&mut bd, &mut out, "it and the copy that stays are two names of the same file, not two copies".into())?;
                         continue;
                     }
@@ -541,6 +766,13 @@ impl Engine {
                     .filter(|_| t.kind == "file")
                     .and_then(|k| k.inodes.iter().next().map(|i| i.1));
                 super::failpoint::slow("bin_move");
+                // A test build can make the n-th thing stay, as a file opened in another
+                // program in that instant does (TIDYDRIVE_FAILSTEP=bin_stays:n).
+                if super::failpoint::fails("bin_stays") {
+                    out.skipped
+                        .push(format!("{shown} stays: it is open in another program."));
+                    continue;
+                }
                 match self.move_in(&mut bd, &items, &found, &item, body.retention_days)? {
                     MoveIn::Moved => {}
                     MoveIn::Stays(why) => {
@@ -553,15 +785,38 @@ impl Engine {
                     }
                 }
                 out.moved_items += 1;
-                out.moved_files += item.files;
-                out.bytes += item.bytes;
+                // A test build can play an error part-way (TIDYDRIVE_FAILSTEP=delete_run_error:n).
+                if super::failpoint::fails("delete_run_error") {
+                    return Err(anyhow!("a test made the run fail part-way"));
+                }
+                if second_name {
+                    out.second_names += 1;
+                } else if t.kind != "file" || moved_inodes.insert((item.dev, item.ino)) {
+                    out.moved_files += item.files;
+                    out.bytes += item.bytes;
+                }
+                // A delete's folder (F6): its second names went with it and freed nothing, and a
+                // file whose every name went counts once.
+                if t.kind == "folder" && !body.names.is_empty() {
+                    let (seconds, again, bytes) =
+                        super::ops::names::in_folder(&body.names, &t.path_bytes());
+                    out.second_names += seconds;
+                    out.moved_files = (out.moved_files - seconds - again).max(0);
+                    out.bytes = (out.bytes - bytes).max(0);
+                }
                 if moved_detail.len() < 1000 {
                     moved_detail.push(json!({
                         "n": n,
                         "path": shown,
+                        // What went, by its path, so a part of an Undo counts as that part
+                        // (`undone_map`; planning AX 5).
+                        "from": hex::encode(&path),
                         "original_date": item.mtime_ns / 1_000_000_000,
                         "kept": keeper.as_ref().map(|k| lossy(&k.path)),
                     }));
+                }
+                if let Some(w) = watch.as_mut() {
+                    w.progress(conn, &out, false)?;
                 }
                 since_write += 1;
                 if since_write >= 200 {
@@ -573,6 +828,9 @@ impl Engine {
         }
         mirror::write(conn, &bd.batch)?;
         super::failpoint::hit("db_commit");
+        if let Some(w) = watch.as_mut() {
+            w.progress(conn, &out, true)?;
+        }
         conn.execute(
             "UPDATE cleanup_plans SET state='ran' WHERE id=?1",
             [plan_id],
@@ -584,6 +842,12 @@ impl Engine {
             size_words(out.bytes),
             manifest::retention_word(body.retention_days)
         );
+        if out.second_names > 0 {
+            text.push_str(&format!(
+                " {} of files that stay went too: they freed no space.",
+                count(out.second_names, "second name", "second names")
+            ));
+        }
         if !out.skipped.is_empty() {
             text.push_str(&format!(
                 " {} stayed where they were.",
@@ -591,25 +855,62 @@ impl Engine {
             ));
         }
         if let Some(why) = &out.stopped {
-            text.push_str(&format!(
-                " The clean-up stopped early: {why}. Everything moved so far can be put back."
-            ));
+            if out.not_moved > 0 {
+                text.push_str(&format!(
+                    " The clean-up stopped early: {why}. {} stayed where {}. Everything moved so far can be put back.",
+                    count(out.not_moved, "thing", "things"),
+                    if out.not_moved == 1 { "it was" } else { "they were" }
+                ));
+            } else {
+                text.push_str(&format!(
+                    " The clean-up stopped early: {why}. Everything moved so far can be put back."
+                ));
+            }
         }
         if body.only_copy {
             text.push_str(" It was the only copy, so it stays until it is deleted by hand.");
         } else if out.moved_items > 0
-            && body.groups.iter().any(|g| g.group == 0)
             && body.retention_days != manifest::NEVER
+            && let Some(words) = only_copies_words(&body)
         {
-            text.push_str(" The only copies among them stay until they are deleted by hand.");
+            text.push(' ');
+            text.push_str(words);
         }
         // The Undo's own words only when something moved (design MUST 1); otherwise the run's
         // sentence says what stayed.
-        if let Some(u) = undo.filter(|_| out.moved_items > 0) {
-            text = format!(
-                "{who_name} undid making {}: it is in the Safe Bin, until it is deleted by hand. Put back makes it again.",
+        // Only copies stay until deleted by hand; an Undo of a copy can move extras too (T1a),
+        // which are kept like any extra, so the words say which.
+        // Planning AX 5: an Undo that moved only a part says so in the run's own words (what
+        // went and what stayed), and its line names only what went, so the rest can be undone
+        // again from the line it undoes.
+        let whole_undo = out.skipped.is_empty() && out.stopped.is_none();
+        if let Some(u) = undo.filter(|_| out.moved_items > 0 && !whole_undo) {
+            text.push_str(&format!(
+                " This was the Undo of {}, in part: what stayed can be undone again from that line.",
                 u.what
-            );
+            ));
+        }
+        if let Some(u) = undo.filter(|_| out.moved_items > 0 && whole_undo) {
+            let by_hand = body.only_copy
+                || body.retention_days == manifest::NEVER
+                || body.groups.iter().all(|g| g.group == 0);
+            text = if by_hand {
+                format!(
+                    "{who_name} undid {}: it is in the Safe Bin, until it is deleted by hand. Put back makes it again.",
+                    u.what
+                )
+            } else {
+                let mut t = format!(
+                    "{who_name} undid {}: it is in the Safe Bin, kept {}. Put back makes it again.",
+                    u.what,
+                    manifest::retention_word(body.retention_days)
+                );
+                if let Some(words) = only_copies_words(&body) {
+                    t.push(' ');
+                    t.push_str(words);
+                }
+                t
+            };
         }
         out.text = text.clone();
         let mut detail = json!({
@@ -623,7 +924,13 @@ impl Engine {
         if let Some(u) = undo {
             // The Undo of something made: not one of the person's moves (safety NIT 9), and,
             // when it moved what was made, that History line is undone (`ops::undo`).
-            detail["undo"] = json!(true);
+            // All of it went: the whole line is undone. Only a part: `items` (with `from`)
+            // say which, and the rest can be undone again (planning AX 5).
+            if whole_undo {
+                detail["undo"] = json!(true);
+            } else {
+                detail["undo_part"] = json!(true);
+            }
             if out.moved_items > 0 {
                 detail["of"] = json!(u.seq);
             }
@@ -731,6 +1038,28 @@ impl Engine {
             purge_after: purge_date(at, days),
         })
     }
+    /// Why a file with more than one name may not go: one of its names is neither in this
+    /// batch nor in the Safe Bin already, so moving the others would free nothing (file 15
+    /// F4). The link count is the disk's own, read just now. A Safe Bin item counts only when it
+    /// is this very file, by device and inode (AG SHOULD 7).
+    fn names_outside(
+        &self,
+        conn: &Connection,
+        batch: &str,
+        stat: &disk::Stat,
+        batch_names: &HashMap<(i64, i64), i64>,
+    ) -> Result<Option<String>> {
+        let here = batch_names.get(&(stat.dev, stat.ino)).copied().unwrap_or(0);
+        let binned: i64 = conn.query_row(
+            "SELECT count(*) FROM bin_items WHERE kind='file' AND dev=?1 AND ino=?2 AND batch<>?3
+               AND state IN ('in_bin','moving','putting_back')",
+            params![stat.dev, stat.ino, batch],
+            |r| r.get(0),
+        )?;
+        Ok((stat.nlink > here + binned).then(|| {
+            "it has another name outside this clean-up, so moving it would free nothing (all its names stay)".to_string()
+        }))
+    }
 }
 
 /// The Undo a run is, when the engine runs the delete of something made for its Undo: the
@@ -738,7 +1067,63 @@ impl Engine {
 #[derive(Debug, Clone)]
 pub(crate) struct UndoOf {
     pub seq: i64,
+    /// What was undone, after "undid": "making the folder 'X'", "the copy of the file 'Y'".
     pub what: String,
+}
+
+/// The keeper of a second name: another name of the very same file, found now on the disk one
+/// name at a time from the top with no link followed, a plain file, outside everything this
+/// run takes and outside the Safe Bin (ruling K Q1). No fingerprint is needed: the run then
+/// checks that the name that goes is the same device and inode.
+pub fn other_name_of(
+    root: &Folder,
+    g: &PlanGroup,
+    taken: &[Vec<u8>],
+    in_bin: &std::collections::HashSet<Vec<u8>>,
+) -> Result<Kept, String> {
+    let taken: std::collections::HashSet<Vec<u8>> = taken.iter().cloned().collect();
+    other_name_in(root, g, &taken, in_bin)
+}
+
+/// `other_name_of`, with what the run takes as a set (each keeper is one walk up its names).
+pub(crate) fn other_name_in(
+    root: &Folder,
+    g: &PlanGroup,
+    taken: &std::collections::HashSet<Vec<u8>>,
+    in_bin: &std::collections::HashSet<Vec<u8>>,
+) -> Result<Kept, String> {
+    let mut last = "its other name was not found".to_string();
+    let want = (g.extras[0].dev, g.extras[0].ino);
+    for k in &g.keepers {
+        let path = k.path_bytes();
+        if crate::paths::at_or_below_one_of(&path, taken)
+            || in_bin.contains(&path)
+            || path
+                .split(|b| *b == b'/')
+                .any(|n| n == crate::scan::walk::SAFE_BIN)
+        {
+            last = "its other name goes too, or is in the Safe Bin".into();
+            continue;
+        }
+        let found = match verify::find(root, &path) {
+            Ok(f) => f,
+            Err(_) => {
+                last = "its other name is not there any more".into();
+                continue;
+            }
+        };
+        if found.stat.kind != Kind::File || (found.stat.dev, found.stat.ino) != want {
+            last = "its other name is not the same file any more".into();
+            continue;
+        }
+        return Ok(Kept {
+            path,
+            hash: Vec::new(),
+            inodes: [(found.stat.dev, found.stat.ino)].into_iter().collect(),
+            stat: found.stat,
+        });
+    }
+    Err(last)
 }
 
 /// How one move into the Safe Bin ended.
@@ -769,8 +1154,9 @@ fn planned_item(n: u32, g: &PlanGroup, t: &Thing, retention_days: i64) -> Item {
         group: g.group,
         keeper: None,
         keeper_ino: None,
-        only_copy: g.group == 0,
-        retention_days: if g.group == 0 {
+        // A second name of a file that stays is never an only copy (file 15 F7).
+        only_copy: g.group == 0 && t.role != plan::SECOND_NAME,
+        retention_days: if g.group == 0 && t.role != plan::SECOND_NAME {
             manifest::NEVER
         } else {
             retention_days
@@ -786,4 +1172,29 @@ pub fn expire_plans(conn: &Connection, now: i64) -> Result<()> {
         params![now],
     )?;
     Ok(())
+}
+
+/// The sentence about the only copies of a run that also moved extras (planning, file 12 AD),
+/// one for a clean-up and for an Undo: "The only copies among them…" only when an only copy
+/// holds a file; when the only copies are folders left empty (a whole copy's folder after its
+/// files went as extras), it says so, so nobody reads that a file with no other copy went.
+pub(crate) fn only_copies_words(body: &plan::PlanBody) -> Option<&'static str> {
+    // A second name (T2) is in finding 0 too, but it is not an only copy: the file keeps its
+    // other name, so it is never said to stay until deleted by hand (merge note, planning AD).
+    let only: Vec<&Thing> = body
+        .groups
+        .iter()
+        .filter(|g| g.group == 0)
+        .flat_map(|g| g.extras.iter())
+        .filter(|t| t.role != plan::SECOND_NAME)
+        .collect();
+    if only.is_empty() {
+        None
+    } else if only.iter().any(|t| t.kind != "folder" || t.files > 0) {
+        Some("The only copies among them stay until they are deleted by hand.")
+    } else if only.len() == 1 {
+        Some("The empty folder stays in the Safe Bin until it is deleted by hand.")
+    } else {
+        Some("The empty folders stay in the Safe Bin until they are deleted by hand.")
+    }
 }

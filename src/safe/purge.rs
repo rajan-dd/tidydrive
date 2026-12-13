@@ -59,9 +59,9 @@ impl Engine {
                     continue;
                 }
                 match self.remove_one(&root, &mut bd, n, &Who::System, false)? {
-                    Ok(()) => {
+                    Ok(freed) => {
                         out.purged += 1;
-                        out.bytes += s.item.bytes;
+                        out.bytes += freed;
                     }
                     Err(_) => out.held += 1,
                 }
@@ -106,6 +106,8 @@ impl Engine {
 
     /// Removes one item for good. Reads the item and its kept copy again first; when either is
     /// not as recorded the item is held instead (unless `last_copy_ok`, from "Delete now").
+    /// Gives the bytes freed: a file that keeps another name frees nothing until its last name
+    /// goes (file 15 F7).
     pub(super) fn remove_one(
         &self,
         root: &Folder,
@@ -113,7 +115,7 @@ impl Engine {
         n: u32,
         who: &Who,
         last_copy_ok: bool,
-    ) -> Result<Result<(), String>> {
+    ) -> Result<Result<i64, String>> {
         let s = bd.batch.items[&n].clone();
         let items = bd.items()?;
         let key = n.to_string().into_bytes();
@@ -145,6 +147,9 @@ impl Engine {
             self.hold(bd, n, &why)?;
             return Ok(Err(why));
         }
+        // Read just before the removal: a file with another name outside the item frees no
+        // space now (file 15 F7, ruling K Q2).
+        let freed = bytes_freed(&items, &key).unwrap_or(s.item.bytes);
         bd.add(Line::Purging { n, at: self.now() })?;
         super::failpoint::hit("purge_announced");
         disk::remove_all(&items, &key).map_err(|e| anyhow!("cannot remove an item: {e}"))?;
@@ -154,7 +159,7 @@ impl Engine {
             at: self.now(),
             by: who.key(),
         })?;
-        Ok(Ok(()))
+        Ok(Ok(freed))
     }
 
     /// Reads the kept copy of an item again and compares it with the item's own hash. For an
@@ -237,12 +242,11 @@ impl Engine {
             shield: None,
             dev: None,
         };
-        let item_ok = items
-            .stat(&key)
-            .ok()
-            .filter(|st| Some(st.ino) == s.bin_ino)
+        let now_in_bin = items.stat(&key).ok().filter(|st| Some(st.ino) == s.bin_ino);
+        let item_ok = now_in_bin
             .and_then(|st| verify::content(&items, &key, &st, &look).ok())
             .is_some_and(|c| hex::encode(&c.hash) == s.item.hash);
+        let named = now_in_bin.is_some_and(|st| st.kind == Kind::File && st.nlink > 1);
         let keeper = if item_ok {
             self.check_keeper(&root, s, &items, &key)
         } else {
@@ -253,6 +257,12 @@ impl Engine {
                 "delete for good".into(),
                 format!(
                     "{path} will be removed for good. This cannot be undone. It holds nothing: only empty folders and empty files."
+                ),
+            ),
+            Ok(()) if named => (
+                "delete for good".into(),
+                format!(
+                    "{path} will be removed for good. This cannot be undone. It is a second name: the same file stays under another name, so no space is freed."
                 ),
             ),
             Ok(()) => (
@@ -340,10 +350,10 @@ impl Engine {
         }
         let path = lossy(&s.item.path_bytes());
         let last = words == "delete the last copy";
-        match self.remove_one(&root, &mut bd, n, who, last)? {
-            Ok(()) => {}
+        let freed = match self.remove_one(&root, &mut bd, n, who, last)? {
+            Ok(freed) => freed,
             Err(why) => return refuse(format!("{path} stays in the Safe Bin: {why}.")),
-        }
+        };
         let text = format!(
             "{} deleted {path} for good{}.",
             self.owner(),
@@ -355,7 +365,7 @@ impl Engine {
             "purged",
             batch,
             &text,
-            json!({"n": n, "path": path, "bytes": s.item.bytes, "last_copy": last}),
+            json!({"n": n, "path": path, "bytes": freed, "last_copy": last}),
         )?;
         if let Some(conn) = &conn {
             mirror::write(conn, &bd.batch)?;
@@ -370,6 +380,40 @@ pub struct PurgeOutcome {
     pub purged: i64,
     pub held: i64,
     pub bytes: i64,
+}
+
+/// The bytes removing `name` (a file or a whole folder) frees: each file once, and only a file
+/// whose every name is inside what goes. Names are counted by device and inode.
+fn bytes_freed(dir: &Folder, name: &[u8]) -> Result<i64, rustix::io::Errno> {
+    let st = dir.stat(name)?;
+    match st.kind {
+        Kind::File => return Ok(if st.nlink > 1 { 0 } else { st.size }),
+        Kind::Folder => {}
+        _ => return Ok(0),
+    }
+    // (names inside, link count, size) by (device, inode).
+    let mut files: std::collections::HashMap<(i64, i64), (i64, i64, i64)> = Default::default();
+    let mut todo = vec![dir.open(name)?];
+    while let Some(at) = todo.pop() {
+        for n in at.names()? {
+            let st = at.stat(&n)?;
+            match st.kind {
+                Kind::File => {
+                    files
+                        .entry((st.dev, st.ino))
+                        .or_insert((0, st.nlink, st.size))
+                        .0 += 1;
+                }
+                Kind::Folder => todo.push(at.open(&n)?),
+                _ => {}
+            }
+        }
+    }
+    Ok(files
+        .values()
+        .filter(|(inside, nlink, _)| nlink <= inside)
+        .map(|f| f.2)
+        .sum())
 }
 
 /// For a folder a merge left with empty files in it: each still has its empty twin in the

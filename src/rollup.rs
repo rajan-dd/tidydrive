@@ -6,7 +6,9 @@
 //! - A folder is a whole copy only when every file in it, hidden files included, has a copy in a
 //!   Main folder. Never rounded: 4,252 of 4,253 is "partly a copy".
 //! - A Main folder, a folder inside one and a folder that holds one are never marked as a copy.
-//! - Two names of one file (hard links) are one copy, not two.
+//! - Two names of one file (hard links) are one copy, not two. A file whose only other place
+//!   is another name of itself stays "only here" (the shield tells the truth about real
+//!   copies); it is counted apart as having a second name elsewhere (file 15 F3).
 //! - A file that is not checked yet makes its folder "not checked yet": no move is offered.
 //! - Empty files say nothing either way. What waits in the Safe Bin is counted apart.
 //! - With a scope (a family member), only copies inside that scope count.
@@ -34,6 +36,13 @@ pub struct Count {
     /// Files with a copy in a Main folder.
     pub in_main: i64,
     pub in_main_bytes: i64,
+    /// Files with no copy anywhere else but another name of themselves elsewhere (a second
+    /// name): no loss if this one goes, and no space freed either. They count in `only` too.
+    pub names: i64,
+    pub names_bytes: i64,
+    /// Files with no copy in a Main folder but another name of themselves in one (not the one
+    /// they are in): already there for a merge into that folder (file 15 F5).
+    pub named_main: i64,
     /// Files not read yet, changed, or unreadable.
     pub unchecked: i64,
     /// Empty files, not in the Safe Bin. They say nothing about copies, but a person counts them.
@@ -55,6 +64,9 @@ impl Count {
         self.copy_bytes += o.copy_bytes;
         self.in_main += o.in_main;
         self.in_main_bytes += o.in_main_bytes;
+        self.names += o.names;
+        self.names_bytes += o.names_bytes;
+        self.named_main += o.named_main;
         self.unchecked += o.unchecked;
         self.empty += o.empty;
         self.binned += o.binned;
@@ -237,6 +249,17 @@ impl Rollup {
         let parent_whole = self
             .parent_of(dir)
             .is_some_and(|p| self.mark(p) == Mark::Whole);
+        // Would removing this folder lose nothing, and why: every file has a real copy, or
+        // another name of itself, elsewhere. Both facts stay visible (file 15 F3).
+        let no_loss = if c.files > 0 && c.unchecked == 0 && c.only == c.names {
+            Some(match (c.copies > 0, c.names > 0) {
+                (true, true) => "both",
+                (false, true) => "names",
+                _ => "copies",
+            })
+        } else {
+            None
+        };
         json!({
             "mark": mark.word(), "files": c.files, "bytes": c.bytes, "only": c.only, "onlyBytes": c.only_bytes,
             "copies": c.copies, "copyBytes": c.copy_bytes, "inMain": c.in_main, "inMainBytes": c.in_main_bytes,
@@ -246,6 +269,8 @@ impl Rollup {
             "chiefMainDir": chief.and_then(|(i, _)| self.main_dir(i)),
             "mainOf": self.main_of.get(&dir).and_then(|i| main_path(*i)),
             "partOfCopy": parent_whole && mark == Mark::Whole,
+            "names": c.names, "namesBytes": c.names_bytes, "namedMain": c.named_main,
+            "noLoss": no_loss,
         })
     }
 }
@@ -258,6 +283,7 @@ struct FileRow {
     ok: bool,
     dev: i64,
     ino: i64,
+    nlink: i64,
 }
 
 /// Counts the whole tree. `mains` are the Main folders' paths.
@@ -357,7 +383,7 @@ pub fn count(conn: &Connection, root_id: i64, mains: &[Vec<u8>], scope: &Scope) 
     let mut files: HashMap<i64, FileRow> = HashMap::new();
     {
         let mut stmt = conn.prepare(
-            "SELECT id,dir_id,size,status,generation,0,dev,ino FROM files
+            "SELECT id,dir_id,size,status,generation,nlink,dev,ino FROM files
               WHERE generation>=?1 AND status<>'gone' AND size>0",
         )?;
         let mut rows = stmt.query([done])?;
@@ -376,11 +402,20 @@ pub fn count(conn: &Connection, root_id: i64, mains: &[Vec<u8>], scope: &Scope) 
                     ok: status == "ok" && generation <= done,
                     dev: r.get(6)?,
                     ino: r.get(7)?,
+                    nlink: r.get(5)?,
                 },
             );
         }
     }
     let binned = |id: i64, f: &FileRow| binned_files.contains(&id) || binned_below.contains(&f.dir);
+
+    // The names of each file that has more than one, among the files counted.
+    let mut names_of: HashMap<(i64, i64), Vec<i64>> = HashMap::new();
+    for (id, f) in &files {
+        if f.nlink > 1 && f.ok {
+            names_of.entry((f.dev, f.ino)).or_default().push(*id);
+        }
+    }
 
     // Each file's copies, by finding.
     let mut groups: HashMap<i64, Vec<i64>> = HashMap::new();
@@ -450,12 +485,36 @@ pub fn count(conn: &Connection, root_id: i64, mains: &[Vec<u8>], scope: &Scope) 
                 }
             }
         }
+        // Another name of this very file, not in the Safe Bin: nothing is lost when this
+        // name goes, but it is not a copy.
+        let mut named = false;
+        let mut named_in_main = false;
+        for other in names_of.get(&(f.dev, f.ino)).into_iter().flatten() {
+            let o = &files[other];
+            if other == id || binned(*other, o) {
+                continue;
+            }
+            named = true;
+            if let Some(m) = main_of.get(&o.dir)
+                && main_of.get(&f.dir) != Some(m)
+            {
+                named_in_main = true;
+                break;
+            }
+        }
         if copy {
             c.copies += 1;
             c.copy_bytes += f.size;
         } else {
             c.only += 1;
             c.only_bytes += f.size;
+            if named {
+                c.names += 1;
+                c.names_bytes += f.size;
+            }
+        }
+        if main.is_none() && named_in_main {
+            c.named_main += 1;
         }
         if let Some(m) = main {
             c.in_main += 1;

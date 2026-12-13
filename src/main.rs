@@ -112,7 +112,12 @@ fn serve(config: Config) -> Result<()> {
         bail!("no password is set yet; run: tidydrive set-password");
     }
     let root_id = scan::root_id(&conn, &config)?;
-    scan::groups::refresh_hidden(&mut conn, root_id, &config.root.hidden_prefixes)?;
+    let (hidden, problem) = db::hidden_or_kept(&conn, &config.root.hidden_prefixes)?;
+    if let Some(words) = problem {
+        tracing::error!(problem = words, "hidden folders at start");
+        eprintln!("{words}");
+    }
+    scan::groups::refresh_hidden(&mut conn, root_id, &hidden)?;
     marks::start(&mut conn, &config, root_id)?;
     let gate = Arc::new(Gate::new(config.schedule()?));
     gate.set_user_paused(db::setting(&conn, "paused")?.as_deref() == Some("1"));

@@ -1,7 +1,9 @@
-//! The routes of the file actions of Stage 3a (04 E "Requests"): a Plan, its run, and Undo of a
-//! History line. In this version they do new folder, new file, rename and a move inside the
-//! Archive, and they are the owner's: family write access comes in its own stage (03 section
-//! 10), so these routes are in neither `family_may_use` nor `viewer_may_use`, and each handler
+//! The routes of the file actions (04 E "Requests"): a Plan, its run, Undo of a History line,
+//! and the file jobs (list, one job, Stop). They do new folder, new file, rename and Rename
+//! many, a move inside the Archive (at once, or as a move job when it is big or keeps the
+//! layout), a copy inside the Archive and a delete to the Safe Bin as jobs, and they are the
+//! owner's: family write access comes in its own stage (03 section 10), so
+//! these routes are in neither `family_may_use` nor `viewer_may_use`, and each handler
 //! checks the person itself as well. Every thing named is checked again by the engine for the
 //! person (`places::resolve`, `Seen::may_change`).
 
@@ -13,22 +15,32 @@ use crate::web::{Answer, App, Problem, Shared, problem, with_db};
 use crate::web_safe::{Access, Caller, answer, who};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Extension, State};
+use axum::extract::{Path, Query};
 use axum::http::StatusCode;
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
 
 /// The routes of this module, for the role tests.
-pub const ROUTES: [&str; 3] = ["/api/files/plan", "/api/files/run", "/api/files/undo"];
+pub const ROUTES: [&str; 6] = [
+    "/api/files/plan",
+    "/api/files/run",
+    "/api/files/undo",
+    "/api/files/jobs",
+    "/api/files/jobs/{id}",
+    "/api/files/jobs/stop",
+];
 
 /// The actions these routes take in this version.
-pub const ACTIONS: [Action; 4] = [
+pub const ACTIONS: [Action; 6] = [
     Action::NewFolder,
     Action::NewFile,
     Action::Rename,
+    Action::RenameMany,
     Action::Move,
+    Action::Copy,
 ];
 
 pub fn routes() -> Router<Arc<App>> {
@@ -39,6 +51,9 @@ pub fn routes() -> Router<Arc<App>> {
         )
         .route("/api/files/run", post(run))
         .route("/api/files/undo", post(undo))
+        .route("/api/files/jobs", get(jobs))
+        .route("/api/files/jobs/stop", post(stop))
+        .route("/api/files/jobs/{id}", get(one_job))
 }
 
 /// The owner only, in this version (the first wall is the middleware's lists).
@@ -76,7 +91,7 @@ async fn plan(
     if !ACTIONS.contains(&req.action) {
         return Err(problem(
             StatusCode::BAD_REQUEST,
-            "This version can make a new folder or file, rename, and move inside the Archive.",
+            "This version can make a new folder or file, rename (one thing or many), move and copy inside the Archive.",
         ));
     }
     with_db(&app, move |conn, app| {
@@ -101,7 +116,15 @@ struct RunForm {
     confirm: String,
     #[serde(default)]
     typed: Option<String>,
+    /// The page showed the Plan's lines before this press. A Plan whose dialog says a thing
+    /// enters or leaves a hidden folder is refused without it, whatever the page does (UI review
+    /// of group 2, MUST 1; planning BA).
+    #[serde(default)]
+    shown: bool,
 }
+
+/// Said to a press of a Plan that needs its dialog, when the page did not show its lines.
+pub const SHOW_FIRST: &str = "This Plan has lines to read first: open it in its dialog, then press its button. Nothing was changed.";
 
 async fn run(
     State(app): Shared,
@@ -119,15 +142,28 @@ async fn run(
             root_id: app.root_id,
             seen: &seen,
         };
+        if !form.shown
+            && crate::safe::ops::load(conn, form.id)?.is_some_and(|j| {
+                // The dialog's answer is the hidden-folder line it shows (S, ruling S addition 1).
+                let flag =
+                    |k: &str| j.body.get(k).and_then(serde_json::Value::as_bool) == Some(true);
+                flag("leaves_hidden") || flag("enters_hidden")
+            })
+        {
+            return Err(problem(StatusCode::CONFLICT, SHOW_FIRST));
+        }
         let ran = app
             .engine
             .run_files(conn, &cx, form.id, &form.confirm, form.typed.as_deref())
             .map_err(answer)?;
         match ran {
             Ran::Done { text, seq } => Ok(Json(json!({"ok": true, "text": text, "seq": seq}))),
-            // No Plan these routes take is a job in this version: a move of more than 200
-            // things is refused in its Plan (ruling U(a)).
-            Ran::Job(id) => Err(anyhow::anyhow!("file action {id} became a job").into()),
+            // A job (a copy, a delete, a move of more than 200 things or one that keeps the
+            // layout): it waits for the one worker.
+            Ran::Job(id) => {
+                app.worker.add(crate::worker::Job::Files(id));
+                Ok(Json(json!({"ok": true, "job": id})))
+            }
         }
     })
     .await
@@ -149,11 +185,112 @@ async fn undo(
     let form = body(got, "This request is too big.")?;
     with_db(&app, move |conn, app| {
         let who = who(conn, caller)?;
-        let text = app
+        let (text, job) = app
             .engine
-            .undo_action(conn, &who, form.seq)
+            .undo_or_job(conn, &who, form.seq)
             .map_err(answer)?;
+        // The Undo of a big move is a move job (T1b-2): it waits for the worker.
+        if let Some(id) = job {
+            app.worker.add(crate::worker::Job::Files(id));
+            return Ok(Json(json!({"ok": true, "text": text, "job": id})));
+        }
         Ok(Json(json!({"ok": true, "text": text})))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct JobsQuery {
+    /// A job id: the page of jobs older than it (numbers as text, read by hand).
+    #[serde(default)]
+    before: String,
+}
+
+/// A number from a query, or none when it is not given.
+fn number(text: &str) -> Result<Option<i64>, Problem> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    text.parse()
+        .map(Some)
+        .map_err(|_| problem(StatusCode::BAD_REQUEST, "That is not a number."))
+}
+
+/// `GET /api/files/jobs[?before=<id>]`: the last started file jobs, a page at a time.
+async fn jobs(
+    State(app): Shared,
+    Extension(caller): Extension<Caller>,
+    Extension(access): Extension<Access>,
+    Query(q): Query<JobsQuery>,
+) -> Answer {
+    owner_only(access, app.engine.owner())?;
+    let before = number(&q.before)?;
+    with_db(&app, move |conn, app| {
+        let who = who(conn, caller)?;
+        let jobs = app.engine.files_jobs(conn, &who, before).map_err(answer)?;
+        Ok(Json(json!({"jobs": jobs})))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct JobQuery {
+    /// "1": with the list of every file and what became of it, a page at a time.
+    #[serde(default)]
+    lists: String,
+    #[serde(default)]
+    offset: String,
+    #[serde(default)]
+    limit: String,
+}
+
+/// `GET /api/files/jobs/{id}`: one file job, with its lists when asked.
+async fn one_job(
+    State(app): Shared,
+    Extension(caller): Extension<Caller>,
+    Extension(access): Extension<Access>,
+    Path(id): Path<i64>,
+    Query(q): Query<JobQuery>,
+) -> Answer {
+    owner_only(access, app.engine.owner())?;
+    let page = (q.lists == "1").then_some(());
+    let offset = number(&q.offset)?.unwrap_or(0).max(0) as usize;
+    let limit = number(&q.limit)?.map_or(crate::safe::ops::view::LIST_LINES, |l| l.max(1) as usize);
+    let page = page.map(|()| crate::safe::ops::view::ListPage { offset, limit });
+    with_db(&app, move |conn, app| {
+        let who = who(conn, caller)?;
+        match app.engine.files_job(conn, &who, id, page).map_err(answer)? {
+            Some(job) => Ok(Json(job)),
+            None => Err(problem(StatusCode::NOT_FOUND, "There is no such job.")),
+        }
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StopForm {
+    id: i64,
+}
+
+/// `POST /api/files/jobs/stop`: a waiting job stops at once, a running one after its file.
+async fn stop(
+    State(app): Shared,
+    Extension(caller): Extension<Caller>,
+    Extension(access): Extension<Access>,
+    got: Result<Json<StopForm>, JsonRejection>,
+) -> Answer {
+    owner_only(access, app.engine.owner())?;
+    let form = body(got, "This request is too big.")?;
+    with_db(&app, move |conn, app| {
+        let who = who(conn, caller)?;
+        app.engine
+            .stop_files_job(conn, &who, form.id)
+            .map_err(answer)?;
+        let state = crate::safe::ops::load(conn, form.id)?
+            .map(|j| j.state.word())
+            .unwrap_or("stopped");
+        Ok(Json(json!({"ok": true, "state": state})))
     })
     .await
 }

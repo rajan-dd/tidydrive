@@ -10,7 +10,7 @@ use crate::places::Place;
 use crate::safe::Engine;
 use crate::safe::transfer::Part;
 use anyhow::Result;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 /// The journal line written before a part-file gets anything: where it is and which file it is.
@@ -71,15 +71,16 @@ impl Engine {
     /// log. A part-file on a place that cannot be opened now (a drive away) stays named in the
     /// journal for the next start.
     pub fn recover_files(&self, conn: &Connection) -> Result<Vec<String>> {
+        self.ids_stay_new(conn)?;
         let mut notes = self.recover_instant(conn)?;
-        let busy: Vec<(i64, String)> = conn
+        let busy: Vec<(i64, String, String)> = conn
             .prepare(&format!(
-                "SELECT id,state FROM file_jobs WHERE state IN {BUSY} ORDER BY id"
+                "SELECT id,state,action FROM file_jobs WHERE state IN {BUSY} ORDER BY id"
             ))?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<_, _>>()?;
         let journal = self.files_journal();
-        for (id, state) in busy {
+        for (id, state, action) in busy {
             for open in open_parts(&journal.lines(id)) {
                 let place = Place::parse(&open.place);
                 if place != Some(Place::Archive) {
@@ -124,6 +125,60 @@ impl Engine {
                     Err(e) => notes.push(format!("file job {id}: part-file not taken away: {e}")),
                 }
             }
+            // A copy asked to stop gets its one History line of what was copied, then stops.
+            if state == State::Stopping.word()
+                && action == super::Action::Copy.word()
+                && let Some(job) = super::load(conn, id)?
+                && serde_json::from_value::<super::plan::Plan>(job.body.clone()).is_ok()
+            {
+                // A file named just before the stop is counted with the rest (planning AV 1).
+                if let Err(e) = self.settle_named_copies(&job) {
+                    notes.push(format!("file job {id}: a copy named at the stop: {e:#}"));
+                }
+                if let Err(e) = self.copy_index(conn, &job) {
+                    notes.push(format!(
+                        "file job {id}: the index did not learn of its copies: {e:#}"
+                    ));
+                }
+                let (seq, text) = self.copy_history(conn, &job, State::Stopped, STOPPED)?;
+                // The row says what the History line says (planning AV 1).
+                let (files, bytes, skipped) =
+                    super::copy_list::Replay::of(&journal.lines(id)).done_counts();
+                conn.execute(
+                    "UPDATE file_jobs SET state='stopped', finished=?2, message=?3, seq=?4,
+                            done_files=?5, done_bytes=?6, skipped=?7
+                      WHERE id=?1 AND state='stopping'",
+                    params![id, self.now(), text, seq, files, bytes, skipped],
+                )?;
+                continue;
+            }
+            // A move asked to stop: its one History line of what moved, then it stops.
+            if state == State::Stopping.word()
+                && action == super::Action::Move.word()
+                && let Some(job) = super::load(conn, id)?
+                && super::move_job::is_inside_one_place(&job)
+            {
+                let (seq, text) = self.move_history(conn, &job, State::Stopped, STOPPED)?;
+                conn.execute(
+                    "UPDATE file_jobs SET state='stopped', finished=?2, message=?3, seq=?4
+                      WHERE id=?1 AND state='stopping'",
+                    params![id, self.now(), text, seq],
+                )?;
+                continue;
+            }
+            // A delete asked to stop: its batch was finished off already (`Engine::recover`).
+            if state == State::Stopping.word()
+                && action == super::Action::Delete.word()
+                && let Some(job) = super::load(conn, id)?
+            {
+                let text = self.delete_job_words(conn, &job, State::Stopped, STOPPED)?;
+                conn.execute(
+                    "UPDATE file_jobs SET state='stopped', finished=?2, message=?3
+                      WHERE id=?1 AND state='stopping'",
+                    params![id, self.now(), text],
+                )?;
+                continue;
+            }
             if state == State::Stopping.word() {
                 conn.execute(
                     "UPDATE file_jobs SET state='stopped', finished=?2, message=?3
@@ -140,14 +195,78 @@ impl Engine {
     /// device and inode, at its new place), becomes its History line, so it can be undone;
     /// nothing done goes unrecorded (safety review 3a MUST 2). A step that cannot be shown to
     /// have happened is left out. Then the job ends.
+    /// An action's number is the row's id (`action_id` in its History line, the name of its
+    /// journal): after the index is made again its ids would start at 1 again, while the
+    /// History file and the journals outlive it (3c must-fix, design 3b item 8). So at every
+    /// start the next id is put above every number the History file and the journals already
+    /// use; an id is never given twice.
+    pub fn ids_stay_new(&self, conn: &Connection) -> Result<()> {
+        let mut used: i64 =
+            conn.query_row("SELECT coalesce(max(id),0) FROM file_jobs", [], |r| {
+                r.get(0)
+            })?;
+        for l in self.history.read_all()?.0 {
+            if let Some(id) = l
+                .detail
+                .get(super::instant::ACTION_ID)
+                .and_then(Value::as_i64)
+            {
+                used = used.max(id);
+            }
+            if let Some(id) = l.detail.get("job").and_then(Value::as_i64)
+                && l.detail.get("action").is_some()
+            {
+                used = used.max(id);
+            }
+        }
+        if let Ok(dir) = std::fs::read_dir(self.config.data_dir.join("jobs")) {
+            for e in dir.flatten() {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                if let Some(id) = name
+                    .strip_suffix(".log")
+                    .and_then(|n| n.parse::<i64>().ok())
+                {
+                    used = used.max(id);
+                }
+            }
+        }
+        let now: Option<i64> = conn
+            .query_row(
+                "SELECT seq FROM sqlite_sequence WHERE name='file_jobs'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match now {
+            Some(seq) if seq >= used => {}
+            Some(_) => {
+                conn.execute(
+                    "UPDATE sqlite_sequence SET seq=?1 WHERE name='file_jobs'",
+                    [used],
+                )?;
+            }
+            None if used > 0 => {
+                conn.execute(
+                    "INSERT INTO sqlite_sequence(name,seq) VALUES('file_jobs',?1)",
+                    [used],
+                )?;
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
     pub fn recover_instant(&self, conn: &Connection) -> Result<Vec<String>> {
-        let rows: Vec<(i64, String, String)> = conn
-            .prepare("SELECT id,who,body FROM file_jobs WHERE state='running' ORDER BY id")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        let rows: Vec<(i64, String, String, i64)> = conn
+            .prepare(
+                "SELECT id,who,body,coalesce(started,created) FROM file_jobs WHERE state='running' ORDER BY id",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<Result<_, _>>()?;
         let mut notes = Vec::new();
         let mut history: Option<Vec<crate::safe::history::Line>> = None;
-        for (id, who, body) in rows {
+        for (id, who, body, started) in rows {
             let Ok(plan) = serde_json::from_str::<super::plan::Plan>(&body) else {
                 continue;
             };
@@ -157,18 +276,28 @@ impl Engine {
             let who_name = serde_json::from_str::<crate::safe::copy::WhoSaved>(&who)
                 .map(|w| w.name)
                 .unwrap_or_else(|_| self.owner().to_string());
-            let lines = self.files_journal().lines(id);
+            // Its journal, without lines older than this action (another action's of the same
+            // number, before the index was made again).
+            let lines: Vec<Value> = self
+                .files_journal()
+                .lines(id)
+                .into_iter()
+                .filter(|l| l["at"].as_i64().unwrap_or(0) >= started)
+                .collect();
             // Its History line was written (it names this row), or the journal says it ended:
             // only the row's end was cut. Never a second line for one action. The History
             // file is the record (the index copy of a line can be missing), read once.
             if history.is_none() {
                 history = Some(self.history.read_all()?.0);
             }
+            // Its line, and never an older one of the same number (a line written before this
+            // action began is another action's, 3c must-fix).
             let written = history.iter().flatten().find(|l| {
                 l.detail
                     .get(super::instant::ACTION_ID)
                     .and_then(Value::as_i64)
                     == Some(id)
+                    && l.at >= started
             });
             if written.is_some() || lines.iter().any(|l| l.get("ended").is_some()) {
                 // A line of part of the action ends the row failed, with its words (safety

@@ -7,21 +7,33 @@
 //! the engine lock; the others are jobs on the one worker (`Job::Files`), with a journal, Stop,
 //! and a resume after a restart.
 //!
-//! This is the base the actions are built on (Stage 3 base). No action does anything on the
-//! disk yet: a step that has work to do refuses in words until its stage brings it.
+//! Instant actions came in Stage 3a; Copy inside the Archive as a job in track T1a (`copy`).
+//! A step of another job that has work to do refuses in words until its stage brings it.
 
+pub mod copy;
+mod copy_end;
+pub mod copy_list;
+mod copy_plan;
+pub mod delete_job;
 pub mod guard;
 pub mod instant;
 pub mod job;
+mod job_lists;
 pub mod kinds;
 mod lines;
+mod many;
+pub mod move_job;
+pub mod names;
 pub mod overlap;
 mod pick;
 pub mod plan;
 pub mod recover;
 pub mod refs;
 pub mod things;
+mod things_facts;
 pub mod undo;
+mod undo_copy;
+pub mod view;
 
 use super::{Engine, Refusal, Who};
 use crate::safe::copy::{WhoSaved, save_who};
@@ -55,10 +67,13 @@ pub enum Action {
     NewFolder,
     NewFile,
     Upload,
+    /// Rename many (file 17 section 7): things of one folder, each with its new name, as one
+    /// action: checked whole first, one History line, one Undo (`many.rs`).
+    RenameMany,
 }
 
 impl Action {
-    pub const ALL: [Action; 7] = [
+    pub const ALL: [Action; 8] = [
         Action::Copy,
         Action::Move,
         Action::Delete,
@@ -66,6 +81,7 @@ impl Action {
         Action::NewFolder,
         Action::NewFile,
         Action::Upload,
+        Action::RenameMany,
     ];
 
     pub fn word(self) -> &'static str {
@@ -77,6 +93,7 @@ impl Action {
             Action::NewFolder => "new_folder",
             Action::NewFile => "new_file",
             Action::Upload => "upload",
+            Action::RenameMany => "rename_many",
         }
     }
 
@@ -231,6 +248,18 @@ pub struct FileJob {
 }
 
 /// One file job by id; None when there is no such row.
+/// Whether the person asked this file job to stop: one cheap look at its state, never the
+/// whole row and its Plan (code review of group 2, SHOULD 1; planning AY 1). The copy job, the
+/// move job and the steps between them all ask this.
+pub fn stop_asked(conn: &Connection, id: i64) -> Result<bool> {
+    use rusqlite::OptionalExtension;
+    Ok(conn
+        .prepare_cached("SELECT state FROM file_jobs WHERE id=?1")?
+        .query_row([id], |r| r.get::<_, String>(0))
+        .optional()?
+        .is_some_and(|s| s == State::Stopping.word()))
+}
+
 pub fn load(conn: &Connection, id: i64) -> Result<Option<FileJob>> {
     let row = conn
         .query_row(
@@ -364,6 +393,22 @@ impl Engine {
             return Err(Refusal::not_allowed("That job was started by someone else.").into());
         }
         let changed = match job.state {
+            // A delete waiting for the worker spends its Plan: nothing was moved.
+            State::Waiting if job.action == Action::Delete => {
+                let changed = conn.execute(
+                    "UPDATE file_jobs SET state='stopped', finished=?2, message=?3
+                     WHERE id=?1 AND state='waiting'",
+                    params![id, self.now(), delete_job::STOPPED_BEFORE],
+                )?;
+                conn.execute(
+                    "UPDATE cleanup_plans SET state='stopped' WHERE id=?1 AND state=?2",
+                    params![
+                        job.result["plan"].as_str().unwrap_or_default(),
+                        crate::safe::run::PRESSED
+                    ],
+                )?;
+                changed
+            }
             State::Waiting => conn.execute(
                 "UPDATE file_jobs SET state='stopped', finished=?2,
                    message='Stopped before it began. Nothing was done.'

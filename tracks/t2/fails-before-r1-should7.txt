@@ -1,0 +1,31 @@
+   Compiling tidydrive v0.1.0 (/home/claude/work/tidydrive-t2)
+    Finished `test` profile [unoptimized] target(s) in 14.73s
+     Running tests/second_names.rs (/home/claude/work/td-ops/target-tracks/t2/debug/deps/second_names-38b2449d95f553e6)
+
+running 2 tests
+test f4_should7_a_bin_item_on_another_device_is_not_a_name_at_the_plan ... FAILED
+test f4_should7_a_bin_item_on_another_device_is_not_a_name_at_the_run ... FAILED
+
+failures:
+
+---- f4_should7_a_bin_item_on_another_device_is_not_a_name_at_the_plan stdout ----
+
+thread 'f4_should7_a_bin_item_on_another_device_is_not_a_name_at_the_plan' (1686579) panicked at tests/second_names.rs:880:63:
+called `Result::unwrap_err()` on an `Ok` value: PlanAnswer { id: "14dada1943f014f9f652fd2fadc2c346", expires: 1780003600, body: PlanBody { by: "owner", only_copy: false, retention_days: 30, needs_dialog: false, button: "Move 1 file to the Safe Bin", groups: [PlanGroup { group: 1, kind: "file", hash: "3ade4b980ea27241af915b68ddbe1949d187db2a96167a4fa5a69baea2ccb813", confidence: "sure", extras: [Thing { path: "4f6c642f612e6a7067", kind: "file", size: 3000, mtime_ns: 1500000120000000000, dev: 2049, ino: 55326, files: 1, bytes: 3000, role: "extra" }], keepers: [Thing { path: "50686f746f732f612e6a7067", kind: "file", size: 3000, mtime_ns: 1500000000000000000, dev: 2049, ino: 55321, files: 1, bytes: 3000, role: "keep" }] }], files: 1, bytes: 3000, folders: 0, left_out: [], ask: "members", typed: false, typed_why: "", folder: None, kept_in: [], chosen: [], notes: [], labels: Some("6d653f406b511317dda9e586ddcd66b6c931be555570a2851c3b2ecf88998a33"), facts: [], lines: Lines { many: false, only_many: false, big: false } }, text: "1 file (3.00 KB) can go to the Safe Bin, kept for 30 days." }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- f4_should7_a_bin_item_on_another_device_is_not_a_name_at_the_run stdout ----
+
+thread 'f4_should7_a_bin_item_on_another_device_is_not_a_name_at_the_run' (1686580) panicked at tests/second_names.rs:908:5:
+assertion `left == right` failed: []
+  left: 1
+ right: 0
+
+
+failures:
+    f4_should7_a_bin_item_on_another_device_is_not_a_name_at_the_plan
+    f4_should7_a_bin_item_on_another_device_is_not_a_name_at_the_run
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 21 filtered out; finished in 0.12s
+
+error: test failed, to rerun pass `--test second_names`

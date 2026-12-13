@@ -88,6 +88,21 @@ pub fn run(config: &Config, config_path: &Path) -> Result<u32> {
             },
         );
         leftover_parts(config, &conn, &mut r);
+        // The places hidden folders were renamed or moved to (planning AY: doctor shows it).
+        match db::hidden_taken(&conn) {
+            Ok(t) if t.is_empty() => r.note("no hidden folder was renamed or moved"),
+            Ok(t) => r.line(
+                true,
+                &format!(
+                    "hidden folders renamed or moved: {}",
+                    t.iter()
+                        .map(|(k, v)| format!("{k} -> {}", v.join(", ")))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ),
+            ),
+            Err(e) => r.line(false, &e.to_string()),
+        }
     }
     if config.marks_path().exists() {
         let path = config.marks_path();

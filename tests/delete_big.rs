@@ -1,7 +1,8 @@
-//! A big delete runs inside the request in 3b (planning, handover file 12 section W(b)); the
-//! job with progress and Stop is a 3c must-fix. Until then: the Plan and the manifest are on
-//! the disk before the first move, and a closed tab or a dropped connection neither stops nor
-//! loses the run, which ends with its History line. Made-up names only (file 13).
+//! A big delete (planning, handover file 12 section W(b)): in 3b it ran inside the request; since
+//! T1b-1 it runs as a delete job on the worker (planning AO), so these now go through the job.
+//! The Plan and the manifest are on the disk before the first move, and a closed tab or a
+//! dropped connection neither stops nor loses the run, which ends with its History line.
+//! Made-up names only (file 13).
 
 mod common;
 #[path = "common/server.rs"]
@@ -16,18 +17,19 @@ use serde_json::{Value, json};
 use std::io::Write;
 use std::time::{Duration, Instant};
 
-const FILES: usize = 6;
+/// More than an instant delete takes, so it runs as a job (T1b-1; 6 in 3b).
+const FILES: usize = 201;
 
 fn place() -> Place {
     let place = Place::new();
     for i in 0..FILES {
-        place.put(&format!("Old notes/{i}.txt"), &noise(40 + i as u64, 2000));
+        place.put(&format!("Old notes/{i}.txt"), &noise(40 + i as u64, 200));
     }
     place.put("Keep/notes.txt", &noise(3, 100));
     place
 }
 
-/// The six files, each its own item of the batch.
+/// The files, each its own item of the batch.
 fn ask() -> String {
     let things: Vec<Value> = (0..FILES)
         .map(
@@ -122,7 +124,7 @@ fn a_dropped_connection_neither_stops_nor_loses_the_run() {
         "",
         &safety_extra(""),
         // Each move into the Safe Bin waits a little, so the client is gone long before the end.
-        &[("TIDYDRIVE_SLOW", "bin_move:300".into())],
+        &[("TIDYDRIVE_SLOW", "bin_move:20".into())],
     );
     let owner = server.login();
     server.scan(&owner);
@@ -181,4 +183,13 @@ fn a_dropped_connection_neither_stops_nor_loses_the_run() {
         )
         .unwrap();
     assert_eq!(state, "ran");
+    // It ran as a delete job (T1b-1), which ended done.
+    let job: String = conn()
+        .query_row(
+            "SELECT state FROM file_jobs WHERE action='delete' AND json_extract(result,'$.plan')=?1",
+            [plan["id"].as_str().unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(job, "done");
 }

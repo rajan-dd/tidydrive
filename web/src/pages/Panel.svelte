@@ -18,8 +18,20 @@
   import Icon, { type IconName } from "./Icon.svelte";
   import LabelButtons from "./LabelButtons.svelte";
   import Preview from "./Preview.svelte";
+  import { dragFrom, dropOn, menuAt, menuOn, type MenuSpec } from "../rowacts";
+  import type { Dragging } from "../dnd";
+  import type { FileRef } from "../api";
+  import type { RowTarget } from "../fileacts";
+  import { clip } from "../clipboard.svelte";
+  import { isCut } from "../clipboard";
 
-  let { p, i, counts = false, labels = false }: {
+  let { p, i, counts = false, labels = false, menuFor, dragFor, dropTo }: {
+    /** What dragging a row carries (the ticks when it is ticked), and what a drop does: it
+     *  opens the dialog, always (05 section 2.5). */
+    dragFor?: (target: RowTarget) => Dragging | null;
+    dropTo?: (d: Dragging, action: "copy" | "move", to: FileRef) => void;
+    /** The right-click menu of a row: what it holds; null when the row has none (Two panels). */
+    menuFor?: (target: RowTarget) => MenuSpec | null;
     p: Panels;
     i: 0 | 1;
     /** For each folder, how many copies in it are extra or wait (By folder). */
@@ -334,6 +346,39 @@
     if (selection.set(o.place, key, ref, true)) flash(".action-bar", "swapped");
   }
 
+  /** A row as the row menu sees it: an Archive row by its id, a drive row by its path; a Safe
+   *  Bin row has no menu (its actions are Put back and Delete for good, in the bar). */
+  function targetOf(row: PanelRow): RowTarget | null {
+    if (row.live) {
+      if (me.place === "bin" || row.live.binned || row.live.kind === "link" || row.live.kind === "other") return null;
+      return { kind: row.kind, name: row.name, ref: { place: me.place, rel: row.live.rel } };
+    }
+    return { kind: row.kind, name: row.name, ref: { place: "archive", id: `${row.kind === "file" ? "f" : "d"}${row.id}` } };
+  }
+
+  /** The folder this panel shows, as a drop target; the Safe Bin takes no drop. */
+  const hereRef = $derived<FileRef | null>(archive ? { place: "archive", id: `d${me.dir}` } : me.place === "bin" ? null : { place: me.place, rel: me.rel });
+  /** A folder row, as a drop target. */
+  function folderRef(at: number): FileRef | null {
+    const row = rows[at];
+    return row && row.kind === "folder" ? (targetOf(row)?.ref ?? null) : null;
+  }
+  function dragOfRow(at: number): Dragging | null {
+    const row = rows[at];
+    const t = row && dragFor ? targetOf(row) : null;
+    return t && dragFor ? dragFor(t) : null;
+  }
+  const drop = (d: Dragging, action: "copy" | "move", to: FileRef) => dropTo?.(d, action, to);
+
+  /** The menu of the row at `at`; the cursor goes there first, as a click would put it. */
+  function menuOfRow(at: number): MenuSpec | null {
+    const row = rows[at];
+    const t = row && menuFor ? targetOf(row) : null;
+    if (!t || !menuFor) return null;
+    move(at);
+    return menuFor(t);
+  }
+
   /** The order shown on the column heads: by name when none was asked. */
   const sorted = $derived(me.sort ?? { by: "name" as SortBy, desc: false });
 
@@ -439,6 +484,9 @@
   .tick-all { white-space: nowrap; }
   .tree-head { display: flex; justify-content: flex-end; padding: 0.25rem 0.5rem; border-bottom: 1px solid var(--line); }
   .arrow { font-weight: 800; }
+  /* The "more" button of a row is for a finger: a desk has the right-click menu. */
+  .row-more { display: none; }
+  @media (max-width: 760px) { .row-more { display: inline-flex; min-width: 44px; min-height: 44px; justify-content: center; } }
   .place-pick select { width: auto; max-width: 12rem; text-overflow: ellipsis; }
   .panel-head + .notice { margin: 0.4rem 0.5rem 0; }
   .scroller.look { padding: 0.75rem 0.9rem; }
@@ -570,6 +618,7 @@
       aria-activedescendant={rows[cursor] ? `p${i}-${cursor}` : undefined}
       tabindex="0"
       {onkeydown}
+      {@attach dropOn(() => hereRef, drop)}
     >
       {#if head && total === 0}
         <p class="empty-line muted">{me.name || me.only ? "Nothing here with these filters." : me.place === "bin" && !me.bin ? "Nothing is in the Safe Bin that you may see." : "Nothing is in this folder."}</p>
@@ -580,7 +629,7 @@
           {@const row = rows[at]}
           <div
             id={`p${i}-${at}`}
-            class={["prow", at === cursor && "cursor", row && tickState(row) !== "none" && "marked", row && archive && me.find === `${row.kind[0]}${row.id}` && "lit"]}
+            class={["prow", row && archive && isCut(clip.value, `${row.kind === "file" ? "f" : "d"}${row.id}`) && "cut", at === cursor && "cursor", row && tickState(row) !== "none" && "marked", row && archive && me.find === `${row.kind[0]}${row.id}` && "lit"]}
             style:top={`${at * ROW}px`}
             role="option"
             aria-selected={row ? tickState(row) !== "none" : false}
@@ -589,6 +638,9 @@
             onclick={() => { move(at); list?.focus({ preventScroll: true }); }}
             ondblclick={() => enter(row)}
             onkeydown={() => {}}
+            {@attach menuOn(() => menuOfRow(at))}
+            {@attach dragFrom(() => dragOfRow(at))}
+            {@attach dropOn(() => folderRef(at), drop)}
           >
             {#if row}
               {#if tickOf(row)}{@const st = tickState(row)}<input type="checkbox" tabindex="-1" {@attach tri(() => tickState(row))} aria-label={`Tick ${row.name}`} title={st === "some" ? "Some inside are ticked" : undefined} onclick={(e) => { e.stopPropagation(); toggle(row); }} />{:else}<span></span>{/if}
@@ -604,6 +656,9 @@
                 <span class="muted">{row.kind === "folder" && (archive || row.live?.binned) ? plural(row.files, "file", "files") : when(row.modified ?? null)}</span>
               </span>
               <span class="pacts">
+                {#if menuFor && targetOf(row)}
+                  <button class="small quiet row-more" aria-label={`Actions for ${row.name}`} title="Actions for this row" onclick={(e) => { e.stopPropagation(); const spec = menuOfRow(at); if (spec) menuAt(e.currentTarget, spec, list ?? null); }}><Icon name="more" /></button>
+                {/if}
                 {#if row.copies > 1}
                   <button class="small quiet" title="Show every copy in the other panel" data-key={at === cursor && active ? keyOf("row-copies") : undefined} onclick={(e) => { e.stopPropagation(); move(at); p.setMode(p.other(i), "copies"); }}>×{row.copies}</button>
                   <button class="small quiet" title="Show where this copy lives" data-key={at === cursor && active ? keyOf("row-where") : undefined} onclick={(e) => { e.stopPropagation(); move(at); void showWhere(row); }}><Icon name="look" /><span class="wide-only">Where</span></button>
@@ -623,7 +678,7 @@
       </div>
     {/if}
     <div class="scroller tree-box">
-      <FolderTree current={them.place === "archive" ? them.dir : 0} go={(dir) => p.open(p.other(i), dir)} withPlaces ticks goPlace={(id, rel) => p.openPlace(p.other(i), id, rel)} />
+      <FolderTree current={them.place === "archive" ? them.dir : 0} go={(dir) => p.open(p.other(i), dir)} withPlaces ticks goPlace={(id, rel) => p.openPlace(p.other(i), id, rel)} {drop} />
     </div>
   {:else if me.mode === "details"}
     <div class="scroller"><Details row={them.current} /></div>

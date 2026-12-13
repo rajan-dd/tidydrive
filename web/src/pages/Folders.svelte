@@ -3,7 +3,7 @@
   import { get, placeQuery, problemText, send, type PlaceList, type PlaceRow, type PlaceTree, type CopyJob, type CopyPlanAnswer, type MainPreview, type MainSet, type MarkWord, type Me, type MoveOutcome, type PersonNote, type Proof, type Roll, type TreeAnswer, type TreeFile, type TreeNode, type TreeRow, type TreeRows } from "../api";
   import { light, lightNames } from "../live";
   import { count, dateWords, folderSaid, markName, place, plural, said, size } from "../words";
-  import { copying, ended, pickUp, STEP_WORDS } from "../copyjob.svelte";
+  import { copying, ended, pickUp, statusWords } from "../copyjob.svelte";
   import CopyPlan from "./CopyPlan.svelte";
   import Crumbs from "./Crumbs.svelte";
   import FolderPlan from "./FolderPlan.svelte";
@@ -16,9 +16,16 @@
   import { changeWords, keptWords, mainChoice, otherChanges } from "../decide";
   import { archiveKey, hexKey, selection, type TickRef } from "../selection.svelte";
   import { leftWords, places, stateWords } from "../places.svelte";
-  import { archiveRef, fromTicks, ops, thingsOf, type Chosen } from "../ops.svelte";
+  import { archiveRef, fromTicks, namedTicks, ops, thingsOf, type Chosen } from "../ops.svelte";
   import FileTools from "./FileTools.svelte";
   import { ON_A_DRIVE, whyNotDelete } from "../delete";
+  import { archiveTarget, dragOf, dropped, menuSpec, type PageCtx, type RowTarget } from "../fileacts";
+  import type { Dragging } from "../dnd";
+  import { dragFrom, dropOn, menuOn } from "../rowacts";
+  import { clip, pasteInto } from "../clipboard.svelte";
+  import { isCut, NOTHING_TO_CLIP, NOTHING_TO_PASTE } from "../clipboard";
+  import { EDIT_EVENT } from "../keys";
+  import { NOT_ARCHIVE } from "../rowmenu";
 
   // The first screen: the tree with one mark for each folder on the left, what is in the folder
   // in the middle, and the proof on the right. One line at the bottom says what just happened
@@ -209,6 +216,14 @@
     if (!chosen || !current) return;
     ops.ask({ action: "move", ...thingsOf(chosen), words: chosen.words, start: current.folder.id, after: (names) => { selection.clear(); changed(names); } });
   }
+  function copyIt() {
+    if (!chosen || !current) return;
+    ops.ask({ action: "copy", ...thingsOf(chosen), words: chosen.words, start: current.folder.id, flip: true, after: (names) => { selection.clear(); changed(names); } });
+  }
+  function manyIt() {
+    const items = namedTicks();
+    if (items && items.length > 1) ops.askMany({ items, after: (names) => { selection.clear(); changed(names); } });
+  }
   function renameIt() {
     if (!chosen || chosen.n !== 1) return;
     ops.ask({ action: "rename", ...thingsOf(chosen), words: chosen.words, name: chosen.name, after: (names) => { selection.clear(); changed(names); } });
@@ -249,12 +264,79 @@
     if (!me.owner) return;
     const nothing = "Tick something, or open a folder or a file.";
     const why = whyNotDelete(fromTicks(), selection.place, placeId === null ? chosen : null, placeId === null ? nothing : ON_A_DRIVE);
-    ops.del({ things: why ? undefined : chosen?.things, why, words: chosen?.words ?? selection.words(places.name(selection.place)), after: () => { selection.clear(); changed(); } });
+    ops.del({ things: why ? undefined : chosen?.things, pick: why ? undefined : chosen?.pick, why, words: chosen?.words ?? selection.words(places.name(selection.place)), after: () => { selection.clear(); changed(); } });
   }
   function makeNew(action: "new_folder" | "new_file") {
     if (!current) return;
     ops.ask({ action, to: archiveRef("folder", current.folder.id), words: "", toWords: current.top ? places.name("archive") : current.crumbs.map((c) => c.name).join(" > "), after: changed });
   }
+
+  // ---- The row menu (05 section 7): the same actions as the bar, on the row clicked ----
+  function nodeOf(id: number): TreeNode | null {
+    return lines.find((l) => l.node.id === id)?.node ?? folderRows.find((n) => n.id === id) ?? (cur?.id === id ? cur : null);
+  }
+  const ctx: PageCtx = {
+    get me() {
+      return me;
+    },
+    placeWhy: () => (placeId === null ? "" : NOT_ARCHIVE),
+    shown: () => (current ? { ref: archiveRef("folder", current.folder.id), words: current.top ? places.name("archive") : current.crumbs.map((c) => c.name).join(" > ") } : null),
+    after: (names) => {
+      selection.clear();
+      changed(names);
+    },
+    start: () => current?.folder.id ?? 0,
+    main: (t) => {
+      const n = t.kind === "folder" && t.ref.id ? nodeOf(Number(t.ref.id.slice(1))) : null;
+      if (!n || placeId !== null) return null;
+      const top = !!current?.top && n.id === cur?.id;
+      // Inside a Main folder or holding one ("nested"): Make is offered, and the Decide box asks
+      // the server, which says why when it refuses.
+      const asked = mainChoice(n, { top, viewer });
+      const choice = asked === "nested" ? "make" : (asked ?? (n.roll.mark === "main" ? "remove" : "make"));
+      if (top || n.roll.mark === "binned") return null;
+      return { choice, why: mainChoice(n, { top, viewer }) ? "" : "Only the owner, or the person whose folder it is, decides about this folder." };
+    },
+    onMain: (choice, t) => {
+      const n = t.ref.id ? nodeOf(Number(t.ref.id.slice(1))) : null;
+      if (!n) return;
+      if (choice === "make") void askDecide(n);
+      else void notMain(n);
+    },
+  };
+  function menuFor(t: RowTarget) {
+    return menuSpec(ctx, t);
+  }
+
+  // ---- Drag and drop (05 section 2.5): a drop opens the Copy dialog (Move with Shift), always ----
+  const dragFor = (t: RowTarget) => (me.owner && placeId === null ? dragOf(t) : null);
+  const dropTo = (d: Dragging, action: "copy" | "move", to: import("../api").FileRef) => {
+    if (me.owner && placeId === null) dropped(ctx, d, action, to);
+  };
+  const dropRef = (id: number) => (me.owner && placeId === null ? archiveRef("folder", id) : null);
+
+  // ---- Ctrl+C, Ctrl+X, Ctrl+V (05 section 2.4): the clipboard only remembers; Paste opens the dialog ----
+  function pasteIt() {
+    const where = ctx.shown();
+    if (!me.owner) return;
+    if (!clip.value) ops.last = { text: NOTHING_TO_PASTE, seq: null };
+    else if (placeId !== null || !where) ops.last = { text: NOT_ARCHIVE, seq: null };
+    else pasteInto(where, ctx);
+  }
+  function edit(id: string) {
+    if (!me.owner || placeId !== null) return;
+    if (id === "edit-copy" || id === "edit-cut") {
+      if (chosen) clip.set(id === "edit-cut" ? "cut" : "copy", chosen);
+      else ops.last = { text: NOTHING_TO_CLIP, seq: null };
+    } else if (id === "edit-paste") pasteIt();
+  }
+  $effect(() => {
+    const hear = (event: Event) => edit((event as CustomEvent<string>).detail);
+    window.addEventListener(EDIT_EVENT, hear);
+    return () => window.removeEventListener(EDIT_EVENT, hear);
+  });
+  /** A row that was cut shows dimmed until it is pasted or the clipboard is cleared. */
+  const cutId = (kind: "file" | "folder", id: number) => isCut(clip.value, `${kind === "file" ? "f" : "d"}${id}`);
 
   // ---- Copy into a Main folder, and Merge ----
 
@@ -728,7 +810,7 @@
 </p>
 
 {#snippet fileTools()}
-  <FileTools {chosen} nothing="Tick something, or open a folder or a file." moveWords={`Move ${chosen?.words ?? ""} into a folder you pick`} move={moveIt} rename={renameIt} make={makeNew} del={deleteIt} />
+  <FileTools {chosen} nothing="Tick something, or open a folder or a file." moveWords={`Move ${chosen?.words ?? ""} into a folder you pick`} move={moveIt} copy={copyIt} many={manyIt} rename={renameIt} make={makeNew} del={deleteIt} />
 {/snippet}
 
 {#snippet deleteTool()}
@@ -768,7 +850,7 @@
       </div>
     {/if}
     <div class="tree-scroll" role="tree" aria-label="Folders">
-      <a class={["tr", "place-row", !onDrive && dir === null && "sel"]} href="#/folders" data-row style:padding-left="0.4rem">
+      <a class={["tr", "place-row", !onDrive && dir === null && "sel"]} href="#/folders" data-row style:padding-left="0.4rem" {@attach dropOn(() => dropRef(rootId ?? 0), dropTo)}>
         <span class="cv"></span><span class="mk"><Icon name="home" /></span><span class="nm">{places.name("archive")}</span><span class="w"></span>
       </a>
       {#if rootId === null && !problem}
@@ -781,7 +863,7 @@
         {@const sz = sizeOf(n)}
         {@const t = tickBox("archive", n.path, { kind: "folder", id: n.id, name: n.name })}
         <div
-          class={["tr", n.id === currentId && "sel", pair?.id === n.id && "sel2", picking && n.id !== currentId && "pickable", lit.has(n.id) && "lit", w !== undefined && w !== n.roll.mark && "ring", decide?.node.id === n.id && "deciding", l.parentWhole && "cov"]}
+          class={["tr", cutId("folder", n.id) && "cut", n.id === currentId && "sel", pair?.id === n.id && "sel2", picking && n.id !== currentId && "pickable", lit.has(n.id) && "lit", w !== undefined && w !== n.roll.mark && "ring", decide?.node.id === n.id && "deciding", l.parentWhole && "cov"]}
           role="treeitem"
           aria-selected={n.id === currentId}
           aria-expanded={n.more ? open.has(n.id) : undefined}
@@ -791,6 +873,7 @@
           style:padding-left={`${0.4 + l.depth * 1.35}rem`}
           onclick={(e) => onRow(n, e)}
           onkeydown={(e) => { if (match(e, "tree") === "tree-open") go(n.id); else onTreeKey(e, n); }}
+          {@attach menuOn(() => menuFor(archiveTarget("folder", n.id, n.name)))} {@attach dragFrom(() => dragFor(archiveTarget("folder", n.id, n.name)))} {@attach dropOn(() => dropRef(n.id), dropTo)}
         >
           <button class="cv" tabindex="-1" aria-label={open.has(n.id) ? "Close" : "Open"} disabled={!n.more} onclick={(e) => toggle(n.id, e)}>
             {#if n.more}<svg viewBox="0 0 24 24" aria-hidden="true"><path d={open.has(n.id) ? "M6 9l6 6 6-6" : "M9 6l6 6-6 6"} /></svg>{/if}
@@ -1005,7 +1088,7 @@
         {#each folderRows as n (n.id)}
           {@const s = folderSaid(n, r.mark === "whole")}
           {@const t = tickBox("archive", hereKey === null ? null : archiveKey(hereKey, n.name), { kind: "folder", id: n.id, name: n.name })}
-          <div class={["row", lit.has(n.id) && "lit", t.st !== "none" && "ticked"]} role="button" data-row tabindex="0" onclick={() => go(n.id)} onkeydown={(e) => rowKey(e, () => go(n.id), t.go)}>
+          <div class={["row", cutId("folder", n.id) && "cut", lit.has(n.id) && "lit", t.st !== "none" && "ticked"]} role="button" data-row tabindex="0" onclick={() => go(n.id)} onkeydown={(e) => rowKey(e, () => go(n.id), t.go)} {@attach menuOn(() => menuFor(archiveTarget("folder", n.id, n.name)))} {@attach dragFrom(() => dragFor(archiveTarget("folder", n.id, n.name)))} {@attach dropOn(() => dropRef(n.id), dropTo)}>
             <input class="tick" type="checkbox" {@attach tri(t.now)} aria-label={`Tick ${n.name}`} onclick={(e) => { e.stopPropagation(); t.go(); }} />
             <span class="fi"><Mark name={s.mark} /></span>
             <span class="n">{n.name}</span>
@@ -1019,10 +1102,10 @@
           {#each showAllOnly ? onlyRows : onlyRows.slice(0, 12) as f (f.id)}
             {@const fr = f as TreeFile}
             {@const t = tickBox("archive", hereKey === null ? null : archiveKey(hereKey, fr.name), { kind: "file", id: fr.id, name: fr.name })}
-            <div class={["row q", file?.id === fr.id && "sel", t.st !== "none" && "ticked"]} role="button" data-row tabindex="0" onclick={() => (file = fr)} onkeydown={(e) => rowKey(e, () => (file = fr), t.go)}>
+            <div class={["row q", cutId("file", fr.id) && "cut", file?.id === fr.id && "sel", t.st !== "none" && "ticked"]} role="button" data-row tabindex="0" onclick={() => (file = fr)} onkeydown={(e) => rowKey(e, () => (file = fr), t.go)} {@attach menuOn(() => menuFor(archiveTarget("file", fr.id, fr.name)))} {@attach dragFrom(() => dragFor(archiveTarget("file", fr.id, fr.name)))}>
               <input class="tick" type="checkbox" {@attach tri(t.now)} aria-label={`Tick ${fr.name}`} onclick={(e) => { e.stopPropagation(); t.go(); }} />
               <span class="fi"><Icon name="file" /></span>
-              <span class="n">{fr.name}</span>
+              <span class="n">{fr.name}{#if fr.secondName}<span class="sn" title="Second name: the same file is also in another folder" aria-label="second name"><Icon name="link" /></span>{/if}</span>
               <span class="w"></span>
               <span class="bd"><Mark name="only" small />only here</span>
               <span class="g sz">{size(fr.size)}</span>
@@ -1037,10 +1120,10 @@
           {#each otherFiles as f (f.id)}
             {@const fr = f as TreeFile}
             {@const t = tickBox("archive", hereKey === null ? null : archiveKey(hereKey, fr.name), { kind: "file", id: fr.id, name: fr.name })}
-            <div class={["row q", file?.id === fr.id && "sel", fr.state === "binned" && "gone", t.st !== "none" && "ticked"]} role="button" data-row tabindex="0" onclick={() => (file = fr)} onkeydown={(e) => rowKey(e, () => (file = fr), t.go)}>
+            <div class={["row q", cutId("file", fr.id) && "cut", file?.id === fr.id && "sel", fr.state === "binned" && "gone", t.st !== "none" && "ticked"]} role="button" data-row tabindex="0" onclick={() => (file = fr)} onkeydown={(e) => rowKey(e, () => (file = fr), t.go)} {@attach menuOn(() => menuFor(archiveTarget("file", fr.id, fr.name)))} {@attach dragFrom(() => dragFor(archiveTarget("file", fr.id, fr.name)))}>
               <input class="tick" type="checkbox" {@attach tri(t.now)} aria-label={`Tick ${fr.name}`} onclick={(e) => { e.stopPropagation(); t.go(); }} />
               <span class="fi"><Icon name="file" /></span>
-              <span class="n">{fr.name}</span>
+              <span class="n">{fr.name}{#if fr.secondName}<span class="sn" title="Second name: the same file is also in another folder" aria-label="second name"><Icon name="link" /></span>{/if}</span>
               <span class="w">{fileWords(fr)}</span>
               <span class="g">{dateWords(fr.modified)}</span>
               <span class="g sz">{size(fr.size)}</span>
@@ -1139,6 +1222,7 @@
             <dt>What it is</dt>
             <dd>{file.state === "only" ? "The only one: no copy anywhere else." : file.state === "main" ? "A copy: the same file is kept in a Main folder." : file.state === "copy" ? "A copy: the same file is somewhere else, not in a Main folder." : fileWords(file)}</dd>
             {#if file.where}<dt>{file.state === "main" ? "Kept in" : "Also in"}</dt><dd><a href={`#/folders/${file.whereDir}`}>{file.where}</a></dd>{/if}
+            {#if file.secondName}<dt>Second name</dt><dd>Same file, another name: <a href={`#/folders/${file.secondNameDir}`}>{file.secondName}</a>. No extra space. Not a second copy.</dd>{/if}
           </dl>
         </div>
         {#if me.everything && file.state !== "only"}<p class="pad fine"><a href={`#/panels`} onclick={() => sideBySide()}>Compare the two folders side by side</a></p>{/if}
@@ -1178,6 +1262,7 @@
               <dt><Mark name="only" small /> Only here</dt><dd><b>{plural(r.only, "file", "files")}</b> · {size(r.onlyBytes)} · they stay</dd>
               <dt><Mark name="whole" small /> In a Main folder</dt><dd>{r.mainsCount === 0 && r.inMain === 0 ? "No Main folder chosen yet" : `${plural(r.inMain, "file", "files")} · ${size(r.inMainBytes)}`}</dd>
               {#if r.copies > r.inMain}<dt><Mark name="plain" small /> Elsewhere</dt><dd>{plural(r.copies - r.inMain, "file", "files")}, not in a Main folder</dd>{/if}
+              {#if r.names}<dt><Icon name="link" /> Second names</dt><dd>{plural(r.names, "file has", "files have")} a second name elsewhere: the same file, not a copy</dd>{/if}
               {#if r.unchecked}<dt><Mark name="unchecked" small /> Not checked</dt><dd>{plural(r.unchecked, "file", "files")}</dd>{/if}
               {#if r.empty}<dt>Empty</dt><dd>{plural(r.empty, "file", "files")}</dd>{/if}
             </dl>
@@ -1194,8 +1279,10 @@
                 <dt>Files</dt><dd>{count(filesOf(r))} · {size(r.bytes)}</dd>
                 {#if r.copies}<dt>With a copy</dt><dd>{count(r.copies)}</dd>{/if}
                 {#if r.only}<dt>Only here</dt><dd>{count(r.only)}</dd>{/if}
+                {#if r.names}<dt>Second names</dt><dd>{count(r.names)} of them {r.names === 1 ? "has" : "have"} a second name elsewhere: the same file, not a copy</dd>{/if}
                 {#if r.empty}<dt>Empty</dt><dd>{count(r.empty)}</dd>{/if}
               </dl>
+              {#if r.noLoss === "names"}<p class="muted fine">Nothing is lost if this folder goes: every file has a second name elsewhere (not copies), so no space is freed either.</p>{:else if r.noLoss === "both"}<p class="muted fine">Nothing is lost if this folder goes: every file has a copy or a second name elsewhere (second names are not copies).</p>{/if}
             {/if}
             {#if proof.suggested && proof.why}<p class="muted fine">{proof.why}</p>{/if}
             {#if r.mark === "binned"}<p class="fine"><a href="#/safebin">Open the Safe Bin</a> to see every file, or press Put back.</p>{/if}
@@ -1234,7 +1321,7 @@
   </aside>
 </div>
 
-<ActionBar {me} acted={() => void again()} tools={mayChange ? fileTools : me.owner && placeId !== null ? deleteTool : undefined} hint={chosen ? `Nothing ticked: Rename, Move and Delete work on ${chosen.words}.` : "Nothing ticked: open a folder or a file to rename, move or delete it."} />
+<ActionBar {me} paste={pasteIt} acted={() => void again()} tools={mayChange ? fileTools : me.owner && placeId !== null ? deleteTool : undefined} hint={chosen ? `Nothing ticked: Rename, Move and Delete work on ${chosen.words}.` : "Nothing ticked: open a folder or a file to rename, move or delete it."} />
 
 <div class="st">
   {#if summary?.next && !viewer && !onDrive}
@@ -1248,7 +1335,7 @@
     {/key}
   </p>
   {#if running && !copyFor}
-    <button class="ib" onclick={() => (copyFor = { kind: running.kind, dir: 0, other: null, job: running })}><span class="spin" aria-hidden="true"></span>{running.kind === "merge" ? "Merging" : "Copying"} · {STEP_WORDS[running.step]}{running.step === "copy" ? ` · ${count(running.doneFiles)} of ${count(running.files)}` : ""}</button>
+    <button class="ib" onclick={() => (copyFor = { kind: running.kind, dir: 0, other: null, job: running })}><span class="spin" aria-hidden="true"></span>{statusWords(running)}</button>
   {/if}
   {#if undo}<button class="ib" onclick={takeBack}><Icon name="undo" />Undo</button>{/if}
   {#if putBack}<button class="ib" onclick={() => bringBack(putBack!.batch, putBack!.name)}><Icon name="undo" />Put back</button>{/if}
@@ -1294,7 +1381,7 @@
 {/if}
 
 {#if palette}
-  <Palette commands={[{ name: "Tick all", key: keyWords("tick-all"), run: tickAll }, { name: "Clear ticks", key: keyWords("clear-marks"), run: () => selection.clear() }, ...(me.owner ? [{ name: "Delete what is ticked, or what is shown", key: keyWords("file-delete"), run: deleteIt }] : []), ...mainCommands]} found={(f) => { palette = false; go(f.kind === "folder" ? f.id : f.dir); }} close={() => (palette = false)} />
+  <Palette commands={[...(me.owner && mayChange ? [{ name: "Copy what is ticked, or what is shown, into a folder", key: keyWords("file-copy"), run: copyIt }] : []), { name: "Tick all", key: keyWords("tick-all"), run: tickAll }, { name: "Clear ticks", key: keyWords("clear-marks"), run: () => selection.clear() }, ...(me.owner ? [{ name: "Delete what is ticked, or what is shown", key: keyWords("file-delete"), run: deleteIt }] : []), ...mainCommands]} found={(f) => { palette = false; go(f.kind === "folder" ? f.id : f.dir); }} close={() => (palette = false)} />
 {/if}
 
 <style>
@@ -1389,6 +1476,7 @@
   .row .fi { color: var(--muted); display: inline-flex; flex: none; }
   .row .n { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; }
   .row.q .n { font-weight: 500; }
+  .row .sn { display: inline-flex; vertical-align: -3px; margin-left: 0.35rem; color: var(--muted); }
   .row .sz { min-width: 4.4rem; text-align: right; }
   .tick-all { white-space: nowrap; flex: none; }
   .sec { display: flex; align-items: center; gap: 0.45rem; padding: 0.5rem 0.9rem 0.35rem; font-size: 0.75rem; font-weight: 800; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); border-bottom: 1px solid var(--line); background: var(--sunk); }

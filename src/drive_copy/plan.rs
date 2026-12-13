@@ -37,6 +37,9 @@ pub struct CopyAsk<'a> {
     pub pick: Option<&'a Pick>,
     pub seen: &'a Seen,
     pub root_id: i64,
+    /// "Files the Archive already has": shown as second names (true) or left out (false,
+    /// today's way). None, from a caller that does not ask, leaves them out (file 15 D).
+    pub names: Option<bool>,
 }
 
 /// New folders picked under the Archive folder: at most this many levels.
@@ -342,14 +345,27 @@ pub fn plan_copy(
         }
     };
     let free = free_space(&root).unwrap_or(i64::MAX);
+    // File 15 D: second names by default when the copy goes into a folder it makes; left out
+    // when it goes into a folder that is there. Family only into their own folders (E6).
+    let names_default = !picked || ask.into.is_some_and(|i| !i.new.is_empty());
+    let names_allowed = ask.seen.is_owner()
+        || (ask.seen.access == crate::web_safe::Access::Family
+            && ask
+                .seen
+                .own
+                .iter()
+                .any(|o| crate::paths::within(&target, o))
+            && !ask.seen.hidden_for_me(&target));
+    let names = names_allowed && ask.names.unwrap_or(false);
+    let names_last = db::setting(conn, &format!("drive_names:{}", who.key()))?.map(|v| v == "1");
     conn.execute(
         "DELETE FROM drive_copies WHERE drive=?1 AND state='planned'",
         [&key],
     )?;
     conn.execute(
         "INSERT INTO drive_copies(scan,drive,part,label,path,who,who_key,state,target,created,files,bytes,picked,pick,
-                                  target_dir,target_new)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,'planned',?8,?9,?10,?11,?12,?13,?14,?15)",
+                                  target_dir,target_new,names)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,'planned',?8,?9,?10,?11,?12,?13,?14,?15,?16)",
         params![
             scan_id,
             key,
@@ -367,7 +383,8 @@ pub fn plan_copy(
             // The picked folder by its index id, so the copy finds it again when it starts,
             // also after a rename (3a must-fix b); the new folders below it by their names.
             ask.into.map(|i| i.dir),
-            ask.into.map(|i| serde_json::to_string(&i.new)).transpose()?
+            ask.into.map(|i| serde_json::to_string(&i.new)).transpose()?,
+            names
         ],
     )?;
     let id = conn.last_insert_rowid();
@@ -379,10 +396,17 @@ pub fn plan_copy(
                 count(new_files, "file", "files"),
                 size_words(new_bytes)
             ),
-            format!(
-                "{} already in the Archive · skipped",
-                count(have_files, "file", "files")
-            ),
+            if names {
+                format!(
+                    "{} already in the Archive · shown here as second names (no extra space)",
+                    count(have_files, "file", "files")
+                )
+            } else {
+                format!(
+                    "{} already in the Archive · skipped",
+                    count(have_files, "file", "files")
+                )
+            },
         ];
         if empty > 0 {
             lines.push(format!(
@@ -448,6 +472,8 @@ pub fn plan_copy(
         "have": have_files, "haveBytes": have_bytes, "empty": empty, "unread": unread,
         "used": used, "need": need, "free": free, "enough": enough, "lines": lines,
         "problem": problem,
+        "names": names, "namesDefault": names_default && names_allowed, "namesAllowed": names_allowed,
+        "namesLast": names_last,
     }))
 }
 
@@ -509,6 +535,15 @@ pub fn start_copy(conn: &Connection, engine: &Engine, seen: &Seen, id: i64) -> R
         set_target(conn, id, &target)?;
     }
     conn.execute("UPDATE drive_copies SET state='waiting' WHERE id=?1", [id])?;
+    // The choice about files the Archive has is offered again to this person (file 15 D).
+    let names: bool = conn.query_row("SELECT names FROM drive_copies WHERE id=?1", [id], |r| {
+        r.get(0)
+    })?;
+    db::set_setting(
+        conn,
+        &format!("drive_names:{}", who.key()),
+        if names { "1" } else { "0" },
+    )?;
     // A picked folder is offered again for this drive: "Same folder as last time".
     if picked {
         db::set_setting(conn, &format!("drive_target:{drive}"), &hex::encode(target))?;

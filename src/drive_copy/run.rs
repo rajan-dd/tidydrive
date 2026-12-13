@@ -20,13 +20,23 @@ pub(super) struct CopyRow {
     pub(super) picked: bool,
     /// What the person chose to copy; None is the whole drive.
     pub(super) pick: Option<pick::Chosen>,
+    /// Files the Archive has already are shown in the copy's folder as second names (file 15 D).
+    pub(super) names: bool,
 }
 
 /// Runs Copy to Archive. A restart goes on where it was: the files done are known from the
 /// job's own list of the drive. Returns whether anything may have changed in the Archive.
 pub fn run_copy(conn: &Connection, engine: &Engine, gate: &Gate, id: i64) -> Result<bool> {
+    // Second names for a copy made before (file 15 G): a job of its own.
+    let names_of: Option<i64> =
+        conn.query_row("SELECT names_of FROM drive_copies WHERE id=?1", [id], |r| {
+            r.get(0)
+        })?;
+    if let Some(old) = names_of {
+        return super::old::run_names(conn, engine, gate, id, old);
+    }
     let (row, state, pick) = conn.query_row(
-        "SELECT drive,part,label,path,who,target,step,own_scan,state,who_key,picked,pick FROM drive_copies
+        "SELECT drive,part,label,path,who,target,step,own_scan,state,who_key,picked,pick,names FROM drive_copies
           WHERE id=?1",
         [id],
         |r| {
@@ -43,6 +53,7 @@ pub fn run_copy(conn: &Connection, engine: &Engine, gate: &Gate, id: i64) -> Res
                     who_key: r.get(9)?,
                     picked: r.get(10)?,
                     pick: None,
+                    names: r.get(12)?,
                 },
                 r.get::<_, String>(8)?,
                 r.get::<_, Option<String>>(11)?,
@@ -299,6 +310,7 @@ pub(super) fn copy_steps(
         conn,
         job: id,
         root: &root,
+        top: None,
     };
     let parts = Parts { conn, job: id };
     let lists = Lists {
@@ -308,6 +320,16 @@ pub(super) fn copy_steps(
         paths: archive_paths_for(conn, &row.who_key)?,
         data: row.picked.then(|| list_path(&engine.config, id)),
         kept: list_path(&engine.config, id),
+        copy: id,
+        names: row.names,
+    };
+    // Second names (file 15 E), when the person chose them.
+    let mut linker = if row.names {
+        Some(super::link::Linker::new(
+            conn, engine, &root, id, id, &planner,
+        )?)
+    } else {
+        None
     };
     // 1. The job's own list of the drive. It is kept as a scan of the drive, so the next copy
     // or scan can use the fingerprints this one makes.
@@ -565,6 +587,27 @@ pub(super) fn copy_steps(
         {
             archive.add(it.size, h.clone(), at.clone());
         }
+        // A file the Archive has: a second name of it in the copy's folder, or left out and
+        // listed with the reason (file 15 E8); never a real copy.
+        if outcome.state == "have"
+            && let Some(linker) = linker.as_mut()
+            && let (Some(h), Some(at)) = (&outcome.hash, &outcome.archive)
+        {
+            match linker.link(&maker, &target_path, it.n, &it.rel, it.size, h, at) {
+                Ok(_) => {}
+                Err(e) if e.is::<Stopped>() => {
+                    save(conn, id, own, &mut pending, &t)?;
+                    return Err(e);
+                }
+                Err(e) => {
+                    linker.left(
+                        it.n,
+                        &crate::paths::join(&target_path, &it.rel),
+                        &format!("no second name could be made ({e})"),
+                    )?;
+                }
+            }
+        }
         t.count(outcome.state, it.size);
         if let Some(how) = outcome.how {
             t.how.add(how);
@@ -593,7 +636,22 @@ pub(super) fn copy_steps(
     // A copy that brought nothing made no folder (3a must-fix d); its lists are kept by
     // TidyDrive and offered on the Drives page.
     let made = super::plan::on_disk(&root, &target_path) || target_path.is_empty();
-    let mut text = if made {
+    let linked: i64 = conn.query_row(
+        "SELECT count(*) FROM drive_copy_links WHERE copy=?1 AND state='linked'",
+        [id],
+        |r| r.get(0),
+    )?;
+    let mut text = if row.names && made {
+        format!(
+            "Copied {} ({}) from {} into {}; {} shown as second names of files the Archive already has (no extra space), {} left out.",
+            count(t.copied, "file", "files"),
+            size_words(t.copied_bytes),
+            row.label,
+            target_words(engine, &target_path),
+            count(linked, "file", "files"),
+            count(t.skipped - linked, "file", "files"),
+        )
+    } else if made {
         format!(
             "Copied {} ({}) from {} into {}; {} already in the Archive.",
             count(t.copied, "file", "files"),

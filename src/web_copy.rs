@@ -21,6 +21,8 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/copy/jobs", get(jobs))
         .route("/api/copy/jobs/{id}", get(job))
         .route("/api/copy/undo", post(undo))
+        .route("/api/copy/stop", post(stop))
+        .route("/api/copy/queue", get(queue))
 }
 
 #[derive(Deserialize)]
@@ -65,19 +67,10 @@ async fn plan(
             }
         }
         let (id, plan) = match form.kind.as_str() {
-            "gather" => {
-                // Copying reads the folder it copies from: family only from what they may see.
-                let exists: bool = conn.query_row(
-                    "SELECT count(*) FROM dirs WHERE id=?1 AND root_id=?2",
-                    [form.dir, app.root_id],
-                    |r| r.get(0),
-                )?;
-                if exists && !seen.inside(&crate::db::Paths::default().bytes(conn, form.dir, None)?)
-                {
-                    return Err(answer(app.engine.not_yours()));
-                }
-                app.engine.plan_gather(conn, &who, form.dir, form.other)
-            }
+            // The folder it copies from was asked above (one 404) and is asked again by the
+            // engine (`may_read`); a second check here could not be reached (code review of the
+            // hotfix, NIT D).
+            "gather" => app.engine.plan_gather(conn, &who, form.dir, form.other),
             "merge" => {
                 let days = form
                     .days
@@ -121,11 +114,12 @@ async fn run(
                 "Type MOVE in capital letters to confirm this Plan.",
             ));
         }
-        app.engine
+        let queued = app
+            .engine
             .start_copy(conn, &who, form.id, &form.confirm)
             .map_err(answer)?;
         app.worker.add(Job::Copy(form.id));
-        Ok(Json(json!({"ok": true, "id": form.id})))
+        Ok(Json(json!({"ok": true, "id": form.id, "queued": queued})))
     })
     .await
 }
@@ -148,6 +142,38 @@ async fn job(
         copy::job(conn, &who, id)?
             .map(Json)
             .ok_or_else(|| problem(StatusCode::NOT_FOUND, "There is no such copy."))
+    })
+    .await
+}
+
+/// The copies and merges that are not over, in their order: the one going on first, then those
+/// waiting their turn. Family see only their own, as with every job list.
+async fn queue(State(app): Shared, Extension(caller): Extension<Caller>) -> Answer {
+    with_db(&app, move |conn, _| {
+        let who = who(conn, caller)?;
+        Ok(Json(json!(copy::in_line(conn, &who)?)))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct StopForm {
+    id: i64,
+}
+
+/// Stop for a copy or merge that waits its turn: it leaves the queue, nothing is done.
+async fn stop(
+    State(app): Shared,
+    Extension(caller): Extension<Caller>,
+    Json(form): Json<StopForm>,
+) -> Answer {
+    with_db(&app, move |conn, app| {
+        let who = who(conn, caller)?;
+        let text = app
+            .engine
+            .stop_queued(conn, &who, form.id)
+            .map_err(answer)?;
+        Ok(Json(json!({"ok": true, "text": text})))
     })
     .await
 }

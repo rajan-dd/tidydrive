@@ -2,7 +2,7 @@
 //! engine picks the files itself, from the index, and each one keeps its own copy in a Main
 //! folder as the copy that stays; the run reads both again before each move, as for any Plan.
 
-use super::plan::{Ask, PlanAnswer, PlanGroup, Thing};
+use super::plan::{Ask, PlanAnswer, PlanGroup, SECOND_NAME, Thing, stays_whole};
 use super::{Engine, Who, count, lossy, mirror, refuse};
 use crate::db::Paths;
 use crate::paths::at_or_below;
@@ -175,6 +175,9 @@ impl Engine {
         };
         let roll = rollup::get(conn, root_id, &mains, &scope)?;
         let c = roll.count(dir);
+        // Every file has a copy in a Main folder, or another name of itself in one (a second
+        // name, file 15 F4 and F5): nothing is lost when the folder goes.
+        let named_whole = c.files > 0 && c.unchecked == 0 && c.in_main + c.named_main == c.files;
         match roll.mark(dir) {
             Mark::Whole => {}
             Mark::Main | Mark::InMain | Mark::HoldsMain => {
@@ -182,6 +185,7 @@ impl Engine {
                     "{shown} is or holds a Main folder, so it is never moved as a copy."
                 ));
             }
+            _ if named_whole => {}
             _ if c.unchecked > 0 => {
                 return refuse(format!(
                     "{shown} is not a whole copy: {} were not checked yet.",
@@ -206,21 +210,42 @@ impl Engine {
             |r| r.get(0),
         )?;
 
-        // Every file in the folder, however deep.
-        let files: Vec<(i64, i64, Vec<u8>, i64, i64, i64, i64, Option<Vec<u8>>, String)> = conn
+        // Every file in the folder, however deep; and those with more than one name.
+        type Row = (
+            i64,
+            i64,
+            Vec<u8>,
+            i64,
+            i64,
+            i64,
+            i64,
+            Option<Vec<u8>>,
+            String,
+        );
+        let mut linked: HashSet<i64> = HashSet::new();
+        let files: Vec<Row> = conn
             .prepare(
                 "WITH RECURSIVE b(id) AS (SELECT ?1 UNION ALL SELECT d.id FROM dirs d JOIN b ON d.parent_id=b.id WHERE d.generation>=?2)
-                 SELECT f.id,f.dir_id,f.name,f.size,f.mtime_ns,f.dev,f.ino,f.full_hash,f.status FROM b JOIN files f ON f.dir_id=b.id
+                 SELECT f.id,f.dir_id,f.name,f.size,f.mtime_ns,f.dev,f.ino,f.full_hash,f.status,f.nlink FROM b JOIN files f ON f.dir_id=b.id
                   WHERE f.generation>=?2 AND f.status<>'gone' ORDER BY f.dir_id,f.name",
             )?
             .query_map(params![dir, done], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
+                Ok(((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?), r.get::<_, i64>(9)?))
             })?
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<Vec<(Row, i64)>, _>>()?
+            .into_iter()
+            .map(|(row, nlink)| {
+                if nlink > 1 {
+                    linked.insert(row.0);
+                }
+                row
+            })
+            .collect();
         let mut groups: Vec<PlanGroup> = Vec::new();
         let mut left_out: Vec<String> = Vec::new();
         let mut empty = 0;
         let mut kept_in: HashMap<Vec<u8>, i64> = HashMap::new();
+        let mut kept_names = 0i64;
         for (id, fdir, name, size, mtime_ns, dev, ino, hash, status) in files {
             let fpath = paths.bytes(conn, fdir, Some(&name))?;
             let fshown = lossy(&fpath);
@@ -230,6 +255,84 @@ impl Engine {
             }
             if in_bin.contains(&fpath) {
                 continue;
+            }
+            // Another name of this very file in a Main folder (the folder that stays, for a
+            // merge): it is there already. A whole-folder Plan leaves it, as a name of a kept
+            // file is never an extra (F4); a merge moves this name with the folder (F5). The
+            // same file needs no fingerprint (ruling K Q1): the run proves it on the disk by
+            // device and inode. Against any different file a file never read stays unchecked.
+            if linked.contains(&id) && status == "ok" {
+                let named = conn
+                    .prepare_cached(
+                        "SELECT dir_id,name,size,mtime_ns FROM files WHERE dev=?1 AND ino=?2 AND id<>?3
+                           AND status='ok' ORDER BY id",
+                    )?
+                    .query_map(params![dev, ino, id], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut keepers = Vec::new();
+                for (odir, oname, osize, omtime) in named {
+                    if roll.main_index(odir).is_none() || !roll.visible(odir) {
+                        continue;
+                    }
+                    let opath = paths.bytes(conn, odir, Some(&oname))?;
+                    if at_or_below(&opath, &path)
+                        || in_bin.contains(&opath)
+                        || away.uncounted_place(&opath, false)
+                        || !who.may_touch(&opath)
+                    {
+                        continue;
+                    }
+                    keepers.push(Thing {
+                        path: hex::encode(&opath),
+                        kind: "file".into(),
+                        size: osize,
+                        mtime_ns: omtime,
+                        dev,
+                        ino,
+                        files: 1,
+                        bytes: osize,
+                        role: "keep".into(),
+                    });
+                }
+                if !keepers.is_empty() {
+                    if shield.file(&fpath, hash.as_deref()).stays() {
+                        left_out.push(format!("{fshown} is protected, so it stays."));
+                        continue;
+                    }
+                    if keep_in.is_none() {
+                        kept_names += 1;
+                        continue;
+                    }
+                    let gid: i64 = conn
+                        .prepare_cached(
+                            "SELECT g.id FROM group_members m JOIN groups g ON g.id=m.group_id
+                              WHERE m.item_id=?1 AND g.kind='file'",
+                        )?
+                        .query_row([id], |r| r.get(0))
+                        .optional()?
+                        .unwrap_or(0);
+                    groups.push(PlanGroup {
+                        group: gid,
+                        kind: "file".into(),
+                        hash: hash.as_deref().map(hex::encode).unwrap_or_default(),
+                        confidence: "sure".into(),
+                        extras: vec![Thing {
+                            path: hex::encode(&fpath),
+                            kind: "file".into(),
+                            size,
+                            mtime_ns,
+                            dev,
+                            ino,
+                            files: 1,
+                            bytes: size,
+                            role: SECOND_NAME.into(),
+                        }],
+                        keepers,
+                    });
+                    continue;
+                }
             }
             let Some(hash) = hash.filter(|_| status == "ok") else {
                 return refuse(format!(
@@ -321,8 +424,46 @@ impl Engine {
                 keepers,
             });
         }
+        // An extra with several names goes with all of them (here: all inside this folder, or
+        // in the Safe Bin already), or stays whole (file 15 F4).
+        let chosen: HashSet<String> = groups
+            .iter()
+            .flat_map(|g| g.extras.iter())
+            .map(|t| t.path.clone())
+            .collect();
+        let said_before = left_out.len();
+        let mut verdicts: Vec<((i64, i64), Option<String>)> = Vec::new();
+        for g in &groups {
+            let t = &g.extras[0];
+            if t.role == SECOND_NAME || verdicts.iter().any(|v| v.0 == (t.dev, t.ino)) {
+                continue;
+            }
+            let why = stays_whole(conn, &mut paths, who, &in_bin, &HashSet::new(), &chosen, t)?;
+            verdicts.push(((t.dev, t.ino), why));
+        }
+        groups.retain(|g| {
+            let t = &g.extras[0];
+            t.role == SECOND_NAME
+                || verdicts
+                    .iter()
+                    .all(|v| v.0 != (t.dev, t.ino) || v.1.is_none())
+        });
+        left_out.extend(verdicts.into_iter().filter_map(|v| v.1));
+        if kept_names > 0 {
+            left_out.push(if kept_names == 1 {
+                "1 is a second name of a kept file. It uses no space and stays.".to_string()
+            } else {
+                format!(
+                    "{} are second names of kept files. They use no space and stay.",
+                    count(kept_names, "", "").trim_end()
+                )
+            });
+        }
         if groups.is_empty() {
-            return refuse(format!("There is nothing in {shown} to move."));
+            return refuse(match left_out.get(said_before) {
+                Some(why) => format!("There is nothing in {shown} to move: {why}"),
+                None => format!("There is nothing in {shown} to move."),
+            });
         }
         if empty > 0 {
             left_out.push(format!(
@@ -330,9 +471,8 @@ impl Engine {
                 count(empty, "empty file", "empty files")
             ));
         }
-        // No two items of the Plan may be the same file under two names.
-        let mut seen: HashSet<(i64, i64)> = HashSet::new();
-        groups.retain(|g| seen.insert((g.extras[0].dev, g.extras[0].ino)));
+        // Two names of one extra file are two items of the Plan: both go, and the file and its
+        // space count once (finish_body). (T2, file 15 F4; was: one name dropped, left behind.)
         let in_shared = shared.iter().any(|s| at_or_below(&path, s));
         let mut kept: Vec<(Vec<u8>, i64)> = kept_in.into_iter().collect();
         kept.sort_by_key(|a| std::cmp::Reverse(a.1));

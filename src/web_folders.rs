@@ -159,18 +159,21 @@ impl<'c> Ctx<'c> {
     }
 
     /// The roll-up's facts of a folder for this person: the Main folder a copy would go into
-    /// (`chiefMainDir`) only when they may write into it, so the page never offers a copy the
-    /// server refuses (UI review of the hotfix, MUST 1).
-    fn roll_json(&self, id: i64) -> Value {
+    /// (`chiefMainDir`) only when they may write into it and may copy from this folder, by the
+    /// same functions as the server's checks, so the page never offers a copy the server
+    /// refuses (UI review of the hotfix, MUST 1; of round 2, SHOULD 4).
+    fn roll_json(&self, id: i64, path: &[u8]) -> Value {
         let mut roll = self.roll.json(id);
-        let writable = self
-            .roll
-            .chief_main(id)
-            .and_then(|(i, _)| self.roll.mains.get(i as usize))
-            .is_some_and(|m| {
-                let m = m.strip_prefix(b"/").unwrap_or(m);
-                self.app.engine.may_write_into(&self.seen, m).is_ok()
-            });
+        let from = path.strip_prefix(b"/").unwrap_or(path);
+        let writable = self.app.engine.may_read(&self.seen, from).is_ok()
+            && self
+                .roll
+                .chief_main(id)
+                .and_then(|(i, _)| self.roll.mains.get(i as usize))
+                .is_some_and(|m| {
+                    let m = m.strip_prefix(b"/").unwrap_or(m);
+                    self.app.engine.may_write_into(&self.seen, m).is_ok()
+                });
         if !writable {
             roll["chiefMainDir"] = Value::Null;
         }
@@ -200,7 +203,7 @@ impl<'c> Ctx<'c> {
             .iter()
             .find(|(_, folders)| folders.iter().any(|f| f.as_slice() == path))
             .map(|(n, _)| n.clone());
-        let mut roll = self.roll_json(id);
+        let mut roll = self.roll_json(id, path);
         roll["size"] = json!(total);
         Ok(json!({
             "id": id, "name": db::lossy(name), "path": folder_word(path), "more": more,
@@ -403,6 +406,43 @@ fn other_copy(c: &mut Ctx, file: i64, dev: i64, ino: i64) -> anyhow::Result<Opti
     Ok(best)
 }
 
+/// Another name of the same file (a second name), one the caller may see and not in the Safe
+/// Bin: the folder it is in and its whole path. Never a copy (file 15 F3).
+fn other_name(
+    c: &mut Ctx,
+    file: i64,
+    dev: i64,
+    ino: i64,
+    hidden: &HashSet<i64>,
+    in_bin: &HashSet<Vec<u8>>,
+) -> anyhow::Result<Option<(i64, Vec<u8>)>> {
+    let others: Vec<(i64, i64, Vec<u8>)> = c
+        .conn
+        .prepare_cached(
+            "SELECT id,dir_id,name FROM files WHERE dev=?1 AND ino=?2 AND id<>?3 AND status<>'gone'
+               AND generation>=?4 ORDER BY id LIMIT 50",
+        )?
+        .query_map(params![dev, ino, file, c.done], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    for (id, dir, name) in others {
+        if hidden.contains(&id) || !c.roll.visible(dir) {
+            continue;
+        }
+        let mut full = c.path(dir)?;
+        if !full.is_empty() {
+            full.push(b'/');
+        }
+        full.extend(&name);
+        if in_bin.contains(&full) || !c.seen.inside(&full) || c.seen.hidden_for_me(&full) {
+            continue;
+        }
+        return Ok(Some((dir, full)));
+    }
+    Ok(None)
+}
+
 fn said(path: &[u8]) -> String {
     if path.is_empty() {
         "the top folder".into()
@@ -430,10 +470,10 @@ async fn rows(
         let inside = c.seen.inside(&path);
         let in_bin = mirror::in_bin_paths(conn)?;
         // The files in this folder, the ones that exist only here first.
-        type Row = (i64, Vec<u8>, i64, i64, String, i64, bool, i64, i64);
+        type Row = (i64, Vec<u8>, i64, i64, String, i64, i64, i64, i64);
         let list: Vec<Row> = if inside {
             conn.prepare(
-                "SELECT f.id,f.name,f.size,f.mtime_ns,f.status,f.generation,f.full_hash IS NOT NULL,f.dev,f.ino FROM files f
+                "SELECT f.id,f.name,f.size,f.mtime_ns,f.status,f.generation,f.nlink,f.dev,f.ino FROM files f
                   WHERE f.dir_id=?1 AND f.generation>=?2 AND f.status<>'gone'
                   ORDER BY lower(CAST(f.name AS TEXT)),f.id",
             )?
@@ -450,7 +490,7 @@ async fn rows(
             .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
         let mut files: Vec<(u8, Value)> = Vec::new();
-        for (fid, name, size, mtime, status, generation, _hashed, dev, ino) in list {
+        for (fid, name, size, mtime, status, generation, nlink, dev, ino) in list {
             if hidden.contains(&fid) {
                 continue;
             }
@@ -476,12 +516,21 @@ async fn rows(
                 Some(d) => Some(c.path(d)?),
                 None => None,
             };
+            // A second name: the same file under another name. Its own mark, never a copy;
+            // the "only here" state above still says whether a different file holds it.
+            let second = if nlink > 1 && state != "binned" {
+                other_name(&mut c, fid, dev, ino, &hidden, &in_bin)?
+            } else {
+                None
+            };
             files.push((
                 order,
                 json!({
                     "kind": "file", "id": fid, "name": db::lossy(&name), "size": size,
                     "modified": mtime.div_euclid(1_000_000_000), "state": state,
                     "where": where_path.as_deref().map(said), "whereDir": place,
+                    "secondName": second.as_ref().map(|(_, p)| said(p)),
+                    "secondNameDir": second.as_ref().map(|(d, _)| *d),
                 }),
             ));
         }
@@ -597,7 +646,7 @@ async fn proof(
             .flatten();
         let held = c.shield.whole_folder(&path);
         let mut out = json!({
-            "id": id, "path": folder_word(&path), "said": said(&path), "roll": c.roll_json(id),
+            "id": id, "path": folder_word(&path), "said": said(&path), "roll": c.roll_json(id, &path),
             "scanAt": scan_at, "retention": app.config.safety.default_retention_days,
             "leave": held.leave.as_ref().map(|r| r.label.clone()),
             "protected": held.mark.as_ref().map(|r| r.label.clone()),
@@ -644,7 +693,9 @@ async fn proof(
                 .collect::<Result<_, _>>()?;
             let mut rows: Vec<(String, i64, i64, Option<i64>)> = Vec::new();
             for (batch, item, files, bytes, until) in items {
-                if !c.seen.inside(&item) {
+                // THE rule for Safe Bin items, as the comment above promises (security review of
+                // group 2, NIT 9): never one from below a hidden folder for anyone but the owner.
+                if !c.seen.sees_binned(&item) {
                     continue;
                 }
                 match rows.last_mut() {

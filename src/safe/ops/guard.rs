@@ -57,13 +57,6 @@ pub struct Rules {
     shared: Vec<Vec<u8>>,
 }
 
-fn keys(path: &[u8]) -> Vec<String> {
-    path.split(|b| *b == b'/')
-        .filter(|n| !n.is_empty())
-        .map(db::name_key)
-        .collect()
-}
-
 fn refused(text: impl Into<String>) -> anyhow::Error {
     Refusal::new(text).into()
 }
@@ -100,12 +93,8 @@ impl Rules {
 
     /// S(i): the folder is a hidden prefix, or one is inside it.
     pub fn holds_hidden(&self, path: &[u8]) -> bool {
-        let k = keys(path);
-        !k.is_empty()
-            && self
-                .hidden
-                .iter()
-                .any(|h| h.len() >= k.len() && h[..k.len()] == k[..])
+        // Never the root here (it is never renamed or moved); else THE match (db::holds_prefix).
+        !db::path_keys(path).is_empty() && db::holds_prefix(path, &self.hidden)
     }
 
     /// T: the person's own folders and the shared folders at or below `path`.
@@ -127,16 +116,20 @@ impl Rules {
     /// Every rule for a thing at `from` that would be at `to` (a rename or a move), for this
     /// person: refused in words, or what it means for the hidden folders.
     pub fn take(&self, cx: &Ctx, from: &[u8], to: &[u8]) -> Result<Crossing> {
-        if self.holds_hidden(from) {
+        // For the owner the hidden folders, people's folders and shared folders follow the
+        // rename or move in the same step (planning S item 4, T item 3, T1b-2:
+        // `reindex::follow_path`), so the stop-gaps fall away; for anyone else they stand.
+        let owner = cx.seen.who.is_owner();
+        if !owner && self.holds_hidden(from) {
             return Err(refused(HIDDEN_HELD));
         }
         if self.setting_into_hidden(from, to) {
             return Err(refused(SETTING_INTO_HIDDEN));
         }
-        if let Some(f) = self.settings_at_or_below(from).next() {
+        if !owner && let Some(f) = self.settings_at_or_below(from).next() {
             return Err(self.held_by_setting(cx, f, "be renamed or moved"));
         }
-        self.arrive(cx, Some(from), to)
+        self.arrival(cx, Some(from), to, true)
     }
 
     /// The rules for a thing at `path` that goes to the Safe Bin (a delete, and the Undo of
@@ -182,15 +175,32 @@ impl Rules {
         ))
     }
 
-    /// The rules for where a thing arrives (`to`), from `from` (none for a new thing).
+    /// The rules for where a thing arrives (`to`), from `from` (none for a new thing). A thing
+    /// that is hidden, or holds a hidden prefix, and arrives where it is not, leaves hidden.
     pub fn arrive(&self, cx: &Ctx, from: Option<&[u8]>, to: &[u8]) -> Result<Crossing> {
+        self.arrival(cx, from, to, false)
+    }
+
+    /// `arrive`; `moves`: the thing itself is renamed or moved (not copied), so a hidden folder
+    /// it is or holds goes with it when the owner does it.
+    fn arrival(&self, cx: &Ctx, from: Option<&[u8]>, to: &[u8], moves: bool) -> Result<Crossing> {
         if cx.seen.hidden_for_me(to) {
             return Err(refused(KEPT_FOR_OWNER));
         }
         let Some(from) = from else {
             return Ok(Crossing::default());
         };
-        let (was, now) = (self.hidden(from), self.hidden(to));
+        // A copy of a folder that holds a hidden prefix puts what is hidden in sight too, as a
+        // hidden source does (planning AE MUST 2). A rename or move of one never gets here:
+        // `take` refuses it first (S(i)).
+        // A hidden folder that is moved or renamed by the owner takes its setting with it
+        // (S item 4): what is inside stays hidden. Only a thing hidden by a folder above it, and
+        // holding none, leaves.
+        let renamed_owner = moves && cx.seen.who.is_owner() && self.holds_hidden(from);
+        let (was, now) = (
+            !renamed_owner && (self.hidden(from) || self.holds_hidden(from)),
+            self.hidden(to),
+        );
         if was && !now && !cx.seen.who.is_owner() {
             return Err(refused(KEPT_FOR_OWNER));
         }
@@ -201,11 +211,17 @@ impl Rules {
     }
 }
 
-/// Whether an action changes where things are (the rules above apply).
+/// Whether an action changes where things are, or puts copies somewhere (the rules above
+/// apply; a copy only to where its copies arrive).
 pub fn applies(action: Action) -> bool {
     matches!(
         action,
-        Action::Rename | Action::Move | Action::NewFolder | Action::NewFile
+        Action::Rename
+            | Action::RenameMany
+            | Action::Move
+            | Action::NewFolder
+            | Action::NewFile
+            | Action::Copy
     )
 }
 

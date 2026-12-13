@@ -91,7 +91,7 @@ CREATE TABLE IF NOT EXISTS bin_batches(
 CREATE TABLE IF NOT EXISTS bin_items(
   batch TEXT NOT NULL, n INTEGER NOT NULL, kind TEXT NOT NULL, path BLOB NOT NULL, size INTEGER NOT NULL,
   mtime_ns INTEGER NOT NULL, ino INTEGER NOT NULL, hash TEXT NOT NULL, files INTEGER NOT NULL,
-  bytes INTEGER NOT NULL, grp INTEGER NOT NULL, keeper BLOB, only_copy INTEGER NOT NULL,
+  bytes INTEGER NOT NULL, grp INTEGER NOT NULL, keeper BLOB, only_copy INTEGER NOT NULL, dev INTEGER,
   retention_days INTEGER NOT NULL, state TEXT NOT NULL, moved_at INTEGER, purge_after INTEGER,
   announced_at INTEGER, put_back_at INTEGER, put_back_to BLOB, purged_at INTEGER, held TEXT,
   changed_in_bin INTEGER NOT NULL DEFAULT 0, not_moved_why TEXT, by_who TEXT NOT NULL DEFAULT '',
@@ -155,7 +155,7 @@ pub fn index_changes(conn: &Connection) -> Result<(i64, Vec<u8>)> {
 }
 
 /// Columns that indexes made by an earlier version do not have yet.
-const ADDED: [(&str, &str, &str); 33] = [
+const ADDED: [(&str, &str, &str); 36] = [
     ("sessions", "who", "INTEGER NOT NULL DEFAULT 0"),
     ("groups", "rule", "TEXT NOT NULL DEFAULT ''"),
     ("groups", "confidence", "TEXT NOT NULL DEFAULT ''"),
@@ -189,6 +189,11 @@ const ADDED: [(&str, &str, &str); 33] = [
     ("drive_copies", "target_new", "TEXT"),
     ("drive_copies", "part_dir", "BLOB"),
     ("drive_copies", "lists_kept", "INTEGER NOT NULL DEFAULT 0"),
+    ("drive_copies", "names", "INTEGER NOT NULL DEFAULT 0"),
+    ("drive_copies", "names_of", "INTEGER"),
+    // The device of a Safe Bin item, from its manifest: names are counted by device and inode
+    // (planning AG SHOULD 7). Written again from the manifests at every start.
+    ("bin_items", "dev", "INTEGER"),
 ];
 
 pub fn open(path: &Path) -> Result<Connection> {
@@ -323,14 +328,117 @@ pub fn prefix_keys(prefix: &str) -> Vec<String> {
 
 /// Whether a path below the root is at or below one of these prefixes (each from `prefix_keys`).
 pub fn under_prefix(path: &[u8], prefixes: &[Vec<String>]) -> bool {
-    let names: Vec<String> = path
-        .split(|b| *b == b'/')
-        .filter(|n| !n.is_empty())
-        .map(name_key)
-        .collect();
+    let names = path_keys(path);
     prefixes.iter().any(|want| {
         !want.is_empty() && names.len() >= want.len() && names[..want.len()] == want[..]
     })
+}
+
+/// A path's names as the hidden-prefix match compares them (`name_key` each, empty names left
+/// out). The one spelling of a path for `under_prefix`, `holds_prefix` and `touches_prefix`
+/// (code review of the hotfix, SHOULD 2; planning BB).
+pub fn path_keys(path: &[u8]) -> Vec<String> {
+    path.split(|b| *b == b'/')
+        .filter(|n| !n.is_empty())
+        .map(name_key)
+        .collect()
+}
+
+/// Whether a prefix lies at or below this path: the folder is one, or holds one. The root
+/// holds every prefix.
+pub fn holds_prefix(path: &[u8], prefixes: &[Vec<String>]) -> bool {
+    let names = path_keys(path);
+    prefixes
+        .iter()
+        .any(|h| !h.is_empty() && h.len() >= names.len() && h[..names.len()] == names[..])
+}
+
+/// Whether this path is a prefix, lies below one, or holds one: `under_prefix` or
+/// `holds_prefix`.
+pub fn touches_prefix(path: &[u8], prefixes: &[Vec<String>]) -> bool {
+    under_prefix(path, prefixes) || holds_prefix(path, prefixes)
+}
+
+/// The places each hidden folder of the settings file was taken to by an owner's rename or
+/// move (the setting `hidden_follow`: entry -> places; T1b-2, planning S item 4 and AS MUST 2).
+/// An older map of one place per entry is read as a list of one.
+pub fn hidden_taken(conn: &Connection) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
+    let Some(text) = setting(conn, "hidden_follow")? else {
+        return Ok(Default::default());
+    };
+    if let Ok(map) = serde_json::from_str::<std::collections::BTreeMap<String, Vec<String>>>(&text)
+    {
+        return Ok(map);
+    }
+    // A setting that cannot be read is an error, never "nothing taken": that would show every
+    // place a hidden folder was taken to (code review of group 2, NIT 10; planning AY, MUST).
+    serde_json::from_str::<std::collections::BTreeMap<String, String>>(&text)
+        .map(|m| m.into_iter().map(|(k, v)| (k, vec![v])).collect())
+        .map_err(|_| anyhow::anyhow!(HIDDEN_FOLLOW_UNREADABLE))
+}
+
+/// Said at start, at each scan, by doctor, and to a rename or move, while the places hidden
+/// folders were taken to cannot be read.
+pub const HIDDEN_FOLLOW_UNREADABLE: &str = "The list of places hidden folders were renamed or moved to cannot be read. TidyDrive keeps the hidden folders it had, and nothing can be renamed or moved until this is put right: run tidydrive doctor.";
+
+/// The places one settings entry was taken to: the taken map's entries for it in any spelling
+/// (capitals, slashes), as a hidden prefix is matched everywhere else (security review of group
+/// 2, MUST 3; planning AZ).
+pub fn taken_for<'a>(
+    taken: &'a std::collections::BTreeMap<String, Vec<String>>,
+    entry: &str,
+) -> impl Iterator<Item = &'a String> {
+    let keys = prefix_keys(entry);
+    taken
+        .iter()
+        .filter(move |(k, _)| prefix_keys(k) == keys)
+        .flat_map(|(_, v)| v.iter())
+}
+
+/// The hidden list for the start and for a scan: `hidden_now`; while the places taken cannot
+/// be read, the list stored last (with the settings file's entries) is kept, and the words say
+/// why (planning AY: the stored hidden list stays as it is).
+pub fn hidden_or_kept(
+    conn: &Connection,
+    config: &[String],
+) -> Result<(Vec<String>, Option<&'static str>)> {
+    match hidden_now(conn, config) {
+        Ok(list) => Ok((list, None)),
+        Err(e) if e.to_string() == HIDDEN_FOLLOW_UNREADABLE => {
+            let stored: Vec<String> = conn
+                .prepare("SELECT hidden_prefixes FROM roots")?
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .iter()
+                .flat_map(|l| serde_json::from_str::<Vec<String>>(l).unwrap_or_default())
+                .collect();
+            let mut out: Vec<String> = Vec::new();
+            for h in config.iter().chain(stored.iter()) {
+                if !out.iter().any(|o| prefix_keys(o) == prefix_keys(h)) {
+                    out.push(h.clone());
+                }
+            }
+            Ok((out, Some(HIDDEN_FOLLOW_UNREADABLE)))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The hidden folders TidyDrive goes by, on the safe side (planning AS MUST 2): every folder of
+/// the settings file as it names it, and each place an owner's rename or move took one to
+/// (`hidden_taken`). A folder the settings file adds later is taken as it is; an entry taken
+/// out of the settings file takes its places with it.
+pub fn hidden_now(conn: &Connection, config: &[String]) -> Result<Vec<String>> {
+    let taken = hidden_taken(conn)?;
+    let mut out: Vec<String> = Vec::new();
+    for entry in config {
+        for h in std::iter::once(entry).chain(taken_for(&taken, entry)) {
+            if !out.iter().any(|o| prefix_keys(o) == prefix_keys(h)) {
+                out.push(h.clone());
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The hidden prefixes as the scanner keeps them (`roots.hidden_prefixes`, written at start and

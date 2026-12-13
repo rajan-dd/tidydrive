@@ -54,7 +54,13 @@ pub fn disagreements(conn: &Connection, batch: &Batch) -> Result<Vec<(u32, Strin
         if row.path != i.path_bytes() {
             diff.push("its old place");
         }
-        if row.kind != i.kind || row.size != i.size || row.ino != i.ino || row.hash != i.hash {
+        // An index row of a thing not yet moved holds the Plan's facts; the move writes what it
+        // found into the manifest (size, inode, fingerprint), which the index learns at the next
+        // write. A stop between the two is not a disagreement (T1b-2; safety 3b item 5).
+        let planned = rank(&row.state) <= rank("planned");
+        if row.kind != i.kind
+            || (!planned && (row.size != i.size || row.ino != i.ino || row.hash != i.hash))
+        {
             diff.push("what it is");
         }
         if rank(&row.state) > rank(s.state.word()) {
@@ -88,8 +94,8 @@ fn insert(conn: &Connection, batch: &str, by: &str, s: &ItemState) -> Result<()>
     conn.prepare_cached(
         "INSERT INTO bin_items(batch,n,kind,path,size,mtime_ns,ino,hash,files,bytes,grp,keeper,only_copy,
            retention_days,state,moved_at,purge_after,announced_at,put_back_at,put_back_to,purged_at,held,
-           changed_in_bin,not_moved_why,by_who)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
+           changed_in_bin,not_moved_why,by_who,dev)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
     )?
     .execute(params![
         batch,
@@ -117,6 +123,7 @@ fn insert(conn: &Connection, batch: &str, by: &str, s: &ItemState) -> Result<()>
         s.changed_in_bin,
         s.not_moved_why,
         by,
+        i.dev,
     ])?;
     Ok(())
 }

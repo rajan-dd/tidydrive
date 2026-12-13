@@ -144,6 +144,11 @@ const STEPS: Record<string, string> = {
   "folder-groups": "Grouping equal folders",
 };
 
+/** A scan's phase in words, for the Merge box while "Scan again" runs. */
+export function phaseWords(phase: string): string {
+  return STEPS[phase] ?? "Working";
+}
+
 /** What the scan is doing, in words. */
 export function scanWords(p: Progress): string {
   if (p.state === "never") return "No scan has run yet.";
@@ -157,7 +162,7 @@ export function scanWords(p: Progress): string {
 export const ROLES: Record<Copy["role"], string> = {
   keep: "Keep this one",
   extra: "Extra copy",
-  link: "Shares the same physical file as the kept one, frees nothing",
+  link: "Second name of the kept file: the same file, no extra space. Not a second copy",
   in_extra: "Already inside a folder listed as an extra copy",
   in_kept: "Inside a folder suggested to keep",
   protected: "Protected",

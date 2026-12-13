@@ -519,7 +519,8 @@ fn the_delete_route_is_the_owners_against_every_role() {
     }
     assert!(place.root().join("Kids/Asha/a.jpg").is_file());
     assert!(place.root().join("Kids/Asha/only.txt").is_file());
-    // Planning ruling X(2): ticks on part of a folder are refused in words, nothing changes.
+    // Planning ruling X(2), lifted in T1b-1: ticks on part of a folder make a Plan of the
+    // things around what was unticked (here: only.txt), nothing changes at the Plan.
     let partly = server.post(
         "/api/cleanup/plan",
         &owner,
@@ -532,14 +533,14 @@ fn the_delete_route_is_the_owners_against_every_role() {
     );
     assert_eq!(
         partly.code,
-        409,
+        200,
         "{}",
         String::from_utf8_lossy(&partly.body)
     );
-    assert_eq!(
-        partly.json()["error"],
-        "Tick whole folders and try again: a delete takes whole files and folders. Nothing was changed."
-    );
+    let partly = partly.json();
+    assert_eq!(partly["itemsCount"], 1, "{partly}");
+    assert_eq!(partly["items"][0]["path"], "Kids/Asha/only.txt", "{partly}");
+    assert!(place.root().join("Kids/Asha/a.jpg").is_file());
     // The owner: one Plan, MOVE typed (a first move, and an only copy), then the run.
     let plan = server.post("/api/cleanup/plan", &owner, &ask);
     assert_eq!(plan.code, 200, "{}", String::from_utf8_lossy(&plan.body));
@@ -570,4 +571,71 @@ fn the_delete_route_is_the_owners_against_every_role() {
     assert_eq!(ran.code, 200, "{}", String::from_utf8_lossy(&ran.body));
     assert_eq!(ran.json()["moved_items"], 2);
     assert!(!place.root().join("Kids/Asha/a.jpg").exists());
+}
+
+/// Planning, file 12 AD: the sentence about only copies in a clean-up's History line (one
+/// function, `run::only_copies_words`, also for an Undo of a copy). Case 1: only extras, no
+/// sentence about only copies or empty folders.
+#[test]
+fn only_extras_say_kept_and_nothing_about_only_copies() {
+    let w = world();
+    let out = w.delete(&["Old/a.jpg", "Old/b.jpg"], 30);
+    assert!(
+        out.text.ends_with("to the Safe Bin, kept for 30 days."),
+        "{}",
+        out.text
+    );
+    assert!(!out.text.contains("only cop") && !out.text.contains("empty folder"));
+}
+
+/// Case 2: extras plus the folder a whole copy leaves empty. The line says the empty folder
+/// stays, never that only copies went; two such folders take the plural.
+#[test]
+fn extras_and_an_emptied_whole_copy_folder_say_the_empty_folder_stays() {
+    let two = |p: &Place| {
+        for top in ["Backup 2019", "Backup 2020"] {
+            p.put(&format!("{top}/a.jpg"), &noise(1, 3000));
+            p.put(&format!("{top}/b.jpg"), &noise(2, 3000));
+        }
+    };
+    // One folder.
+    let w = world_with(&[], two);
+    w.set_main("Photos");
+    let out = w.delete(&["Backup 2019"], 30);
+    assert!(
+        out.text.ends_with(
+            "kept for 30 days. The empty folder stays in the Safe Bin until it is deleted by hand."
+        ),
+        "{}",
+        out.text
+    );
+    assert!(!w.row("Backup 2019/a.jpg").3 && w.row("Backup 2019").3);
+    // Two folders.
+    let w = world_with(&[], two);
+    w.set_main("Photos");
+    let out = w.delete(&["Backup 2019", "Backup 2020"], 30);
+    assert!(
+        out.text.ends_with(
+            "kept for 30 days. The empty folders stay in the Safe Bin until they are deleted by hand."
+        ),
+        "{}",
+        out.text
+    );
+    assert!(!out.text.contains("only cop"), "{}", out.text);
+}
+
+/// Case 3: extras plus a real only copy (a file with no other copy): the sentence about the
+/// only copies stays.
+#[test]
+fn extras_and_a_real_only_copy_say_the_only_copies_stay() {
+    let w = world();
+    let out = w.delete(&["Old/a.jpg", "Old/only.txt"], 30);
+    assert!(
+        out.text.ends_with(
+            "kept for 30 days. The only copies among them stay until they are deleted by hand."
+        ),
+        "{}",
+        out.text
+    );
+    assert!(w.row("Old/only.txt").3 && !w.row("Old/a.jpg").3);
 }

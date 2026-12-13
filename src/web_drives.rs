@@ -26,6 +26,8 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/drives/copy/{id}/list/{kind}", get(copy_list))
         .route("/api/drives/copy", post(copy))
         .route("/api/drives/copy/{id}", get(copy_job))
+        .route("/api/drives/copy/{id}/names", post(copy_names))
+        .route("/api/drives/copy/{id}/names/out", post(copy_names_out))
         .route("/api/drives/inside", get(inside))
         .route("/api/drives/allow-changes", post(allow_changes))
         .route("/api/drives/read-only", post(read_only))
@@ -75,6 +77,9 @@ struct PlanForm {
     into: Option<drive_copy::Into>,
     #[serde(default)]
     pick: Option<drive_copy::Pick>,
+    /// Files the Archive has already: second names (true) or left out (file 15 D).
+    #[serde(default)]
+    names: Option<bool>,
 }
 
 async fn scan(
@@ -122,6 +127,7 @@ async fn plan(
             pick: form.pick.as_ref(),
             seen: &seen,
             root_id: app.root_id,
+            names: form.names,
         };
         Ok(Json(
             drive_copy::plan_copy(conn, &app.engine, &seen.who, &part, &ask).map_err(answer)?,
@@ -142,6 +148,8 @@ async fn copy_list(
     let name = match kind.as_str() {
         "copied" => "copied.csv",
         "skipped" => "skipped.csv",
+        "linked" => "linked.csv",
+        "left-out" => "left-out.csv",
         "not-copied" => "not-copied.csv",
         _ => return Err(problem(StatusCode::NOT_FOUND, "There is no such list.")),
     };
@@ -190,6 +198,70 @@ async fn copy(
         app.worker.add(Job::DriveCopy(form.id));
         forget_list();
         Ok(Json(json!({"ok": true, "id": form.id})))
+    })
+    .await
+}
+
+/// File 15 G: the files a finished copy left out, shown in its folder as second names. A job
+/// with progress and Stop, like the copy itself.
+async fn copy_names(
+    State(app): Shared,
+    Extension(caller): Extension<Caller>,
+    Extension(access): Extension<Access>,
+    Path(id): Path<i64>,
+) -> Answer {
+    with_db(&app, move |conn, app| {
+        let seen = crate::access::seen(conn, caller, access)?;
+        let job = drive_copy::start_old_names(conn, &app.engine, &seen, id).map_err(answer)?;
+        app.worker.add(Job::DriveCopy(job));
+        forget_list();
+        Ok(Json(json!({"ok": true, "id": job})))
+    })
+    .await
+}
+
+/// File 15 F10 and G: "Take the second names out again". The second names a copy (or a later
+/// job of second names) made that are still that very file, for the delete's dialog: an
+/// ordinary delete of them (F6). Nothing else is named here; nothing changes until that runs.
+#[derive(Deserialize, Default)]
+struct OutForm {
+    /// Days in the Safe Bin, as the delete dialog asks (the person's usual choice when not
+    /// given).
+    days: Option<i64>,
+}
+
+/// File 15 F10 and planning AM: "Take the second names out again" for a copy. The server makes
+/// the list of the second names this copy made that are still that very file, and hands it to
+/// the delete as an ordinary `Ask::Things`: the one delete path, owner only, every F6 check at
+/// the Plan, under the lock and at each move. The answer is the delete Plan as the dialog shows
+/// any (counts, notes, at most the first 100 things), with how many go and how many are not
+/// that file any more and stay; never the whole list. The run is the delete's, as a job when
+/// it is big.
+async fn copy_names_out(
+    State(app): Shared,
+    Extension(caller): Extension<Caller>,
+    Extension(access): Extension<Access>,
+    Path(id): Path<i64>,
+    form: Option<Json<OutForm>>,
+) -> Answer {
+    let form = form.map(|Json(f)| f).unwrap_or_default();
+    with_db(&app, move |conn, app| {
+        let seen = crate::access::seen(conn, caller, access)?;
+        let (things, gone) =
+            drive_copy::names_still(conn, &app.engine, &seen, id).map_err(answer)?;
+        let count = things.len();
+        let days = form
+            .days
+            .unwrap_or(app.config.safety.default_retention_days);
+        let ask = crate::safe::plan::Ask::Things { things, pick: None };
+        let plan = app
+            .engine
+            .plan(conn, &seen.who, &ask, days)
+            .map_err(answer)?;
+        let mut out = crate::web_safe::plan_json(&seen, &plan);
+        out["count"] = json!(count);
+        out["gone"] = json!(gone);
+        Ok(Json(out))
     })
     .await
 }

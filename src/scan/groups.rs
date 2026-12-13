@@ -86,7 +86,12 @@ fn add_group(
 }
 
 pub fn folder_groups(scan: &mut Scan, root: &RootConfig) -> Result<()> {
-    let hidden = &root.hidden_prefixes;
+    // The settings file's hidden folders, where renames took them (T1b-2).
+    let (hidden, problem) = crate::db::hidden_or_kept(&scan.conn, &root.hidden_prefixes)?;
+    if let Some(words) = problem {
+        tracing::error!(problem = words, "hidden folders at the scan");
+    }
+    let hidden = &hidden;
     let (run_id, generation, root_id) = (scan.run_id, scan.generation, scan.root_id);
     scan.commit(|tx| {
         clear(tx, "folder")?;
@@ -351,7 +356,7 @@ fn settle_stamp(tx: &Connection, root: &RootConfig) -> Result<String> {
 }
 
 /// Raise it when `settle` itself changes, so that the next start settles old findings again.
-const SETTLE_VERSION: u32 = 2;
+const SETTLE_VERSION: u32 = 3;
 
 /// The folders that are findings. A finding inside them would only repeat them. A folder in
 /// `open` cannot go as a whole, so it does not hide what is in it.
@@ -384,9 +389,15 @@ fn mark_nested_folders(tx: &Connection) -> Result<HashSet<i64>> {
 
 /// The space a file finding could free: each physical file whose every name can go. And the
 /// space that waits for a decision: what a decision could free; one copy stays.
+///
+/// A file finding's number of copies counts files, not names: the names of one file are one
+/// copy (file 15 F2).
 fn add_file_space(tx: &Connection) -> Result<()> {
     tx.execute_batch(
-        "UPDATE groups SET reclaimable=unit_size*max(0,(SELECT count(*) FROM
+        "UPDATE groups SET members=(SELECT count(DISTINCT f.dev||' '||f.ino) FROM group_members m
+             JOIN files f ON f.id=m.item_id WHERE m.group_id=groups.id)
+           WHERE kind='file' AND id IN (SELECT id FROM touched);
+         UPDATE groups SET reclaimable=unit_size*max(0,(SELECT count(*) FROM
              (SELECT 1 FROM group_members m JOIN files f ON f.id=m.item_id WHERE m.group_id=groups.id
                GROUP BY f.dev,f.ino
                HAVING min(m.role IN ('extra','in_extra'))=1 AND max(f.nlink)<=count(*)))
@@ -522,6 +533,16 @@ pub fn find_hidden(conn: &Connection, root_id: i64, hidden: &[String]) -> Result
         }
     }
     Ok(())
+}
+
+/// The hidden folders now, kept and marked inside a transaction the caller holds (a rename or a
+/// move that took a hidden folder with it, T1b-2).
+pub fn hidden_moved(conn: &Connection, root_id: i64, hidden: &[String]) -> Result<()> {
+    conn.execute(
+        "UPDATE roots SET hidden_prefixes=?2 WHERE id=?1",
+        params![root_id, serde_json::to_string(hidden)?],
+    )?;
+    apply_hidden(conn, root_id, hidden)
 }
 
 fn apply_hidden(conn: &Connection, root_id: i64, hidden: &[String]) -> Result<()> {

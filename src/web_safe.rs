@@ -53,6 +53,8 @@ pub fn family_may_use(path: &str) -> bool {
                 | "/api/copy/jobs"
                 | "/api/copy/mains"
                 | "/api/copy/undo"
+                | "/api/copy/stop"
+                | "/api/copy/queue"
                 | "/api/notes"
                 | "/api/notes/answer"
                 | "/api/drives"
@@ -86,6 +88,10 @@ pub fn viewer_may_use(path: &str, get: bool, everything: bool) -> bool {
         return true;
     }
     if !get {
+        return false;
+    }
+    // The queue of copies and merges, and its Stop, are for those who may start them (16 D).
+    if path == "/api/copy/queue" || path == "/api/copy/stop" {
         return false;
     }
     // The routes of places, on purpose: what a viewer may use of them (the Archive, the Safe
@@ -234,7 +240,7 @@ async fn safebin(
                 "modified": r.get::<_, i64>(5)? / 1_000_000_000, "files": r.get::<_, i64>(6)?, "bytes": r.get::<_, i64>(7)?,
                 "onlyCopy": r.get::<_, bool>(8)?, "retentionDays": r.get::<_, i64>(9)?, "state": r.get::<_, String>(10)?,
                 "movedAt": r.get::<_, Option<i64>>(11)?, "purgeAfter": r.get::<_, Option<i64>>(12)?,
-                "putBackAt": r.get::<_, Option<i64>>(13)?, "putBackTo": to.map(|t| String::from_utf8_lossy(&t).into_owned()),
+                "putBackAt": r.get::<_, Option<i64>>(13)?, "putBackTo": to.map(|t| seen.path_words(&t)),
                 "purgedAt": r.get::<_, Option<i64>>(15)?, "held": r.get::<_, Option<String>>(16)?,
                 "changedInBin": r.get::<_, bool>(17)?, "batchCreated": r.get::<_, i64>(19)?, "by": r.get::<_, String>(20)?,
                 "keeper": keeper.map(|k| seen.path_words(&k)),
@@ -297,40 +303,61 @@ async fn make_plan(
     with_db(&app, move |conn, app| {
         let seen = crate::web_folders::seen(conn, caller, access)?;
         let who = &seen.who;
-        let days = form.days.unwrap_or(app.config.safety.default_retention_days);
-        let plan = app.engine.plan(conn, who, &form.ask, days).map_err(answer)?;
-        let items: Vec<Value> = plan
-            .body
-            .groups
-            .iter()
-            .flat_map(|g| g.extras.iter().map(move |t| (g, t)))
-            .take(100)
-            .map(|(g, t)| {
-                json!({
-                    "group": g.group, "kind": t.kind, "path": String::from_utf8_lossy(&t.path_bytes()),
-                    "files": t.files, "bytes": t.bytes, "confidence": g.confidence,
-                    "keep": g.keepers.first().map(|k| seen.path_words(&k.path_bytes())), "role": t.role,
-                })
-            })
-            .collect();
-        // What of the Plan goes as an only copy, kept until it is deleted by hand (a delete).
-        let only = plan.body.groups.iter().filter(|g| g.group == 0).flat_map(|g| g.extras.iter());
-        let only_files: i64 = only.clone().map(|t| t.files).sum();
-        let only_bytes: i64 = only.clone().map(|t| t.bytes).sum();
-        let only_copies = (plan.body.groups.iter().any(|g| g.group == 0))
-            .then(|| json!({"files": only_files, "bytes": only_bytes}));
-        Ok(Json(json!({
-            "id": plan.id, "expires": plan.expires, "text": plan.text, "onlyCopies": only_copies,
-            "files": plan.body.files, "bytes": plan.body.bytes, "folders": plan.body.folders,
-            "groups": plan.body.groups.len(), "retentionDays": plan.body.retention_days,
-            "onlyCopy": plan.body.only_copy, "needsDialog": plan.body.needs_dialog, "button": plan.body.button,
-            "typed": plan.body.typed, "typedWhy": plan.body.typed_why, "keptIn": plan.body.kept_in, "ask": plan.body.ask, "notes": plan.body.notes,
-            "folder": plan.body.folder.as_deref().and_then(|h| hex::decode(h).ok()).map(|p| String::from_utf8_lossy(&p).into_owned()),
-            "leftOut": plan.body.left_out.iter().take(50).collect::<Vec<_>>(), "leftOutCount": plan.body.left_out.len(),
-            "items": items,
-        })))
+        let days = form
+            .days
+            .unwrap_or(app.config.safety.default_retention_days);
+        let plan = app
+            .engine
+            .plan(conn, who, &form.ask, days)
+            .map_err(answer)?;
+        Ok(Json(plan_json(&seen, &plan)))
     })
     .await
+}
+
+/// The answer of a delete Plan to the page: its counts, words and notes, and at most the first
+/// 100 of its things (`itemsCount` says how many there are), never the whole list.
+pub fn plan_json(seen: &crate::access::Seen, plan: &crate::safe::plan::PlanAnswer) -> Value {
+    let items: Vec<Value> = plan
+        .body
+        .groups
+        .iter()
+        .flat_map(|g| g.extras.iter().map(move |t| (g, t)))
+        .take(100)
+        .map(|(g, t)| {
+            json!({
+                "group": g.group, "kind": t.kind, "path": String::from_utf8_lossy(&t.path_bytes()),
+                "files": t.files, "bytes": t.bytes, "confidence": g.confidence,
+                "keep": g.keepers.first().map(|k| seen.path_words(&k.path_bytes())), "role": t.role,
+            })
+        })
+        .collect();
+    // What of the Plan goes as an only copy, kept until it is deleted by hand (a delete).
+    // A second name (F6) is never an only copy.
+    let only = plan
+        .body
+        .groups
+        .iter()
+        .filter(|g| g.group == 0)
+        .flat_map(|g| g.extras.iter())
+        .filter(|t| t.role != crate::safe::plan::SECOND_NAME);
+    let only_files: i64 = only.clone().map(|t| t.files).sum();
+    let only_bytes: i64 = only.clone().map(|t| t.bytes).sum();
+    let only_copies = only
+        .clone()
+        .next()
+        .is_some()
+        .then(|| json!({"files": only_files, "bytes": only_bytes}));
+    json!({
+        "id": plan.id, "expires": plan.expires, "text": plan.text, "onlyCopies": only_copies,
+        "files": plan.body.files, "bytes": plan.body.bytes, "folders": plan.body.folders,
+        "groups": plan.body.groups.len(), "retentionDays": plan.body.retention_days,
+        "onlyCopy": plan.body.only_copy, "needsDialog": plan.body.needs_dialog, "button": plan.body.button,
+        "typed": plan.body.typed, "typedWhy": plan.body.typed_why, "keptIn": plan.body.kept_in, "ask": plan.body.ask, "notes": plan.body.notes,
+        "folder": plan.body.folder.as_deref().and_then(|h| hex::decode(h).ok()).map(|p| String::from_utf8_lossy(&p).into_owned()),
+        "leftOut": plan.body.left_out.iter().take(50).collect::<Vec<_>>(), "leftOutCount": plan.body.left_out.len(),
+        "items": items, "itemsCount": plan.body.groups.iter().map(|g| g.extras.len()).sum::<usize>(),
+    })
 }
 
 #[derive(Deserialize)]
@@ -359,11 +386,19 @@ async fn run_plan(
                 "Type MOVE in capital letters to confirm this Plan.",
             ));
         }
-        let out = app
+        // A Plan bigger than an instant one runs as a delete job on the worker (T1b-1,
+        // planning AO): the answer names the job; Jobs shows its progress and its Stop.
+        match app
             .engine
-            .run(conn, &who, &form.plan, &form.confirm)
-            .map_err(answer)?;
-        Ok(Json(json!(out)))
+            .press_delete(conn, &who, &form.plan, &form.confirm)
+            .map_err(answer)?
+        {
+            crate::safe::ops::delete_job::Pressed::Ran(out) => Ok(Json(json!(out))),
+            crate::safe::ops::delete_job::Pressed::Job { id, text } => {
+                app.worker.add(crate::worker::Job::Files(id));
+                Ok(Json(json!({"job": id, "text": text})))
+            }
+        }
     })
     .await
 }
@@ -410,7 +445,10 @@ async fn put_back(
                     return Err(gone());
                 }
                 let path = crate::db::Paths::default().bytes(conn, dir, None)?;
-                if !crate::access::seen(conn, caller, access)?.may_see(&path) {
+                // A hidden folder's id gets the same answer as one that is not there (security
+                // review of group 2, NIT 8).
+                let seen = crate::access::seen(conn, caller, access)?;
+                if !seen.may_see(&path) || seen.hidden_for_me(&path) {
                     return Err(gone());
                 }
                 Some(path)

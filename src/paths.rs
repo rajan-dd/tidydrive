@@ -16,6 +16,29 @@ pub fn within(path: &[u8], folder: &[u8]) -> bool {
     folder.is_empty() || at_or_below(path, folder)
 }
 
+/// Whether `path` is at or below one of `folders` (`at_or_below` of each), found by walking up
+/// its own names, so no list is read through: a delete of 10,000 things asks it of each.
+pub fn at_or_below_one_of(path: &[u8], folders: &std::collections::HashSet<Vec<u8>>) -> bool {
+    let mut p = path;
+    loop {
+        if folders.contains(p) {
+            return true;
+        }
+        match p.iter().rposition(|b| *b == b'/') {
+            Some(cut) => p = &p[..cut],
+            None => return false,
+        }
+    }
+}
+
+/// Whether a folder strictly above `path` is one of `folders` (`below` of each).
+pub fn below_one_of(path: &[u8], folders: &std::collections::HashSet<Vec<u8>>) -> bool {
+    match path.iter().rposition(|b| *b == b'/') {
+        Some(cut) => at_or_below_one_of(&path[..cut], folders),
+        None => false,
+    }
+}
+
 /// What an empty name in a list of folders stands for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Top {

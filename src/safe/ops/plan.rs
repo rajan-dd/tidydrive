@@ -71,6 +71,16 @@ pub struct Request {
     /// and what is unticked inside a ticked folder.
     #[serde(default)]
     pub pick: Option<PickWire>,
+    /// Copy or move: what happens where a name is taken in the target folder (11 A). Nothing is ever
+    /// replaced, whatever is chosen.
+    #[serde(default)]
+    pub taken: Option<Taken>,
+    /// Copy: "Copy the rest" of this stopped (or failed) copy job: a new Plan, made afresh, of
+    /// that job's things into its target; the folders that job made are gone inside, and a
+    /// file already there with the same content counts as there. `things`, `to` and `pick`
+    /// are not sent with it.
+    #[serde(default)]
+    pub rest_of: Option<i64>,
     /// Set only by the engine itself, for the Undo of this History line: the action is the
     /// reverse one, with every check of an action (safety review 3a MUST 1).
     #[serde(skip)]
@@ -78,7 +88,79 @@ pub struct Request {
     /// Set only by the engine itself (Undo of a move): the name each thing goes back to.
     #[serde(skip)]
     pub names: Vec<Vec<u8>>,
+    /// Rename many only: the new name of each thing, hex of its bytes, in the order of
+    /// `things`. Any other action refuses it; the engine's own `names` is never sent.
+    #[serde(default, rename = "names")]
+    pub new_names: Vec<String>,
+    /// Engine only: the folder below `to` each thing goes into (the Undo of a move that kept
+    /// the layout puts each thing back into its own folder).
+    #[serde(skip)]
+    pub layout: Vec<Vec<u8>>,
 }
+
+/// What a copy does where a name is taken in the target folder (11 A, "file-exists answers").
+/// None of the answers ever replaces anything.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Taken {
+    #[serde(default)]
+    pub file: FileTaken,
+    #[serde(default)]
+    pub folder: FolderTaken,
+}
+
+/// A file whose name is taken: "Keep both, as name (2)" (the default) or "Leave out files
+/// whose name is taken". The same content at that name is always already there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileTaken {
+    #[default]
+    Number,
+    Leave,
+}
+
+/// A folder whose name is taken: "Arrive as name (2)" (the default) or "Put inside the
+/// existing folder", where the files inside follow the file answer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderTaken {
+    #[default]
+    Number,
+    Inside,
+}
+
+/// A folder a stopped copy made, which "Copy the rest" goes inside (by device and inode).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnFolder {
+    /// Hex of its path when that copy made it.
+    pub path: String,
+    pub dev: i64,
+    pub ino: i64,
+}
+
+/// Said when "Copy the rest" names a job that has no rest to copy.
+pub const NO_REST: &str =
+    "Only a copy that was stopped, or stopped on a problem, has a rest to copy.";
+
+/// A name of a copy's chosen things that is taken in the target folder, as the Plan found it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Clash {
+    /// The name, as a person reads it.
+    pub name: String,
+    pub folder: bool,
+    /// The name it arrives under; None when it is left out or goes inside.
+    #[serde(rename = "as")]
+    pub arrives_as: Option<String>,
+    /// A folder whose things go inside the folder that is there.
+    #[serde(default)]
+    pub inside: bool,
+}
+
+/// Said when a copy names something outside the Archive (drives and Safe Bins come later).
+pub const COPY_ARCHIVE_ONLY: &str = "Copy works inside the Archive in this version. Copying from or to a drive, or out of a Safe Bin, comes later.";
+/// 03 section 4 rule 10, for a copy.
+pub const COPY_INTO_ITSELF: &str =
+    "A folder cannot be copied into itself or into a folder inside it.";
 
 /// A tick selection as the page sends it (10 A).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -194,17 +276,46 @@ pub struct Plan {
     /// these, and the run decides again on the name it really takes (security review 3a R2-1).
     #[serde(default)]
     pub arrive_as: Vec<String>,
+    /// A copy or a move: the answers chosen for taken names, the names taken at the top of the target,
+    /// and the free space of the target's file system when the Plan was made.
+    #[serde(default)]
+    pub taken: Taken,
+    #[serde(default)]
+    pub clashes: Vec<Clash>,
+    #[serde(default)]
+    pub free: Option<i64>,
+    /// "Copy the rest": the job it finishes, and the folders that job made.
+    #[serde(default)]
+    pub rest_of: Option<i64>,
+    #[serde(default)]
+    pub own: Vec<OwnFolder>,
+    /// A move that keeps the layout (T1b-2): for each thing, hex of the folder below the target
+    /// it goes into, made as needed ("" for the target itself). Empty: all into the target.
+    #[serde(default)]
+    pub layout: Vec<String>,
 }
 
 impl Plan {
     /// The answer to the page (04 E), with the row's id and when it expires.
     pub fn answer(&self, id: i64, expires: i64) -> Value {
-        json!({
+        let mut out = json!({
             "id": id, "action": self.action, "instant": self.instant, "needsDialog": self.needs_dialog,
             "typed": self.typed, "button": self.button, "lines": self.lines, "files": self.files,
             "bytes": self.bytes, "counting": self.counting, "problem": self.problem,
             "leftOut": self.left_out, "expires": expires,
-        })
+        });
+        if self.action == Action::Move {
+            out["taken"] = json!(self.taken);
+            out["clashes"] = json!(self.clashes);
+        }
+        if self.action == Action::Copy {
+            let free = self.free.unwrap_or(0);
+            out["free"] = json!(free);
+            out["enough"] = json!(enough(free, self.bytes));
+            out["taken"] = json!(self.taken);
+            out["clashes"] = json!(self.clashes);
+        }
+        out
     }
 }
 
@@ -214,17 +325,29 @@ impl Plan {
 fn arrival_names(
     dir: &crate::fsread::Folder,
     things: &[Thing],
+    leave: bool,
 ) -> Option<(Vec<Vec<u8>>, Vec<String>)> {
     let Ok(Some(names)) = dir.names_up_to(places::MOST_NAMES) else {
         return None;
     };
-    let mut names: Vec<Vec<u8>> = names.into_iter().map(|(n, _)| n).collect();
+    // One set of the folder's names, added to as names are given (planning AY 3).
+    let mut keys: std::collections::HashSet<String> =
+        names.iter().map(|(n, _)| crate::db::name_key(n)).collect();
     let mut arrive = Vec::new();
     let mut lines = Vec::new();
     for t in things {
         let path = t.path_bytes();
         let name = path.rsplit(|b| *b == b'/').next().unwrap_or(&[]).to_vec();
-        let free = super::instant::first_free_name(&names, &name, t.folder).ok()?;
+        let free = super::instant::first_free_in(&keys, &name, t.folder).ok()?;
+        // A file whose name is taken stays where it is, when the person chose so.
+        if free != name && leave && !t.folder {
+            lines.push(format!(
+                "{} is taken there: it stays where it is.",
+                super::instant::quoted(&name)
+            ));
+            arrive.push(name);
+            continue;
+        }
         if free != name {
             lines.push(format!(
                 "{} is taken there: it arrives as {}.",
@@ -232,10 +355,15 @@ fn arrival_names(
                 super::instant::quoted(&free)
             ));
         }
-        names.push(free.clone());
+        keys.insert(crate::db::name_key(&free));
         arrive.push(free);
     }
     Some((arrive, lines))
+}
+
+/// Whether `free` bytes hold `bytes` with 1 GiB kept free (03 section 4 rule 5).
+pub fn enough(free: i64, bytes: i64) -> bool {
+    free >= bytes.saturating_add(crate::drives::KEEP_FREE)
 }
 
 /// What a run did: an instant action done in the request, or a job now waiting for the worker
@@ -263,6 +391,18 @@ pub(super) fn said(t: &Thing) -> String {
         }
     } else {
         t.shown.replace('/', " > ")
+    }
+}
+
+/// Said for Rename many of things in more than one folder.
+pub const MANY_ONE_FOLDER: &str =
+    "Rename many works in one folder: choose things of one folder. Nothing was changed.";
+
+/// The last name of a path.
+fn last_of(path: &[u8]) -> &[u8] {
+    match path.iter().rposition(|b| *b == b'/') {
+        Some(cut) => &path[cut + 1..],
+        None => path,
     }
 }
 
@@ -318,16 +458,44 @@ impl Engine {
     /// The Plan of a request, made and checked, not kept (`plan_files` keeps it; Undo asks
     /// whether its reverse action could run, for History's greyed button).
     pub fn make_plan(&self, conn: &Connection, cx: &Ctx, req: &Request) -> Result<Plan> {
+        // Rename many's names, as sent, become the engine's list (each one read as one name).
+        let many;
+        let req = if req.action == Action::RenameMany && !req.new_names.is_empty() {
+            let mut names = Vec::new();
+            for h in &req.new_names {
+                names.push(hex::decode(h).map_err(|_| refused("That name cannot be read."))?);
+            }
+            many = Request {
+                names,
+                new_names: Vec::new(),
+                ..req.clone()
+            };
+            &many
+        } else if !req.new_names.is_empty() {
+            return Err(refused("Only Rename many takes a list of names."));
+        } else {
+            req
+        };
+        let rest;
+        let (req, own) = match req.rest_of {
+            None => (req, Vec::new()),
+            Some(id) => {
+                let (r, own) = self.rest_request(conn, cx, req, id)?;
+                rest = r;
+                (&rest, own)
+            }
+        };
         let picked;
-        let req = match &req.pick {
-            None => req,
+        let (req, layout) = match &req.pick {
+            None => (req, req.layout.iter().map(hex::encode).collect()),
             Some(pick) => {
+                let (things, layout) = self.things_of_pick(cx, req, pick)?;
                 picked = Request {
-                    things: self.things_of_pick(cx, req, pick)?,
+                    things,
                     pick: None,
                     ..req.clone()
                 };
-                &picked
+                (&picked, layout)
             }
         };
         let wires: Vec<Ref> = req
@@ -337,9 +505,45 @@ impl Engine {
             .collect::<Result<_, _>>()?;
         let to_ref = req.to.as_ref().map(RefWire::parse).transpose()?;
         let found = resolve_for(cx, req.action, &wires, to_ref.as_ref())?;
+        if req.taken.is_some() && !matches!(req.action, Action::Copy | Action::Move) {
+            return Err(refused(
+                "Only a copy or a move takes an answer for names that are taken.",
+            ));
+        }
+        // A move puts things where they arrive by renaming them, never into a folder of the same
+        // name (T1b-2).
+        if req.action == Action::Move
+            && req
+                .taken
+                .as_ref()
+                .is_some_and(|t| t.folder == FolderTaken::Inside)
+        {
+            return Err(refused(
+                "A moved folder whose name is taken there arrives as name (2) in this version. Nothing was changed.",
+            ));
+        }
+        if req.action == Action::Copy {
+            if found
+                .things
+                .iter()
+                .chain(found.to.iter())
+                .any(|o| o.place != Place::Archive)
+            {
+                return Err(refused(COPY_ARCHIVE_ONLY));
+            }
+            if let Some(to) = &found.to
+                && found.things.iter().any(|t| {
+                    matches!(t.thing, places::Thing::Folder(_))
+                        && crate::paths::within(&to.path, &t.path)
+                })
+            {
+                return Err(refused(COPY_INTO_ITSELF));
+            }
+        }
         // A move takes the things of one folder (the page's ticks are of one folder; an Undo
         // puts things back into one folder).
         if req.action == Action::Move
+            && layout.is_empty()
             && let Some(first) = found.things.first()
             && found
                 .things
@@ -361,6 +565,30 @@ impl Engine {
                 _ => o.fs_kind,
             });
         let name = new_name(req, fs)?;
+        // Rename many: things of one folder, each with a new name it may have (file 17 s. 7).
+        if req.action == Action::RenameMany {
+            if req.names.is_empty() {
+                return Err(refused("Give each thing its new name."));
+            }
+            if let Some(first) = found.things.first()
+                && found
+                    .things
+                    .iter()
+                    .any(|t| t.place != first.place || parent(&t.path) != parent(&first.path))
+            {
+                return Err(refused(MANY_ONE_FOLDER));
+            }
+            for n in &req.names {
+                if n.contains(&b'/') {
+                    return Err(refused("A name cannot hold a slash."));
+                }
+                if req.undo_of.is_none() {
+                    places::check_name(n, fs)?;
+                } else if places::ours(n) {
+                    return Err(refused("That name is kept for TidyDrive itself."));
+                }
+            }
+        }
         let days = match (req.action, req.days) {
             (_, None) => None,
             (Action::Delete, Some(d)) if (1..=3650).contains(&d) => Some(d),
@@ -391,8 +619,17 @@ impl Engine {
             }
         }
         let instant = match req.action {
-            Action::Rename | Action::NewFolder | Action::NewFile => true,
-            Action::Move => one_place && things.len() <= INSTANT_MOST,
+            Action::Rename | Action::RenameMany | Action::NewFolder | Action::NewFile => true,
+            // A move that leaves out files whose name is taken runs as a job, which does that.
+            Action::Move => {
+                one_place
+                    && layout.is_empty()
+                    && things.len() <= INSTANT_MOST
+                    && req
+                        .taken
+                        .as_ref()
+                        .is_none_or(|t| t.file == FileTaken::Number)
+            }
             Action::Delete => !counting && files <= INSTANT_FILES && bytes <= INSTANT_BYTES,
             Action::Copy | Action::Upload => false,
         };
@@ -402,6 +639,9 @@ impl Engine {
             Action::Move => format!("Move {} to {target}", things_words(&things)),
             Action::Delete => format!("Move {} to the Safe Bin", things_words(&things)),
             Action::Rename => "Rename".into(),
+            Action::RenameMany => {
+                format!("Rename {}", count(things.len() as i64, "thing", "things"))
+            }
             Action::NewFolder => "Make the folder".into(),
             Action::NewFile => "Make the file".into(),
             Action::Upload => format!("Upload to {target}"),
@@ -420,7 +660,7 @@ impl Engine {
             instant,
             needs_dialog: !matches!(
                 req.action,
-                Action::Rename | Action::NewFolder | Action::NewFile
+                Action::Rename | Action::RenameMany | Action::NewFolder | Action::NewFile
             ),
             typed: false,
             button,
@@ -435,18 +675,74 @@ impl Engine {
             leaves_hidden: false,
             enters_hidden: false,
             arrive_as: Vec::new(),
+            taken: req.taken.unwrap_or_default(),
+            clashes: Vec::new(),
+            free: None,
+            rest_of: req.rest_of,
+            own,
+            layout,
         };
+        if !plan.layout.is_empty() {
+            plan.lines.push(format!(
+                "It keeps the layout: folders are made in {} as needed, and what was not ticked stays where it is.",
+                plan.to.as_ref().map(said).unwrap_or_default()
+            ));
+        }
         // A move: where each thing really arrives, before the rules are asked on it.
         let mut numbered = None;
         if plan.action == Action::Move
             && plan.names.is_empty()
+            && plan.layout.is_empty()
             && let Some(places::Thing::Folder(dir)) = found.to.as_ref().map(|o| &o.thing)
-            && let Some((arrive, lines)) = arrival_names(dir, &plan.things)
+            && let Some((arrive, lines)) =
+                arrival_names(dir, &plan.things, plan.taken.file == FileTaken::Leave)
         {
             plan.arrive_as = arrive.iter().map(hex::encode).collect();
             numbered = Some(lines);
         }
+        if plan.action == Action::Copy {
+            if plan.layout.is_empty()
+                && let Some(places::Thing::Folder(dir)) = found.to.as_ref().map(|o| &o.thing)
+                && let Some((arrive, clashes, lines)) = super::copy_plan::copy_arrivals(dir, &plan)
+            {
+                plan.arrive_as = arrive.iter().map(hex::encode).collect();
+                plan.clashes = clashes;
+                plan.lines.extend(lines);
+            }
+            if plan.rest_of.is_some() {
+                plan.lines.push(
+                    "This copies the rest of the stopped copy: what it made is gone inside, and a file that is there already with the same content stays as it is."
+                        .into(),
+                );
+            }
+            self.copy_sizes(conn, cx.root_id, &mut plan)?;
+        }
         self.names_free(&plan)?;
+        // Rename many: checked whole, against the folder's names now (`many::check`); a ring
+        // is said as the Plan's problem, so nothing can be pressed.
+        if plan.action == Action::RenameMany
+            && let Some(first) = found.things.first()
+        {
+            let tc = super::refs::open_to_change(self, first)?;
+            let there = super::instant::names_in(&tc.parent)?;
+            let olds: Vec<Vec<u8>> = plan
+                .things
+                .iter()
+                .map(|t| last_of(&t.path_bytes()).to_vec())
+                .collect();
+            let news: Vec<Vec<u8>> = req.names.clone();
+            if let super::many::Order::Ring(words) = super::many::check(&there, &olds, &news)? {
+                plan.problem = words;
+            }
+        }
+        // While the places hidden folders were taken to cannot be read, nothing is renamed or
+        // moved: the hidden folders could not follow it (planning AY, code NIT 10 as a MUST).
+        if matches!(
+            plan.action,
+            Action::Rename | Action::RenameMany | Action::Move
+        ) {
+            crate::db::hidden_taken(conn).map_err(|e| refused(&e.to_string()))?;
+        }
         let crossing = self.path_rules(cx, &plan)?;
         plan.leaves_hidden = crossing.leaves_hidden;
         plan.enters_hidden = crossing.enters_hidden;
@@ -462,27 +758,50 @@ impl Engine {
         if let Some(why) = self.overlap_of(conn, &plan, None)? {
             plan.problem = why;
         }
-        if plan.action == Action::Move && one_place && plan.things.len() > INSTANT_MOST {
-            plan.problem = format!(
-                "Nothing was changed: moving more than {INSTANT_MOST} things at once comes with a later version of TidyDrive. Move them in smaller groups, or tick their folder and move that."
-            );
-        }
         // Nothing goes into a folder left alone: said at the Plan (the button off, and History's
         // Undo greyed), not only refused by the run (security R2-2, safety R2-1 of 3a round 2).
         if plan.problem.is_empty()
             && matches!(
                 plan.action,
-                Action::Move | Action::NewFolder | Action::NewFile
+                Action::Move | Action::NewFolder | Action::NewFile | Action::Copy
             )
             && let Some(to) = found.to.as_ref()
             && to.place == Place::Archive
         {
             let shield = crate::shield::Shield::load(conn, &self.config.root)?;
-            if let Err(e) = super::instant::writes_into(&shield, &to.path) {
-                plan.problem = match e.downcast::<Refusal>() {
-                    Ok(r) => r.text,
-                    Err(e) => return Err(e),
-                };
+            // Each folder things really arrive in: with a layout, the folders below the target
+            // too (planning AS MUST 1).
+            let mut folders = vec![to.path.clone()];
+            if matches!(plan.action, Action::Move | Action::Copy) {
+                folders.extend(
+                    super::overlap::arrival_folders(&plan)
+                        .into_iter()
+                        .filter(|f| *f != to.path),
+                );
+            }
+            // Planning AX 6: with "Inside", a folder of the same name there is gone inside, so
+            // it is written into too (the deeper ones are asked at the count step).
+            if plan.taken.folder == FolderTaken::Inside
+                && let Ok(root) = self.root()
+            {
+                for t in plan.things.iter().filter(|t| t.folder) {
+                    let own = last_of(&t.path_bytes()).to_vec();
+                    let p = crate::paths::join(&to.path, &own);
+                    if crate::safe::verify::find(&root, &p)
+                        .is_ok_and(|f| f.stat.kind == crate::safe::disk::Kind::Folder)
+                    {
+                        folders.push(p);
+                    }
+                }
+            }
+            for f in &folders {
+                if let Err(e) = super::instant::writes_into(&shield, f) {
+                    plan.problem = match e.downcast::<Refusal>() {
+                        Ok(r) => r.text,
+                        Err(e) => return Err(e),
+                    };
+                    break;
+                }
             }
         }
         if plan.problem.is_empty()
@@ -492,6 +811,17 @@ impl Engine {
             plan.problem = format!(
                 "{} is mounted read-only, so nothing can be changed.",
                 self.config.root.name
+            );
+        }
+        if plan.problem.is_empty()
+            && plan.action == Action::Copy
+            && let Some(free) = plan.free
+            && !enough(free, plan.bytes)
+        {
+            plan.problem = format!(
+                "There is not enough free space there: {} is needed, and 1 GiB is always kept free; {} is free.",
+                size_words(plan.bytes),
+                size_words(free)
             );
         }
         if let Some(numbered) = numbered {
@@ -522,6 +852,8 @@ impl Engine {
                 continue;
             }
             let x = match &from {
+                // A copy takes nothing away: only where its copies arrive is ruled.
+                Some(f) if plan.action == Action::Copy => rules.arrive(cx, Some(f), &to)?,
                 Some(f) => rules.take(cx, f, &to)?,
                 None => rules.arrive(cx, None, &to)?,
             };
@@ -535,6 +867,10 @@ impl Engine {
     /// where it goes, in any capitals (`places::taken_name`); asked at the Plan, so the words
     /// come before anything is pressed, and again at the disk step.
     fn names_free(&self, plan: &Plan) -> Result<()> {
+        // Rename many checks its names whole, chains and all (`many::check`).
+        if plan.action == Action::RenameMany {
+            return Ok(());
+        }
         let given = matches!(
             plan.action,
             Action::Rename | Action::NewFolder | Action::NewFile
@@ -699,7 +1035,13 @@ impl Engine {
 
     /// Under the lock, before the first disk step: no busy job over any of it, and the rules
     /// of paths settings name still say what the Plan said.
-    fn checked_again(&self, conn: &Connection, cx: &Ctx, id: i64, plan: &Plan) -> Result<()> {
+    pub(super) fn checked_again(
+        &self,
+        conn: &Connection,
+        cx: &Ctx,
+        id: i64,
+        plan: &Plan,
+    ) -> Result<()> {
         if let Some(why) = self.overlap_of(conn, plan, Some(id))? {
             return Err(refused(&why));
         }
@@ -712,7 +1054,7 @@ impl Engine {
 
     /// Every thing and the target of a Plan, found again for the person as they are now, each
     /// the very thing the Plan was made for.
-    fn found_again(&self, cx: &Ctx, plan: &Plan) -> Result<Found> {
+    pub(super) fn found_again(&self, cx: &Ctx, plan: &Plan) -> Result<Found> {
         let things: Vec<Ref> = plan
             .things
             .iter()

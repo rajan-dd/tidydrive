@@ -7,16 +7,14 @@ import type { MovePlan } from "./api";
 export const ON_A_DRIVE = "Delete works in the Archive in this version. Things on a drive, or in a drive's Safe Bin, cannot be deleted yet.";
 /** Said when what is ticked is in the Safe Bin already. */
 export const IN_THE_BIN = "What is ticked is in the Safe Bin already: Put back, or Delete for good, are in the bar below.";
-/** Said when unticked things inside a ticked folder would have to stay behind. */
-export const PARTLY = "Tick whole folders and try again: a delete takes whole files and folders. Nothing was changed.";
 
 /** Why nothing can be deleted now, in words ("" when something can): `ticks` is what the
  *  shared tick rule gave (`fromTicks`), `place` where the ticks are, `nothing` the screen's own
- *  words for no choice at all. */
+ *  words for no choice at all. Ticks on part of a folder can be deleted (planning X(2), lifted
+ *  with the delete job): the engine takes the whole things around what was unticked. */
 export function whyNotDelete(ticks: "elsewhere" | { pick?: unknown } | null, place: string, chosen: { pick?: unknown } | null, nothing: string): string {
   if (ticks === "elsewhere") return place === "bin" ? IN_THE_BIN : ON_A_DRIVE;
   if (!chosen) return nothing;
-  if (chosen.pick) return PARTLY;
   return "";
 }
 
@@ -27,6 +25,8 @@ export interface Sorted {
   whole: { path: string; files: number }[];
   /** Only copies: kept in the Safe Bin until they are deleted by hand. */
   only: { path: string; files: number; bytes: number }[];
+  /** Second names (file 15 F6): the file stays under its other name, so they free no space. */
+  names: { path: string; keep: string }[];
 }
 
 function inside(path: string, folder: string): boolean {
@@ -38,13 +38,14 @@ export function sortPlan(plan: Pick<MovePlan, "items">): Sorted {
   const whole = plan.items.filter((i) => i.role === "folder").map((i) => ({ path: i.path, files: 0 }));
   const copies: Sorted["copies"] = [];
   for (const i of plan.items) {
-    if (i.group <= 0) continue;
+    if (i.group <= 0 || i.role === "second_name") continue;
     const w = whole.find((f) => inside(i.path, f.path));
     if (w) w.files += i.files;
     else copies.push({ path: i.path, keep: i.keep ?? "" });
   }
-  const only = plan.items.filter((i) => i.group === 0 && i.role !== "folder").map((i) => ({ path: i.path, files: i.files, bytes: i.bytes }));
-  return { copies, whole, only };
+  const names = plan.items.filter((i) => i.role === "second_name").map((i) => ({ path: i.path, keep: i.keep ?? "" }));
+  const only = plan.items.filter((i) => i.group === 0 && i.role !== "folder" && i.role !== "second_name").map((i) => ({ path: i.path, files: i.files, bytes: i.bytes }));
+  return { copies, whole, only, names };
 }
 
 /** A path as the pages write it: "Photos > Trip 2019". */

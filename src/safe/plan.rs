@@ -17,6 +17,11 @@ use std::collections::{HashMap, HashSet};
 /// points at the very things and can put them back (03 section 6).
 pub const THINGS: &str = "things";
 
+/// The role of a Plan item that is another name of the very file that stays (a merge's second
+/// name, file 15 F5): it goes as an ordinary item, frees nothing, and its kept copy is that
+/// same file under its other name.
+pub const SECOND_NAME: &str = "second_name";
+
 /// How long a Plan can be used after it was made.
 pub const PLAN_SECONDS: i64 = 3600;
 /// Up to this many files, with nothing else unusual, a short notice is enough to confirm.
@@ -103,6 +108,16 @@ pub struct PlanBody {
     pub facts: Vec<crate::safe::ops::things::ChosenFact>,
     #[serde(default)]
     pub lines: crate::safe::ops::things::Lines,
+    /// A delete (file 15 F6): every file with more than one name at or below what is chosen, as
+    /// the Plan found it, for the run to check again under the lock.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<crate::safe::ops::names::NamesFact>,
+    /// The Undo this run is (`ops::undo`): the History line it undoes and its words, so a start
+    /// after a crash inside it says it was that Undo (T1b-2; safety 3b item 5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_of: Option<i64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub undo_what: String,
 }
 
 /// What a person asks the engine to plan.
@@ -128,7 +143,8 @@ pub enum Ask {
         #[serde(default)]
         things: Vec<crate::safe::ops::plan::RefWire>,
         /// A tick selection instead of `things` (10 A). A folder ticked with things inside it
-        /// unticked is refused in 3b (planning ruling X(2)).
+        /// unticked goes as the whole things around them (planning X(2), lifted in T1b-1:
+        /// `Engine::delete_pick`).
         #[serde(default)]
         pick: Option<crate::safe::ops::plan::PickWire>,
     },
@@ -312,7 +328,7 @@ impl Engine {
             let things = match pick {
                 None => things,
                 Some(p) => {
-                    picked = crate::safe::ops::things::from_pick(things, p)?;
+                    picked = self.delete_pick(conn, things, p)?;
                     &picked
                 }
             };
@@ -503,30 +519,55 @@ impl Engine {
                 !folders_going.iter().any(|f| below(&p, f))
             });
         }
-        // Two names of one file (hard links) are one copy: a name whose file stays under
-        // another name is not a copy that can go.
+        // Two names of one file (hard links) are one copy (file 15 F4). An extra copy with
+        // several names goes with every one of them in this batch, or stays whole: a name that
+        // is the kept file, is protected or left alone, lies outside the person's folders, or
+        // was not seen by the scan keeps the file, and moving the others would free nothing.
         for (g, members) in &mut groups {
             if g.kind != "file" {
                 continue;
             }
             let chosen: HashSet<String> = g.extras.iter().map(|t| t.path.clone()).collect();
-            let staying: Vec<&Thing> = members
+            // Names that stay by a mark or a leave-alone rule, as the rules are now.
+            let held: HashSet<i64> = members
                 .iter()
-                .map(|m| &m.thing)
-                .filter(|t| !chosen.contains(&t.path))
+                .filter(|m| {
+                    matches!(m.role.as_str(), "protected" | "leave")
+                        || shield
+                            .file(&m.thing.path_bytes(), m.content.as_deref())
+                            .stays()
+                })
+                .map(|m| m.item)
                 .collect();
-            g.extras.retain(|t| {
-                match staying.iter().find(|s| s.dev == t.dev && s.ino == t.ino) {
-                    Some(s) => {
-                        left_out.push(format!(
-                            "{} and {} are two names of the same file, not two copies, so it stays.",
-                            lossy(&t.path_bytes()),
-                            name_for(who, &s.path_bytes())
-                        ));
-                        false
-                    }
-                    None => true,
+            let mut verdicts: Vec<((i64, i64), Option<String>)> = Vec::new();
+            for t in &g.extras {
+                if verdicts.iter().any(|v| v.0 == (t.dev, t.ino)) {
+                    continue;
                 }
+                let why = stays_whole(conn, &mut paths, who, &in_bin, &held, &chosen, t)?;
+                verdicts.push(((t.dev, t.ino), why));
+            }
+            g.extras.retain(|t| {
+                verdicts
+                    .iter()
+                    .all(|v| v.0 != (t.dev, t.ino) || v.1.is_none())
+            });
+            left_out.extend(verdicts.into_iter().filter_map(|v| v.1));
+        }
+        // The names of the kept files: never an extra, and said once (file 15 F4).
+        let kept_names: i64 = groups
+            .iter()
+            .filter(|(g, _)| g.kind == "file")
+            .map(|(_, members)| members.iter().filter(|m| m.role == "link").count() as i64)
+            .sum();
+        if kept_names > 0 {
+            left_out.push(if kept_names == 1 {
+                "1 is a second name of a kept file. It uses no space and stays.".to_string()
+            } else {
+                format!(
+                    "{} are second names of kept files. They use no space and stay.",
+                    count(kept_names, "", "").trim_end()
+                )
             });
         }
         groups.retain(|(g, _)| !g.extras.is_empty());
@@ -627,8 +668,19 @@ impl Engine {
         left_out: Vec<String>,
     ) -> PlanBody {
         let things = groups.iter().flat_map(|g| g.extras.iter());
-        let files: i64 = things.clone().map(|t| t.files).sum();
-        let bytes: i64 = things.clone().map(|t| t.bytes).sum();
+        // Files, not names (file 15 F2): the names of one file count once, and a second name
+        // of the file that stays (a merge's) is no file that goes and frees nothing.
+        let mut seen: HashSet<(i64, i64)> = HashSet::new();
+        let (mut files, mut bytes) = (0i64, 0i64);
+        for t in things.clone() {
+            if t.role == SECOND_NAME
+                || (t.kind == "file" && t.ino != 0 && !seen.insert((t.dev, t.ino)))
+            {
+                continue;
+            }
+            files += t.files;
+            bytes += t.bytes;
+        }
         let folders = things.filter(|t| t.kind == "folder").count() as i64;
         let all_sure = groups.iter().all(|g| g.confidence == "sure");
         let needs_dialog = only_copy
@@ -658,6 +710,9 @@ impl Engine {
             labels: None,
             facts: Vec::new(),
             lines: Default::default(),
+            names: Vec::new(),
+            undo_of: None,
+            undo_what: String::new(),
         }
     }
 
@@ -676,6 +731,20 @@ impl Engine {
             size_words(body.bytes),
             manifest::retention_word(body.retention_days)
         );
+        let names = body
+            .groups
+            .iter()
+            .flat_map(|g| g.extras.iter())
+            .filter(|t| t.role == SECOND_NAME)
+            .count() as i64;
+        if names > 0 {
+            // Said as what they are (ruling K Q1): second names, not copies.
+            text.push_str(&format!(
+                " {} of files that stay {} too: the same files under another name, not copies, so they free no space.",
+                count(names, "second name", "second names"),
+                if names == 1 { "goes" } else { "go" }
+            ));
+        }
         if !body.left_out.is_empty() {
             text.push_str(&format!(
                 " {} left out.",
@@ -756,6 +825,67 @@ impl Engine {
         let body = self.finish_body(who, &ask, NEVER, true, vec![group], Vec::new());
         self.store_plan(conn, body)
     }
+}
+
+/// Why an extra file with more than one name must stay whole, or None when every name of it
+/// goes in this Plan or waits in the Safe Bin already (file 15 F4).
+/// `held`: the item ids of names that stay by a mark or a leave-alone rule.
+pub(super) fn stays_whole(
+    conn: &Connection,
+    paths: &mut Paths,
+    who: &Who,
+    in_bin: &HashSet<Vec<u8>>,
+    held: &HashSet<i64>,
+    chosen: &HashSet<String>,
+    t: &Thing,
+) -> Result<Option<String>> {
+    let names: Vec<(i64, i64, Vec<u8>, i64)> = conn
+        .prepare_cached(
+            "SELECT id,dir_id,name,nlink FROM files WHERE dev=?1 AND ino=?2 AND status<>'gone' ORDER BY id",
+        )?
+        .query_map(params![t.dev, t.ino], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    let most = names.iter().map(|n| n.3).max().unwrap_or(1);
+    if most <= 1 {
+        return Ok(None);
+    }
+    let shown = lossy(&t.path_bytes());
+    let mut outside_bin = 0i64;
+    for (id, dir, name, _) in &names {
+        let p = paths.bytes(conn, *dir, Some(name))?;
+        if in_bin.contains(&p) {
+            continue;
+        }
+        outside_bin += 1;
+        if chosen.contains(&hex::encode(&p)) {
+            continue;
+        }
+        let other = name_for(who, &p);
+        return Ok(Some(if held.contains(id) && who.may_touch(&p) {
+            format!(
+                "{shown} and {other} are two names of the same file, not two copies, so it stays: {other} is protected or left alone."
+            )
+        } else {
+            format!(
+                "{shown} and {other} are two names of the same file, not two copies, so it stays."
+            )
+        }));
+    }
+    // Names the index does not hold: in the Safe Bin already, or somewhere the scan did not see.
+    // A Safe Bin item counts only when it is this very file, by device and inode (AG SHOULD 7).
+    let binned: i64 = conn.query_row(
+        "SELECT count(*) FROM bin_items WHERE kind='file' AND dev=?1 AND ino=?2 AND state IN ('in_bin','moving','putting_back')",
+        params![t.dev, t.ino],
+        |r| r.get(0),
+    )?;
+    if most > outside_bin + binned {
+        return Ok(Some(format!(
+            "{shown} has another name the scan did not see, so moving it would free nothing; it stays."
+        )));
+    }
+    Ok(None)
 }
 
 /// The path of the other name of a hard-linked file, or plain words when it lies outside what

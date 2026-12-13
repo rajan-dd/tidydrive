@@ -1403,10 +1403,11 @@ fn audit_a_picked_folder_moved_where_family_may_not_see_is_never_named_to_them()
         );
         assert_eq!(plan.code, 200, "{}", String::from_utf8_lossy(&plan.body));
         let plan = plan.json();
+        // As the dialog does: its lines were shown before the press (planning BA, UI MUST 1).
         let ran = b.server.post(
             "/api/files/run",
             &b.owner,
-            &json!({"id": plan["id"], "confirm": plan["button"]}).to_string(),
+            &json!({"id": plan["id"], "confirm": plan["button"], "shown": true}).to_string(),
         );
         assert_eq!(ran.code, 200, "{}", String::from_utf8_lossy(&ran.body));
         ran.json()["seq"].as_i64().unwrap()
@@ -1450,10 +1451,11 @@ fn audit_a_picked_folder_moved_where_family_may_not_see_is_never_named_to_them()
     assert_eq!(back.code, 200, "{}", String::from_utf8_lossy(&back.body));
     let back = back.json();
     assert_eq!(back["needsDialog"], true);
+    // As the dialog does: its lines were shown before the press (planning BA, UI MUST 1).
     let ran = b.server.post(
         "/api/files/run",
         &b.owner,
-        &json!({"id": back["id"], "confirm": back["button"]}).to_string(),
+        &json!({"id": back["id"], "confirm": back["button"], "shown": true}).to_string(),
     );
     assert_eq!(ran.code, 200, "{}", String::from_utf8_lossy(&ran.body));
     let copy = b.server.get(&format!("/api/drives/copy/{id}"), &asha);

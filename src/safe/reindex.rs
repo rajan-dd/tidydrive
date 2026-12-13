@@ -446,10 +446,20 @@ pub fn removed(conn: &Connection, config: &Config, path: &[u8]) -> Result<bool> 
 /// index; proposals for the old path go (the next scan makes them again); and the roll-up counts
 /// again (`marks::raise_version`). `rename_everywhere` of a merge is this and its own row edit.
 pub fn follow_path(conn: &Connection, config: &Config, from: &[u8], to: &[u8]) -> Result<()> {
+    // Each table is asked only for the rows at or below `from`, in SQL (a path is its bytes):
+    // never every row of it per thing moved, and an error is handed on, never taken as "none"
+    // (code review of group 2, SHOULD 2; planning AY 2).
+    let mut below = from.to_vec();
+    below.push(b'/');
+    let at_or_below = |col: &str| format!("({col}=?1 OR substr({col},1,?2)=?3)");
+    let args = params![from, below.len() as i64, below];
     // The kept copies of things in the Safe Bin, as the pages show them.
     let kept: Vec<(String, i64, Vec<u8>)> = conn
-        .prepare("SELECT batch,n,keeper FROM bin_items WHERE keeper IS NOT NULL")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .prepare_cached(&format!(
+            "SELECT batch,n,keeper FROM bin_items WHERE keeper IS NOT NULL AND {}",
+            at_or_below("keeper")
+        ))?
+        .query_map(args, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<Result<_, _>>()?;
     for (batch, n, k) in kept {
         if let Some(p) = rename_path(&k, from, to) {
@@ -459,11 +469,16 @@ pub fn follow_path(conn: &Connection, config: &Config, from: &[u8], to: &[u8]) -
             )?;
         }
     }
-    // Things waiting in the Safe Bin go back to the new place (06 #12), as their manifests say
-    // once the rename is written beside the Safe Bin; a thing at `from` itself is not below it.
+    // Things in the Safe Bin go back to the new place (06 #12), as their manifests say once
+    // the rename is written beside the Safe Bin; a thing at `from` itself is not below it. Rows
+    // put back or deleted for good follow too, so the page never names a place that moved on,
+    // a hidden folder's old name among them (security review of group 2, SHOULD 4; planning AZ).
     let waiting: Vec<(String, i64, Vec<u8>)> = conn
-        .prepare("SELECT batch,n,path FROM bin_items WHERE state='in_bin'")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .prepare_cached(&format!(
+            "SELECT batch,n,path FROM bin_items WHERE {}",
+            at_or_below("path")
+        ))?
+        .query_map(args, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<Result<_, _>>()?;
     for (batch, n, p) in waiting {
         if p.as_slice() != from
@@ -475,20 +490,85 @@ pub fn follow_path(conn: &Connection, config: &Config, from: &[u8], to: &[u8]) -
             )?;
         }
     }
+    // Where a row was put back to follows as well (security review of group 2, SHOULD 4).
+    let back_to: Vec<(String, i64, Vec<u8>)> = conn
+        .prepare_cached(&format!(
+            "SELECT batch,n,put_back_to FROM bin_items WHERE put_back_to IS NOT NULL AND {}",
+            at_or_below("put_back_to")
+        ))?
+        .query_map(args, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    for (batch, n, p) in back_to {
+        if let Some(now) = rename_path(&p, from, to) {
+            conn.execute(
+                "UPDATE bin_items SET put_back_to=?3 WHERE batch=?1 AND n=?2",
+                params![batch, n, now],
+            )?;
+        }
+    }
     // Proposals are made again at the next scan; the old ones would name a folder that is gone.
     let proposals: Vec<Vec<u8>> = conn
-        .prepare("SELECT path FROM label_proposals")?
-        .query_map([], |r| r.get(0))?
+        .prepare_cached(&format!(
+            "SELECT path FROM label_proposals WHERE {}",
+            at_or_below("path")
+        ))?
+        .query_map(args, |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     for p in proposals {
         if rename_path(&p, from, b"").is_some() {
             conn.execute("DELETE FROM label_proposals WHERE path=?1", [p])?;
         }
     }
+    // The records of Copy to Archive kept by path (safety NIT 8 of 3a; T1b-2): its part-file
+    // folder, the folders it made, the second names and the files it made, so a later "Go on",
+    // Undo or "Take the second names out again" finds them under the new name. Its target is
+    // the folder as picked: a waiting copy finds that folder again by its id at its start (3a
+    // must-fix b), and a target is never rewritten to a place its maker may not see.
+    // Tables keyed by (copy, a number or the path): the key reads the row, the path follows.
+    for (table, col, key) in [
+        ("drive_copies", "part_dir", "id"),
+        ("drive_copy_folders", "path", "copy"),
+        ("drive_copy_links", "path", "n"),
+        ("drive_copy_links", "named", "n"),
+        ("drive_copy_made", "path", "n"),
+    ] {
+        let one = table == "drive_copies";
+        let rows: Vec<(i64, i64, Vec<u8>)> = conn
+            .prepare_cached(&format!(
+                "SELECT {},{key},{col} FROM {table} WHERE {col} IS NOT NULL AND {}",
+                if one { "id" } else { "copy" },
+                at_or_below(col)
+            ))?
+            .query_map(args, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        for (copy, k, p) in rows {
+            if let Some(n) = rename_path(&p, from, to) {
+                if one {
+                    conn.execute(
+                        &format!("UPDATE {table} SET {col}=?2 WHERE id=?1"),
+                        params![copy, n],
+                    )?;
+                } else if key == "copy" {
+                    conn.execute(
+                        &format!("UPDATE {table} SET {col}=?3 WHERE copy=?1 AND {col}=?2"),
+                        params![copy, p, n],
+                    )?;
+                } else {
+                    conn.execute(
+                        &format!("UPDATE {table} SET {col}=?3 WHERE copy=?1 AND {key}=?2"),
+                        params![copy, k, n],
+                    )?;
+                }
+            }
+        }
+    }
     for table in ["folder_labels", "protect_marks", "leave_marks"] {
         let rows: Vec<(i64, Vec<u8>)> = conn
-            .prepare(&format!("SELECT rowid,path FROM {table}"))?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .prepare_cached(&format!(
+                "SELECT rowid,path FROM {table} WHERE {}",
+                at_or_below("path")
+            ))?
+            .query_map(args, |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
         for (rowid, p) in rows {
             if let Some(n) = rename_path(&p, from, to) {
@@ -524,6 +604,84 @@ pub fn follow_path(conn: &Connection, config: &Config, from: &[u8], to: &[u8]) -
             )?;
         }
     }
+    // The hidden folders follow too (planning S item 4, T1b-2), in the same step, on the safe
+    // side (planning AS MUST 2): what is hidden is every entry of the settings file AND each
+    // place a rename or a move took one to (the setting `hidden_follow`, entry -> places it was
+    // taken to). An entry itself stays hidden, so a new folder made at the old name is hidden
+    // too; a taken place that comes back to its entry (an Undo) is dropped.
+    let root_id = crate::scan::root_id(conn, config)?;
+    // A hidden folder is matched in any capitals, as the rules match it (`db::under_prefix`).
+    let follow_key = |h: &str| -> Option<String> {
+        let parts: Vec<&str> = h
+            .trim_matches('/')
+            .split('/')
+            .filter(|p| !p.is_empty())
+            .collect();
+        let from_parts: Vec<&[u8]> = from
+            .split(|b| *b == b'/')
+            .filter(|p| !p.is_empty())
+            .collect();
+        if from_parts.is_empty()
+            || parts.len() < from_parts.len()
+            || parts
+                .iter()
+                .zip(&from_parts)
+                .any(|(a, b)| db::name_key(a.as_bytes()) != db::name_key(b))
+        {
+            return None;
+        }
+        let mut out = text_to.trim_matches('/').to_string();
+        for rest in &parts[from_parts.len()..] {
+            out.push('/');
+            out.push_str(rest);
+        }
+        Some(out)
+    };
+    let same = |a: &str, b: &str| db::prefix_keys(a) == db::prefix_keys(b);
+    let mut taken = db::hidden_taken(conn)?;
+    let mut changed = false;
+    for entry in &config.root.hidden_prefixes {
+        // The entry's places in any spelling of it (security review of group 2, MUST 3): kept
+        // under the entry as the settings file spells it now.
+        let mut found: Vec<String> = Vec::new();
+        taken.retain(|k, v| {
+            if db::prefix_keys(k) == db::prefix_keys(entry) {
+                found.append(v);
+                false
+            } else {
+                true
+            }
+        });
+        let places = taken.entry(entry.clone()).or_default();
+        places.extend(found);
+        let mut next: Vec<String> = Vec::new();
+        // The entry's own folder, and each place it was taken to, where this step takes it.
+        for at in std::iter::once(entry.clone()).chain(places.iter().cloned()) {
+            let now = follow_key(&at).unwrap_or_else(|| at.clone());
+            if now != at {
+                changed = true;
+            }
+            if !same(&now, entry) && !next.iter().any(|n| same(n, &now)) {
+                next.push(now);
+            }
+        }
+        // A taken place that is not where anything went any more, but was there before this
+        // step (the entry's own folder stayed), is kept: only a place that came back to the
+        // entry is dropped.
+        *places = next;
+    }
+    taken.retain(|_, v| !v.is_empty());
+    if changed {
+        db::set_setting(conn, "hidden_follow", &serde_json::to_string(&taken)?)?;
+    }
+    // A thing moved into (or out of) a hidden folder: the whole-Archive views go by the
+    // groups' hidden marks, so they are set again now, not at the next scan (security review
+    // of group 2, MUST 2; planning AZ).
+    let hidden = db::hidden_now(conn, &config.root.hidden_prefixes)?;
+    let keys: Vec<Vec<String>> = hidden.iter().map(|h| db::prefix_keys(h)).collect();
+    if changed || db::under_prefix(from, &keys) || db::under_prefix(to, &keys) {
+        crate::scan::groups::hidden_moved(conn, root_id, &hidden)?;
+    }
     let shared = rollup::shared_folders(conn)?;
     let new: Vec<String> = shared.iter().map(|f| move_text(f)).collect();
     if new != shared {
@@ -534,4 +692,69 @@ pub fn follow_path(conn: &Connection, config: &Config, from: &[u8], to: &[u8]) -
     crate::leave::save_leave(conn, config)?;
     crate::marks::raise_version(conn)?;
     Ok(())
+}
+
+/// A second name `name` was made in the folder at `dir` for the file `was` (file 15 E10): every
+/// row of that file, as the index saw it, gets its new link count and change time, and the new
+/// name gets a row with the same fingerprints, so the next scan reads none of them. Folders a
+/// copy made on the way get rows too. False when the index could not follow for the new name;
+/// the rows of the file are followed all the same.
+pub fn linked(
+    conn: &Connection,
+    config: &Config,
+    root: &crate::safe::disk::Folder,
+    dir: &[u8],
+    name: &[u8],
+    was: &Stat,
+    made: &Stat,
+) -> Result<bool> {
+    let root_id = crate::scan::root_id(conn, config)?;
+    let (full, partial): (Option<Vec<u8>>, Option<Vec<u8>>) = in_one(conn, || {
+        conn.execute(
+            "UPDATE files SET nlink=?5, ctime_ns=?6 WHERE dev=?1 AND ino=?2 AND size=?3
+               AND ctime_ns=?4 AND status IN ('ok',?7)",
+            params![
+                was.dev,
+                was.ino,
+                was.size,
+                was.ctime_ns,
+                made.nlink,
+                made.ctime_ns,
+                ADDED
+            ],
+        )?;
+        Ok(conn
+            .query_row(
+                "SELECT full_hash,partial_hash FROM files WHERE dev=?1 AND ino=?2
+                   AND full_hash IS NOT NULL ORDER BY id LIMIT 1",
+                params![was.dev, was.ino],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((None, None)))
+    })?;
+    let Some(full) = full else { return Ok(false) };
+    // The folders on the way, as the scanner would list them.
+    let mut at: Vec<u8> = Vec::new();
+    let mut open = root.open_self()?;
+    for n in dir.split(|b| *b == b'/').filter(|n| !n.is_empty()) {
+        open = open.open(n)?;
+        let next = crate::paths::join(&at, n);
+        let done = done_generation(conn, root_id)?;
+        if dir_now(conn, root_id, done, &next)?.is_none()
+            && !added_folder(conn, config, &at, n, &open.stat_self()?)?
+        {
+            return Ok(false);
+        }
+        at = next;
+    }
+    add_file(
+        conn,
+        config,
+        dir,
+        name,
+        made,
+        Some(&full),
+        partial.as_deref(),
+    )
 }

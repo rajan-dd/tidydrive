@@ -1,0 +1,197 @@
+//! The end of a copy job: the check step (every copy is there as it was made), the index
+//! step (the index learns of every folder and file made, at once), and the job's one History
+//! line, however it ended.
+
+use super::FileJob;
+use super::copy_list::{FolderDone, Replay};
+use super::plan::Plan;
+use super::refs::said;
+use crate::safe::disk::Kind;
+use crate::safe::{Engine, Refusal, count, reindex, size_words};
+use crate::shield::parent;
+use anyhow::Result;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+
+fn refused(text: impl Into<String>) -> anyhow::Error {
+    Refusal::new(text).into()
+}
+
+impl Engine {
+    /// The check step: every copy made is there, the very file, as it was made.
+    pub(super) fn copy_check(&self, job: &FileJob) -> Result<()> {
+        let r = Replay::of(&self.files_journal().lines(job.id));
+        let root = self.root()?;
+        for m in &r.made {
+            let good = crate::safe::verify::find(&root, &m.to).is_ok_and(|f| {
+                f.stat.kind == Kind::File
+                    && (f.stat.dev, f.stat.ino, f.stat.size, f.stat.mtime_ns)
+                        == (m.dev, m.ino, m.size, m.mtime)
+            });
+            if !good {
+                return Err(refused(format!(
+                    "The copy {} is missing, or changed after it was made. What was copied stays",
+                    said(&m.to)
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The index step: every folder and file made gets its row at once, in one transaction.
+    /// A row the index cannot take is left to the settling scan.
+    pub(super) fn copy_index(&self, conn: &Connection, job: &FileJob) -> Result<()> {
+        let r = Replay::of(&self.files_journal().lines(job.id));
+        let root = self.root()?;
+        let tx = conn.unchecked_transaction()?;
+        let mut folders: Vec<(&usize, &FolderDone)> =
+            r.folders.iter().filter(|(_, f)| f.made).collect();
+        folders.sort_by_key(|(n, _)| **n);
+        for (_, f) in folders {
+            if let Ok(found) = crate::safe::verify::find(&root, &f.to)
+                && (found.stat.dev, found.stat.ino) == (f.dev, f.ino)
+            {
+                reindex::added_folder(conn, &self.config, parent(&f.to), &found.name, &found.stat)?;
+            }
+        }
+        for m in &r.made {
+            let Ok(hash) = hex::decode(&m.hash) else {
+                continue;
+            };
+            if let Ok(found) = crate::safe::verify::find(&root, &m.to)
+                && (found.stat.dev, found.stat.ino) == (m.dev, m.ino)
+            {
+                reindex::added_file(
+                    conn,
+                    &self.config,
+                    parent(&m.to),
+                    &found.name,
+                    &found.stat,
+                    &hash,
+                    None,
+                )?;
+            }
+        }
+        tx.commit()?;
+        self.changed_now();
+        Ok(())
+    }
+
+    /// The one History line of a copy job, however it ended, written once: a line already
+    /// written for this job (a stop of the program between the line and the end of the row)
+    /// is used again. Gives its number and the words for the job's row.
+    pub(super) fn copy_history(
+        &self,
+        conn: &Connection,
+        job: &FileJob,
+        ended: super::State,
+        why: &str,
+    ) -> Result<(i64, String)> {
+        if let Some(row) = conn
+            .query_row(
+                "SELECT seq,text FROM history WHERE kind=?1 AND json_extract(detail,'$.job')=?2
+                  AND json_extract(detail,'$.action')='copy' ORDER BY seq LIMIT 1",
+                params![super::kinds::COPIED_TO, job.id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+        {
+            return Ok(row);
+        }
+        let plan: Plan = serde_json::from_value(job.body.clone())?;
+        let r = Replay::of(&self.files_journal().lines(job.id));
+        let who = &job.who.name;
+        let to = plan.to.as_ref().map(|t| t.path_bytes()).unwrap_or_default();
+        let made = r.made.len() as i64;
+        let bytes: i64 = r.made.iter().map(|m| m.size).sum();
+        let from_words = match plan.things.as_slice() {
+            [one] => said(&one.path_bytes()),
+            many => {
+                let up = many.first().map(|t| t.path_bytes()).unwrap_or_default();
+                format!(
+                    "{} in {}",
+                    count(many.len() as i64, "thing", "things"),
+                    said(parent(&up))
+                )
+            }
+        };
+        let what = if made > 0 {
+            format!("{} ({})", count(made, "file", "files"), size_words(bytes))
+        } else {
+            "no file".to_string()
+        };
+        let mut text = format!("{who} copied {what} from {from_words} to {}.", said(&to));
+        let total = r.counted.as_ref().map_or(0, |c| c.files);
+        let there = r.there.len() as i64;
+        let left = (r.left.len() + r.counted.as_ref().map_or(0, |c| c.left.len())) as i64;
+        if there > 0 {
+            text.push_str(&format!(
+                " {} {} there already.",
+                count(there, "file", "files"),
+                if there == 1 { "was" } else { "were" }
+            ));
+        }
+        if left > 0 {
+            text.push_str(&format!(
+                " {} {} left out.",
+                count(left, "thing", "things"),
+                if left == 1 { "was" } else { "were" }
+            ));
+        }
+        let handled = made + there + r.left.len() as i64;
+        match ended {
+            super::State::Done => {}
+            super::State::Stopped => text.push_str(&format!(
+                " It was stopped after {handled} of {total} files{}.",
+                if made > 0 {
+                    "; what was copied stays and can be undone"
+                } else {
+                    ""
+                }
+            )),
+            _ => text.push_str(&format!(
+                " Then it stopped: {}.{}",
+                why.trim_end_matches('.'),
+                if made > 0 {
+                    " What was copied stays and can be undone."
+                } else {
+                    ""
+                }
+            )),
+        }
+        let from: Vec<Vec<u8>> = plan.things.iter().map(|t| t.path_bytes()).collect();
+        let mut detail = super::kinds::Detail {
+            action: super::Action::Copy,
+            job: Some(job.id),
+            place: "archive",
+            from: &from,
+            to: Some(to.as_slice()),
+            files: made,
+            bytes,
+        }
+        .json();
+        let items = r.top_made();
+        if items.len() > super::refs::MOST_THINGS {
+            detail["items"] = json!([]);
+            detail["tooMany"] = json!(true);
+        } else {
+            detail["items"] = Value::Array(items);
+        }
+        detail["there"] = json!(there);
+        detail["left"] = json!(left);
+        if ended != super::State::Done {
+            detail["partly"] = json!(true);
+        }
+        let line = self.history.add(
+            Some(conn),
+            self.now(),
+            who,
+            super::kinds::COPIED_TO,
+            "",
+            &text,
+            detail,
+        )?;
+        crate::safe::failpoint::hit("files_logged");
+        Ok((line.seq, text))
+    }
+}

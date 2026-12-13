@@ -266,25 +266,55 @@ impl Engine {
             } else {
                 bd.batch.by.clone()
             };
-            let text = if moved.is_empty() {
-                format!("A clean-up by {who} stopped before anything was moved.")
+            // What moved, in words: files and their size, or the things when they hold no
+            // file (an empty folder).
+            let what = if files > 0 || moved.is_empty() {
+                format!("{} ({})", count(files, "file", "files"), size_words(bytes))
             } else {
-                format!(
-                    "A clean-up by {who} was cut off before its end; {} ({}) had been moved to the Safe Bin by then, and can be put back.",
-                    count(files, "file", "files"),
-                    size_words(bytes)
-                )
+                count(moved.len() as i64, "thing", "things")
             };
-            let detail = json!({
+            // A run that was an Undo (`ops::undo`) says so, in Undo's words (T1b-2).
+            let undo = conn.and_then(|c| {
+                crate::safe::plan::load(c, &bd.batch.plan)
+                    .ok()
+                    .flatten()
+                    .and_then(|(_, _, b)| b.undo_of.map(|of| (of, b.undo_what)))
+            });
+            // Planning AX 5: a cut Undo that moved only a part says so, and names only that part.
+            let whole = moved.len() >= bd.batch.items.len();
+            let text = match (&undo, moved.is_empty()) {
+                (Some((_, w)), false) if !whole => format!(
+                    "{who} undid {w} in part: {what} went to the Safe Bin before the program stopped, and Put back makes it again. What stayed can be undone again from that line."
+                ),
+                (Some((_, w)), false) => format!(
+                    "{who} undid {w}: it is in the Safe Bin, until it is deleted by hand. Put back makes it again. The program stopped during it, and the start finished it."
+                ),
+                (Some((_, w)), true) => format!(
+                    "The Undo of {w} by {who} stopped before anything was moved; it can be undone again."
+                ),
+                (None, true) => format!("A clean-up by {who} stopped before anything was moved."),
+                (None, false) => format!(
+                    "A clean-up by {who} was cut off before its end; {what} had been moved to the Safe Bin by then, and can be put back."
+                ),
+            };
+            let mut detail = json!({
                 "items": moved.iter().take(1000).map(|s| json!({
                     "n": s.item.n,
                     "path": lossy(&s.item.path_bytes()),
+                    "from": hex::encode(s.item.path_bytes()),
                     "original_date": s.item.mtime_ns / 1_000_000_000,
                     "kept": s.item.keeper_bytes().map(|k| lossy(&k)),
                 })).collect::<Vec<_>>(),
                 "files": files,
                 "bytes": bytes,
             });
+            // The line it undoes counts as undone once something moved (`undone_map`).
+            if let Some((of, _)) = undo {
+                detail[if whole { "undo" } else { "undo_part" }] = json!(true);
+                if !moved.is_empty() {
+                    detail["of"] = json!(of);
+                }
+            }
             self.log(conn, "TidyDrive", "moved", &bd.batch.id, &text, detail)?;
             said.push(text);
             bd.add(Line::Closed { at: self.now() }).ok();

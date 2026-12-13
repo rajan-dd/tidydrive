@@ -43,11 +43,17 @@ export const MOUSE: readonly MouseRow[] = [
 
   { mouse: "Click New folder or New file in the bar below", touch: "Tap New folder or New file in the bar below", what: "Make one in the folder shown; you type its name", parts: ["folders"], who: "owner" },
   { mouse: "Click Rename… in the bar below", touch: "Tap Rename… in the bar below", what: "Rename what is ticked; with nothing ticked, the file shown on the right, else the folder shown", parts: ["folders"], who: "owner" },
+  { mouse: "Click Copy… in the bar below", touch: "Tap Copy… in the bar below", what: "Pick the folder and see the Plan. When a name is taken there you choose: keep both (the new one arrives as name (2)), or leave it out. A big copy runs as a job you can watch and stop; Undo takes it back", parts: ["folders", "panels"], who: "owner" },
+  { mouse: "Click Rename many… in the bar below (two or more ticked)", touch: "Tap Rename many… in the bar below (two or more ticked)", what: "Make new names from one rule: find and replace, a number, or capitals. You see every new name first; they are done as one action with one line in History, and a refusal names what is in the way", parts: ["folders", "panels"], who: "owner" },
   { mouse: "Click Move… in the bar below", touch: "Tap Move… in the bar below", what: "Pick the folder it goes into and see the Plan; nothing moves until you press its button", parts: ["folders"], who: "owner" },
   { mouse: "Click Make Main folder or Remove Main folder on the right", touch: "Tap Make Main folder or Remove Main folder on the right", what: "Make the folder shown a Main folder, or take that back; you see what changes first, nothing moves, and Undo puts it back", parts: ["folders"], who: "own" },
   { mouse: "Click Delete… in the bar below", touch: "Tap Delete… in the bar below", what: "See the Plan of what goes to the Safe Bin, what keeps a copy and where, and what is an only copy; nothing moves until you press its button", parts: ["folders", "panels"], who: "owner" },
+  { mouse: "Click Paste or × beside what was cut or copied", touch: "Tap Paste or × beside what was cut or copied", what: "Paste opens the Copy or Move dialog into the folder shown, and nothing happens before its button; × forgets what was cut or copied", parts: ["folders", "panels"], who: "owner" },
+  { mouse: "Drag a row onto a folder in a list, the tree, or the other panel", touch: null, what: "Open the Copy dialog for it and that folder; hold Shift to open Move instead. A ticked row takes every ticked row with it. The dialog always shows first, and nothing happens until you press its button", parts: ["folders", "panels"], who: "owner" },
   { mouse: "Click Undo in the bar below", touch: "Tap Undo in the bar below", what: "Put the last action back: a rename or a move goes back, something new goes to the Safe Bin", parts: ["folders", "panels"], who: "owner" },
   { mouse: "Click Put back beside the last action's words", touch: "Tap Put back beside the last action's words", what: "After a delete: bring back everything it moved to the Safe Bin", parts: ["folders", "panels"], who: "owner" },
+
+  { mouse: "Right-click a row or a folder in the tree", touch: "Tap the … at the end of a row (Two panels), or press and hold a row", what: "Open the row menu: the same actions as the bar below, on what is ticked when the row is ticked, else on that row. An action that cannot act is grey and says why. Shift+right-click keeps the browser's own menu", parts: ["folders", "panels"] },
 
   // ---- Two panels ----
   { mouse: "Click a row", touch: "Tap a row", what: "Put the cursor on it", parts: ["panels"] },
@@ -132,4 +138,10 @@ export const MOUSE: readonly MouseRow[] = [
   { mouse: "Click OK or Wrong on a row", touch: "Tap OK or Wrong on a row", what: "Mark the finding checked by hand", parts: ["more"], page: "Spot-check" },
   { mouse: "Click the copy you would keep", touch: "Tap the copy you would keep", what: "Pick it", parts: ["more"], page: "Trust test" },
   { mouse: "Click Remove on a row", touch: "Tap Remove on a row", what: "Remove the mark (it asks first)", parts: ["more"], page: "Protected, Leave alone" },
+  { mouse: "Click Stop on a job", touch: "Tap Stop on a job", what: "A waiting job stops at once; a running one stops after the file (a copy) or the thing (a move, a delete) it is on. What was done stays: Undo takes a copy or a move back, Put back brings a delete back", parts: ["more"], page: "Jobs", who: "owner" },
+  { mouse: "Click Show what it did on a job", touch: "Tap Show what it did on a job", what: "List what was copied and what was left out, and why", parts: ["more"], page: "Jobs", who: "owner" },
+  { mouse: "Click Safe Bin · Put back on a delete job", touch: "Tap Safe Bin · Put back on a delete job", what: "Open the Safe Bin, to put back what the job moved there", parts: ["more"], page: "Jobs", who: "owner" },
+  { mouse: "Click Older jobs", touch: "Tap Older jobs", what: "Show the jobs that ended earlier", parts: ["more"], page: "Jobs", who: "owner" },
+  { mouse: "Click List of copied files or List of files left out", touch: "Tap List of copied files or List of files left out", what: "Save the list as a CSV file, to open in a spreadsheet", parts: ["more"], page: "Jobs", who: "owner" },
+  { mouse: "Click Undo on a job", touch: "Tap Undo on a job", what: "Take back what the copy made, or move back what the move moved; greyed with the reason when it can no longer be undone", parts: ["more"], page: "Jobs", who: "owner" },
 ];

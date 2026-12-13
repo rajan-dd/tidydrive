@@ -21,12 +21,22 @@ export interface OpsWant {
   /** Move: the Archive folder the folder picker opens on. */
   start?: number;
   /** After it was done: the page reads what changed, and lights these names. */
-  after?: (names: string[]) => void;
+  after?: (names: string[], action?: "copy" | "move") => void;
+  /** Copy or Move: the dialog offers the other one as well (a drop, a paste, F5 and F6). */
+  flip?: boolean;
+  /** Paste of a cut: what was cut is forgotten once it is moved. */
+  cut?: boolean;
 }
 
 /** A delete (03 section 6): what it is on, or why nothing can be deleted now. */
 export interface DeleteWant {
   things?: FileRef[];
+  /** Ticks on part of a folder (10 A): the engine takes the whole things around what was
+   *  unticked. */
+  pick?: FilesAsk["pick"];
+  /** "Take the second names out again" of this copy (planning AM): the server makes the Plan
+   *  from the copy's id; the page never holds the list. */
+  takeOut?: number;
   /** Why the dialog can only say no, in words ("" when there is something to delete). */
   why: string;
   words: string;
@@ -34,7 +44,21 @@ export interface DeleteWant {
   after?: () => void;
 }
 
+/** Rename many: the things, each with its name now. */
+export interface ManyWant {
+  items: { ref: FileRef; name: string }[];
+  /** After it ran: the page reads what changed, and lights these names. */
+  after?: (names: string[]) => void;
+}
+
 class Ops {
+  /** Rename many asked now; RenameMany.svelte shows its preview. */
+  many = $state<ManyWant | null>(null);
+
+  askMany(want: ManyWant) {
+    this.many = want;
+  }
+
   want = $state<OpsWant | null>(null);
   /** The delete asked now; DeleteDialog.svelte shows its Plan. */
   deleting = $state<DeleteWant | null>(null);
@@ -98,4 +122,15 @@ export function whyNot(chosen: Chosen | null, nothing: string): { move: string; 
 /** The ask of a move or a rename of what is chosen. */
 export function thingsOf(chosen: Chosen): Pick<OpsWant, "things" | "pick"> {
   return chosen.pick ? { pick: chosen.pick } : { things: chosen.things };
+}
+
+/** The ticked things of the Archive with their names, for Rename many; null when the ticks are
+ *  elsewhere or there are none. */
+export function namedTicks(): { ref: FileRef; name: string }[] | null {
+  void selection.version;
+  if (selection.count === 0 || selection.place !== "archive") return null;
+  return selection
+    .list()
+    .filter((x) => x.on && x.ref.id !== undefined)
+    .map((x) => ({ ref: archiveRef(x.ref.kind, x.ref.id!), name: x.ref.name }));
 }

@@ -69,7 +69,7 @@ impl Part {
         to: &[u8],
         step: &str,
     ) -> Result<(), Errno> {
-        disk::rename_new(dir, &self.name, to_dir, to, step)
+        disk::rename_new_known(dir, &self.name, to_dir, to, step, (self.dev, self.ino))
     }
 
     /// Takes the part-file away, only while its name still holds this very file (ruling M2).
@@ -77,4 +77,114 @@ impl Part {
     pub fn remove(&self, dir: &Folder) -> Result<bool, Errno> {
         disk::remove_own_part(dir, &self.name, self.dev, self.ino)
     }
+}
+
+/// What became of one file copied into a part-file by `copy_across`.
+pub enum Filled {
+    /// Written, fingerprinted as it was written, read back and found the same: the part-file
+    /// waits to be named (`Part::name_as`); `hash` is the BLAKE3 of what was read from the
+    /// source.
+    Whole { part: Part, hash: Vec<u8> },
+    /// Not copied, in plain words. The part-file was taken away again (`removed` says whether
+    /// its name still held it).
+    Bad {
+        part: Part,
+        removed: bool,
+        why: String,
+    },
+}
+
+/// The source's size and modified time as the file system says them now.
+fn size_and_time(fd: &OwnedFd) -> Result<(i64, i64), Errno> {
+    let st = rustix::fs::fstat(fd)?;
+    Ok((
+        st.st_size,
+        st.st_mtime
+            .saturating_mul(1_000_000_000)
+            .saturating_add(st.st_mtime_nsec as i64),
+    ))
+}
+
+/// Copies the open file `src` (as `from` says it is) into a new part-file `part_name` of
+/// `dir` (03 section 4, rules 2 and 3): the part-file is made with O_EXCL through disk.rs, and
+/// `noted` is called with its name, device and inode before a single byte goes into it (the
+/// journal's `making` line: after a stop, only such a line lets it be taken away). Each block
+/// read from the source is fingerprinted as it is written (`disk::NewFile`); the file gets the
+/// source's mode (without set-id or sticky bits) and modified time, is put on the disk, then
+/// read back: it counts only when its BLAKE3 equals what was read from the source, and the
+/// source's size and modified time were the same before and after the read. Otherwise the
+/// part-file is taken away and the words say why. An error that is not about this one file
+/// (the disk refused a write) also takes the part-file away, then is given back.
+pub fn copy_across(
+    src: &OwnedFd,
+    from: &Stat,
+    dir: &Folder,
+    part_name: Vec<u8>,
+    noted: impl FnOnce(&Part) -> Result<()>,
+) -> Result<Filled> {
+    let mut out = disk::new_file(dir, &part_name)
+        .map_err(|e| anyhow!("cannot make a part-file for the copy: {e}"))?;
+    let part = Part::made(part_name, &out.made());
+    if let Err(e) = noted(&part) {
+        let _ = part.remove(dir);
+        return Err(e);
+    }
+    let bad = |part: Part, why: &str| -> Result<Filled> {
+        let removed = part.remove(dir).unwrap_or(false);
+        Ok(Filled::Bad {
+            part,
+            removed,
+            why: why.to_string(),
+        })
+    };
+    let fail = |part: &Part, e: anyhow::Error| -> anyhow::Error {
+        let _ = part.remove(dir);
+        e
+    };
+    let before = match size_and_time(src) {
+        Ok(b) => b,
+        Err(e) => return Err(fail(&part, anyhow!("cannot look at the source: {e}"))),
+    };
+    if before != (from.size, from.mtime_ns) {
+        return bad(part, "it changed after it was counted");
+    }
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut at: u64 = 0;
+    loop {
+        let got = match rustix::io::pread(src, &mut buf, at) {
+            Ok(n) => n,
+            Err(Errno::INTR) => continue,
+            Err(e) => return Err(fail(&part, anyhow!("cannot read the source: {e}"))),
+        };
+        if got == 0 {
+            break;
+        }
+        if let Err(e) = out.write(&buf[..got]) {
+            return Err(fail(&part, anyhow!("cannot write the copy: {e}")));
+        }
+        at += got as u64;
+    }
+    let after = match size_and_time(src) {
+        Ok(a) => a,
+        Err(e) => return Err(fail(&part, anyhow!("cannot look at the source: {e}"))),
+    };
+    if after != before || at as i64 != before.0 {
+        drop(out);
+        return bad(part, "it changed while it was copied");
+    }
+    let hash = match out.finish(from.mode, Some(from.mtime_ns)) {
+        Ok(h) => h,
+        Err(e) => return Err(fail(&part, anyhow!("cannot finish the copy: {e}"))),
+    };
+    // Read back what is on the disk now: this very file, the same fingerprint.
+    let back = part.open(dir).and_then(|fd| disk::hash_open(&fd));
+    let same = matches!(&back, Ok((got, st)) if part.read_back_as(got, Some(st.ino), &hash))
+        && !super::failpoint::fails("files_read_back");
+    if !same {
+        return bad(
+            part,
+            "the copy did not read back the same as the original, so it was taken away again",
+        );
+    }
+    Ok(Filled::Whole { part, hash })
 }

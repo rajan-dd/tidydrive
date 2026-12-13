@@ -252,6 +252,8 @@ impl Engine {
         };
         let text = match renamed {
             Ok(()) => {
+                // Test builds only: a stop right after the rename, before what follows it.
+                crate::safe::failpoint::hit("merge_renamed");
                 // "renamed" is written only after what follows the rename, so a stop in between
                 // does it again (both steps can be done twice without harm).
                 self.note_rename(&keep, &new_path)?;
@@ -271,11 +273,16 @@ impl Engine {
                 }
             }
             Err(why) => {
+                let text = format!(
+                    "{} could not be renamed to {new_name}{}. The merge stands under the old name.",
+                    shown(&keep),
+                    why.trim_end_matches('.')
+                );
+                // For the job's end words and its card (UI review of round 2, MUST 2).
                 result["renameSkipped"] = json!(true);
-                format!(
-                    "{} could not be renamed to {new_name}{why}. The merge stands under the old name.",
-                    shown(&keep)
-                )
+                result["renameSkippedTo"] = json!(new_name);
+                result["renameSkippedWhy"] = json!(text);
+                text
             }
         };
         self.set_result(conn, id, &result)?;
@@ -323,7 +330,8 @@ impl Engine {
             if [Some(keep.clone()), now]
                 .into_iter()
                 .flatten()
-                .any(|p| seen.hidden_for_me(&p) || holds_hidden(&seen, &p))
+                // holds_hidden covers hidden and below-hidden too (code review of the hotfix, NIT E).
+                .any(|p| holds_hidden(&seen, &p))
             {
                 return Err(Refusal::not_allowed(format!(
                     "This folder is hidden from family by a setting now, so only {} can undo this merge. Nothing was changed.",

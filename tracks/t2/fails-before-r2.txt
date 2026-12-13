@@ -1,0 +1,65 @@
+   Compiling tidydrive v0.1.0 (/home/claude/work/tidydrive-t2)
+    Finished `test` profile [unoptimized] target(s) in 3.77s
+     Running tests/second_names_drive.rs (/home/claude/work/td-ops/target-tracks/t2/debug/deps/second_names_drive-2b4ff39aabbd3153)
+
+running 6 tests
+test g_must1_r2_no_record_and_its_folder_there_works ... FAILED
+test g_must1_r2_no_record_and_its_folder_gone_is_refused_and_never_made ... FAILED
+test g_must2_a_maker_who_is_not_family_any_more_is_refused ... FAILED
+test g_must1_r2_no_record_and_another_folder_is_refused ... FAILED
+test g_must2_lists_of_a_family_copy_follow_her_view_when_the_owner_asks ... FAILED
+test should3_a_forgotten_copy_s_record_of_made_files_goes_with_it ... FAILED
+
+failures:
+
+---- g_must1_r2_no_record_and_its_folder_there_works stdout ----
+
+thread 'g_must1_r2_no_record_and_its_folder_there_works' (1705774) panicked at tests/second_names_drive.rs:1032:5:
+assertion `left == right` failed: {"error":"The folder at the place of this copy is not the folder this copy made: it was replaced outside TidyDrive. No second name was made."}
+  left: 409
+ right: 200
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- g_must1_r2_no_record_and_its_folder_gone_is_refused_and_never_made stdout ----
+
+thread 'g_must1_r2_no_record_and_its_folder_gone_is_refused_and_never_made' (1705773) panicked at tests/second_names_drive.rs:1051:5:
+assertion `left == right` failed: {"id":2,"ok":true}
+  left: 200
+ right: 409
+
+---- g_must2_a_maker_who_is_not_family_any_more_is_refused stdout ----
+
+thread 'g_must2_a_maker_who_is_not_family_any_more_is_refused' (1705775) panicked at tests/second_names_drive.rs:839:5:
+assertion `left == right` failed: {"id":2,"ok":true}
+  left: 200
+ right: 409
+
+---- g_must1_r2_no_record_and_another_folder_is_refused stdout ----
+
+thread 'g_must1_r2_no_record_and_another_folder_is_refused' (1705772) panicked at tests/second_names_drive.rs:1089:5:
+{"error":"The folder at the place of this copy is not the folder this copy made: it was replaced outside TidyDrive. No second name was made."}
+
+---- g_must2_lists_of_a_family_copy_follow_her_view_when_the_owner_asks stdout ----
+
+thread 'g_must2_lists_of_a_family_copy_follow_her_view_when_the_owner_asks' (1705776) panicked at tests/second_names_drive.rs:819:5:
+never named into her folder
+
+---- should3_a_forgotten_copy_s_record_of_made_files_goes_with_it stdout ----
+
+thread 'should3_a_forgotten_copy_s_record_of_made_files_goes_with_it' (1705777) panicked at tests/second_names_drive.rs:1136:5:
+assertion `left == right` failed
+  left: [901, 902]
+ right: [902]
+
+
+failures:
+    g_must1_r2_no_record_and_another_folder_is_refused
+    g_must1_r2_no_record_and_its_folder_gone_is_refused_and_never_made
+    g_must1_r2_no_record_and_its_folder_there_works
+    g_must2_a_maker_who_is_not_family_any_more_is_refused
+    g_must2_lists_of_a_family_copy_follow_her_view_when_the_owner_asks
+    should3_a_forgotten_copy_s_record_of_made_files_goes_with_it
+
+test result: FAILED. 0 passed; 6 failed; 0 ignored; 0 measured; 17 filtered out; finished in 11.54s
+
+error: test failed, to rerun pass `--test second_names_drive`

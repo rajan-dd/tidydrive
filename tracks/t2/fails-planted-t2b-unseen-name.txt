@@ -1,0 +1,22 @@
+   Compiling tidydrive v0.1.0 (/home/claude/work/tidydrive-t2)
+    Finished `test` profile [unoptimized] target(s) in 14.90s
+     Running tests/delete_rules.rs (/home/claude/work/td-ops/target-tracks/t2/debug/deps/delete_rules-1ca3cd173037e17b)
+
+running 1 test
+test f6_another_name_the_scan_never_saw_refuses_the_plan ... FAILED
+
+failures:
+
+---- f6_another_name_the_scan_never_saw_refuses_the_plan stdout ----
+
+thread 'f6_another_name_the_scan_never_saw_refuses_the_plan' (1771465) panicked at tests/delete_rules.rs:302:43:
+called `Result::unwrap_err()` on an `Ok` value: PlanAnswer { id: "cae501e3d43a627ba0174e3a8676c7e0", expires: 1797114469, body: PlanBody { by: "owner", only_copy: true, retention_days: -1, needs_dialog: true, button: "Move 1 file to the Safe Bin", groups: [PlanGroup { group: 0, kind: "file", hash: "", confidence: "only", extras: [Thing { path: "53706172652f756e7365656e2e747874", kind: "file", size: 3000, mtime_ns: 1500000240000000000, dev: 2049, ino: 55392, files: 1, bytes: 3000, role: "only" }], keepers: [] }], files: 1, bytes: 3000, folders: 0, left_out: [], ask: "things", typed: true, typed_why: "It is one of your first three moves.", folder: None, kept_in: [], chosen: ["53706172652f756e7365656e2e747874"], notes: [], labels: Some("af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"), facts: [ChosenFact { path: "53706172652f756e7365656e2e747874", folder: false, dev: 2049, ino: 55392, size: Some(3000), mtime_ns: Some(1500000240000000000), role: "only", extras: 0 }], lines: Lines { many: false, only_many: false, big: false }, names: [NamesFact { dev: 2049, ino: 55392, size: 3000, nlink: 2, inside: ["53706172652f756e7365656e2e747874"], outside: [] }] }, text: "1 file (3.00 KB) can go to the Safe Bin, kept until you delete it." }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    f6_another_name_the_scan_never_saw_refuses_the_plan
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.06s
+
+error: test failed, to rerun pass `--test delete_rules`

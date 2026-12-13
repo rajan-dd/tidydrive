@@ -6,9 +6,14 @@
   import { hexKey, selection } from "../selection.svelte";
   import { LABELS } from "../words";
   import Icon from "./Icon.svelte";
+  import { dropOn } from "../rowacts";
+  import type { Dragging } from "../dnd";
+  import type { FileRef } from "../api";
 
   // With `pick` the folders are choices; without it they are links to the folder view.
-  let { current = 0, pick, go, withPlaces = false, goPlace, ticks = false }: {
+  let { current = 0, pick, go, withPlaces = false, goPlace, ticks = false, drop }: {
+    /** A drop on a folder of the tree: the page opens its dialog (05 section 2.5). */
+    drop?: (d: Dragging, action: "copy" | "move", to: FileRef) => void;
     current?: number;
     pick?: (dir: number, path: string) => void;
     /** Instead of a link: what choosing a folder does. */
@@ -101,7 +106,7 @@
       <span class="name" title={node.name}>{node.name}</span>
     </label>
   {:else}
-    <a class="node" href={`#/by-folder/${node.id}`} onclick={(e) => { if (go) { e.preventDefault(); go(node.id); } }} aria-current={node.id === current ? "page" : undefined}><span class="only-slot">{#if node.only}<span class="only-mark" title="Everything inside is an only copy"><Icon name="one" /><span class="offscreen">Everything inside is an only copy.</span></span>{/if}</span><span class="name" title={node.name}>{node.name}</span></a>
+    <a class="node" href={`#/by-folder/${node.id}`} onclick={(e) => { if (go) { e.preventDefault(); go(node.id); } }} aria-current={node.id === current ? "page" : undefined} {@attach dropOn(() => (drop ? { place: "archive", id: `d${node.id}` } : null), (d, a, to) => drop?.(d, a, to))}><span class="only-slot">{#if node.only}<span class="only-mark" title="Everything inside is an only copy"><Icon name="one" /><span class="offscreen">Everything inside is an only copy.</span></span>{/if}</span><span class="name" title={node.name}>{node.name}</span></a>
   {/if}
   {#if node.label}<span class={["dot", LABELS[node.label].tone]} title={LABELS[node.label].name}><Icon name={LABELS[node.label].icon} /><span class="offscreen">{LABELS[node.label].name}</span></span>{/if}
   {#if node.leave}<span class="dot leave" title={`Left alone: ${node.leave}`}><Icon name="leave" /><span class="offscreen">Left alone</span></span>{/if}
@@ -138,7 +143,7 @@
         {:else}
           <span class="leaf"></span>
         {/if}
-        <span class="line">{@render tickBox(place, hexKey(node.rel), { rel: node.rel, name: node.name })}<button class="node bare" onclick={() => goPlace?.(place, node.rel)}><span class="only-slot"></span><span class="name" title={node.name}>{node.name}</span></button></span>
+        <span class="line">{@render tickBox(place, hexKey(node.rel), { rel: node.rel, name: node.name })}<button class="node bare" onclick={() => goPlace?.(place, node.rel)} {@attach dropOn(() => (drop ? { place, rel: node.rel } : null), (d, a, to) => drop?.(d, a, to))}><span class="only-slot"></span><span class="name" title={node.name}>{node.name}</span></button></span>
       </li>
     {/each}
   </ul>
@@ -153,7 +158,7 @@
           <summary aria-label="Folders in the Archive"><Icon name="next" /></summary>
           {@render level(0, "")}
         </details>
-        <span class="line"><a class="node top" href="#/panels" onclick={(e) => { e.preventDefault(); go?.(0); }}><Icon name="home" /><span class="name">{places.name("archive")}</span></a></span>
+        <span class="line"><a class="node top" href="#/panels" onclick={(e) => { e.preventDefault(); go?.(0); }} {@attach dropOn(() => (drop ? { place: "archive", id: "d0" } : null), (d, a, to) => drop?.(d, a, to))}><Icon name="home" /><span class="name">{places.name("archive")}</span></a></span>
       </li>
       {#each drives as d (d.id)}
         <li>
@@ -162,7 +167,7 @@
             {#if driveOpen[`${d.id}|`]}{@render driveLevel(d.id, "")}{/if}
           </details>
           <span class="line">
-            <button class="node bare top" onclick={() => goPlace?.(d.id, "")}><Icon name="drive" /><span class="name" title={d.name}>{d.name}</span></button>
+            <button class="node bare top" onclick={() => goPlace?.(d.id, "")} {@attach dropOn(() => (drop ? { place: d.id, rel: "" } : null), (dd, a, to) => drop?.(dd, a, to))}><Icon name="drive" /><span class="name" title={d.name}>{d.name}</span></button>
             {#if !d.writable}<span class="dot" title="Read-only: TidyDrive only reads this drive"><Icon name="lock" /><span class="offscreen">Read-only</span></span>{/if}
           </span>
         </li>

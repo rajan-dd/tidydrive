@@ -1,10 +1,16 @@
 <script lang="ts">
   import { untrack } from "svelte";
+  import { goTakesFocus, type FocusAt } from "../dialogs";
   import { key } from "../keytable";
-  import { get, hexOf, problemText, send, type FileRef, type FilesDone, type FilesPlan, type Me, type TreeAnswer } from "../api";
+  import { get, hexOf, problemText, send, type FileJob, type FileRef, type FilesDone, type FilesPlan, type Me, type TakenChoice, type TreeAnswer } from "../api";
   import { ops, archiveRef, type OpsWant } from "../ops.svelte";
+  import { asksTaken, clashWords, DEFAULT_TAKEN, FILE_CHOICES, FOLDER_CHOICES, spaceWords, splitClashes } from "../clashes";
+  import { fjobs, follow, stop } from "../filejobs.svelte";
+  import { endLine, isLive, sentenceOf, stopLabel, titleOf } from "../jobwords";
+  import { size } from "../words";
   import FolderPick from "./FolderPick.svelte";
   import Icon, { type IconName } from "./Icon.svelte";
+  import JobMeter from "./JobMeter.svelte";
 
   // One dialog for the file actions of this version (05 section 3): the name box of Rename,
   // New folder and New file, and Move with the folder it goes into. The engine makes the Plan
@@ -29,15 +35,27 @@
   let problem = $state("");
   let busy = $state(false);
   // svelte-ignore state_referenced_locally
-  let picking = $state(want.action === "move" && !want.to);
+  let picking = $state((want.action === "move" || want.action === "copy") && !want.to);
+  // Copy or Move: which one the dialog is for now (a drop, a paste, F5 and F6 may flip it).
+  // svelte-ignore state_referenced_locally
+  let mode = $state<"copy" | "move">(want.action === "copy" ? "copy" : "move");
+  // The file-exists question of a copy: asked of the engine in every Plan.
+  let taken = $state<TakenChoice>({ ...DEFAULT_TAKEN });
+  // The job a copy started: the dialog then shows its progress, and may be closed meanwhile.
+  let job = $state<FileJob | null>(null);
+  let jobId = $state<number | null>(null);
+  let listed = $state(false);
 
-  const naming = $derived(want.action !== "move");
+  const naming = $derived(want.action !== "move" && want.action !== "copy");
   const TITLE: Record<OpsWant["action"], [IconName, string]> = {
     rename: ["pencil", "Rename"],
     new_folder: ["folder", "New folder"],
     new_file: ["file", "New file"],
     move: ["next", "Move"],
+    copy: ["copies", "Copy"],
   };
+  const title = $derived(naming ? TITLE[want.action] : TITLE[mode]);
+  const clashes = $derived(splitClashes(plan?.clashes));
 
   $effect(() => {
     if (!picking) dialog?.showModal();
@@ -70,7 +88,18 @@
   // Move: Enter presses the main button, as its chip and the help say (UI review 3a U1), so
   // the focus is there once the Plan is.
   $effect(() => {
-    if (!naming && plan && go && !go.disabled) go.focus();
+    if (naming || !plan || !go || go.disabled) return;
+    // Not while a choice of the Plan is being made with the keys.
+    const on = document.activeElement;
+    // Also from the Copy/Move chips, which showModal focuses first: Enter presses the main
+    // button, never a chip (UI review of group 2, MUST 2).
+    const at: FocusAt =
+      on === document.body ? "body"
+      : on === dialog ? "dialog"
+      : !dialog?.contains(on) ? "outside"
+      : on instanceof HTMLElement && on.closest(".modes") !== null ? "chip"
+      : "field";
+    if (goTakesFocus(at)) go.focus();
   });
 
   function close() {
@@ -89,7 +118,8 @@
       const p = await send<FilesPlan>(
         "/api/files/plan",
         {
-          action: want.action,
+          action: naming ? want.action : mode,
+          ...(!naming && mode === "copy" ? { taken } : {}),
           ...(want.pick ? { pick: want.pick } : want.things ? { things: want.things } : {}),
           ...(to ? { to } : {}),
           ...(naming ? { name: hexOf(name) } : {}),
@@ -107,12 +137,28 @@
     }
   }
 
+  /** A copy job ended (or was stopped): its words are the last action's, with its Undo. */
+  function ended(j: FileJob) {
+    job = j;
+    ops.last = { text: j.message || sentenceOf(j), seq: j.seq };
+    want.after?.(touched(), naming ? undefined : mode);
+  }
+
   async function run(p: FilesPlan) {
     busy = true;
     try {
-      const out = await send<FilesDone>("/api/files/run", { id: p.id, confirm: p.button });
+      // The Plan's lines are shown in this dialog before any press of its button (UI review of
+      // group 2, MUST 1: the server refuses a Plan that needs its dialog without this).
+      const out = await send<FilesDone>("/api/files/run", { id: p.id, confirm: p.button, shown: true });
+      if (out.job !== undefined) {
+        // A job: the dialog stays and shows how it goes; closing it leaves the job running.
+        jobId = out.job;
+        follow(out.job, ended);
+        busy = false;
+        return;
+      }
       ops.last = { text: out.text, seq: out.seq };
-      want.after?.(touched());
+      want.after?.(touched(), naming ? undefined : mode);
       dialog?.close();
     } catch (e) {
       problem = problemText(e);
@@ -141,21 +187,37 @@
     }
   }
 
-  // Move: a new Plan whenever the folder it goes into changes.
+  // The job shown follows the one poller (filejobs.svelte.ts).
   $effect(() => {
-    if (naming || !to) return;
+    const live = fjobs.live;
+    if (jobId !== null && live && live.id === jobId) job = live;
+  });
+
+  // Copy or Move: a new Plan whenever the folder it goes into, the choice of the two, or what
+  // to do with a name that is taken, changes.
+  $effect(() => {
+    if (naming || !to || jobId !== null) return;
+    void mode;
+    void taken.file;
+    void taken.folder;
     void makePlan();
   });
+
+  async function stopJob() {
+    if (jobId === null) return;
+    const why = await stop(jobId);
+    if (why) problem = why;
+  }
 </script>
 
 {#if picking}
   <FolderPick
     {me}
     start={want.start ?? 0}
-    title={`Move ${want.words} into which folder?`}
-    note="Nothing moves until you press the button of the Plan."
+    title={`${mode === "copy" ? "Copy" : "Move"} ${want.words} into which folder?`}
+    note="Nothing happens until you press the button of the Plan."
     fresh={false}
-    word="Move into"
+    word={mode === "copy" ? "Copy into" : "Move into"}
     done={(p) => {
       to = archiveRef("folder", p.dir);
       toWords = p.shown;
@@ -169,7 +231,7 @@
 {:else}
   <dialog bind:this={dialog} onclose={close} closedby="any" aria-labelledby="ops-title">
     <form onsubmit={submit}>
-      <h1 id="ops-title"><Icon name={TITLE[want.action][0]} />{TITLE[want.action][1]}</h1>
+      <h1 id="ops-title"><Icon name={title[0]} />{title[1]}</h1>
       {#if naming}
         <p class="small muted">{want.action === "rename" ? `Rename ${want.words}. The name must be free in its folder.` : `In ${toWords || "the folder shown"}.`}</p>
         <label class="field">
@@ -179,15 +241,61 @@
         {#if plan && planned === name && plan.needsDialog && plan.lines.length}
           <ul class="plain small-list">{#each plan.lines as l, i (i)}<li>{l}</li>{/each}</ul>
         {/if}
+      {:else if jobId !== null}
+        {#if job}
+          <p class="lead-in"><b>{titleOf(job)}</b></p>
+          <JobMeter {job} />
+          {#if sentenceOf(job)}<p class="fine" role="status">{sentenceOf(job)}</p>{/if}
+          {#if job.state === "done" || job.state === "stopped"}
+            {@const end = endLine(job)}
+            {#if end.text || end.lists}
+              <p class="muted fine">{end.text}{#if end.lists}<a href="#/jobs" onclick={() => dialog?.close()}>See the lists on the Jobs page</a>{/if}</p>
+            {/if}
+          {/if}
+        {:else}
+          <p class="muted" role="status">Starting…</p>
+        {/if}
       {:else}
+        {#if want.flip}
+          <div class="modes" role="group" aria-label="Copy or move">
+            <button type="button" class={["chip-button", mode === "copy" && "on"]} aria-pressed={mode === "copy"} onclick={() => { mode = "copy"; plan = null; }}><Icon name="copies" />Copy</button>
+            <button type="button" class={["chip-button", mode === "move" && "on"]} aria-pressed={mode === "move"} onclick={() => { mode = "move"; plan = null; }}><Icon name="next" />Move</button>
+          </div>
+        {/if}
         <p class="lead-in">
-          Move <b>{want.words}</b> to: <b class="path">{toWords || "…"}</b>
+          {mode === "copy" ? "Copy" : "Move"} <b>{want.words}</b> to: <b class="path">{toWords || "…"}</b>
           <button type="button" class="small quiet" onclick={() => (picking = true)}><Icon name="folder" />Change…</button>
         </p>
         {#if plan}
+          {#if mode === "copy" && asksTaken(plan)}
+            <fieldset class="taken">
+              <legend>Some names are taken there</legend>
+              {#if clashes.files.length}
+                <div role="radiogroup" aria-label="A file whose name is taken">
+                  {#each FILE_CHOICES as c (c.value)}
+                    <label class="choice-line"><input type="radio" name="taken-file" value={c.value} checked={taken.file === c.value} onchange={() => (taken.file = c.value)} />{c.label}</label>
+                  {/each}
+                </div>
+              {/if}
+              {#if clashes.folders.length}
+                <div role="radiogroup" aria-label="A folder whose name is taken">
+                  {#each FOLDER_CHOICES as c (c.value)}
+                    <label class="choice-line"><input type="radio" name="taken-folder" value={c.value} checked={taken.folder === c.value} onchange={() => (taken.folder = c.value)} />{c.label}</label>
+                  {/each}
+                </div>
+              {/if}
+              <p class="muted fine">A file with the same content that is there already is never copied again.</p>
+              <button type="button" class="small quiet" aria-expanded={listed} onclick={() => (listed = !listed)}>{listed ? "Hide the names" : `Show the ${plan.clashes!.length.toLocaleString("en-GB")} names`}</button>
+              {#if listed}
+                <ul class="plain small-list">{#each plan.clashes! as c, i (i)}<li>{clashWords(c)}</li>{/each}</ul>
+              {/if}
+            </fieldset>
+          {/if}
           <ul class="plain small-list">
             {#each plan.lines as l, i (i)}<li>{l}</li>{/each}
-            <li class="muted">A move inside the Archive is a rename: it is instant, and Undo puts it back.</li>
+            {#if mode === "move" && plan.instant}<li class="muted">A move inside the Archive is a rename: it is instant, and Undo puts it back.</li>{/if}
+            {#if mode === "move" && !plan.instant}<li class="muted">It runs as a job, one thing at a time: Jobs shows how far it is, and it can be stopped there. Undo moves back what it moved.</li>{/if}
+            {#if mode === "copy" && plan.free !== undefined}<li class="muted">{spaceWords(plan, size)}</li>{/if}
           </ul>
         {:else if !problem}
           <p class="muted" role="status">Making the Plan…</p>
@@ -195,11 +303,20 @@
       {/if}
       {#if problem}<p class="notice" role="alert">{problem}</p>{/if}
       <div class="buttons end">
-        <button type="button" class="quiet" data-key={key("dialog-close")} onclick={() => dialog?.close()}>Cancel</button>
-        {#if naming}
-          <button bind:this={go} data-key={key("dialog-go")} disabled={busy || !name}><Icon name={TITLE[want.action][0]} />{busy ? "Working…" : plan && planned === name && plan.needsDialog ? plan.button : want.action === "rename" ? "Rename" : want.action === "new_folder" ? "Make the folder" : "Make the file"}</button>
+        {#if jobId !== null}
+          {#if !job || isLive(job)}
+            <button type="button" class="quiet" disabled={!job || job.state === "stopping"} onclick={stopJob}><Icon name="close" />{job?.state === "stopping" ? "Stopping…" : job?.state === "waiting" ? "Stop" : job ? stopLabel(job) : "Stop"}</button>
+            <button type="button" data-key={key("dialog-close")} onclick={() => dialog?.close()}>Close: it goes on</button>
+          {:else}
+            <button type="button" data-key={key("dialog-close")} onclick={() => dialog?.close()}><Icon name="check" />Done</button>
+          {/if}
         {:else}
-          <button bind:this={go} data-key={key("dialog-go")} disabled={busy || !plan || !!plan.problem} title={plan?.problem || undefined}><Icon name="next" />{busy ? "Moving…" : (plan?.button ?? "Move")}</button>
+          <button type="button" class="quiet" data-key={key("dialog-close")} onclick={() => dialog?.close()}>Cancel</button>
+          {#if naming}
+            <button bind:this={go} data-key={key("dialog-go")} disabled={busy || !name}><Icon name={title[0]} />{busy ? "Working…" : plan && planned === name && plan.needsDialog ? plan.button : want.action === "rename" ? "Rename" : want.action === "new_folder" ? "Make the folder" : "Make the file"}</button>
+          {:else}
+            <button bind:this={go} data-key={key("dialog-go")} disabled={busy || !plan || !!plan.problem} title={plan?.problem || undefined}><Icon name={title[0]} />{busy ? (mode === "copy" ? "Starting…" : "Moving…") : (plan?.button ?? (mode === "copy" ? "Copy" : "Move"))}</button>
+          {/if}
         {/if}
       </div>
     </form>
@@ -210,4 +327,9 @@
   dialog { width: min(34rem, calc(100vw - 2rem)); }
   .lead-in { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; margin: 0.4rem 0; }
   .path { overflow-wrap: anywhere; }
+  .modes { display: flex; gap: 0.4rem; margin: 0.2rem 0 0.4rem; }
+  .taken { border: 1px solid var(--line); border-radius: 10px; padding: 0.5rem 0.75rem; margin: 0.5rem 0; }
+  .taken legend { padding: 0 0.3rem; font-weight: 600; font-size: 0.9rem; }
+  .choice-line { display: flex; align-items: center; gap: 0.5rem; min-height: 2rem; }
+  .taken p { margin: 0.3rem 0; }
 </style>

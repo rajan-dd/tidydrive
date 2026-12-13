@@ -507,6 +507,32 @@ export interface MovePlan {
   notes?: string[];
   /** A delete: what of it goes as an only copy. */
   onlyCopies?: { files: number; bytes: number } | null;
+  /** A delete: how many things it moves in all (`items` lists at most the first 100). */
+  itemsCount?: number;
+  /** A take-out of second names (planning AM): how many go, and how many are not that file any
+   *  more and stay. */
+  count?: number;
+  gone?: number;
+}
+
+/** The press of a big delete: it runs as a delete job (T1b-1). */
+export interface DeleteJobStarted {
+  job: number;
+  text: string;
+}
+
+/** A file job as GET /api/files/jobs/{id} gives it (the part a delete job's dialog shows). */
+export interface FileJobView {
+  id: number;
+  action: string;
+  state: "waiting" | "running" | "stopping" | "done" | "stopped" | "failed";
+  files: number;
+  bytes: number;
+  doneFiles: number;
+  doneBytes: number;
+  skipped: number;
+  message: string;
+  seq: number | null;
 }
 
 export interface MoveOutcome {
@@ -554,12 +580,29 @@ export interface FileRef {
 
 /** What `/api/files/plan` is asked. */
 export interface FilesAsk {
-  action: "new_folder" | "new_file" | "rename" | "move";
+  action: "new_folder" | "new_file" | "rename" | "move" | "copy";
   things?: FileRef[];
   pick?: { base: FileRef; include: FileRef[]; exclude: FileRef[] };
   to?: FileRef;
   /** Hex of the name. */
   name?: string;
+  /** Copy: what to do when a name is taken there (T1a route shapes, 1). */
+  taken?: TakenChoice;
+}
+
+/** The two choices of the file-exists question: a file at a taken name, a folder at one. */
+export interface TakenChoice {
+  file: "number" | "leave";
+  folder: "number" | "inside";
+}
+
+/** One name that is taken in the folder a copy goes into. `as` is what it arrives as; null when
+ *  it is left out. `inside`: a folder that is put inside the existing one. */
+export interface Clash {
+  name: string;
+  folder: boolean;
+  as: string | null;
+  inside?: boolean;
 }
 
 export interface FilesPlan {
@@ -577,12 +620,58 @@ export interface FilesPlan {
   problem: string;
   leftOut: string[];
   expires: number;
+  /** Copy only: free space there, and whether it is enough (plus 1 GiB). */
+  free?: number;
+  enough?: boolean;
+  /** Copy only: the choice the Plan was made with, and every name that is taken. */
+  taken?: TakenChoice;
+  clashes?: Clash[];
 }
 
 export interface FilesDone {
   ok: boolean;
   text: string;
   seq: number | null;
+  /** A job started (a copy): follow it at /api/files/jobs/{id}. */
+  job?: number;
+}
+
+export type FileJobState = "waiting" | "running" | "stopping" | "done" | "failed" | "stopped";
+
+/** A file job (T1a route shapes, 3): the list answer, and with `?lists=1` also `lists`. */
+export interface FileJob {
+  id: number;
+  action: string;
+  by: string;
+  state: FileJobState;
+  step: "count" | "snapshot" | "copy" | "check" | "bin" | "index" | "end" | "";
+  from: string[];
+  to: string;
+  files: number;
+  bytes: number;
+  doneFiles: number;
+  doneBytes: number;
+  skipped: number;
+  message: string;
+  waitingFor?: string;
+  seq: number | null;
+  canUndo: boolean;
+  undoWhy: string;
+  /** The History line this job undoes, when it is an Undo that runs as a job. */
+  undoOf?: number | null;
+  started: number | null;
+  finished: number | null;
+  lists?: JobLists;
+}
+
+export interface JobLists {
+  copied: { from: string; to: string; size: number; hash: string }[];
+  skipped: { from: string; to: string; size: number; result: "there" | "left"; why: string }[];
+  /** The page: where it starts, how many lines of each the server used (at most 5000), and the
+   *  full lengths of both lists. */
+  offset: number;
+  limit: number;
+  total: { copied: number; skipped: number };
 }
 
 export interface RestorePoint {
@@ -680,6 +769,12 @@ export interface Roll {
   chiefMainDir: number | null;
   mainOf: string | null;
   partOfCopy: boolean;
+  /** Files with no copy elsewhere but another name of themselves elsewhere (second names). */
+  names?: number;
+  namesBytes?: number;
+  namedMain?: number;
+  /** Nothing is lost if this folder goes: every file has a copy, a second name, or both elsewhere. */
+  noLoss?: "copies" | "names" | "both" | null;
 }
 
 export interface TreeNode {
@@ -719,6 +814,9 @@ export interface TreeFile {
   state: "only" | "main" | "copy" | "unchecked" | "empty" | "binned";
   where: string | null;
   whereDir: number | null;
+  /** Another name of this very file (a second name), when there is one the person may see. */
+  secondName?: string | null;
+  secondNameDir?: number | null;
 }
 
 export type TreeRow = (TreeNode & { kind: "folder" }) | TreeFile;
@@ -865,7 +963,10 @@ export interface CopyJob {
   id: number;
   kind: "gather" | "merge";
   by: string;
-  state: "planned" | "waiting" | "running" | "done" | "failed";
+  /** "queued": waits its turn. "parked": its copies are made; it waits for a scan it shares
+   *  with the merge after it. "skipped": its folders changed before its turn. "stopped": taken
+   *  out of the queue before it began. */
+  state: "planned" | "waiting" | "running" | "queued" | "parked" | "done" | "failed" | "skipped" | "stopped";
   step: CopyStep;
   source: string;
   target: string;
@@ -873,6 +974,8 @@ export interface CopyJob {
   sourceName: string;
   targetName: string;
   newName: string | null;
+  renameSkipped?: boolean;
+  renameSkippedTo?: string | null;
   files: number;
   bytes: number;
   doneFiles: number;
@@ -885,6 +988,22 @@ export interface CopyJob {
   batch: string | null;
   undone: boolean;
   renamed: string | null;
+  /** Its place in the queue while it is not over: 1 is the one going on (the owner only). */
+  place?: number;
+  /** Not over: going on, or waiting its turn. */
+  live?: boolean;
+  /** The scan, while its step "Scan again" runs. */
+  scan?: CopyScan | null;
+}
+
+export interface CopyScan {
+  phase: string;
+  folders: number;
+  files: number;
+  filesLeft: number;
+  bytesRead: number;
+  bytesTotal: number;
+  started: number;
 }
 
 export interface MainChoice {

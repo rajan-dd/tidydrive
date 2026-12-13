@@ -90,7 +90,8 @@ impl Place {
     pub fn scan_with(&self, config: &Config, gate: &Gate) -> Connection {
         let mut conn = db::open(&config.db_path()).unwrap();
         let root = scan::root_id(&conn, config).unwrap();
-        scan::groups::refresh_hidden(&mut conn, root, &config.root.hidden_prefixes).unwrap();
+        let hidden = db::hidden_now(&conn, &config.root.hidden_prefixes).unwrap();
+        scan::groups::refresh_hidden(&mut conn, root, &hidden).unwrap();
         let run = scan::begin(&conn, config).unwrap();
         scan::run(conn, config, gate, run).unwrap();
         db::open(&config.db_path()).unwrap()

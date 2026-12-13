@@ -58,7 +58,7 @@ pub(super) fn part_way(plan: &Plan, who_name: &str, done: &[Done], why: &str) ->
     let first = done.first();
     match (plan.undo_of.is_some(), plan.action) {
         (true, action) => {
-            let of = if action == Action::Rename {
+            let of = if matches!(action, Action::Rename | Action::RenameMany) {
                 "rename"
             } else {
                 "move"
@@ -86,6 +86,18 @@ pub(super) fn part_way(plan: &Plan, who_name: &str, done: &[Done], why: &str) ->
             (
                 format!(
                     "{who_name} moved part of it: {did} ({names}); then it stopped: {why}. What was done can be undone."
+                ),
+                format!(
+                    "{}; then it stopped: {why}. What was done can be undone from History.",
+                    capital(&did)
+                ),
+            )
+        }
+        (false, Action::RenameMany) => {
+            let did = format!("{k} of {} renamed", count(n as i64, "thing", "things"));
+            (
+                format!(
+                    "{who_name} renamed part of them: {did} ({names}); then it stopped: {why}. What was done can be undone."
                 ),
                 format!(
                     "{}; then it stopped: {why}. What was done can be undone from History.",

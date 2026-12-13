@@ -1,0 +1,60 @@
+   Compiling tidydrive v0.1.0 (/home/claude/work/tidydrive-t2)
+    Finished `test` profile [unoptimized] target(s) in 4.10s
+     Running tests/second_names_drive.rs (/home/claude/work/td-ops/target-tracks/t2/debug/deps/second_names_drive-2b4ff39aabbd3153)
+
+running 8 tests
+test g_must1_a_made_folder_gone_or_another_refuses_and_is_never_made_again ... FAILED
+test e_must3_a_second_equal_file_of_the_drive_becomes_a_second_name_of_the_first ... FAILED
+test e2_must4_a_changed_only_candidate_leaves_the_file_out_with_the_reason ... ok
+test e2_must4_a_changed_archive_file_is_passed_over_for_the_next_one ... ok
+test e9_should6_a_names_copy_where_nothing_arrives_makes_no_folder ... FAILED
+test g_must1_a_picked_folder_is_found_again_by_its_id_or_refused ... FAILED
+test e_must3_a_made_file_changed_since_is_never_named ... ok
+test g_must2_lists_of_a_family_copy_follow_her_view_when_the_owner_asks ... FAILED
+
+failures:
+
+---- g_must1_a_made_folder_gone_or_another_refuses_and_is_never_made_again stdout ----
+
+thread 'g_must1_a_made_folder_gone_or_another_refuses_and_is_never_made_again' (1684796) panicked at tests/second_names_drive.rs:644:5:
+assertion `left == right` failed: {"id":2,"ok":true}
+  left: 200
+ right: 409
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- e_must3_a_second_equal_file_of_the_drive_becomes_a_second_name_of_the_first stdout ----
+
+thread 'e_must3_a_second_equal_file_of_the_drive_becomes_a_second_name_of_the_first' (1684795) panicked at tests/second_names_drive.rs:813:5:
+assertion `left == right` failed: {"by":{"full":2,"quick":0,"size":0},"bytes":8000,"copied":1,"copiedBytes":4000,"created":1797106854,"doneBytes":8000,"doneFiles":2,"failed":0,"files":2,"finished":1797106854,"id":1,"linked":0,"listsKept":false,"message":"Copied 1 file (4.00 KB) from Test Drive into Drives > Test Drive > 2026-12-12; 0 files shown as second names of files the Archive already has (no extra space), 1 file left out. Decided by: size alone 0 · quick check 0 · full fingerprint 2.","names":true,"picked":false,"scan":0,"skipped":1,"state":"done","step":"copy","target":"Drives/Test Drive/2026-12-12","what":"Copy to Archive"}
+  left: Number(0)
+ right: 1
+
+---- e9_should6_a_names_copy_where_nothing_arrives_makes_no_folder stdout ----
+
+thread 'e9_should6_a_names_copy_where_nothing_arrives_makes_no_folder' (1684793) panicked at tests/second_names_drive.rs:940:5:
+no folder is made: /tmp/.tmpLU7yoU/root/Drives/Test Drive/2026-12-12
+
+---- g_must1_a_picked_folder_is_found_again_by_its_id_or_refused stdout ----
+
+thread 'g_must1_a_picked_folder_is_found_again_by_its_id_or_refused' (1684797) panicked at tests/second_names_drive.rs:152:53:
+/tmp/.tmpnz6v0E/root/Trips/Trip 2020/DCIM/a.jpg: No such file or directory (os error 2)
+
+---- g_must2_lists_of_a_family_copy_follow_her_view_when_the_owner_asks stdout ----
+
+thread 'g_must2_lists_of_a_family_copy_follow_her_view_when_the_owner_asks' (1684798) panicked at tests/second_names_drive.rs:786:9:
+linked.csv: drive path,second name made,a second name of
+0.jpg,Kids/Asha/From Test Drive 2026-12-12/0.jpg,Kids/Asha/0.jpg
+a.jpg,Kids/Asha/From Test Drive 2026-12-12/a.jpg,Owner/Private/a.jpg
+
+
+
+failures:
+    e9_should6_a_names_copy_where_nothing_arrives_makes_no_folder
+    e_must3_a_second_equal_file_of_the_drive_becomes_a_second_name_of_the_first
+    g_must1_a_made_folder_gone_or_another_refuses_and_is_never_made_again
+    g_must1_a_picked_folder_is_found_again_by_its_id_or_refused
+    g_must2_lists_of_a_family_copy_follow_her_view_when_the_owner_asks
+
+test result: FAILED. 3 passed; 5 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.90s
+
+error: test failed, to rerun pass `--test second_names_drive`

@@ -7,6 +7,7 @@
   import Crumbs from "./Crumbs.svelte";
   import CopyToArchive, { type CopyPlanAnswer } from "./CopyToArchive.svelte";
   import Icon from "./Icon.svelte";
+  import { ops } from "../ops.svelte";
 
   let { me }: { me: Me } = $props();
 
@@ -56,6 +57,8 @@
     by: Decided;
     /** Into a folder the person picked: the lists are kept by TidyDrive. */
     picked?: boolean;
+    /** Second names it made (file 15 D). */
+    linked?: number;
   }
   interface Part {
     id: string;
@@ -325,6 +328,23 @@
     } catch (e) {
       say(problemText(e), true);
     }
+  }
+
+  /** File 15 G: the files a finished copy left out, shown in its folder as second names. */
+  async function showNames(id: number) {
+    try {
+      await send(`/api/drives/copy/${id}/names`, {});
+      say("Showing the left-out files as second names. History says when it is done.");
+      await load();
+    } catch (e) {
+      say(problemText(e), true);
+    }
+  }
+
+  /** File 15 F10: the second names a copy made that are still that very file go out again, by
+   *  the delete's own dialog (an ordinary delete, F6). Nothing else is touched. */
+  function takeNamesOut(id: number) {
+    ops.del({ takeOut: id, why: "", words: "The second names this copy made", after: () => void load() });
   }
 
   function makePlan() {
@@ -689,6 +709,12 @@
             {#if lastCopy && !lastCopy.picked}
               <p class={["small", lastCopy.state === "failed" ? "bad" : "muted"]}>Last copy: {lastCopy.message}</p>
             {/if}
+            {#if lastCopy && !viewer && lastCopy.skipped > (lastCopy.linked ?? 0)}
+              <button class="ib sm" title="The same files, shown in the copy's folder too. No extra space; a second name is not a second copy." onclick={() => showNames(lastCopy.id)}><Icon name="link" />Show the left-out files in this folder as second names</button>
+            {/if}
+            {#if lastCopy && owner && (lastCopy.linked ?? 0) > 0}
+              <button class="ib sm" title="An ordinary delete of the second names this copy made that are still that file. The files keep their other names; nothing else is touched." onclick={() => takeNamesOut(lastCopy.id)}><Icon name="bin" />Take the second names out again</button>
+            {/if}
           </div>
         {:else if scanned && scan}
           <div class="box">
@@ -708,6 +734,12 @@
             {@render decided(scan.by)}
             {#if lastCopy && !lastCopy.picked}
               <p class={["small", lastCopy.state === "failed" ? "bad" : "muted"]}>Last copy: {lastCopy.message}</p>
+            {/if}
+            {#if lastCopy && !viewer && lastCopy.skipped > (lastCopy.linked ?? 0)}
+              <button class="ib sm" title="The same files, shown in the copy's folder too. No extra space; a second name is not a second copy." onclick={() => showNames(lastCopy.id)}><Icon name="link" />Show the left-out files in this folder as second names</button>
+            {/if}
+            {#if lastCopy && owner && (lastCopy.linked ?? 0) > 0}
+              <button class="ib sm" title="An ordinary delete of the second names this copy made that are still that file. The files keep their other names; nothing else is touched." onclick={() => takeNamesOut(lastCopy.id)}><Icon name="bin" />Take the second names out again</button>
             {/if}
           </div>
         {:else if scan && scan.state === "failed"}

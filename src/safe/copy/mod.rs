@@ -39,7 +39,11 @@ use std::collections::{HashMap, HashSet};
 
 mod merge;
 mod plan;
+mod queue;
 mod run;
+
+use queue::Flow;
+pub use queue::{LIVE, held};
 
 use crate::safe::leftovers::leftovers;
 
@@ -132,6 +136,10 @@ pub struct CopyPlan {
     pub source_name: String,
     pub target_name: String,
     pub names: Vec<String>,
+    /// The files of the folder copied from (path, size, modified time), as one hash: a queued
+    /// copy or merge is skipped at its turn when they changed (16 B.1).
+    #[serde(default)]
+    pub source_sig: String,
 }
 
 impl CopyPlan {
@@ -146,7 +154,10 @@ impl CopyPlan {
     }
 }
 
-/// Who asked, kept with the job so the worker acts for the same person.
+/// Who asked, kept with the job. The worker reads the person again from the People list each
+/// time it takes the job up (queue::who_now); `id` and `folders` are kept for a merge that must
+/// finish after the person left the list (queue::saved_who) and for the older program the undo
+/// returns to, which reads them (code review of round 2, NIT 8).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WhoSaved {
     pub key: String,
@@ -169,22 +180,6 @@ pub(crate) fn save_who(who: &Who, owner: &str) -> WhoSaved {
             id: 0,
             folders: Vec::new(),
         },
-    }
-}
-
-fn load_who(s: &WhoSaved) -> Who {
-    if s.key.starts_with("family:") {
-        Who::Family {
-            id: s.id,
-            name: s.name.clone(),
-            folders: s
-                .folders
-                .iter()
-                .filter_map(|f| hex::decode(f).ok())
-                .collect(),
-        }
-    } else {
-        Who::Owner
     }
 }
 
@@ -232,6 +227,19 @@ fn files_below(conn: &Connection, paths: &mut Paths, dir: i64, done: i64) -> Res
         });
     }
     Ok(out)
+}
+
+/// One hash of the files of a folder as the index has them (path, size, modified time), leaving
+/// out what is in the Safe Bin.
+fn signature(files: &[FileRow], in_bin: &HashSet<Vec<u8>>) -> String {
+    let mut h = blake3::Hasher::new();
+    for f in files.iter().filter(|f| !in_bin.contains(&f.path)) {
+        h.update(&(f.path.len() as u64).to_le_bytes());
+        h.update(&f.path);
+        h.update(&f.size.to_le_bytes());
+        h.update(&f.mtime_ns.to_le_bytes());
+    }
+    h.finalize().to_hex().to_string()
 }
 
 /// The other files with the same content: their paths, when the scan read them well.
@@ -384,7 +392,13 @@ impl Engine {
         if seen.inside(path) && !seen.hidden_for_me(path) && !holds_hidden(seen, path) {
             return Ok(());
         }
-        Err(self.not_yours())
+        // True words: from the web, a folder outside the person's view or hidden is already a
+        // 404, so what is left is their own folder that holds a hidden one (code review of the
+        // hotfix, A; planning BF).
+        Err(
+            Refusal::not_allowed(format!("Only {} can copy from that folder.", self.owner()))
+                .into(),
+        )
     }
 
     /// THE rule of a merge, at the Plan and at the press alike: the folder that stays is
@@ -428,6 +442,24 @@ impl Engine {
         rules.take(&cx, keep, place).map(|_| ())
     }
 
+    /// A job asked again when the worker takes it up (a restart included): the rule of the
+    /// press, except a merge's new name, which its own step asks and, if refused, skips with the
+    /// merge standing under the old name (planning BC). So a name hidden since then costs the
+    /// rename only, never the merge.
+    pub(crate) fn job_allowed(&self, conn: &Connection, who: &Who, plan: &CopyPlan) -> Result<()> {
+        if plan.kind == "merge" {
+            let seen = self.seen_of(conn, who)?;
+            return self.merge_allowed(
+                conn,
+                &seen,
+                &plan.target_bytes(),
+                &plan.source_bytes(),
+                None,
+            );
+        }
+        self.copy_allowed(conn, who, plan)
+    }
+
     /// A Plan asked again at the press, for the person who presses it, by their view now.
     pub(crate) fn copy_allowed(&self, conn: &Connection, who: &Who, plan: &CopyPlan) -> Result<()> {
         let seen = self.seen_of(conn, who)?;
@@ -461,15 +493,7 @@ fn holds_hidden(seen: &Seen, path: &[u8]) -> bool {
     if seen.is_owner() {
         return false;
     }
-    let names: Vec<String> = path
-        .split(|b| *b == b'/')
-        .filter(|n| !n.is_empty())
-        .map(db::name_key)
-        .collect();
-    seen.hidden.iter().any(|h| {
-        let n = names.len().min(h.len());
-        !h.is_empty() && names[..n] == h[..n]
-    })
+    db::touches_prefix(path, &seen.hidden)
 }
 
 /// The start of the names of this job's part-files. Copy and Merge have their own prefix, so no
@@ -505,6 +529,7 @@ pub fn jobs(conn: &Connection, who: &Who, limit: i64) -> Result<Vec<Value>> {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?))
         })?
         .collect::<Result<_, _>>()?;
+    let order = queue::order(conn)?;
     let mut out = Vec::new();
     for (
         id,
@@ -529,10 +554,23 @@ pub fn jobs(conn: &Connection, who: &Who, limit: i64) -> Result<Vec<Value>> {
         }
         let plan: CopyPlan = serde_json::from_str(&plan)?;
         let result: Value = serde_json::from_str(&result).unwrap_or_default();
-        out.push(job_json(
+        let mut j = job_json(
             id, &kind, &by.name, &state, &step, &plan, created, started, finished, done_files,
             done_bytes, cloned, &message, &result,
-        ));
+        );
+        // Its place in the queue: 1 is the one going on (16 B.1). The number counts everyone's
+        // jobs, so only the owner is given it; family see "waiting" only.
+        if let Some(at) = order.iter().position(|o| *o == id) {
+            j["live"] = json!(true);
+            if who.is_owner() {
+                j["place"] = json!(at + 1);
+            }
+        }
+        // The scan it waits for, while "Scan again" runs (16 B.2).
+        if step == "scan" && state == "running" {
+            j["scan"] = queue::scan_progress(conn)?;
+        }
+        out.push(j);
     }
     Ok(out)
 }
@@ -556,15 +594,36 @@ fn job_json(
 ) -> Value {
     let source = plan.source_bytes();
     let target = plan.target_bytes();
+    // A rename skipped at its step leaves the folder its old name: the job card must not head
+    // "Merging b into <the new name>" then (safety review of the hotfix, note for the UI lens;
+    // planning BF).
+    let skipped = result.get("renameSkipped").is_some();
+    let new_name = if skipped {
+        None
+    } else {
+        plan.new_name.as_deref()
+    };
     json!({
         "id": id, "kind": kind, "by": by, "state": state, "step": step,
         "source": lossy(&source), "target": lossy(&target), "dest": lossy(&plan.dest_bytes()),
-        "sourceName": plan.source_name, "targetName": plan.target_name, "newName": plan.new_name,
+        "sourceName": plan.source_name, "targetName": plan.target_name, "newName": new_name, "renameSkipped": skipped, "renameSkippedTo": result.get("renameSkippedTo"),
         "files": plan.items.len(), "bytes": plan.bytes, "doneFiles": done_files, "doneBytes": done_bytes,
         "clonedBytes": cloned, "created": created, "started": started, "finished": finished,
         "message": message, "batch": result.get("batch"), "undone": result.get("undone").is_some(),
         "renamed": result.get("renamed").and_then(|v| v.as_str()).and_then(|h| hex::decode(h).ok()).map(|p| lossy(&p)),
     })
+}
+
+/// The copies and merges that are not over, in their order ("place" 1 is the one going on,
+/// given to the owner only). The person's own only, unless the owner asks.
+pub fn in_line(conn: &Connection, who: &Who) -> Result<Vec<Value>> {
+    let order = queue::order(conn)?;
+    let mut out: Vec<Value> = jobs(conn, who, 1000)?
+        .into_iter()
+        .filter(|j| j.get("live").is_some())
+        .collect();
+    out.sort_by_key(|j| order.iter().position(|o| j["id"] == *o));
+    Ok(out)
 }
 
 /// One job, for the page that follows it.
@@ -588,12 +647,10 @@ pub fn plan_json(id: i64, plan: &CopyPlan) -> Value {
     })
 }
 
-/// On start: a job that was running goes on.
+/// On start: a job that was running goes on, and the queue behind it waits on, in its order.
+/// The worker is told once for each; which job goes is decided by `run_copy_queue`.
 pub fn unfinished(conn: &Connection) -> Result<Vec<i64>> {
-    Ok(conn
-        .prepare("SELECT id FROM copy_jobs WHERE state IN ('waiting','running') ORDER BY id")?
-        .query_map([], |r| r.get(0))?
-        .collect::<Result<_, _>>()?)
+    queue::order(conn)
 }
 
 #[cfg(test)]

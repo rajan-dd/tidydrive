@@ -55,7 +55,7 @@ impl Action {
     pub fn history_kind(self) -> &'static str {
         match self {
             Action::NewFolder | Action::NewFile => MADE,
-            Action::Rename => RENAMED_TO,
+            Action::Rename | Action::RenameMany => RENAMED_TO,
             Action::Move => MOVED_TO,
             Action::Copy => COPIED_TO,
             Action::Upload => UPLOADED,

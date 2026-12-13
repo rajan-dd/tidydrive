@@ -234,6 +234,12 @@ fn a_step_its_stage_has_not_brought_ends_the_job_in_words_and_changes_nothing() 
         &Who::Owner,
         json!([{"place": "archive", "path": hex::encode("Photos/a.jpg")}]),
     );
+    // A move between places: its stage has not come (copy came with track T1a).
+    conn.execute(
+        "UPDATE file_jobs SET action='move', place_to='drive:7E57D71E' WHERE id=?1",
+        [id],
+    )
+    .unwrap();
     set_state(&conn, id, "waiting", "");
     engine
         .run_files_job(&conn, &place.gate(&config), id)

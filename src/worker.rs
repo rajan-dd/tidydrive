@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex};
 pub enum Job {
     Scan(i64),
     Export(i64),
-    /// A copy into a Main folder, or a merge: see safe::copy.
+    /// A copy into a Main folder, or a merge: see safe::copy. Its turn goes to the next one
+    /// in the queue of copies and merges.
     Copy(i64),
     /// A scan of a USB drive against the Archive: see drives.
     DriveScan(i64),
@@ -44,7 +45,10 @@ impl Worker {
             sender.send(Job::Scan(run))?;
         }
         for job in crate::safe::copy::unfinished(&conn)? {
-            tracing::info!(job, "going on with the copy that was cut short");
+            tracing::info!(
+                job,
+                "going on with the copies and merges that were not over"
+            );
             sender.send(Job::Copy(job))?;
         }
         // A part-file left by a copy that was cut, stopped or failed goes first (it is ours,
@@ -113,7 +117,9 @@ fn work(config: &Config, gate: &Gate, engine: &Engine, jobs: &Receiver<Job>) {
                 })
             }
             Job::Export(id) => export::run(conn, config, gate, id),
-            Job::Copy(id) => engine.run_copy_job(&conn, gate, id),
+            // The queue of copies and merges decides which one goes: never two at once, in
+            // their order (16 B.1). The worker is told once for each.
+            Job::Copy(_) => engine.run_copy_queue(&conn, gate),
             Job::DriveScan(id) => crate::drives::run_scan(&conn, config, gate, id),
             Job::DriveCopy(id) => {
                 crate::drive_copy::run_copy(&conn, engine, gate, id).and_then(|copied| {

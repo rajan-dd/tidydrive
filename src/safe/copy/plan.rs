@@ -11,6 +11,20 @@ impl Engine {
         dir: i64,
         main_dir: i64,
     ) -> Result<(i64, CopyPlan)> {
+        let plan = self.make_gather(conn, who, dir, main_dir)?;
+        let id = self.store_copy(conn, who, &plan)?;
+        Ok((id, plan))
+    }
+
+    /// The Plan of a gather, not kept: `plan_gather` keeps it, and a queued copy is planned
+    /// again with it at its turn.
+    pub(super) fn make_gather(
+        &self,
+        conn: &Connection,
+        who: &Who,
+        dir: i64,
+        main_dir: i64,
+    ) -> Result<CopyPlan> {
         let root_id = crate::scan::root_id(conn, &self.config)?;
         let mut paths = Paths::default();
         let source = self.folder_path(conn, root_id, dir, &mut paths)?;
@@ -76,6 +90,7 @@ impl Engine {
             target_name: lossy(&last_name(&target)),
             ..Default::default()
         };
+        plan.source_sig = signature(&files, &in_bin);
         let mut unread = Vec::new();
         let mut covered: HashMap<i64, bool> = HashMap::new();
         let mut taken: HashSet<i64> = HashSet::new();
@@ -90,6 +105,13 @@ impl Engine {
             }
             if !f.ok {
                 unread.push(lossy(&f.path));
+                continue;
+            }
+            // Another name of this very file in a Main folder: it is there already (file 15 F9).
+            if other_names(conn, &mut paths, f.id)?.iter().any(|(d, p)| {
+                roll.main_index(*d).is_some() && !within(p, &source) && !in_bin.contains(p)
+            }) {
+                plan.already += 1;
                 continue;
             }
             if let Some(g) = f.group {
@@ -186,13 +208,30 @@ impl Engine {
                 }
             ));
         }
-        plan.lines.push(format!(
-            "Afterwards TidyDrive scans again. Then {} is a whole copy and can go to the Safe Bin in one step, through its own Plan.",
-            shown(&source)
-        ));
+        // Ruling S(ii) (security review of group 2, SHOULD 6): copies out of a hidden folder are
+        // in sight of family and viewers where they arrive, and the Plan says so; a folder that
+        // is or holds a hidden one never goes to the Safe Bin in one step (HIDDEN_HELD_BIN), so
+        // that is not promised.
+        let keys = db::hidden_keys(conn)?;
+        let hidden_here = db::touches_prefix(&source, &keys);
+        let into_hidden = db::under_prefix(&target, &keys);
+        if hidden_here && !into_hidden {
+            plan.lines.push(
+                "Family and viewers will see the copies there: they leave a folder hidden by a setting."
+                    .into(),
+            );
+            plan.lines.push(format!(
+                "Afterwards TidyDrive scans again. {} itself stays where it is: a folder hidden by a setting, or one that holds such a folder, does not go to the Safe Bin.",
+                shown(&source)
+            ));
+        } else {
+            plan.lines.push(format!(
+                "Afterwards TidyDrive scans again. Then {} is a whole copy and can go to the Safe Bin in one step, through its own Plan.",
+                shown(&source)
+            ));
+        }
         self.space_line(&mut plan);
-        let id = self.store_copy(conn, who, &plan)?;
-        Ok((id, plan))
+        Ok(plan)
     }
 
     pub(super) fn space_line(&self, plan: &mut CopyPlan) {
@@ -222,6 +261,22 @@ impl Engine {
         new_name: Option<&str>,
         retention_days: i64,
     ) -> Result<(i64, CopyPlan)> {
+        let plan = self.make_merge(conn, who, keep_dir, other_dir, new_name, retention_days)?;
+        let id = self.store_copy(conn, who, &plan)?;
+        Ok((id, plan))
+    }
+
+    /// The Plan of a merge, not kept: `plan_merge` keeps it, and a queued merge is planned
+    /// again with it at its turn.
+    pub(super) fn make_merge(
+        &self,
+        conn: &Connection,
+        who: &Who,
+        keep_dir: i64,
+        other_dir: i64,
+        new_name: Option<&str>,
+        retention_days: i64,
+    ) -> Result<CopyPlan> {
         if !crate::safe::manifest::CHOICES.contains(&retention_days) {
             return refuse(
                 "Keep in the Safe Bin for 30, 90, 180 or 365 days, or until you delete it.",
@@ -300,6 +355,7 @@ impl Engine {
             target_name: keep_name.clone(),
             ..Default::default()
         };
+        plan.source_sig = signature(&other_files, &in_bin);
         plan.names = vec![keep_name.clone(), other_name.clone()];
         if let Some(c) = combined_name(&keep_name, &other_name) {
             plan.names.push(c);
@@ -347,6 +403,15 @@ impl Engine {
                         renamed: false,
                     });
                 }
+                continue;
+            }
+            // Another name of this very file in the folder that stays: it is there already, so
+            // nothing is copied for it; its name goes to the Safe Bin with the folder (file 15 F5).
+            if other_names(conn, &mut paths, f.id)?
+                .iter()
+                .any(|(_, p)| within(p, &keep) && !in_bin.contains(p))
+            {
+                plan.already += 1;
                 continue;
             }
             if let Some(g) = f.group {
@@ -492,8 +557,7 @@ impl Engine {
             "Merge {other_name} into {}",
             final_name.unwrap_or(&keep_name)
         );
-        let id = self.store_copy(conn, who, &plan)?;
-        Ok((id, plan))
+        Ok(plan)
     }
 
     pub(super) fn store_copy(&self, conn: &Connection, who: &Who, plan: &CopyPlan) -> Result<i64> {
@@ -513,4 +577,21 @@ impl Engine {
         )?;
         Ok(conn.last_insert_rowid())
     }
+}
+
+/// The other names of the file `id` (the same device and inode) that the last scan read well:
+/// their folders and paths. None for a file with one name.
+fn other_names(conn: &Connection, paths: &mut Paths, id: i64) -> Result<Vec<(i64, Vec<u8>)>> {
+    let rows: Vec<(i64, Vec<u8>)> = conn
+        .prepare_cached(
+            "SELECT o.dir_id,o.name FROM files f CROSS JOIN files o ON o.dev=f.dev AND o.ino=f.ino
+              WHERE f.id=?1 AND f.nlink>1 AND o.id<>f.id AND o.status='ok'",
+        )?
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (d, n) in rows {
+        out.push((d, paths.bytes(conn, d, Some(&n))?));
+    }
+    Ok(out)
 }

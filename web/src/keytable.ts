@@ -92,13 +92,20 @@ export const KEYS = {
   swap: { keys: ["Alt+S"], what: "Swap sides", parts: ["panels"] },
   "same-folder": { keys: ["Alt+B"], what: "Same folder both sides", parts: ["panels"] },
   merge: { keys: ["Shift+F5"], what: "Merge: join this side's folder into the one opposite (you see the Plan first)", parts: ["panels"], who: "changes" },
+  "file-copy": { keys: ["F5"], what: "Copy what is ticked, or the row you are on, into another folder of the Archive (Two panels: to the other side when it shows the Archive); you see the Plan first, and a big copy runs as a job you can watch and stop. Not on a drive or in the Safe Bin", parts: ["folders", "panels"], who: "owner" },
   "file-move": { keys: ["F6"], what: "Move what is ticked, or the row you are on, into another folder of the Archive (Two panels: to the other side when it shows the Archive); you see the Plan first. Not on a drive or in the Safe Bin", parts: ["folders", "panels"], who: "owner" },
   "file-rename": { keys: ["F2", "Shift+F6"], what: "Rename what is ticked, or the row you are on", parts: ["folders", "panels"], who: "owner" },
+  "file-rename-many": { keys: ["Shift+F2"], what: "Rename many: the ticked things get new names from one rule (find and replace, a number, capitals); you see every new name first, and it is one action with one line in History", parts: ["folders", "panels"], who: "owner" },
   "new-folder": { keys: ["F7"], what: "Make a new folder in the folder shown", parts: ["folders", "panels"], who: "owner" },
   "new-file": { keys: ["Shift+F4"], what: "Make a new, empty file in the folder shown", parts: ["folders", "panels"], who: "owner" },
   "file-delete": { keys: ["F8", "Delete"], what: "Delete what is ticked, or the row you are on: it goes to the Safe Bin, and Put back brings it back. The Plan always shows first; an only copy stays there until you delete it by hand", parts: ["folders", "panels"], who: "owner" },
   "tick-all": { keys: ["Alt+A"], what: "Tick everything in the folder shown; with a name typed or Only here, every row shown", parts: ["panels", "folders"] },
   "clear-marks": { keys: ["Alt+U"], what: "Clear ticks", parts: ["panels", "folders"] },
+  // The clipboard and Undo: heard in a list or a tree, never while a name is typed or text is selected.
+  "edit-copy": { keys: ["Ctrl+C"], what: "Copy what is ticked, or the row you are on, to the clipboard; nothing happens to the files until you paste", parts: ["folders", "panels"], group: "edit", who: "owner" },
+  "edit-cut": { keys: ["Ctrl+X"], what: "Cut what is ticked, or the row you are on: the rows show dimmed until you paste or clear them; nothing is moved until you paste", parts: ["folders", "panels"], group: "edit", who: "owner" },
+  "edit-paste": { keys: ["Ctrl+V"], what: "Paste into the folder shown: the Copy or Move dialog opens with it, and nothing happens until its button", parts: ["folders", "panels"], group: "edit", who: "owner" },
+  "edit-undo": { keys: ["Ctrl+Z"], what: "Undo the last action you made here, as the Undo button in the bar below does (a delete is put back). Pressed again, or after a reload, it asks first and names the next line of yours from the last day", parts: ["folders", "panels"], group: "edit", who: "owner" },
 
   // ---- Drives ----
   "drive-choose": { keys: ["Enter", "Space"], what: "Choose the drive you are on in the list", parts: ["drives"], group: "drives" },
@@ -176,12 +183,14 @@ const PRESS: Record<string, string> = {
 };
 
 /** The name of a plain key as the table writes it: "Down arrow", "Esc", "Enter". */
-export function pressName(event: Pick<KeyboardEvent, "key">): string {
+export function pressName(event: Pick<KeyboardEvent, "key"> & Partial<Pick<KeyboardEvent, "ctrlKey" | "metaKey">>): string {
+  // Ctrl (or Cmd) with a letter is named as the buttons print it: "Ctrl+C".
+  if ((event.ctrlKey || event.metaKey) && event.key.length === 1) return `Ctrl+${event.key.toUpperCase()}`;
   return PRESS[event.key] ?? event.key;
 }
 
 /** Which row of `group` a key press is, if any: a list's or a tree's own keys, from the table. */
-export function match(event: Pick<KeyboardEvent, "key">, group: string): KeyId | null {
+export function match(event: Pick<KeyboardEvent, "key"> & Partial<Pick<KeyboardEvent, "ctrlKey" | "metaKey">>, group: string): KeyId | null {
   const name = pressName(event);
   let typed: KeyId | null = null;
   for (const [id, r] of Object.entries(KEYS) as [KeyId, KeyRow][]) {

@@ -1,0 +1,42 @@
+   Compiling tidydrive v0.1.0 (/home/claude/work/tidydrive-t2)
+    Finished `test` profile [unoptimized] target(s) in 12.29s
+     Running tests/second_names_drive.rs (/home/claude/work/td-ops/target-tracks/t2/debug/deps/second_names_drive-2b4ff39aabbd3153)
+
+running 3 tests
+test e2_must4_a_changed_archive_file_is_passed_over_for_the_next_one ... FAILED
+test e2_must4_a_changed_only_candidate_leaves_the_file_out_with_the_reason ... FAILED
+test e_must3_a_made_file_changed_since_is_never_named ... FAILED
+
+failures:
+
+---- e2_must4_a_changed_archive_file_is_passed_over_for_the_next_one stdout ----
+
+thread 'e2_must4_a_changed_archive_file_is_passed_over_for_the_next_one' (1685609) panicked at tests/second_names_drive.rs:894:5:
+assertion `left == right` failed: {"by":{"full":1,"quick":0,"size":0},"bytes":4000,"copied":0,"copiedBytes":0,"created":1797106880,"doneBytes":4000,"doneFiles":1,"failed":0,"files":1,"finished":1797106880,"id":1,"linked":0,"listsKept":false,"message":"Copied 0 files (0 bytes) from Test Drive into Drives > Test Drive > 2026-12-12; 0 files shown as second names of files the Archive already has (no extra space), 1 file left out. Decided by: size alone 0 · quick check 0 · full fingerprint 1.","names":true,"picked":false,"scan":0,"skipped":1,"state":"done","step":"copy","target":"Drives/Test Drive/2026-12-12","what":"Copy to Archive"}
+  left: Number(0)
+ right: 1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- e2_must4_a_changed_only_candidate_leaves_the_file_out_with_the_reason stdout ----
+
+thread 'e2_must4_a_changed_only_candidate_leaves_the_file_out_with_the_reason' (1685610) panicked at tests/second_names_drive.rs:923:5:
+drive path,size,blake3,already in the Archive at,why it was left out
+DCIM/a.jpg,4000,b7ff2f915e4259d7424305ebaf73d40f1c8b3da821bacd97d02cf6ba1b1e9f45,Photos/a.jpg,"the Archive's file changed while it was named, so no second name was made"
+
+
+---- e_must3_a_made_file_changed_since_is_never_named stdout ----
+
+thread 'e_must3_a_made_file_changed_since_is_never_named' (1685611) panicked at tests/second_names_drive.rs:854:5:
+drive path,why it was left out
+DCIM/b.jpg,"the Archive's file changed while it was named, so no second name was made"
+
+
+
+failures:
+    e2_must4_a_changed_archive_file_is_passed_over_for_the_next_one
+    e2_must4_a_changed_only_candidate_leaves_the_file_out_with_the_reason
+    e_must3_a_made_file_changed_since_is_never_named
+
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 15 filtered out; finished in 0.65s
+
+error: test failed, to rerun pass `--test second_names_drive`

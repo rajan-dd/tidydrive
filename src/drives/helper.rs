@@ -319,16 +319,19 @@ pub(super) fn copy_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         // The lists are kept by TidyDrive, not in the folder: a picked folder, or a copy that
         // made no folder because nothing arrived (3a must-fix d).
         "listsKept": r.get::<_, bool>(19)? || r.get::<_, bool>(20)?,
+        // Second names (file 15 D): asked for, and how many were made.
+        "names": r.get::<_, bool>(21)?, "linked": r.get::<_, i64>(22)?,
     }))
 }
 
-pub(super) const COPY_COLS: &str = "id,state,created,finished,target,files,bytes,done_files,done_bytes,copied,skipped,failed,message,scan,step,copied_bytes,by_size,by_quick,by_full,picked,lists_kept";
+pub(super) const COPY_COLS: &str = "id,state,created,finished,target,files,bytes,done_files,done_bytes,copied,skipped,failed,message,scan,step,copied_bytes,by_size,by_quick,by_full,picked,lists_kept,names,
+  (SELECT count(*) FROM drive_copy_links l WHERE l.copy=drive_copies.id AND l.state='linked')";
 
 pub fn last_copy(conn: &Connection, key: &str) -> Result<Option<Value>> {
     Ok(conn
         .query_row(
             &format!(
-                "SELECT {COPY_COLS} FROM drive_copies WHERE drive=?1 AND state<>'planned' ORDER BY id DESC LIMIT 1"
+                "SELECT {COPY_COLS} FROM drive_copies WHERE drive=?1 AND state<>'planned' AND names_of IS NULL ORDER BY id DESC LIMIT 1"
             ),
             [key],
             copy_json,
@@ -341,7 +344,7 @@ pub fn last_copy_by(conn: &Connection, key: &str, who_key: &str) -> Result<Optio
     Ok(conn
         .query_row(
             &format!(
-                "SELECT {COPY_COLS} FROM drive_copies WHERE drive=?1 AND who_key=?2 AND state<>'planned'
+                "SELECT {COPY_COLS} FROM drive_copies WHERE drive=?1 AND who_key=?2 AND state<>'planned' AND names_of IS NULL
                   ORDER BY id DESC LIMIT 1"
             ),
             [key, who_key],
@@ -403,6 +406,11 @@ pub(super) fn forget_old(conn: &Connection, config: &Config, here: &[String]) ->
         conn.execute("DELETE FROM drive_copies WHERE id=?1", [id])?;
         // The record of the folders it made goes with it (design review 3a #5).
         conn.execute("DELETE FROM drive_copy_folders WHERE copy=?1", [id])?;
+        // And the record of the second names it made (file 15 E4): the names themselves stay.
+        conn.execute("DELETE FROM drive_copy_links WHERE copy=?1", [id])?;
+        // And the record of the files it made, which proved its second names (planning AH
+        // SHOULD 3).
+        conn.execute("DELETE FROM drive_copy_made WHERE copy=?1", [id])?;
         // Its lists go with it: they are in TidyDrive's data folder, never in the Archive
         // (safety review 2b NIT 6, security review 2b NIT 6).
         let lists = crate::drive_copy::list_path(config, id);

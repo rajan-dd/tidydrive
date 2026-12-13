@@ -220,16 +220,20 @@ fn a_rename_never_replaces_and_records_kept_by_path_follow_it() {
     w.act(json!({"action": "rename", "things": [rel("Old/Tax 2024.txt")], "name": hex_of(b"TAX 2024.txt")}))
         .unwrap();
     assert!(w.at("Old/TAX 2024.txt").is_file());
-    // A person's own folder is not renamed (ruling T, stop-gap until 3c): the words say what
-    // to change first.
-    let e = w
-        .act(json!({"action": "rename", "things": [{"place": "archive", "id": format!("d{id}")}], "name": hex_of(b"Trip 2020")}))
-        .unwrap_err();
-    assert!(
-        e.text.contains("Asha's own folder") && e.text.contains("in People first"),
-        "{}",
-        e.text
-    );
+    // A person's own folder: refused by the stop-gap of ruling T until 3c; since T1b-2 (T
+    // item 3) the owner renames it and her list follows, and back again.
+    let folders = |c: &rusqlite::Connection| -> String {
+        c.query_row("SELECT folders FROM people WHERE name='Asha'", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+    w.act(json!({"action": "rename", "things": [{"place": "archive", "id": format!("d{id}")}], "name": hex_of(b"Trip 2019b")}))
+        .unwrap();
+    assert_eq!(folders(c), "[\"Photos/Trip 2019b\"]");
+    w.act(json!({"action": "rename", "things": [{"place": "archive", "id": format!("d{id}")}], "name": hex_of(b"Trip 2019")}))
+        .unwrap();
+    assert_eq!(folders(c), "[\"Photos/Trip 2019\"]");
     c.execute(
         "UPDATE people SET folders='[\"Keep\"]' WHERE name='Asha'",
         [],
@@ -336,27 +340,27 @@ fn a_move_inside_the_archive_is_one_rename_each_and_a_taken_name_arrives_numbere
 }
 
 #[test]
-fn ticks_of_one_folder_move_whole_and_others_are_refused_in_words() {
+fn ticks_of_one_folder_move_whole_and_others_keep_the_layout() {
     let w = world();
     let base = rel("Old");
-    let e = w
+    // T1b-2 (file 17 T1, planning AQ 3): ticks in two folders, and a ticked folder with an
+    // unticked thing inside, were refused in 3a; they now make a move that keeps the layout,
+    // a job (tests/move_layout.rs runs them).
+    let (_, plan) = w
         .plan(json!({"action": "move", "pick": {"base": rel(""), "include": [rel("Old/a.jpg"), rel("Keep/notes.txt")]}, "to": rel("Photos")}))
-        .unwrap_err();
+        .unwrap();
+    assert_eq!(plan.problem, "");
+    assert!(!plan.instant);
     assert!(
-        e.text
-            .starts_with("Tick whole folders, all in one folder, and try again"),
-        "{}",
-        e.text
+        plan.lines.iter().any(|l| l.contains("keeps the layout")),
+        "{:?}",
+        plan.lines
     );
-    let e = w
+    let (_, plan) = w
         .plan(json!({"action": "move", "pick": {"base": rel(""), "include": [rel("Photos")], "exclude": [rel("Photos/Trip 2019/a.jpg")]}, "to": rel("Keep")}))
-        .unwrap_err();
-    assert!(
-        e.text
-            .starts_with("Tick whole folders, all in one folder, and try again"),
-        "{}",
-        e.text
-    );
+        .unwrap();
+    assert_eq!(plan.problem, "");
+    assert!(!plan.instant);
     let (_, plan) = w
         .plan(json!({"action": "move", "pick": {"base": base, "include": [rel("Old/a.jpg"), rel("Old/0.jpg")]}, "to": rel("Keep/Spare")}))
         .unwrap();

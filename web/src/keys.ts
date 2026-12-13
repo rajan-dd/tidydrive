@@ -40,7 +40,11 @@ export function keyName(event: KeyboardEvent): string | null {
 }
 
 /** The keys of the file actions, claimed on the file screens. */
-const FILE_KEYS: readonly string[] = (["file-move", "file-rename", "new-folder", "new-file", "file-delete"] as const).flatMap((id) => KEYS[id].keys);
+const FILE_KEYS: readonly string[] = (["file-copy", "file-move", "file-rename", "file-rename-many", "new-folder", "new-file", "file-delete"] as const).flatMap((id) => KEYS[id].keys);
+
+/** Ctrl+C, X, V and Z on a file screen: the page that shows the files hears the row's id
+ *  ("edit-copy", "edit-cut", "edit-paste", "edit-undo") as the event's detail. */
+export const EDIT_EVENT = "td:edit";
 
 /** The help is asked for (F1 or "?"); App.svelte opens it. */
 export const HELP_EVENT = "td:help";
@@ -69,6 +73,15 @@ export function onKey(event: KeyboardEvent) {
     if (target.matches(TYPING)) return;
     event.preventDefault();
     window.dispatchEvent(new CustomEvent(HELP_EVENT));
+    return;
+  }
+  // The clipboard and Undo: in a list or a tree, never while a name is typed, text is selected
+  // or a dialog is open (then the browser keeps its own copy, paste and undo).
+  const edit = match(event, "edit");
+  if (edit) {
+    if (dialog || target.matches(TYPING) || (getSelection()?.toString() ?? "") !== "" || !document.querySelector("[data-panel], .fold-page")) return;
+    event.preventDefault();
+    window.dispatchEvent(new CustomEvent(EDIT_EVENT, { detail: edit }));
     return;
   }
   // Digits alone, and Delete, never interrupt typing.

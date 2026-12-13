@@ -18,9 +18,38 @@ fn fill_queue(tx: &Connection, sql: &str, generation: i64) -> Result<()> {
     Ok(())
 }
 
+/// A name of a file that another name of it already has a hash for gets that hash: the same
+/// device, inode, size and times are the same file, so it is never read again (a folder
+/// renamed or a second name made since the last scan). Second names only (file 15 F1).
+fn share_among_names(tx: &Connection, generation: i64) -> Result<()> {
+    const SAME: &str = "o.dev=files.dev AND o.ino=files.ino AND o.generation=files.generation
+        AND o.status='ok' AND o.size=files.size AND o.mtime_ns=files.mtime_ns
+        AND o.ctime_ns=files.ctime_ns AND o.id<>files.id";
+    tx.execute(
+        &format!(
+            "UPDATE files SET (partial_hash,full_hash,hashed_at)=(SELECT o.partial_hash,o.full_hash,o.hashed_at
+                FROM files o WHERE {SAME} AND o.full_hash IS NOT NULL ORDER BY o.id LIMIT 1)
+              WHERE generation=?1 AND status='ok' AND nlink>1 AND full_hash IS NULL
+                AND EXISTS(SELECT 1 FROM files o WHERE {SAME} AND o.full_hash IS NOT NULL)"
+        ),
+        [generation],
+    )?;
+    tx.execute(
+        &format!(
+            "UPDATE files SET partial_hash=(SELECT o.partial_hash FROM files o
+                WHERE {SAME} AND o.partial_hash IS NOT NULL ORDER BY o.id LIMIT 1)
+              WHERE generation=?1 AND status='ok' AND nlink>1 AND partial_hash IS NULL AND full_hash IS NULL
+                AND EXISTS(SELECT 1 FROM files o WHERE {SAME} AND o.partial_hash IS NOT NULL)"
+        ),
+        [generation],
+    )?;
+    Ok(())
+}
+
 pub fn queue_partial(scan: &mut Scan) -> Result<()> {
     let (run_id, generation) = (scan.run_id, scan.generation);
     scan.commit(|tx| {
+        share_among_names(tx, generation)?;
         let sql = format!(
             "INSERT INTO queue(file_id) SELECT min(id) FROM files
               WHERE generation=?1 AND status='ok' AND size>{SMALL} AND partial_hash IS NULL

@@ -1,0 +1,542 @@
+//! Copies made before second names (file 15 G): a finished Copy to Archive that left out files
+//! the Archive had already can show them in its folder as second names, later. It works from
+//! that copy's own list and the index, with every rule of part E; the drive need not be
+//! plugged in. A job of its own (a row of `drive_copies` with `names_of` set), with progress,
+//! Stop and one History line, and the same record of names as a copy makes (for Undo, F10).
+
+use super::file::{Maker, clean_parts};
+use super::landing::Landing;
+use super::link::{Linked, Linker};
+use super::lists::{Lists, archive_paths_for, list_path, write_left_out, write_linked};
+use super::*;
+
+/// The files of copy `old` that were left out and have no second name yet: (n, rel, size,
+/// fingerprint, where the match found it).
+type Left = (i64, Vec<u8>, i64, Vec<u8>, Vec<u8>);
+
+fn left_out(conn: &Connection, old: i64, own: i64) -> Result<Vec<Left>> {
+    Ok(conn
+        .prepare(
+            "SELECT n,rel,size,hash,archive FROM drive_files
+              WHERE scan=?2 AND state='have' AND hash IS NOT NULL AND archive IS NOT NULL AND size>0
+                AND n NOT IN (SELECT n FROM drive_copy_links WHERE copy=?1 AND state='linked')
+              ORDER BY n",
+        )?
+        .query_map(params![old, own], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<Result<_, _>>()?)
+}
+
+/// Said when the folder of an old copy is gone (planning AG MUST 1).
+pub const COPY_FOLDER_GONE: &str = "The folder of this copy is not there any more: it was moved, removed, or renamed outside TidyDrive. No second name was made.";
+
+/// Said when another folder stands where the folder of an old copy was (planning AG MUST 1).
+pub const COPY_FOLDER_OTHER: &str = "The folder at the place of this copy is not the folder this copy made: it was replaced outside TidyDrive. No second name was made.";
+
+/// The folder of copy `old` now, as the very folder it must be (planning AG MUST 1, the rule
+/// of 3a must-fix b), with that folder open when it is there:
+/// - a picked folder is found again by its index id (followed after a rename by TidyDrive);
+/// - a folder the copy made must be on the disk at that path with the device and inode the
+///   copy wrote down for it (`drive_copy_folders`);
+/// - a copy that made no folder (nothing arrived) has none yet: nothing may stand there, and
+///   the first second name makes it, written down with this copy.
+///
+/// Gone, or another folder there: refused. The top folder is never made again.
+fn copy_folder(
+    conn: &Connection,
+    engine: &Engine,
+    root: &Folder,
+    old: i64,
+) -> Result<(Vec<u8>, Option<Folder>)> {
+    let (stored, picked, new): (Vec<u8>, bool, Option<String>) = conn.query_row(
+        "SELECT target,picked,target_new FROM drive_copies WHERE id=?1",
+        [old],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let now = if picked {
+        match super::plan::refind_target(conn, engine, old) {
+            Ok(p) => p,
+            Err(e)
+                if e.downcast_ref::<Refusal>()
+                    .is_some_and(|r| r.text == super::plan::PICKED_GONE) =>
+            {
+                return refuse(COPY_FOLDER_GONE);
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        stored.clone()
+    };
+    let open = |path: &[u8]| root.open_names(&split_all(path));
+    // The folder the copy made at its top, as it wrote it down when it made it (by the path
+    // it had then).
+    let made: Option<(Option<i64>, Option<i64>)> = conn
+        .query_row(
+            "SELECT dev,ino FROM drive_copy_folders WHERE copy=?1 AND path=?2",
+            params![old, stored],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let new_below_pick = new.as_deref().is_some_and(|n| n != "[]");
+    match made {
+        Some((Some(dev), Some(ino))) => {
+            let Ok(f) = open(&now) else {
+                return refuse(COPY_FOLDER_GONE);
+            };
+            let st = f.stat_self().map_err(|e| anyhow!("{e}"))?;
+            if (st.dev, st.ino) != (dev, ino) {
+                return refuse(COPY_FOLDER_OTHER);
+            }
+            Ok((now, Some(f)))
+        }
+        // Its making was cut before it was written down whole: not known to be the copy's.
+        Some(_) => match open(&now) {
+            Ok(_) => refuse(COPY_FOLDER_OTHER),
+            Err(_) => refuse(COPY_FOLDER_GONE),
+        },
+        // A picked folder itself, found again by its id.
+        None if picked && !new_below_pick => match open(&now) {
+            Ok(f) => Ok((now, Some(f))),
+            Err(_) => refuse(COPY_FOLDER_GONE),
+        },
+        // No record. A copy that copied no file made no folder: nothing may stand there now
+        // (open point (a), accepted). A copy that copied files and has no record was made
+        // before folders were written down (before 3a went live): its folder is proved by a
+        // file it copied (planning AH MUST 1).
+        None => {
+            let copied = copied_files(conn, old)?;
+            if copied.is_empty() {
+                if now.is_empty() || open(&now).is_ok() {
+                    return refuse(COPY_FOLDER_OTHER);
+                }
+                return Ok((now, None));
+            }
+            let Ok(top) = open(&now) else {
+                return refuse(COPY_FOLDER_GONE);
+            };
+            if holds_a_copied_file(conn, engine, &top, &stored, &now, &copied)? {
+                Ok((now, Some(top)))
+            } else {
+                refuse(COPY_FOLDER_UNPROVEN)
+            }
+        }
+    }
+}
+
+/// How many of the files a copy copied are looked at, at most, to prove its folder (planning AI).
+pub const PROOF_FILES: usize = 20;
+
+/// The files copy `old` copied, as its own list wrote them down: where each was put in the
+/// Archive (its path then), its size and the fingerprint the copy read back.
+type Copied = Vec<(Vec<u8>, i64, Vec<u8>)>;
+
+fn copied_files(conn: &Connection, old: i64) -> Result<Copied> {
+    Ok(conn
+        .prepare(
+            "SELECT f.archive,f.size,f.hash FROM drive_files f JOIN drive_copies c ON c.own_scan=f.scan
+              WHERE c.id=?1 AND f.state='copied' AND f.archive IS NOT NULL AND f.hash IS NOT NULL
+              ORDER BY f.n",
+        )?
+        .query_map([old], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?)
+}
+
+/// Whether the folder found at the copy's place (`top`, at `now`; written down as `stored`)
+/// holds, at its written-down place, at least one file the copy copied: a plain file of the
+/// size written down, whose index row (the same device and inode as on the disk) has the
+/// fingerprint the copy read back (planning AH MUST 1); the first PROOF_FILES of them, in the
+/// copy's order (planning AI). The index keeps no fingerprint of a
+/// file whose size no other file has; for such a row the file is read now (read only) and its
+/// BLAKE3 must be the copy's, read from that very file (device and inode).
+fn holds_a_copied_file(
+    conn: &Connection,
+    engine: &Engine,
+    top: &Folder,
+    stored: &[u8],
+    now: &[u8],
+    copied: &Copied,
+) -> Result<bool> {
+    let root_id = crate::scan::root_id(conn, &engine.config)?;
+    // At most PROOF_FILES of them are looked at, so a press stays quick (planning AI); then the
+    // folder is not known to be the copy's (COPY_FOLDER_UNPROVEN).
+    for (at, size, hash) in copied.iter().take(PROOF_FILES) {
+        // Its place below the copy's folder, as written down.
+        let rel: &[u8] = if stored.is_empty() {
+            at
+        } else if at.len() > stored.len() + 1 && at.starts_with(stored) && at[stored.len()] == b'/'
+        {
+            &at[stored.len() + 1..]
+        } else {
+            continue;
+        };
+        let (above, name) = split(rel);
+        let Ok(dir) = top.open_names(&above) else {
+            continue;
+        };
+        let Ok(st) = dir.stat(&name) else { continue };
+        if st.kind != Kind::File || st.size != *size {
+            continue;
+        }
+        let dir_path = crate::paths::join(now, &above.join(&b'/'));
+        let Some(dir_id) = db::dir_at(conn, root_id, &dir_path)? else {
+            continue;
+        };
+        let row: Option<(Option<Vec<u8>>, i64, i64, i64)> = conn
+            .query_row(
+                "SELECT full_hash,size,dev,ino FROM files WHERE dir_id=?1 AND name=?2 AND status='ok'",
+                params![dir_id, name],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((full, isize, dev, ino)) = row else {
+            continue;
+        };
+        if isize != *size || (dev, ino) != (st.dev, st.ino) {
+            continue;
+        }
+        let same = match full {
+            Some(full) => full == *hash,
+            None => dir.open_file(&name).ok().is_some_and(|fd| {
+                crate::safe::disk::hash_open(&fd).is_ok_and(|(got, after)| {
+                    got == *hash && (after.dev, after.ino) == (st.dev, st.ino)
+                })
+            }),
+        };
+        if same {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Said when a folder stands at the place of an old copy made before folders were written down,
+/// but none of the files the copy copied is in it (planning AH MUST 1).
+pub const COPY_FOLDER_UNPROVEN: &str = "The folder at the place of this copy holds none of the files this copy copied, so it is not known to be this copy's folder. No second name was made.";
+
+/// Said when the person who made a copy is not family or the owner any more (planning AH
+/// MUST 2): the job runs by their rules, so it cannot run.
+pub const MAKER_GONE: &str = "The person who made this copy is not family or the owner any more, so no second names can be made for it.";
+
+/// "Show the left-out files in this folder as second names" on a finished copy: the owner, or
+/// the family member who made the copy. Gives the new job's id; the caller hands it to the
+/// worker.
+pub fn start_old_names(conn: &Connection, engine: &Engine, seen: &Seen, old: i64) -> Result<i64> {
+    let row: Option<(String, String, String, String, String, Vec<u8>, Option<i64>, String, Option<i64>)> = conn
+        .query_row(
+            "SELECT drive,part,label,path,who_key,target,own_scan,state,names_of FROM drive_copies WHERE id=?1",
+            [old],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((drive, part, label, path, by, _target, own, state, names_of)) = row else {
+        return refuse("That copy is not known any more.");
+    };
+    let may =
+        seen.is_owner() || (seen.access == crate::web_safe::Access::Family && by == seen.who.key());
+    if !may {
+        return Err(Refusal::not_allowed(
+            "Only the owner, or the person who made the copy, can show its left-out files as second names.",
+        )
+        .into());
+    }
+    if names_of.is_some() || !matches!(state.as_str(), "done" | "stopped" | "failed") {
+        return refuse("That copy is not a finished Copy to Archive.");
+    }
+    let Some(own) = own else {
+        return refuse("That copy has no list of its files.");
+    };
+    if busy_on(conn, std::slice::from_ref(&drive))?.is_some() {
+        return refuse("TidyDrive is busy with this drive already.");
+    }
+    // The job runs by the rules of the person who made the copy, as they are now (planning AH
+    // MUST 2), whoever asks.
+    if Seen::of_key(conn, &by)?.is_none() {
+        return refuse(MAKER_GONE);
+    }
+    let left = left_out(conn, old, own)?;
+    if left.is_empty() {
+        return refuse("That copy left no file out that could be shown as a second name.");
+    }
+    // The copy's folder must be the very one (planning AG MUST 1); asked again at the run.
+    let (target, _) = copy_folder(conn, engine, &engine.root()?, old)?;
+    let bytes: i64 = left.iter().map(|l| l.2).sum();
+    conn.execute(
+        "INSERT INTO drive_copies(scan,drive,part,label,path,who,who_key,state,target,created,files,bytes,names,names_of)
+         VALUES(0,?1,?2,?3,?4,?5,?6,'waiting',?7,?8,?9,?10,1,?11)",
+        params![
+            drive,
+            part,
+            label,
+            path,
+            seen.who.name(&engine.config.safety.owner_name),
+            seen.who.key(),
+            target,
+            db::now(),
+            left.len() as i64,
+            bytes,
+            old
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Runs a job of second names for an old copy. Returns whether the Archive may have changed.
+pub(super) fn run_names(
+    conn: &Connection,
+    engine: &Engine,
+    gate: &Gate,
+    id: i64,
+    old: i64,
+) -> Result<bool> {
+    let (state, who, label, target): (String, String, String, Vec<u8>) = conn.query_row(
+        "SELECT state,who,label,target FROM drive_copies WHERE id=?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    if state == "stopping" {
+        conn.execute(
+            "UPDATE drive_copies SET state='stopped', finished=?2, message='Stopped before it began.' WHERE id=?1",
+            params![id, db::now()],
+        )?;
+        return Ok(false);
+    }
+    if !matches!(state.as_str(), "waiting" | "running") {
+        return Ok(false);
+    }
+    conn.execute(
+        "UPDATE drive_copies SET state='running', started=coalesce(started,?2) WHERE id=?1",
+        params![id, db::now()],
+    )?;
+    let result = names_steps(conn, engine, gate, id, old);
+    if let Ok(root) = engine.root()
+        && let Err(e) = clean_parts(conn, &root, id, &target)
+    {
+        tracing::warn!(copy = id, "{e}");
+    }
+    let (state, text) = match result {
+        Ok(Some(text)) => ("done", text),
+        Ok(None) => (
+            "stopped",
+            format!("Second names for the copy from {label} stopped. The ones made so far stay."),
+        ),
+        Err(e) if e.is::<Stopped>() => return Err(e),
+        Err(e) => {
+            let reason = match e.downcast_ref::<Refusal>() {
+                Some(r) => r.text.clone(),
+                None => e.to_string(),
+            };
+            (
+                "failed",
+                format!(
+                    "Second names for the copy from {label} stopped: {reason}. The ones made so far stay."
+                ),
+            )
+        }
+    };
+    conn.execute(
+        "UPDATE drive_copies SET state=?2, finished=?3, message=?4 WHERE id=?1",
+        params![id, state, db::now(), text],
+    )?;
+    engine.log(
+        Some(conn),
+        &who,
+        "drive",
+        "",
+        &text,
+        json!({"copy": old, "names": id}),
+    )?;
+    Ok(true)
+}
+
+fn names_steps(
+    conn: &Connection,
+    engine: &Engine,
+    gate: &Gate,
+    id: i64,
+    old: i64,
+) -> Result<Option<String>> {
+    let root = engine.root()?;
+    if root.is_read_only().unwrap_or(true) {
+        return refuse(format!("{} is mounted read-only", engine.config.root.name));
+    }
+    let who_key: String =
+        conn.query_row("SELECT who_key FROM drive_copies WHERE id=?1", [id], |r| {
+            r.get(0)
+        })?;
+    if Seen::of_key(conn, &who_key)?.is_none() {
+        return Err(Refusal::not_allowed(
+            "the person who asked may not change the Archive any more",
+        )
+        .into());
+    }
+    let (label, own, picked, maker_key): (String, i64, bool, String) = conn.query_row(
+        "SELECT label,own_scan,picked,who_key FROM drive_copies WHERE id=?1",
+        [old],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    // The whole job, Landing, Linker and lists, runs by the rules of the person who made the
+    // copy, as they are now, also when someone else asked (planning AH MUST 2).
+    let Some(planner) = Seen::of_key(conn, &maker_key)? else {
+        return refuse(MAKER_GONE);
+    };
+    // The copy's folder now, as the very folder it must be (planning AG MUST 1): never made
+    // again when it is gone or another folder stands there.
+    let (target, top) = copy_folder(conn, engine, &root, old)?;
+    conn.execute(
+        "UPDATE drive_copies SET target=?2 WHERE id=?1",
+        params![id, target],
+    )?;
+    // The copy's folder, as the person's rules are now (E7, 08).
+    let mut landing = Landing::load(conn, engine, &planner)?.made_by(conn, old)?;
+    if picked {
+        landing = landing.picked(&target);
+    }
+    landing.target(&target, !picked)?;
+    let maker = Maker {
+        conn,
+        job: old,
+        root: &root,
+        top: top.map(|f| (target.clone(), f)),
+    };
+    let mut linker = Linker::new(conn, engine, &root, old, id, &planner)?;
+    let items = left_out(conn, old, own)?;
+    let mut since = Instant::now();
+    let (mut done, mut done_bytes) = (0i64, 0i64);
+    for (n, rel, size, hash, found) in &items {
+        if since.elapsed() > Duration::from_millis(700) {
+            conn.execute(
+                "UPDATE drive_copies SET done_files=?2, done_bytes=?3 WHERE id=?1",
+                params![id, done, done_bytes],
+            )?;
+            if stopping(conn, "drive_copies", id, gate)? {
+                return Ok(None);
+            }
+            since = Instant::now();
+        }
+        let path = crate::paths::join(&target, rel);
+        match landing.file(&path) {
+            Some((reason, _)) => {
+                linker.left(*n, &path, &reason)?;
+            }
+            None => match linker.link(&maker, &target, *n, rel, *size, hash, found) {
+                Ok(Linked::Made | Linked::Left) => {}
+                Err(e) if e.is::<Stopped>() => return Err(e),
+                Err(e) => {
+                    linker.left(*n, &path, &format!("no second name could be made ({e})"))?;
+                }
+            },
+        }
+        done += 1;
+        done_bytes += size;
+    }
+    let made: i64 = conn.query_row(
+        "SELECT count(*) FROM drive_copy_links WHERE copy=?1 AND job=?2 AND state='linked'",
+        params![old, id],
+        |r| r.get(0),
+    )?;
+    conn.execute(
+        "UPDATE drive_copies SET done_files=?2, done_bytes=?3, skipped=?4 WHERE id=?1",
+        params![id, done, done_bytes, done - made],
+    )?;
+    let parts = Parts { conn, job: id };
+    let lists = Lists {
+        parts: &parts,
+        root: &root,
+        target: &target,
+        // The lists of a copy follow what the person who made the copy may see now, also when
+        // someone else (the owner) asked for the second names (planning AG MUST 2).
+        paths: archive_paths_for(conn, &maker_key)?,
+        data: picked.then(|| list_path(&engine.config, old)),
+        kept: list_path(&engine.config, old),
+        copy: old,
+        names: true,
+    };
+    if let Err(e) = write_linked(conn, &lists, own) {
+        tracing::warn!(copy = old, "linked.csv was not written: {e}");
+    }
+    if let Err(e) = write_left_out(conn, &lists, own, id) {
+        tracing::warn!(copy = old, "left-out.csv was not written: {e}");
+    }
+    Ok(Some(format!(
+        "{} of the copy from {label} shown in {} as second names of files the Archive already has (no extra space); {} left out.",
+        count(made, "left-out file", "left-out files"),
+        if target.is_empty() {
+            engine.config.root.name.clone()
+        } else {
+            lossy(&target)
+        },
+        count(done - made, "file", "files"),
+    )))
+}
+
+/// File 15 F10 (and G: the same Undo for a job of second names): the second names job `id` made
+/// that are still that very file, as places for the delete (`Ask::Things`), with how many are
+/// not that file any more. For a copy, every second name of it (its own and later jobs'); for a
+/// job of second names, the ones that job made. The delete is the owner's in this version.
+pub fn names_still(
+    conn: &Connection,
+    engine: &Engine,
+    seen: &Seen,
+    id: i64,
+) -> Result<(Vec<crate::safe::ops::plan::RefWire>, i64)> {
+    if !seen.is_owner() {
+        return Err(Refusal::not_allowed(
+            "Only the owner can take second names out again in this version.",
+        )
+        .into());
+    }
+    let names_of: Option<Option<i64>> = conn
+        .query_row("SELECT names_of FROM drive_copies WHERE id=?1", [id], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let Some(names_of) = names_of else {
+        return refuse("That copy is not known any more.");
+    };
+    let sql = if names_of.is_some() {
+        "SELECT path,dev,ino FROM drive_copy_links WHERE job=?1 AND state='linked' ORDER BY n"
+    } else {
+        "SELECT path,dev,ino FROM drive_copy_links WHERE copy=?1 AND state='linked' ORDER BY n"
+    };
+    let rows: Vec<(Vec<u8>, Option<i64>, Option<i64>)> = conn
+        .prepare(sql)?
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    let root = engine.root()?;
+    let (mut things, mut gone) = (Vec::new(), 0i64);
+    for (path, dev, ino) in rows {
+        let (above, name) = split(&path);
+        let same = root
+            .open_names(&above)
+            .and_then(|d| d.stat(&name))
+            .is_ok_and(|st| st.kind == Kind::File && Some((st.dev, st.ino)) == dev.zip(ino));
+        if same {
+            things.push(crate::safe::ops::plan::RefWire {
+                place: "archive".into(),
+                id: None,
+                rel: Some(hex::encode(&path)),
+                batch: None,
+                n: None,
+            });
+        } else {
+            gone += 1;
+        }
+    }
+    if things.is_empty() {
+        return refuse("None of the second names of this copy is still there as that file.");
+    }
+    Ok((things, gone))
+}

@@ -1,8 +1,9 @@
 //! The planning rulings on 3b's delete (`Ask::Things`), handover file 12 section W: the 24-hour
 //! rule never holds for it; a folder that is or holds a Main folder goes as an only copy and
 //! the Plan says so in one line; anything protected or left alone inside a chosen folder
-//! refuses the whole Plan, naming the first few; hard links are refused as in 03 section 4.11,
-//! chosen directly or inside a chosen folder; drives and Safe Bins are refused in plain words;
+//! refuses the whole Plan, naming the first few; a file with another name goes by file 15 F6
+//! (which replaced the W(a) refusal, planning AJ), chosen directly or inside a chosen folder,
+//! and a name the scan never saw or made after the Plan is still refused; drives and Safe Bins are refused in plain words;
 //! a big delete says it can take a while. Made-up names only (file 13).
 
 mod common;
@@ -16,6 +17,7 @@ use fix::*;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use server::hex_of;
+use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 use tidydrive::safe::clock::{Clock, FakeClock};
 use tidydrive::safe::plan::{Ask, PlanAnswer};
@@ -157,8 +159,12 @@ fn anything_protected_inside_a_chosen_folder_refuses_the_whole_plan_naming_the_f
     assert!(w.at("Box/4.txt").is_file() && w.at("Notes/one.txt").is_file());
 }
 
+/// File 15 F6 (replaces ruling W(a), planning AJ): a chosen file whose file keeps another name
+/// outside this delete and outside the Safe Bin goes to the Safe Bin as an ordinary item, never
+/// an only copy, and frees no space; the dialog and History say so; the other name keeps the
+/// file (same device, inode and content); Put back gives the name back.
 #[test]
-fn a_hard_linked_file_chosen_directly_is_refused_with_todays_sentence() {
+fn f6_a_chosen_name_whose_file_keeps_another_name_goes_as_an_ordinary_second_name() {
     let w = world_with(|p| {
         p.put("Keep/link me.txt", &noise(30, 3000));
     });
@@ -167,19 +173,67 @@ fn a_hard_linked_file_chosen_directly_is_refused_with_todays_sentence() {
     let config = w.place.config(&safety_extra(""));
     let conn = w.place.scan(&config);
     drop(conn);
-    let r = w.plan(&["Keep/link me.txt"]).unwrap_err();
+    let other = std::fs::metadata(w.at("Spare/linked.txt")).unwrap();
+    let plan = w.plan(&["Keep/link me.txt"]).unwrap();
+    let names: Vec<&str> = plan
+        .body
+        .groups
+        .iter()
+        .flat_map(|g| g.extras.iter())
+        .filter(|t| t.role == tidydrive::safe::plan::SECOND_NAME)
+        .map(|t| t.path.as_str())
+        .collect();
+    assert_eq!(names, [hex_of(b"Keep/link me.txt")]);
+    assert!(!plan.body.only_copy);
+    let said = plan.body.notes.join(" ");
     assert!(
-        r.text
-            .contains("are two names of the same file, not two copies, so it stays"),
-        "{}",
-        r.text
+        said.contains("1 second name") && said.contains("frees no space"),
+        "{said}"
     );
-    assert!(r.text.contains("Keep/link me.txt"), "{}", r.text);
-    assert!(w.at("Keep/link me.txt").is_file() && w.at("Spare/linked.txt").is_file());
+    let out = w
+        .engine
+        .run(&w.conn, &Who::Owner, &plan.id, &plan.body.button)
+        .unwrap();
+    assert_eq!(
+        (out.moved_items, out.second_names),
+        (1, 1),
+        "{:?}",
+        out.skipped
+    );
+    assert!(
+        out.text.contains("second name") && out.text.contains("freed no space"),
+        "{}",
+        out.text
+    );
+    assert!(!w.at("Keep/link me.txt").exists());
+    let only: i64 = w
+        .conn
+        .query_row("SELECT only_copy FROM bin_items", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(only, 0, "an ordinary item, not an only copy");
+    let now = std::fs::metadata(w.at("Spare/linked.txt")).unwrap();
+    assert_eq!((now.dev(), now.ino()), (other.dev(), other.ino()));
+    assert_eq!(
+        std::fs::read(w.at("Spare/linked.txt")).unwrap(),
+        noise(30, 3000)
+    );
+    w.engine
+        .put_back(
+            &Who::Owner,
+            tidydrive::safe::back::Target::Batch(out.batch.as_deref().unwrap()),
+        )
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(w.at("Keep/link me.txt")).unwrap().ino(),
+        other.ino()
+    );
 }
 
+/// File 15 F6 (replaces ruling W(a), planning AJ): a chosen folder holding a name whose other
+/// name stays outside goes whole; the dialog and History count the second name, which frees no
+/// space; the other name keeps the file; Put back gives the folder and the name back.
 #[test]
-fn a_hard_linked_file_inside_a_chosen_folder_refuses_the_whole_plan_and_names_it() {
+fn f6_a_chosen_folder_holding_a_second_name_goes_whole_and_the_other_name_keeps_the_file() {
     let w = world_with(|p| {
         p.put("Keep/link me.txt", &noise(31, 3000));
         p.put("Spare/plain.txt", &noise(32, 3000));
@@ -187,15 +241,104 @@ fn a_hard_linked_file_inside_a_chosen_folder_refuses_the_whole_plan_and_names_it
     w.link("Keep/link me.txt", "Spare/linked.txt");
     let config = w.place.config(&safety_extra(""));
     drop(w.place.scan(&config));
-    let r = w.plan(&["Spare", "Notes"]).unwrap_err();
+    let other = std::fs::metadata(w.at("Keep/link me.txt")).unwrap();
+    let plan = w.plan(&["Spare", "Notes"]).unwrap();
+    let said = plan.body.notes.join(" ");
+    assert!(
+        said.contains("1 second name") && said.contains("frees no space"),
+        "{said}"
+    );
+    let out = w
+        .engine
+        .run(&w.conn, &Who::Owner, &plan.id, &plan.body.button)
+        .unwrap();
+    assert_eq!(out.moved_items, 2, "{:?}", out.skipped);
+    assert!(
+        out.text.contains("1 second name") && out.text.contains("freed no space"),
+        "{}",
+        out.text
+    );
+    assert!(!w.at("Spare").exists() && !w.at("Notes").exists());
+    let only: Vec<i64> = w
+        .conn
+        .prepare("SELECT only_copy FROM bin_items ORDER BY n")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(only.len(), 2);
+    let now = std::fs::metadata(w.at("Keep/link me.txt")).unwrap();
+    assert_eq!((now.dev(), now.ino()), (other.dev(), other.ino()));
+    assert_eq!(
+        std::fs::read(w.at("Keep/link me.txt")).unwrap(),
+        noise(31, 3000)
+    );
+    w.engine
+        .put_back(
+            &Who::Owner,
+            tidydrive::safe::back::Target::Batch(out.batch.as_deref().unwrap()),
+        )
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(w.at("Spare/linked.txt")).unwrap().ino(),
+        other.ino()
+    );
+}
+
+/// F6, a refusal that stays (planning AJ): another name the scan never saw cannot be checked
+/// under the lock, so the Plan is refused with today's sentence.
+#[test]
+fn f6_another_name_the_scan_never_saw_refuses_the_plan() {
+    let w = world_with(|p| {
+        p.put("Spare/unseen.txt", &noise(35, 3000));
+    });
+    // Made after the scan, outside the Archive, where no scan looks.
+    std::fs::hard_link(
+        w.at("Spare/unseen.txt"),
+        w.place.dir.path().join("unseen elsewhere.txt"),
+    )
+    .unwrap();
+    let r = w.plan(&["Spare/unseen.txt"]).unwrap_err();
     assert!(
         r.text
             .contains("are two names of the same file, not two copies, so it stays"),
         "{}",
         r.text
     );
-    assert!(r.text.contains("Spare/linked.txt"), "{}", r.text);
-    assert!(w.at("Spare/plain.txt").is_file() && w.at("Notes/one.txt").is_file());
+    assert!(w.at("Spare/unseen.txt").is_file());
+}
+
+/// F6, a refusal that stays (planning AJ): a name that waits in the Safe Bin does not count as
+/// outside. With every other name of the file there, a delete of the last name is one file,
+/// asked the only-copy rule: it is an only copy, never a second name.
+#[test]
+fn f6_another_name_in_the_safe_bin_does_not_count_as_outside() {
+    let w = world_with(|p| {
+        p.put("Keep/bin me.txt", &noise(36, 3000));
+    });
+    w.link("Keep/bin me.txt", "Spare/last.txt");
+    let config = w.place.config(&safety_extra(""));
+    drop(w.place.scan(&config));
+    let first = w.plan(&["Keep/bin me.txt"]).unwrap();
+    w.engine
+        .run(&w.conn, &Who::Owner, &first.id, &first.body.button)
+        .unwrap();
+    assert!(!w.at("Keep/bin me.txt").exists());
+    let plan = w.plan(&["Spare/last.txt"]).unwrap();
+    assert!(
+        plan.body
+            .groups
+            .iter()
+            .flat_map(|g| g.extras.iter())
+            .all(|t| t.role != tidydrive::safe::plan::SECOND_NAME),
+        "{:?}",
+        plan.body.groups
+    );
+    assert!(
+        plan.body.only_copy,
+        "its content has no other copy outside the Safe Bin"
+    );
 }
 
 #[test]
@@ -320,9 +463,11 @@ fn a_hard_link_made_after_the_plan_inside_a_chosen_folder_refuses_the_run() {
     refused_at_the_run(&w, &plan, &["Spare/Deep/plain.txt", "Notes/one.txt"]);
 }
 
-/// Planning ruling X(2): ticks on part of a folder stay refused for a delete in 3b.
+/// Planning ruling X(2), lifted with the delete job in T1b-1 (it was refused in 3b): a folder
+/// ticked with things inside it unticked goes as the whole things around them; what was
+/// unticked stays; the Plan lists what goes, and its run moves only that.
 #[test]
-fn a_partly_ticked_folder_is_refused_for_a_delete() {
+fn a_partly_ticked_folder_goes_as_the_things_around_what_was_unticked() {
     let w = world_with(|_| {});
     let root = tidydrive::scan::root_id(&w.conn, &w.place.config(&safety_extra(""))).unwrap();
     let dir = tidydrive::db::dir_at(&w.conn, root, b"Notes")
@@ -345,15 +490,76 @@ fn a_partly_ticked_folder_is_refused_for_a_delete() {
         },
     }))
     .unwrap();
+    let plan = w.engine.plan(&w.conn, &Who::Owner, &ask, 30).unwrap();
+    assert_eq!(
+        plan.body.chosen,
+        vec![hex_of(b"Notes/one.txt")],
+        "only what was left ticked"
+    );
+    w.engine
+        .run(&w.conn, &Who::Owner, &plan.id, &plan.body.button)
+        .unwrap();
+    assert!(!w.at("Notes/one.txt").exists());
+    assert!(w.at("Notes/two.txt").is_file(), "what was unticked stays");
+}
+
+/// X(2) further: a folder deep inside a ticked one, unticked, with a file ticked again inside
+/// it: the things around the unticked folder go whole, the file ticked again goes, the rest of
+/// the unticked folder stays; our own names (the Safe Bin) are never listed.
+#[test]
+fn ticks_inside_an_unticked_folder_inside_a_ticked_one() {
+    let w = world_with(|p| {
+        p.put("Trip/day1/a.jpg", &noise(20, 2000));
+        p.put("Trip/day1/b.jpg", &noise(21, 2000));
+        p.put("Trip/day2/keep.jpg", &noise(22, 2000));
+        p.put("Trip/day2/go.jpg", &noise(23, 2000));
+        p.put("Trip/notes.txt", &noise(24, 2000));
+    });
+    let ask: Ask = serde_json::from_value(json!({
+        "kind": "things",
+        "pick": {
+            "base": {"place": "archive", "id": "d0"},
+            "include": [rel("Trip"), rel("Trip/day2/go.jpg")],
+            "exclude": [rel("Trip/day2")],
+        },
+    }))
+    .unwrap();
+    let plan = w.engine.plan(&w.conn, &Who::Owner, &ask, 30).unwrap();
+    let mut chosen: Vec<String> = plan
+        .body
+        .chosen
+        .iter()
+        .map(|h| String::from_utf8(hex::decode(h).unwrap()).unwrap())
+        .collect();
+    chosen.sort();
+    assert_eq!(
+        chosen,
+        ["Trip/day1", "Trip/day2/go.jpg", "Trip/notes.txt"],
+        "the whole folder around, the file ticked again, the file beside"
+    );
+    w.engine
+        .run(&w.conn, &Who::Owner, &plan.id, &plan.body.button)
+        .unwrap();
+    assert!(!w.at("Trip/day1").exists());
+    assert!(!w.at("Trip/day2/go.jpg").exists());
+    assert!(!w.at("Trip/notes.txt").exists());
+    assert!(w.at("Trip/day2/keep.jpg").is_file());
+    // Everything ticked unticked again: refused in words, nothing changes.
+    let none: Ask = serde_json::from_value(json!({
+        "kind": "things",
+        "pick": {
+            "base": {"place": "archive", "id": "d0"},
+            "include": [rel("Notes")],
+            "exclude": [rel("Notes/one.txt"), rel("Notes/two.txt")],
+        },
+    }))
+    .unwrap();
     let r = w
         .engine
-        .plan(&w.conn, &Who::Owner, &ask, 30)
-        .unwrap_err()
+        .plan(&w.conn, &Who::Owner, &none, 30)
+        .map(|_| ())
+        .expect_err("nothing would go")
         .downcast::<Refusal>()
         .unwrap();
-    assert_eq!(
-        r.text,
-        "Tick whole folders and try again: a delete takes whole files and folders. Nothing was changed."
-    );
-    assert!(w.at("Notes/one.txt").is_file() && w.at("Notes/two.txt").is_file());
+    assert!(r.text.contains("nothing would go"), "{}", r.text);
 }

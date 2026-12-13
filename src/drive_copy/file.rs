@@ -204,6 +204,39 @@ pub(super) fn one_file(
         parts.drop(park, &part);
         return Err(anyhow!("{shown}: cannot be named ({e})"));
     }
+    let at: Vec<u8> = [
+        target_path,
+        b"/",
+        rel_with(&dir_rel, &final_name).as_slice(),
+    ]
+    .concat();
+    // What the job made, written down as it is now (device, inode, size, both times) with the
+    // fingerprint read back from it: a second equal file of the drive may become a second name
+    // of it in this job, proved by this record (planning AG MUST 3). Only the very file that
+    // was named; anything else at the name is not written down.
+    if let Ok(made) = dir.stat(&final_name)
+        && made.kind == Kind::File
+        && (made.dev, made.ino) == (part.dev, part.ino)
+    {
+        // A record that cannot be written makes no second name of this file; the file stays.
+        if let Err(e) = maker.conn.execute(
+            "INSERT OR REPLACE INTO drive_copy_made(copy,n,path,dev,ino,size,mtime_ns,ctime_ns,hash)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                maker.job,
+                it.n,
+                at,
+                made.dev,
+                made.ino,
+                made.size,
+                made.mtime_ns,
+                made.ctime_ns,
+                got
+            ],
+        ) {
+            tracing::warn!(copy = maker.job, "what the copy made was not written down: {e}");
+        }
+    }
     Ok(Outcome {
         n: it.n,
         state: "copied",
@@ -284,16 +317,39 @@ pub(super) struct Maker<'a> {
     pub(super) conn: &'a Connection,
     pub(super) job: i64,
     pub(super) root: &'a Folder,
+    /// The copy's own folder, found at the start as the very folder it must be (planning AG
+    /// MUST 1, file 15 G), with its path now. Folders are then made only below it, from this
+    /// open folder: it, and every folder above it, are never made again.
+    pub(super) top: Option<(Vec<u8>, Folder)>,
 }
 
 impl Maker<'_> {
     pub(super) fn folder(&self, path: &[u8]) -> Result<Folder> {
-        let mut at = self
-            .root
-            .open_self()
-            .map_err(|e| anyhow!("cannot open the Archive: {e}"))?;
-        let mut so_far: Vec<u8> = Vec::new();
-        for name in split_all(path) {
+        let (mut at, mut so_far, rest) = match &self.top {
+            Some((top, open)) => {
+                if !crate::paths::within(path, top) {
+                    return refuse(format!(
+                        "{} is outside the folder of this copy",
+                        lossy(path)
+                    ));
+                }
+                let rest = path[top.len()..].to_vec();
+                (
+                    open.open_self()
+                        .map_err(|e| anyhow!("cannot open the folder of this copy: {e}"))?,
+                    top.clone(),
+                    rest,
+                )
+            }
+            None => (
+                self.root
+                    .open_self()
+                    .map_err(|e| anyhow!("cannot open the Archive: {e}"))?,
+                Vec::new(),
+                path.to_vec(),
+            ),
+        };
+        for name in split_all(&rest) {
             so_far = crate::paths::join(&so_far, &name);
             if at.stat_maybe(&name).map_err(|e| anyhow!("{e}"))?.is_none() {
                 let st = at.stat_self().map_err(|e| anyhow!("{e}"))?;

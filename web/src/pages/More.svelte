@@ -6,6 +6,7 @@
     { at: "findings", icon: "copies", name: "Findings", help: "Every set of copies, file by file, with filters." },
     { at: "homes", icon: "crown", name: "Main folders", help: "The folders you keep, and the ones that could be Main folders." },
     { at: "drives", icon: "drive", name: "Drives", help: "USB drives plugged into the server: scan them, copy what the Archive lacks, eject." },
+    { at: "jobs", icon: "copies", name: "Jobs", help: "Copies, moves and moves to the Safe Bin that run, wait or ended: how far they are, Stop, what they did, and a copy's lists as CSV files." },
     { at: "people", icon: "person", name: "People", help: "Family with their own folders, viewers who only look, and shared folders." },
     { at: "history", icon: "clock", name: "History", help: "Every move, put back and removal, one plain sentence each." },
     { at: "restore-points", icon: "camera", name: "Restore points", help: "A snapshot before the first clean-up of each day: open, keep or remove." },

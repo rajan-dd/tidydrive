@@ -259,8 +259,118 @@ pub fn rename_new(
         &*c_name(to)?,
         RenameFlags::NOREPLACE,
     )?;
+    // A test build can play the folder sync failing after the rename itself was done
+    // (TIDYDRIVE_FAILSTEP=<step>_sync:n).
+    #[cfg(feature = "testing")]
+    if failpoint::fails(&format!("{step}_sync")) {
+        return Err(Errno::IO);
+    }
     from_dir.sync()?;
     to_dir.sync()
+}
+
+/// `rename_new` for a thing known by its device and inode (`want`). When the rename answers an
+/// error but was done after all (a folder sync failed after it), the thing is at `to` and not
+/// at `from` any more: that is the rename done, and Ok, so what was done is never written down
+/// as not done (safety review of group 2, SHOULD 3(a); planning AX). EXIST is never a rename
+/// done: nothing was renamed, whatever holds the name.
+pub fn rename_new_known(
+    from_dir: &Folder,
+    from: &[u8],
+    to_dir: &Folder,
+    to: &[u8],
+    step: &str,
+    want: (i64, i64),
+) -> Result<(), Errno> {
+    match rename_new(from_dir, from, to_dir, to, step) {
+        Ok(()) => Ok(()),
+        Err(Errno::EXIST) => Err(Errno::EXIST),
+        Err(e) => {
+            let at = |dir: &Folder, name: &[u8]| {
+                dir.stat_maybe(name)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|st| (st.dev, st.ino) == want)
+            };
+            if at(to_dir, to) && !at(from_dir, from) {
+                tracing::warn!(problem = %e, step, "a rename was done, but a folder sync after it failed");
+                Ok(())
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Makes `to_name` in `to_dir` a second name (a hard link) of the file `from_name` in
+/// `from_dir`: the only place that links (file 15 E1). `want` is the Archive file as it was
+/// shown to be right (device, inode, size, modified and change time, a plain file); the name
+/// is looked at first and must still be that file. linkat never follows a link and never
+/// replaces anything: a name that is taken gives EXIST. After the link the new name is looked
+/// at: when it is not that very file (device and inode), the name just made is taken away
+/// again by `remove_if_same` only (E3), and the answer is STALE. TidyDrive's own names are
+/// refused (INVAL). Gives the new name's facts, on the disk before this returns.
+pub fn link_new(
+    from_dir: &Folder,
+    from_name: &[u8],
+    to_dir: &Folder,
+    to_name: &[u8],
+    want: &Stat,
+) -> Result<Stat, Errno> {
+    if our_own(to_name) || our_own(from_name) {
+        return Err(Errno::INVAL);
+    }
+    let now = from_dir.stat(from_name)?;
+    if now.kind != Kind::File
+        || want.kind != Kind::File
+        || (now.dev, now.ino, now.size, now.mtime_ns, now.ctime_ns)
+            != (want.dev, want.ino, want.size, want.mtime_ns, want.ctime_ns)
+    {
+        return Err(Errno::STALE);
+    }
+    failpoint::hit("link_new");
+    // A test build can play another dataset here (TIDYDRIVE_FAILSTEP=link_xdev:n).
+    if failpoint::fails("link_xdev") {
+        return Err(Errno::XDEV);
+    }
+    rustix::fs::linkat(
+        &from_dir.fd,
+        &*c_name(from_name)?,
+        &to_dir.fd,
+        &*c_name(to_name)?,
+        AtFlags::empty(),
+    )?;
+    failpoint::hit("link_made");
+    let made = to_dir.stat(to_name)?;
+    // A test build can play a name swapped in that instant (TIDYDRIVE_FAILSTEP=link_after:n):
+    // the name just made is then taken away by its device and inode, as for a real swap.
+    if failpoint::fails("link_after") {
+        remove_if_same(to_dir, to_name, &made)?;
+        to_dir.sync()?;
+        return Err(Errno::STALE);
+    }
+    if made.kind != Kind::File || (made.dev, made.ino) != (want.dev, want.ino) {
+        take_back_wrong_name(to_dir, to_name, &made, want)?;
+        to_dir.sync()?;
+        return Err(Errno::STALE);
+    }
+    to_dir.sync()?;
+    Ok(made)
+}
+
+/// After a link that named the wrong file (E3): takes away the name `name` only while it still
+/// holds that wrong file (`made`, by device and inode). When the name holds the right file
+/// (`want`) again, or some third file, nothing is removed. True when the name was taken away.
+pub fn take_back_wrong_name(
+    dir: &Folder,
+    name: &[u8],
+    made: &Stat,
+    want: &Stat,
+) -> Result<bool, Errno> {
+    if (made.dev, made.ino) == (want.dev, want.ino) {
+        return Ok(false);
+    }
+    remove_if_same(dir, name, made)
 }
 
 /// Appends one line to a file in `dir` (made 0600 if new) and waits until it is on the disk.
@@ -558,6 +668,73 @@ pub fn fill_part_file(
     rustix::fs::fsync(out)?;
     dir.sync()?;
     Ok(made)
+}
+
+/// Makes a new empty folder under a part-name only TidyDrive uses (`.tidydrive-part-…`), never
+/// over anything, and gives its device and inode (T1b-2, planning AE SHOULD 6): a job writes
+/// them down, then gives the folder its name with `rename_new`, so after a stop the folder at
+/// that name is known to be its own by device and inode, never taken because it is empty.
+pub fn make_part_folder(dir: &Folder, name: &[u8], mode: u32) -> Result<Stat, Errno> {
+    if !name.starts_with(crate::scan::walk::PART_FILE) {
+        return Err(Errno::INVAL);
+    }
+    failpoint::hit("make_part_folder");
+    match rustix::fs::mkdirat(&dir.fd, &*c_name(name)?, Mode::from_raw_mode(mode & 0o777)) {
+        Ok(()) => {}
+        // Left by a stop before it was written down: a part-name only TidyDrive uses, and
+        // empty, so it is that same folder, never one of anyone else's.
+        Err(Errno::EXIST) => {
+            let st = dir.stat(name)?;
+            let empty = st.kind == Kind::Folder && dir.open(name)?.names()?.is_empty();
+            if !empty {
+                return Err(Errno::EXIST);
+            }
+            return Ok(st);
+        }
+        Err(e) => return Err(e),
+    }
+    dir.sync()?;
+    dir.stat(name)
+}
+
+/// Sets the modified time of an open folder (11 A test 37; T1b-2): a folder a copy made gets the
+/// source folder's time after everything inside it arrived. On the folder itself, never by path.
+pub fn set_folder_mtime(folder: &Folder, mtime_ns: i64) -> Result<(), Errno> {
+    let when = Timespec {
+        tv_sec: mtime_ns.div_euclid(1_000_000_000),
+        tv_nsec: mtime_ns.rem_euclid(1_000_000_000) as _,
+    };
+    rustix::fs::futimens(
+        &folder.fd,
+        &Timestamps {
+            last_access: when,
+            last_modification: when,
+        },
+    )?;
+    rustix::fs::fsync(&folder.fd)
+}
+
+/// Takes away the empty folder at `name` only while it is the very folder (device and inode) a
+/// job made (T1b-2, planning AQ 3: the Undo of a move that kept the layout). A folder with
+/// anything in it stays: the system refuses to take it (NOTEMPTY), which is the check of
+/// emptiness at that very moment. False when it stays or is another thing.
+pub fn remove_made_folder(dir: &Folder, name: &[u8], dev: i64, ino: i64) -> Result<bool, Errno> {
+    if our_own(name) {
+        return Err(Errno::INVAL);
+    }
+    match dir.stat_maybe(name)? {
+        Some(st) if st.kind == Kind::Folder && st.dev == dev && st.ino == ino => {}
+        _ => return Ok(false),
+    }
+    failpoint::hit("remove_made_folder");
+    match rustix::fs::unlinkat(&dir.fd, &*c_name(name)?, AtFlags::REMOVEDIR) {
+        Ok(()) => {
+            dir.sync()?;
+            Ok(true)
+        }
+        Err(Errno::NOTEMPTY) | Err(Errno::EXIST) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Takes away a part-file this program made, and only while the name still holds the very file

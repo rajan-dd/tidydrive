@@ -27,7 +27,7 @@ pub fn needs(action: Action) -> (Option<Need>, Option<Need>) {
     match action {
         Action::Copy => (Some(Need::See), Some(Need::Into)),
         Action::Move => (Some(Need::Change), Some(Need::Into)),
-        Action::Delete | Action::Rename => (Some(Need::Change), None),
+        Action::Delete | Action::Rename | Action::RenameMany => (Some(Need::Change), None),
         Action::NewFolder | Action::NewFile | Action::Upload => (None, Some(Need::Into)),
     }
 }
@@ -73,33 +73,63 @@ pub fn resolve_for(cx: &Ctx, action: Action, things: &[Ref], to: Option<&Ref>) -
     };
     let mut found: Vec<Open> = Vec::with_capacity(things.len());
     if let Some(need) = thing_need {
+        // By place, the paths chosen so far: each check below reads a set, not the list.
+        let mut seen: Vec<(Place, std::collections::HashSet<Vec<u8>>)> = Vec::new();
         for r in things {
             let open = places::resolve(cx, r, need)?;
             if need == Need::Change && open.names.is_empty() {
                 return Err(refused(TOP));
             }
-            if found
-                .iter()
-                .any(|f| f.place == open.place && f.names == open.names)
-            {
+            let at = match seen.iter().position(|(p, _)| *p == open.place) {
+                Some(i) => i,
+                None => {
+                    seen.push((open.place.clone(), Default::default()));
+                    seen.len() - 1
+                }
+            };
+            if !seen[at].1.insert(open.path.clone()) {
                 return Err(refused(TWICE));
             }
             found.push(open);
         }
     }
     // A thing inside another chosen thing (safety review 3a SHOULD 4): the outer one would
-    // take it along, and the inner one would then be pulled out of it.
+    // take it along, and the inner one would then be pulled out of it. Found by walking up each
+    // path's own names against the chosen ones of its place (a set, no pairs).
+    let mut by_place: Vec<(Place, std::collections::HashSet<Vec<u8>>)> = Vec::new();
+    for f in &found {
+        match by_place.iter_mut().find(|(p, _)| *p == f.place) {
+            Some((_, set)) => {
+                set.insert(f.path.clone());
+            }
+            None => by_place.push((f.place.clone(), [f.path.clone()].into_iter().collect())),
+        }
+    }
     for a in &found {
-        if let Some(b) = found.iter().find(|b| {
-            b.place == a.place
-                && b.names != a.names
-                && crate::paths::within(&a.path, &b.path)
-                && !b.names.is_empty()
-        }) {
+        if a.names.is_empty() {
+            continue;
+        }
+        let Some((_, set)) = by_place.iter().find(|(p, _)| *p == a.place) else {
+            continue;
+        };
+        // The top of a place ("") is never the outer one, as before.
+        if crate::paths::below_one_of(&a.path, set) {
+            let mut p: &[u8] = &a.path;
+            let outer = loop {
+                match p.iter().rposition(|b| *b == b'/') {
+                    Some(cut) => {
+                        p = &p[..cut];
+                        if set.contains(p) {
+                            break p.to_vec();
+                        }
+                    }
+                    None => break Vec::new(),
+                }
+            };
             return Err(refused(&format!(
                 "{} is inside {}, which is chosen too. Choose one of them.",
                 said(&a.path),
-                said(&b.path)
+                said(&outer)
             )));
         }
     }

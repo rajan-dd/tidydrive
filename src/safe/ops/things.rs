@@ -11,6 +11,10 @@
 //!   holding nothing any more, goes as an only copy, only when every file in it went;
 //! - everything else as an only copy (finding 0, `only_copy`, kept until it is deleted by hand).
 //!
+//! A file with more than one name goes by file 15 F6 (`names.rs`, which replaced ruling W(a)):
+//! a name whose file keeps another name outside this delete and outside the Safe Bin is a second
+//! name, an ordinary item that frees no space; a file whose every name goes is one file.
+//!
 //! The owner's only in this version. Every check of an action holds: the person may change it
 //! (`places::resolve`), the overlap rule, rulings S and T (`guard::Rules::bin`), protect and
 //! leave-alone marks also of anything inside a folder, a file open for writing, the Archive
@@ -19,7 +23,7 @@
 
 use super::Action;
 use super::guard::Rules;
-use super::plan::{Plan as OpsPlan, RefWire};
+use super::plan::RefWire;
 use super::refs::{NOT_THIS_VERSION, open_to_change, resolve_for};
 use crate::access::Seen;
 use crate::db::{self, Paths};
@@ -27,14 +31,17 @@ use crate::paths::at_or_below;
 use crate::places::{self, Ctx, Place, Ref};
 use crate::safe::folder::{TYPED_FILES, WholeCopy};
 use crate::safe::manifest;
-use crate::safe::plan::{Ask, PlanBody, PlanGroup, TOAST_FILES, Thing};
+use crate::safe::plan::{Ask, PlanBody, PlanGroup, SECOND_NAME, TOAST_FILES, Thing};
 use crate::safe::{Engine, Refusal, Who, count, lossy, mirror};
 use crate::scan::plan::Away;
-use crate::shield::{Shield, parent};
+use crate::shield::Shield;
 use crate::web_safe::Access;
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
+
+pub use super::things_facts::*;
+use super::things_facts::{file_row, folder_fact, folder_thing, lines_now};
 
 fn refused(text: impl Into<String>) -> anyhow::Error {
     Refusal::new(text).into()
@@ -64,16 +71,6 @@ pub fn things_typed_why(first: bool, many: bool, shared: bool, only_many: bool) 
         Some((last, [])) => format!("It {last}."),
         Some((last, rest)) => format!("It {} and {last}.", rest.join(", ")),
     }
-}
-
-/// A file's index row, when it is the same file as on the disk now.
-struct Row {
-    id: i64,
-    size: i64,
-    mtime_ns: i64,
-    dev: i64,
-    ino: i64,
-    hash: Vec<u8>,
 }
 
 impl Engine {
@@ -131,7 +128,14 @@ impl Engine {
             }
         }
         let chosen: Vec<Vec<u8>> = found.things.iter().map(|o| o.path.clone()).collect();
-        self.things_rules(conn, &cx, &chosen)?;
+        self.things_rules(conn, &cx, &chosen, None)?;
+        // F6: every file with more than one name at or below what is chosen, on the disk.
+        let root = self.root()?;
+        let in_bin = mirror::in_bin_paths(conn)?;
+        let names = super::names::names_at_plan(conn, &root, &chosen, &in_bin)?;
+        let by_inode: HashMap<(i64, i64), &super::names::NamesFact> =
+            names.iter().map(|f| ((f.dev, f.ino), f)).collect();
+        let fact_of = |dev: i64, ino: i64| by_inode.get(&(dev, ino)).copied();
         let shield = Shield::load(conn, &self.config.root)?;
         let away = Away::new(&self.config.root);
         let done: i64 = conn.query_row(
@@ -147,17 +151,6 @@ impl Engine {
                 places::Thing::Folder(_) => {
                     self.nothing_held_inside(conn, root_id, done, &shield, &open.path)?;
                 }
-                // 03 section 4.11: two names of one file are one copy; one name is not deleted.
-                places::Thing::File(v) if v.facts.nlink > 1 => {
-                    let other = other_name(
-                        conn,
-                        &mut Paths::default(),
-                        v.facts.dev,
-                        v.facts.ino,
-                        &open.path,
-                    )?;
-                    return Err(refused(hard_link_words(&open.path, other.as_deref())));
-                }
                 places::Thing::File(_) => {}
             }
             if away.uncounted_place(&open.path, matches!(open.thing, places::Thing::Folder(_)))
@@ -170,8 +163,10 @@ impl Engine {
             }
         }
 
-        let in_bin = mirror::in_bin_paths(conn)?;
-        let is_chosen = |p: &[u8]| chosen.iter().any(|c| at_or_below(p, c));
+        let chosen_set: std::collections::HashSet<Vec<u8>> = chosen.iter().cloned().collect();
+        let is_chosen = |p: &[u8]| crate::paths::at_or_below_one_of(p, &chosen_set);
+        let mut second_names = 0i64;
+        let mut names_items = 0usize;
         let mut paths = Paths::default();
         let mut extras: Vec<PlanGroup> = Vec::new();
         let mut by_group: HashMap<i64, usize> = HashMap::new();
@@ -183,13 +178,71 @@ impl Engine {
         let mains = crate::rollup::main_paths(conn)?;
         // Section Z: each chosen thing as it is on the disk now, counted there, for the lines
         // of the Plan and for the run, which finds each again and counts it again.
-        let root = self.root()?;
         let mut facts: Vec<ChosenFact> = Vec::new();
         for open in &found.things {
             let path = &open.path;
             match &open.thing {
                 places::Thing::File(v) => {
                     let f = v.facts;
+                    let named = (f.nlink > 1).then(|| fact_of(f.dev, f.ino)).flatten();
+                    // F6: a name whose file keeps another name outside this delete and outside
+                    // the Safe Bin goes as an ordinary item, a second name: never an only copy,
+                    // and it frees no space. Its other names are found again at the run.
+                    if let Some(nf) = named.filter(|nf| nf.keeps()) {
+                        second_names += 1;
+                        names_items += 1;
+                        let keepers = nf
+                            .outside
+                            .iter()
+                            .map(|o| Thing {
+                                path: o.clone(),
+                                kind: "file".into(),
+                                size: f.size,
+                                mtime_ns: f.mtime_ns,
+                                dev: f.dev,
+                                ino: f.ino,
+                                files: 1,
+                                bytes: f.size,
+                                role: "keep".into(),
+                            })
+                            .collect();
+                        extras.push(PlanGroup {
+                            group: 0,
+                            kind: "file".into(),
+                            hash: String::new(),
+                            confidence: "chosen".into(),
+                            extras: vec![Thing {
+                                path: hex::encode(path),
+                                kind: "file".into(),
+                                size: f.size,
+                                mtime_ns: f.mtime_ns,
+                                dev: f.dev,
+                                ino: f.ino,
+                                files: 1,
+                                bytes: f.size,
+                                role: SECOND_NAME.into(),
+                            }],
+                            keepers,
+                        });
+                        facts.push(ChosenFact {
+                            path: hex::encode(path),
+                            folder: false,
+                            dev: f.dev,
+                            ino: f.ino,
+                            size: Some(f.size),
+                            mtime_ns: Some(f.mtime_ns),
+                            role: SECOND_NAME.into(),
+                            extras: 0,
+                        });
+                        continue;
+                    }
+                    // F6: when the delete takes every name of a file it is one file. A further name
+                    // of it counts nothing when the first name, which stands for the file, goes
+                    // inside a chosen folder (a chosen file is counted once by its inode).
+                    let again = named.is_some_and(|nf| {
+                        let first = nf.first();
+                        first != *path && !chosen.contains(&first)
+                    });
                     let here = Thing {
                         path: hex::encode(path),
                         kind: "file".into(),
@@ -197,21 +250,35 @@ impl Engine {
                         mtime_ns: f.mtime_ns,
                         dev: f.dev,
                         ino: f.ino,
-                        files: 1,
-                        bytes: f.size,
+                        files: if again { 0 } else { 1 },
+                        bytes: if again { 0 } else { f.size },
                         role: "only".into(),
                     };
-                    let extra = match file_row(conn, root_id, path)? {
-                        Some(row)
-                            if row.size > 0
-                                && (row.size, row.mtime_ns, row.ino)
-                                    == (f.size, f.mtime_ns, f.ino) =>
-                        {
-                            self.as_extra(conn, &mut paths, &row, path, &is_chosen, &in_bin, &away)?
-                        }
-                        // Not checked yet, changed since the scan, empty: an only copy.
-                        _ => None,
+                    // F6: the only-copy rule is asked of the file's content, by any of its names the
+                    // delete takes that is in a finding; every name of it then goes alike.
+                    let asked: Vec<Vec<u8>> = match named {
+                        Some(nf) => nf.inside_paths(),
+                        None => vec![path.clone()],
                     };
+                    let mut extra = None;
+                    for p in &asked {
+                        extra = match file_row(conn, root_id, p)? {
+                            Some(row)
+                                if row.size > 0
+                                    && (row.size, row.mtime_ns, row.ino)
+                                        == (f.size, f.mtime_ns, f.ino) =>
+                            {
+                                self.as_extra(
+                                    conn, &mut paths, &row, p, &is_chosen, &in_bin, &away,
+                                )?
+                            }
+                            // Not checked yet, changed since the scan, empty: an only copy.
+                            _ => None,
+                        };
+                        if extra.is_some() {
+                            break;
+                        }
+                    }
                     facts.push(ChosenFact {
                         path: hex::encode(path),
                         folder: false,
@@ -263,8 +330,13 @@ impl Engine {
                         }
                         w.groups.iter().all(|g| !g.keepers.is_empty()).then_some(w)
                     });
-                    // F1 (section Z): counted on the disk, never from the index alone.
-                    let disk = count_on_disk(&root, path);
+                    // F1 (section Z): counted on the disk, never from the index alone. F6: a second
+                    // name in it frees nothing, and a file whose every name goes counts once.
+                    let mut disk = count_on_disk(&root, path);
+                    let (seconds, again, again_bytes) = super::names::in_folder(&names, path);
+                    second_names += seconds;
+                    disk.files = (disk.files - seconds - again).max(0);
+                    disk.bytes = (disk.bytes - again_bytes).max(0);
                     let mut fact = folder_fact(open, path)?;
                     match whole {
                         Some(w) => {
@@ -337,7 +409,12 @@ impl Engine {
                 });
             }
         }
-        let all_only = groups.iter().all(|g| g.group == 0);
+        // A second name is never an only copy (F6): its groups are not asked.
+        let not_names: Vec<&PlanGroup> = groups
+            .iter()
+            .filter(|g| !g.extras.iter().all(|t| t.role == SECOND_NAME))
+            .collect();
+        let all_only = !not_names.is_empty() && not_names.iter().all(|g| g.group == 0);
         let ask = Ask::Things {
             things: wires.to_vec(),
             pick: None,
@@ -355,12 +432,18 @@ impl Engine {
             || found.things.len() != 1
             || body.folders > 0
             || body.files > TOAST_FILES
+            || second_names > 0
             || retention_days != self.config.safety.default_retention_days;
         let folders_only = found
             .things
             .iter()
             .all(|o| matches!(o.thing, places::Thing::Folder(_)));
-        body.button = if body.files == 0 && folders_only {
+        body.button = if names_items == found.things.len() {
+            format!(
+                "Move {} to the Safe Bin",
+                count(names_items as i64, "second name", "second names")
+            )
+        } else if body.files == 0 && folders_only {
             format!(
                 "Move {} to the Safe Bin",
                 count(found.things.len() as i64, "folder", "folders")
@@ -377,27 +460,46 @@ impl Engine {
         if lines.big {
             notes.push(BIG.to_string());
         }
+        // F6: the dialog says how many are second names, and that they free no space.
+        if second_names > 0 {
+            notes.push(super::names::words(second_names));
+        }
         body.notes = notes;
         body.facts = facts;
         body.lines = lines;
+        body.names = names;
         Ok(body)
     }
 
     /// The rules of a delete that settings and busy jobs make, for each chosen thing: rulings S
     /// and T (`Rules::bin`) and the overlap rule. Asked at the Plan and again at the run.
-    fn things_rules(&self, conn: &Connection, cx: &Ctx, chosen: &[Vec<u8>]) -> Result<()> {
+    /// `except`: the delete's own job, which holds these very things while it waits and runs.
+    fn things_rules(
+        &self,
+        conn: &Connection,
+        cx: &Ctx,
+        chosen: &[Vec<u8>],
+        except: Option<i64>,
+    ) -> Result<()> {
         let rules = Rules::load(conn)?;
         for path in chosen {
             rules.bin(cx, path)?;
         }
-        if let Some(why) = self.overlap_of(conn, &delete_plan(cx, chosen), None)? {
+        if let Some(why) = self.overlap_of(conn, &delete_plan(cx, chosen), except)? {
             return Err(refused(why));
         }
         Ok(())
     }
 
-    /// At the run of a delete, under the lock (run.rs): the owner's, and `things_rules` again.
-    pub(crate) fn things_again(&self, conn: &Connection, who: &Who, body: &PlanBody) -> Result<()> {
+    /// At the run of a delete, under the lock (run.rs), and at the press of a delete that runs
+    /// as a job: the owner's, and `things_rules` again. `except`: the delete's own job.
+    pub(crate) fn things_again(
+        &self,
+        conn: &Connection,
+        who: &Who,
+        body: &PlanBody,
+        except: Option<i64>,
+    ) -> Result<()> {
         if !who.is_owner() {
             return Err(self.owner_only());
         }
@@ -418,8 +520,9 @@ impl Engine {
                 "This Plan does not say what was chosen. Make a new one.",
             ));
         }
-        self.things_rules(conn, &cx, &chosen)?;
-        self.no_second_name_now(conn, &chosen)?;
+        self.things_rules(conn, &cx, &chosen, except)?;
+        // F6, under the lock: every file with more than one name is as the Plan found it.
+        super::names::names_as_planned(conn, &self.root()?, &chosen, &body.names)?;
         // Section Z (security 1): every chosen thing is the very thing of the Plan, and none
         // crosses a line the Plan did not (typed MOVE, a big delete, an only copy).
         let root = self.root()?;
@@ -464,27 +567,6 @@ impl Engine {
             self.ask_owner()
         ))
         .into()
-    }
-
-    /// Planning ruling X(1): two names of one file are found again on the disk, under the lock
-    /// and before the first move, for each chosen file and every file inside a chosen folder (a
-    /// second name may have been made since the Plan). The whole run is refused, with the
-    /// other name when the index knows it, else "another name of it".
-    fn no_second_name_now(&self, conn: &Connection, chosen: &[Vec<u8>]) -> Result<()> {
-        let root = self.root()?;
-        for path in chosen {
-            // A thing not there any more is the run's to say, item by item.
-            let Ok(found) = crate::safe::verify::find(&root, path) else {
-                continue;
-            };
-            if let Some((linked, dev, ino)) =
-                second_name(&found.parent, &found.name, &found.stat, path)
-            {
-                let other = other_name(conn, &mut Paths::default(), dev, ino, &linked)?;
-                return Err(refused(hard_link_words(&linked, other.as_deref())));
-            }
-        }
-        Ok(())
     }
 
     /// A file of a finding whose other copies are not chosen: the finding, its content, and the
@@ -571,9 +653,8 @@ impl Engine {
     }
 
     /// Nothing inside a folder that goes whole is protected or left alone (03 section 4 rule
-    /// 7; ruling W(3): the words name the first few and say how many more), and no file in it
-    /// has a second name (03 section 4.11), by the index; the run reads every file of it again
-    /// on the disk.
+    /// 7; ruling W(3): the words name the first few and say how many more). A file in it with
+    /// more than one name goes by F6 (`names`), as the disk has it.
     fn nothing_held_inside(
         &self,
         conn: &Connection,
@@ -599,21 +680,15 @@ impl Engine {
             if shield.whole_folder(&dp).stays() {
                 held.push(dp.clone());
             }
-            type Row = (Vec<u8>, Option<Vec<u8>>, i64, i64, i64);
+            type Row = (Vec<u8>, Option<Vec<u8>>);
             let files: Vec<Row> = conn
                 .prepare_cached(
-                    "SELECT name,full_hash,nlink,dev,ino FROM files WHERE dir_id=?1 AND generation>=?2 AND status<>'gone' ORDER BY name",
+                    "SELECT name,full_hash FROM files WHERE dir_id=?1 AND generation>=?2 AND status<>'gone' ORDER BY name",
                 )?
-                .query_map(params![d, done], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-                })?
+                .query_map(params![d, done], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<Result<_, _>>()?;
-            for (name, hash, nlink, dev, ino) in files {
+            for (name, hash) in files {
                 let fp = crate::paths::join(&dp, &name);
-                if nlink > 1 {
-                    let other = other_name(conn, &mut paths, dev, ino, &fp)?;
-                    return Err(refused(hard_link_words(&fp, other.as_deref())));
-                }
                 if shield.file(&fp, hash.as_deref()).stays() {
                     held.push(fp);
                 }
@@ -633,331 +708,6 @@ impl Engine {
             super::refs::said(path),
             first.join(", ")
         )))
-    }
-}
-
-/// Section Z: said when a chosen thing is not the very thing of the Plan any more, or a folder
-/// now crosses a line the Plan did not. One sentence for every "it changed under the lock"
-/// (design review round 2, NIT D): `guard::CHANGED_SINCE`.
-pub use super::guard::CHANGED_SINCE;
-
-/// A chosen thing as the Plan found it on the disk, to find it again at the run.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ChosenFact {
-    /// Hex of the path.
-    pub path: String,
-    pub folder: bool,
-    pub dev: i64,
-    pub ino: i64,
-    /// A file's size and modified time.
-    pub size: Option<i64>,
-    pub mtime_ns: Option<i64>,
-    /// "extra", "only", or "whole" (a folder that is a whole copy).
-    pub role: String,
-    /// A whole copy: how many of its files go as extras of their findings.
-    pub extras: i64,
-}
-
-/// The lines of a delete that ask for more: MOVE typed for more than 10,000 files (or a folder
-/// too big to count), MOVE typed for an only copy of more than one file, and the big-delete
-/// line for more than 200 files or 1 GiB.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Lines {
-    pub many: bool,
-    pub only_many: bool,
-    pub big: bool,
-}
-
-/// What a folder holds on the disk, counted without following a link. Counting stops past
-/// 10,000 files (`capped`): that many already asks for MOVE.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Counted {
-    pub files: i64,
-    pub bytes: i64,
-    pub empty: i64,
-    pub capped: bool,
-}
-
-/// Counts what is at `path` on the disk (a file is one). Something that cannot be read is
-/// counted as too big to count, which asks for MOVE.
-pub fn count_on_disk(root: &crate::safe::disk::Folder, path: &[u8]) -> Counted {
-    let mut c = Counted::default();
-    match crate::safe::verify::find(root, path) {
-        Ok(f) => count_below(&f.parent, &f.name, &f.stat, &mut c),
-        Err(_) => c.capped = true,
-    }
-    c
-}
-
-fn count_below(
-    parent: &crate::safe::disk::Folder,
-    name: &[u8],
-    stat: &crate::safe::disk::Stat,
-    c: &mut Counted,
-) {
-    use crate::safe::disk::Kind;
-    if c.capped {
-        return;
-    }
-    if c.files > TYPED_FILES {
-        c.capped = true;
-        return;
-    }
-    match stat.kind {
-        Kind::File => {
-            c.files += 1;
-            c.bytes += stat.size;
-            if stat.size == 0 {
-                c.empty += 1;
-            }
-        }
-        Kind::Folder => match parent.open(name).and_then(|d| d.names().map(|n| (d, n))) {
-            Ok((dir, names)) => {
-                for n in names {
-                    match dir.stat(&n) {
-                        Ok(st) => count_below(&dir, &n, &st, c),
-                        Err(_) => c.capped = true,
-                    }
-                }
-            }
-            Err(_) => c.capped = true,
-        },
-        // Links are never followed, and nothing else is a file.
-        _ => {}
-    }
-}
-
-/// The lines the chosen things cross, counted on the disk now.
-fn lines_now(root: &crate::safe::disk::Folder, facts: &[ChosenFact]) -> Lines {
-    let (mut files, mut bytes, mut capped, mut only_many) = (0i64, 0i64, false, false);
-    for fact in facts {
-        let path = hex::decode(&fact.path).unwrap_or_default();
-        let c = count_on_disk(root, &path);
-        files += c.files;
-        bytes += c.bytes;
-        capped |= c.capped;
-        let left = match fact.role.as_str() {
-            "only" => c.files,
-            // A whole copy's files go as extras; what else it holds goes with the folder.
-            "whole" => c.files - c.empty - fact.extras,
-            _ => 0,
-        };
-        only_many |= left > 1 || (fact.role != "extra" && c.capped);
-    }
-    let many = capped || files > TYPED_FILES;
-    Lines {
-        many,
-        only_many,
-        big: many || files > super::plan::INSTANT_FILES || bytes > super::plan::INSTANT_BYTES,
-    }
-}
-
-/// Said for a thing in the Archive's own Safe Bin.
-pub const IN_THE_BIN: &str =
-    "This is in the Safe Bin already. To remove it for good, use Delete now on the Safe Bin page.";
-/// Said for a thing on a drive or in a drive's Safe Bin (planning ruling W(c)).
-pub const ON_A_DRIVE: &str = "Delete works in the Archive in this version. Things on a drive, or in a drive's Safe Bin, cannot be deleted yet.";
-/// The line of a delete of more than 200 files or 1 GiB (planning ruling W(b)).
-pub const BIG: &str = "This is a big delete: it can take a while, as every file is read once more before it moves. It goes on if you close the page; History shows it when it is done.";
-
-/// Today's sentence for two names of one file (03 section 4.11, as a clean-up says it), in a
-/// refusal of the whole Plan.
-fn hard_link_words(path: &[u8], other: Option<&[u8]>) -> String {
-    let other = match other {
-        Some(o) => lossy(o),
-        None => "another name of it".to_string(),
-    };
-    format!(
-        "Nothing was moved: {} and {other} are two names of the same file, not two copies, so it stays.",
-        lossy(path)
-    )
-}
-
-/// The first file at or below `name` (at `path`) that has more than one name on the disk now,
-/// with its device and inode. Links are never followed; what cannot be read is the run's to
-/// say, item by item.
-pub(crate) fn second_name(
-    parent: &crate::safe::disk::Folder,
-    name: &[u8],
-    stat: &crate::safe::disk::Stat,
-    path: &[u8],
-) -> Option<(Vec<u8>, i64, i64)> {
-    use crate::safe::disk::Kind;
-    match stat.kind {
-        Kind::File => (stat.nlink > 1).then(|| (path.to_vec(), stat.dev, stat.ino)),
-        Kind::Folder => {
-            let dir = parent.open(name).ok()?;
-            let mut names = dir.names().ok()?;
-            names.sort();
-            names.into_iter().find_map(|child| {
-                let st = dir.stat(&child).ok()?;
-                second_name(&dir, &child, &st, &crate::paths::join(path, &child))
-            })
-        }
-        _ => None,
-    }
-}
-
-/// The things of a tick selection for a delete: only whole things. A folder ticked with things
-/// inside it unticked is refused in 3b (planning ruling X(2)); the job-based delete of 3c lifts
-/// it.
-pub fn from_pick(things: &[RefWire], pick: &super::plan::PickWire) -> Result<Vec<RefWire>> {
-    if !pick.exclude.is_empty() || !things.is_empty() {
-        return Err(refused(PARTLY));
-    }
-    Ok(pick.include.clone())
-}
-
-/// Said for ticks on part of a folder (planning ruling X(2)), as the page says it.
-pub const PARTLY: &str = "Tick whole folders and try again: a delete takes whole files and folders. Nothing was changed.";
-
-/// Another name of the file (device, inode) in the index, when it knows one.
-fn other_name(
-    conn: &Connection,
-    paths: &mut Paths,
-    dev: i64,
-    ino: i64,
-    path: &[u8],
-) -> Result<Option<Vec<u8>>> {
-    let rows: Vec<(i64, Vec<u8>)> = conn
-        .prepare_cached(
-            "SELECT dir_id,name FROM files WHERE dev=?1 AND ino=?2 AND status<>'gone' ORDER BY id",
-        )?
-        .query_map(params![dev, ino], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<Result<_, _>>()?;
-    for (dir, name) in rows {
-        let p = paths.bytes(conn, dir, Some(&name))?;
-        if p != path {
-            return Ok(Some(p));
-        }
-    }
-    Ok(None)
-}
-
-/// The index row of a file at `path`, when it is checked (`ok`, with its full hash).
-fn file_row(conn: &Connection, root_id: i64, path: &[u8]) -> Result<Option<Row>> {
-    let name = path.rsplit(|b| *b == b'/').next().unwrap_or(&[]);
-    let Some(dir) = db::dir_at(conn, root_id, parent(path))? else {
-        return Ok(None);
-    };
-    let row: Option<(i64, i64, i64, i64, i64, Option<Vec<u8>>, String)> = conn
-        .query_row(
-            "SELECT id,size,mtime_ns,dev,ino,full_hash,status FROM files
-              WHERE dir_id=?1 AND name=?2 AND status<>'gone' ORDER BY generation DESC LIMIT 1",
-            params![dir, name],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                ))
-            },
-        )
-        .optional()?;
-    Ok(
-        row.and_then(|(id, size, mtime_ns, dev, ino, hash, status)| {
-            let hash = hash.filter(|_| status == "ok")?;
-            Some(Row {
-                id,
-                size,
-                mtime_ns,
-                dev,
-                ino,
-                hash,
-            })
-        }),
-    )
-}
-
-fn folder_fact(open: &places::Open, path: &[u8]) -> Result<ChosenFact> {
-    let places::Thing::Folder(f) = &open.thing else {
-        return Err(refused(super::refs::CHANGED));
-    };
-    let facts = f.facts().map_err(|_| refused(super::refs::CHANGED))?;
-    Ok(ChosenFact {
-        path: hex::encode(path),
-        folder: true,
-        dev: facts.dev,
-        ino: facts.ino,
-        size: None,
-        mtime_ns: None,
-        role: "only".into(),
-        extras: 0,
-    })
-}
-
-fn folder_thing(
-    open: &places::Open,
-    path: &[u8],
-    files: i64,
-    bytes: i64,
-    role: &str,
-) -> Result<Thing> {
-    let places::Thing::Folder(f) = &open.thing else {
-        return Err(refused(super::refs::CHANGED));
-    };
-    let facts = f.facts().map_err(|_| refused(super::refs::CHANGED))?;
-    Ok(Thing {
-        path: hex::encode(path),
-        kind: "folder".into(),
-        size: bytes,
-        mtime_ns: facts.mtime_ns,
-        dev: facts.dev,
-        ino: facts.ino,
-        files,
-        bytes,
-        role: role.into(),
-    })
-}
-
-/// A delete as a file action's Plan, for the overlap rule only.
-fn delete_plan(cx: &Ctx, chosen: &[Vec<u8>]) -> OpsPlan {
-    let things = chosen
-        .iter()
-        .map(|p| super::plan::Thing {
-            r: RefWire {
-                place: "archive".into(),
-                id: None,
-                rel: Some(hex::encode(p)),
-                batch: None,
-                n: None,
-            },
-            place: "archive".into(),
-            path: hex::encode(p),
-            shown: lossy(p),
-            folder: false,
-            dev: 0,
-            ino: 0,
-            size: None,
-            mtime_ns: None,
-        })
-        .collect();
-    OpsPlan {
-        by: cx.seen.who.key(),
-        action: Action::Delete,
-        things,
-        to: None,
-        name: None,
-        days: None,
-        instant: true,
-        needs_dialog: true,
-        typed: false,
-        button: String::new(),
-        lines: Vec::new(),
-        files: 0,
-        bytes: 0,
-        counting: false,
-        problem: String::new(),
-        left_out: Vec::new(),
-        undo_of: None,
-        names: Vec::new(),
-        leaves_hidden: false,
-        enters_hidden: false,
-        arrive_as: Vec::new(),
     }
 }
 

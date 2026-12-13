@@ -14,6 +14,9 @@
 //! removed outside the Safe Bin. Undo goes only while the thing is still as it was made, by
 //! its History line: the same device and inode, a file's size and modified time, a folder
 //! holding nothing. The 24-hour rule is not asked, as for every delete (03 section 6).
+//!
+//! A copy is undone the same way (`undo_copy`): what it made goes to the Safe Bin by the
+//! delete's Plan and run, only while every file and folder of it is still as the copy made it.
 
 use super::Action;
 use super::guard::LEAVES_HIDDEN;
@@ -48,17 +51,17 @@ pub type Undone = HashMap<i64, Option<HashSet<String>>>;
 pub const UNDONE_ALREADY: &str = "This was undone already.";
 
 /// One thing of the line, as the action left it.
-struct Item {
-    from: Option<Vec<u8>>,
-    to: Vec<u8>,
-    kind: Kind,
-    dev: i64,
-    ino: i64,
-    size: Option<i64>,
-    mtime: Option<i64>,
+pub(super) struct Item {
+    pub(super) from: Option<Vec<u8>>,
+    pub(super) to: Vec<u8>,
+    pub(super) kind: Kind,
+    pub(super) dev: i64,
+    pub(super) ino: i64,
+    pub(super) size: Option<i64>,
+    pub(super) mtime: Option<i64>,
 }
 
-fn refused(text: impl Into<String>) -> anyhow::Error {
+pub(super) fn refused(text: impl Into<String>) -> anyhow::Error {
     Refusal::new(text).into()
 }
 
@@ -100,7 +103,7 @@ fn last(path: &[u8]) -> &[u8] {
     }
 }
 
-fn rel(path: &[u8]) -> RefWire {
+pub(super) fn rel(path: &[u8]) -> RefWire {
     RefWire {
         place: "archive".into(),
         id: None,
@@ -110,12 +113,18 @@ fn rel(path: &[u8]) -> RefWire {
     }
 }
 
+/// A move or Rename many line of more things than this gets the cheap Undo state in a list
+/// (`moved_list_state`); up to it, the whole reverse Plan, as before group 2. The same bound
+/// as a move done at once (INSTANT_MOST).
+const FULL_LIST_STATE: usize = super::plan::INSTANT_MOST;
+
 /// Every `undone` line, read once (design review 3a NIT 11).
 pub fn undone_map(conn: &Connection) -> Result<Undone> {
     let rows: Vec<String> = conn
         .prepare(
             "SELECT detail FROM history WHERE kind=?1
-                OR (kind='moved' AND json_extract(detail,'$.undo')=1)",
+                OR (kind='moved' AND (json_extract(detail,'$.undo')=1
+                                      OR json_extract(detail,'$.undo_part')=1))",
         )?
         .query_map([UNDONE], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
@@ -216,8 +225,21 @@ impl Engine {
                 seen,
             };
             match action {
-                Action::Rename | Action::Move => {
+                // A big move asked by a list (the Jobs poll every 4 s, a History page): the
+                // cheap answer, each thing still as the move left it, as Copy has (code review
+                // of group 2, SHOULD 4; planning AY 4). The press makes the whole reverse Plan.
+                Action::Move | Action::RenameMany if list.len() > FULL_LIST_STATE => {
+                    self.moved_list_state(&cx, &list)?;
+                }
+                Action::Rename | Action::RenameMany | Action::Move => {
+                    // Test builds only: hold the full Plan of a list's Undo state, so a test can
+                    // tell whether a poll makes it (planning AY 4).
+                    crate::safe::failpoint::slow("undo_list_plan");
                     self.reverse_plan(conn, &cx, line.seq, action, &list, false)?;
+                }
+                // A list asks often: the cheap answer (planning AE MUST 4); the press asks all.
+                Action::Copy => {
+                    self.copy_list_state(&cx, &list)?;
                 }
                 _ => {
                     self.made_checks(conn, &cx, &list)?;
@@ -265,6 +287,13 @@ impl Engine {
             ));
         }
         let mut list = items(line)?;
+        if list.is_empty() {
+            return Err(refused(if line.detail.get("tooMany").is_some() {
+                "This copy made too many things in folders that were there before to undo in one step. Move them to the Safe Bin with Delete, a folder at a time."
+            } else {
+                "Nothing was made, so there is nothing to undo."
+            }));
+        }
         match done.get(&line.seq) {
             Some(None) => return Err(refused(UNDONE_ALREADY)),
             Some(Some(back)) => list.retain(|i| !back.contains(&hex::encode(&i.to))),
@@ -274,6 +303,48 @@ impl Engine {
             return Err(refused(UNDONE_ALREADY));
         }
         Ok((action, list))
+    }
+
+    /// The cheap Undo state of a big move or Rename many, for a list: each thing still where
+    /// the action left it and the very same thing (device and inode; a file's size and
+    /// modified time), open to change, in the words of the full check (`reverse_plan`).
+    fn moved_list_state(&self, cx: &Ctx, list: &[Item]) -> Result<()> {
+        for item in list {
+            let gone = || {
+                refused(format!(
+                    "{} is not as the action left it any more, so Undo would not put back what was there. Nothing was changed.",
+                    said(&item.to)
+                ))
+            };
+            let names = item.to.split(|b| *b == b'/').map(<[u8]>::to_vec).collect();
+            let r = Ref::Rel {
+                place: Place::Archive,
+                names,
+            };
+            let open = match places::resolve(cx, &r, Need::Change) {
+                Ok(o) => o,
+                Err(e) => match e.downcast::<Refusal>() {
+                    Ok(r) if r.text == places::NOT_HERE => return Err(gone()),
+                    Ok(r) => return Err(r.into()),
+                    Err(e) => return Err(e),
+                },
+            };
+            if !open.writable {
+                return Err(refused(format!(
+                    "{} is mounted read-only, so nothing can be changed.",
+                    self.config.root.name
+                )));
+            }
+            let tc = refs::open_to_change(self, &open)?;
+            let same = tc.stat.kind == item.kind
+                && (tc.stat.dev, tc.stat.ino) == (item.dev, item.ino)
+                && (item.kind == Kind::Folder
+                    || (Some(tc.stat.size), Some(tc.stat.mtime_ns)) == (item.size, item.mtime));
+            if !same {
+                return Err(gone());
+            }
+        }
+        Ok(())
     }
 
     /// The reverse of a rename or a move, as a Plan of its own made with every check of an
@@ -296,11 +367,32 @@ impl Engine {
                     .ok_or_else(|| refused("This line has no Undo."))
             })
             .collect::<Result<_>>()?;
-        let back_to = parent(froms[0]).to_vec();
+        let mut back_to = parent(froms[0]).to_vec();
+        // A move that kept the layout (T1b-2): each thing goes back into its own folder, below
+        // the folder that holds them all.
+        let mut layout: Vec<Vec<u8>> = Vec::new();
         if froms.iter().any(|f| parent(f) != back_to.as_slice()) {
-            return Err(refused(
-                "These things came from different folders; put them back one by one.",
-            ));
+            if action != Action::Move {
+                return Err(refused(
+                    "These things came from different folders; put them back one by one.",
+                ));
+            }
+            for f in &froms {
+                while !crate::paths::within(parent(f), &back_to) {
+                    back_to = parent(&back_to).to_vec();
+                }
+            }
+            layout = froms
+                .iter()
+                .map(|f| {
+                    let up = parent(f);
+                    if back_to.is_empty() {
+                        up.to_vec()
+                    } else {
+                        up.get(back_to.len() + 1..).unwrap_or_default().to_vec()
+                    }
+                })
+                .collect();
         }
         let req = Request {
             action,
@@ -309,12 +401,16 @@ impl Engine {
             name: (action == Action::Rename).then(|| hex::encode(last(froms[0]))),
             days: None,
             pick: None,
+            taken: None,
+            rest_of: None,
             undo_of: Some(seq),
-            names: if action == Action::Move {
+            names: if matches!(action, Action::Move | Action::RenameMany) {
                 froms.iter().map(|f| last(f).to_vec()).collect()
             } else {
                 Vec::new()
             },
+            new_names: Vec::new(),
+            layout,
         };
         let gone = |i: &Item| {
             refused(format!(
@@ -429,6 +525,17 @@ impl Engine {
     /// Undoes a file action from its History line (`POST /api/files/undo`). Gives the words
     /// for the person.
     pub fn undo_action(&self, conn: &Connection, who: &Who, seq: i64) -> Result<String> {
+        self.undo_or_job(conn, who, seq).map(|(text, _)| text)
+    }
+
+    /// As `undo_action`; the Undo of a big move runs as a move job (T1b-2), whose id is given
+    /// for the caller to hand to the worker.
+    pub fn undo_or_job(
+        &self,
+        conn: &Connection,
+        who: &Who,
+        seq: i64,
+    ) -> Result<(String, Option<i64>)> {
         let Some(line) = history::one(conn, seq)? else {
             return Err(refused("There is no such line in History."));
         };
@@ -442,12 +549,36 @@ impl Engine {
             seen: &seen,
         };
         match action {
-            Action::Rename | Action::Move => {
+            Action::Rename | Action::RenameMany | Action::Move => {
                 let (id, plan) = self.reverse_plan(conn, &cx, seq, action, &list, true)?;
                 match self.run_files(conn, &cx, id, &plan.button, None)? {
-                    Ran::Done { text, .. } => Ok(text),
-                    Ran::Job(_) => Err(refused(super::job::NOT_YET)),
+                    Ran::Done { text, .. } => Ok((text, None)),
+                    Ran::Job(job) => Ok((
+                        format!(
+                            "The Undo moves {} back as a job; History says when it is done.",
+                            count(plan.things.len() as i64, "thing", "things")
+                        ),
+                        Some(job),
+                    )),
                 }
+            }
+            // What the copy made goes by the delete's Plan and run, as a new folder does: the
+            // keeper rule decides extra or only copy, and its History line names this line.
+            Action::Copy => {
+                let Some(lock) = self.try_lock()? else {
+                    return Err(refused(self.busy_words()));
+                };
+                let _holding = self.holding("the Undo");
+                // Checked again under the lock, then the delete's run.
+                let body = self.copy_made_checks(conn, &cx, &line, &list)?;
+                // What was undone, after "undid": a copy says so (planning AE SHOULD 5).
+                let of = UndoOf {
+                    seq,
+                    what: format!("the copy of {}", self.made_words(&list)),
+                };
+                let said = self.undo_by_delete(&lock, conn, who, &of, &list, body)?;
+                self.changed_now();
+                Ok((said, None))
             }
             _ => {
                 let Some(lock) = self.try_lock()? else {
@@ -458,9 +589,13 @@ impl Engine {
                 let body = self.made_checks(conn, &cx, &list)?;
                 // Its one History line is the Safe Bin move's, in Undo's words, naming this line
                 // (`undone_map` reads it).
-                let said = self.undo_by_delete(&lock, conn, who, seq, &list, body)?;
+                let of = UndoOf {
+                    seq,
+                    what: format!("making {}", self.made_words(&list)),
+                };
+                let said = self.undo_by_delete(&lock, conn, who, &of, &list, body)?;
                 self.changed_now();
-                Ok(said)
+                Ok((said, None))
             }
         }
     }
@@ -483,18 +618,21 @@ impl Engine {
 
     /// A new folder or file goes to the Safe Bin by the delete's Plan (`made_checks`) and its
     /// run, under the lock already held; it is an only copy there, kept until it is deleted by
-    /// hand. The run's History line marks it as the Undo of line `seq`, from here only. A Plan
+    /// hand. The run's History line marks it as the Undo of line `of.seq`, from here only. A Plan
     /// the run refuses is closed at once (design review 3a NIT 13).
     fn undo_by_delete(
         &self,
         lock: &Lock,
         conn: &Connection,
         who: &Who,
-        seq: i64,
+        of: &UndoOf,
         list: &[Item],
         body: PlanBody,
     ) -> Result<String> {
         let button = body.button.clone();
+        let mut body = body;
+        body.undo_of = Some(of.seq);
+        body.undo_what = of.what.clone();
         let plan = self.store_plan(conn, body)?;
         let close = || {
             conn.execute(
@@ -503,11 +641,7 @@ impl Engine {
             )
         };
         reindex::want_scan(conn)?;
-        let of = UndoOf {
-            seq,
-            what: self.made_words(list),
-        };
-        let out = match self.run_undo_locked(lock, conn, who, &plan.id, &button, &of) {
+        let out = match self.run_undo_locked(lock, conn, who, &plan.id, &button, of) {
             Ok(out) => out,
             Err(e) => {
                 close()?;
@@ -518,6 +652,16 @@ impl Engine {
             close()?;
             let why = out.skipped.first().cloned().unwrap_or_default();
             return Err(refused(format!("It stays where it is: {why}")));
+        }
+        // Planning AX 5: only what went is said to be in the Safe Bin.
+        if !out.skipped.is_empty() || out.stopped.is_some() {
+            let why = out.skipped.first().cloned().unwrap_or_default();
+            return Ok(format!(
+                "Undone in part: {} of {} went to the Safe Bin; Put back brings {} back. {why} What stayed can be undone again.",
+                out.moved_items,
+                count(list.len() as i64, "thing", "things"),
+                if out.moved_items == 1 { "it" } else { "them" }
+            ));
         }
         Ok(format!(
             "Undone: {} is in the Safe Bin. Put back brings it back.",

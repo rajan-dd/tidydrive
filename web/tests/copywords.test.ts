@@ -31,3 +31,17 @@ test("planning BD: no Main folder the person may copy into, in true words", () =
   // The owner chooses Main folders: told how.
   assert.match(noMainWords("Sam", true), /^There is no Main folder yet/);
 });
+
+test("UI review of round 2, MUST 2: a merge whose rename was skipped says so on its card, and is not green", async () => {
+  const { renameStep, endTone } = await import("../src/copywords.ts");
+  const skipped = { kind: "merge", state: "done", newName: null, renameSkipped: true, renameSkippedTo: "c" };
+  assert.deepEqual(renameStep(skipped), { show: true, label: "Rename to c: skipped", skipped: true });
+  assert.equal(endTone(skipped), "warn");
+  const renamed = { kind: "merge", state: "done", newName: "c", renameSkipped: false, renameSkippedTo: null };
+  assert.deepEqual(renameStep(renamed), { show: true, label: "Rename to c", skipped: false });
+  assert.equal(endTone(renamed), "ok");
+  const plain = { kind: "merge", state: "done", newName: null, renameSkipped: false, renameSkippedTo: null };
+  assert.equal(renameStep(plain).show, false);
+  assert.equal(endTone({ kind: "gather", state: "done", newName: null }), "ok");
+  assert.equal(endTone({ kind: "merge", state: "stopped", newName: null }), "bad");
+});

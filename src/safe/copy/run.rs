@@ -5,7 +5,8 @@ use super::*;
 
 impl Engine {
     /// The person pressed the Plan's button: the job waits for the worker.
-    pub fn start_copy(&self, conn: &Connection, who: &Who, id: i64, confirm: &str) -> Result<()> {
+    /// True when it waits its turn behind another copy or merge.
+    pub fn start_copy(&self, conn: &Connection, who: &Who, id: i64, confirm: &str) -> Result<bool> {
         let row: Option<(String, String, String, i64)> = conn
             .query_row(
                 "SELECT who,state,plan,expires FROM copy_jobs WHERE id=?1",
@@ -37,44 +38,70 @@ impl Engine {
                 plan.button
             ));
         }
-        let busy: i64 = conn.query_row(
-            "SELECT count(*) FROM copy_jobs WHERE state IN ('waiting','running')",
-            [],
-            |r| r.get(0),
-        )?;
-        if busy > 0 {
-            return refuse("Another copy is still running. Wait until it is done.");
-        }
-        // A delete running over its folders holds them (3b panel, safety 6).
-        let held: Vec<Vec<u8>> = [&plan.source, &plan.target, &plan.dest]
-            .into_iter()
-            .filter_map(|h| hex::decode(h).ok())
-            .collect();
+        // A delete running over its folders holds them (3b panel, safety 6): every folder it
+        // reads, writes or renames, the name a merge gives at the end too, as at its turn.
+        let held = super::queue::held(&plan);
         if let Some(why) = crate::safe::ops::overlap::delete_holds(conn, &held)? {
             return refuse(why);
         }
-        conn.execute(
-            "UPDATE copy_jobs SET state='waiting', step='snapshot' WHERE id=?1 AND state='planned'",
+        // A file job that waits or runs over them holds them too (04 E, both ways).
+        if let Some(why) = crate::safe::ops::overlap::file_job_holds(conn, &held)? {
+            return refuse(crate::safe::ops::overlap::hold_words(who, why));
+        }
+        // Test builds only: hold here, so a test can press twice at the same moment (safety
+        // review of the hotfix, NIT 1).
+        crate::safe::failpoint::slow("copy_press");
+        // While another copy or merge is not over, this one waits its turn in the queue (16 B.1);
+        // else it goes at once. One statement, so two presses at the same moment cannot both go.
+        let changed = conn.execute(
+            &format!(
+                "UPDATE copy_jobs SET
+                   state=CASE WHEN EXISTS(SELECT 1 FROM copy_jobs WHERE state IN {LIVE}) THEN 'queued' ELSE 'waiting' END,
+                   step='snapshot',
+                   result=json_set(result,'$.queue',
+                     (SELECT coalesce(max(json_extract(result,'$.queue')),0)+1 FROM copy_jobs))
+                 WHERE id=?1 AND state='planned'"
+            ),
             [id],
         )?;
-        let text = if plan.kind == "merge" {
-            format!(
+        if changed == 0 {
+            return refuse("That Plan was used already. Make a new one.");
+        }
+        let queued: bool = conn.query_row(
+            "SELECT state='queued' FROM copy_jobs WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        let text = match (plan.kind == "merge", queued) {
+            (true, false) => format!(
                 "{} started merging {} into {}.",
                 by.name,
                 shown(&plan.source_bytes()),
                 shown(&plan.target_bytes())
-            )
-        } else {
-            format!(
+            ),
+            (true, true) => format!(
+                "{} asked to merge {} into {}. It waits its turn and is checked again when it starts.",
+                by.name,
+                shown(&plan.source_bytes()),
+                shown(&plan.target_bytes())
+            ),
+            (false, false) => format!(
                 "{} started copying {} from {} into {}.",
                 by.name,
                 count(plan.items.len() as i64, "file", "files"),
                 shown(&plan.source_bytes()),
                 shown(&plan.dest_bytes())
-            )
+            ),
+            (false, true) => format!(
+                "{} asked to copy {} from {} into {}. It waits its turn and is checked again when it starts.",
+                by.name,
+                count(plan.items.len() as i64, "file", "files"),
+                shown(&plan.source_bytes()),
+                shown(&plan.dest_bytes())
+            ),
         };
         self.log(Some(conn), &by.name, "copy", "", &text, json!({"job": id}))?;
-        Ok(())
+        Ok(queued)
     }
 
     pub(super) fn journal(&self, id: i64, line: Value) -> Result<()> {
@@ -90,8 +117,9 @@ impl Engine {
         Ok(())
     }
 
-    /// Runs a job to its end, or to a stop that leaves it ready to go on. Called by the worker.
-    pub fn run_copy_job(&self, conn: &Connection, gate: &Gate, id: i64) -> Result<()> {
+    /// Runs a job to its end, or to a stop that leaves it ready to go on, or until it waits for
+    /// a scan it shares with the merge behind it (`Flow::Parked`). Called by `run_copy_queue`.
+    pub(super) fn run_copy_job(&self, conn: &Connection, gate: &Gate, id: i64) -> Result<Flow> {
         let row: Option<(String, String, String, String)> = conn
             .query_row(
                 "SELECT who,state,step,plan FROM copy_jobs WHERE id=?1",
@@ -100,20 +128,65 @@ impl Engine {
             )
             .optional()?;
         let Some((by, state, _, plan)) = row else {
-            return Ok(());
+            return Ok(Flow::Ended);
         };
-        if !matches!(state.as_str(), "waiting" | "running") {
-            return Ok(());
+        if !matches!(state.as_str(), "waiting" | "running" | "parked") {
+            return Ok(Flow::Ended);
         }
         let saved: WhoSaved = serde_json::from_str(&by)?;
-        let who = load_who(&saved);
         let plan: CopyPlan = serde_json::from_str(&plan)?;
-        conn.execute(
-            "UPDATE copy_jobs SET state='running', started=coalesce(started,?2) WHERE id=?1",
+        let step: String =
+            conn.query_row("SELECT step FROM copy_jobs WHERE id=?1", [id], |r| r.get(0))?;
+        let begun_bin = self.result_of(conn, id)?.get("binPlan").is_some();
+        // Only from one of these states: a Stop of a waiting job in between wins.
+        let n = conn.execute(
+            "UPDATE copy_jobs SET state='running', started=coalesce(started,?2)
+              WHERE id=?1 AND state IN ('waiting','running','parked')",
             params![id, self.now()],
         )?;
-        match self.copy_steps(conn, gate, id, &who, &saved.name, &plan) {
-            Ok(()) => Ok(()),
+        if n == 0 {
+            return Ok(Flow::Ended);
+        }
+        // Asked again each time the worker takes it up, a job found waiting or running when the
+        // program starts too: for the person as they are now, by the same rule as the press
+        // (safety review of the hotfix, NIT 2; planning BB with AX 4, ruling B Q3). A refusal
+        // ends it below, in words that say what was and was not done.
+        // Only while stopping leaves true records: before the Safe Bin move begins. A merge in
+        // the middle of its Safe Bin move, or past it, finishes what it began (the rename step
+        // asks its own rule), so its batch and rename are written down and Undo merge works
+        // (safety review of round 2, MUST 1).
+        let may_stop = matches!(step.as_str(), "snapshot" | "copy" | "check" | "scan")
+            || (step == "bin" && !begun_bin);
+        let asked = if may_stop {
+            // First what the cut step already did, from the disk against the journal (planning
+            // BH): a copy named at its place but not yet counted is counted.
+            if step == "copy" {
+                self.settle_named(conn, id, &plan)?;
+            }
+            match self
+                .who_now(conn, &saved)
+                .and_then(|who| self.job_allowed(conn, &who, &plan).map(|()| who))
+            {
+                Ok(who) => Ok(who),
+                Err(e) => {
+                    let why = match e.downcast_ref::<Refusal>() {
+                        Some(r) => r.text.clone(),
+                        None => return Err(e),
+                    };
+                    self.end_refused(conn, id, &saved.name, &plan, &why)?;
+                    return Ok(Flow::Ended);
+                }
+            }
+        } else {
+            // Past that point it finishes as the person is now, or, if they are gone, as the
+            // person who pressed it.
+            Ok(self
+                .who_now(conn, &saved)
+                .unwrap_or_else(|_| super::queue::saved_who(&saved)))
+        };
+
+        match asked.and_then(|who| self.copy_steps(conn, gate, id, &who, &saved.name, &plan)) {
+            Ok(flow) => Ok(flow),
             Err(e) if e.is::<Stopped>() => {
                 self.journal(id, json!({"stopped": true})).ok();
                 Err(e)
@@ -123,6 +196,7 @@ impl Engine {
                     Some(r) => r.text.clone(),
                     None => format!("{e:#}"),
                 };
+
                 let binned = self
                     .result_of(conn, id)
                     .ok()
@@ -159,7 +233,7 @@ impl Engine {
                     &text,
                     json!({"job": id}),
                 )?;
-                Ok(())
+                Ok(Flow::Ended)
             }
         }
     }
@@ -172,7 +246,7 @@ impl Engine {
         who: &Who,
         name: &str,
         plan: &CopyPlan,
-    ) -> Result<()> {
+    ) -> Result<Flow> {
         loop {
             if gate.stopping() {
                 return Err(Stopped.into());
@@ -196,10 +270,35 @@ impl Engine {
                     self.set_step(conn, id, "scan")?;
                 }
                 "scan" => {
-                    self.scan_now(conn, gate)?;
+                    // Only a scan that began after this job's own copies counts (16 B.2). One
+                    // may be shared with the merges behind it: this job then waits for it.
+                    let after = self.copied_at(conn, id)?;
+                    let mut scanned = false;
+                    if !self.scanned_after(conn, after)? {
+                        if self.may_wait_for_scan(conn, id, plan)? {
+                            self.park(conn, id)?;
+                            return Ok(Flow::Parked);
+                        }
+                        self.scan_after(conn, gate, after)?;
+                        scanned = true;
+                    }
                     self.set_step(conn, id, if plan.kind == "merge" { "bin" } else { "end" })?;
+                    // The merges that waited for this scan go on first, in their order.
+                    if scanned && self.others_parked(conn, id)? {
+                        self.park(conn, id)?;
+                        return Ok(Flow::Parked);
+                    }
                 }
                 "bin" => {
+                    // Never without a scan that began after the copies (a job from before
+                    // that rule has no mark and did its scan already).
+                    let after = self.copied_at_if_any(conn, id)?;
+                    if let Some(after) = after
+                        && !self.scanned_after(conn, after)?
+                    {
+                        self.set_step(conn, id, "scan")?;
+                        continue;
+                    }
                     self.merge_bin(conn, id, who, plan)?;
                     self.set_step(conn, id, "tidy")?;
                 }
@@ -213,7 +312,7 @@ impl Engine {
                 }
                 "end" => {
                     self.finish(conn, id, name, plan)?;
-                    return Ok(());
+                    return Ok(Flow::Ended);
                 }
                 other => return Err(anyhow!("unknown step {other}")),
             }
@@ -351,6 +450,101 @@ impl Engine {
     }
 
     /// The part-files this job wrote down as made: (item, name, device, inode).
+    /// The copies a cut copy step had named at their places but not yet counted: each next
+    /// item whose place now holds this job's own part-file (its device and inode, from the
+    /// journal) is counted, in order (planning BH).
+    fn settle_named(&self, conn: &Connection, id: i64, plan: &CopyPlan) -> Result<()> {
+        let root = self.root()?;
+        let parts: std::collections::HashMap<usize, (i64, i64)> = self
+            .parts_made(id)
+            .into_iter()
+            .map(|(n, _, dev, ino)| (n, (dev, ino)))
+            .collect();
+        let (mut done, mut bytes): (i64, i64) = conn.query_row(
+            "SELECT done_files,done_bytes FROM copy_jobs WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        while let Some(item) = plan.items.get(done.max(0) as usize) {
+            let Some(&(dev, ino)) = parts.get(&(done as usize)) else {
+                break;
+            };
+            let at = crate::safe::verify::find(&root, &item.dest_path()).ok();
+            if !at.is_some_and(|f| {
+                f.stat.kind == Kind::File && (f.stat.dev, f.stat.ino) == (dev, ino)
+            }) {
+                break;
+            }
+            self.journal(id, json!({"n": done, "to": item.to, "made": "written"}))?;
+            done += 1;
+            bytes += item.size;
+            conn.execute(
+                "UPDATE copy_jobs SET done_files=?2, done_bytes=?3 WHERE id=?1",
+                params![id, done, bytes],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// A job refused when the worker takes it up again (a restart, its turn after a park): it
+    /// ends "stopped", with true words and a History line for what it did. It is refused only
+    /// before its Safe Bin move begins, so what it did is copies that stay; its own part-files
+    /// go (by name, device and inode). Planning BH; safety review of round 2, MUST 1, SHOULD 2.
+    fn end_refused(
+        &self,
+        conn: &Connection,
+        id: i64,
+        name: &str,
+        plan: &CopyPlan,
+        why: &str,
+    ) -> Result<()> {
+        if let Ok(root) = self.root() {
+            self.clean_parts(&root, id, plan);
+        }
+        let files: i64 =
+            conn.query_row("SELECT done_files FROM copy_jobs WHERE id=?1", [id], |r| {
+                r.get(0)
+            })?;
+        let made = if files > 0 {
+            format!(
+                "{} had been copied into {} by then; they stay there, as copies of what is in {}.",
+                count(files, "file", "files"),
+                shown(&plan.dest_bytes()),
+                plan.source_name
+            )
+        } else {
+            "Nothing had been copied yet.".to_string()
+        };
+        let text = if plan.kind == "merge" {
+            format!(
+                "{name}'s merge of {} into {} was stopped when TidyDrive took it up again: {why} {made} Nothing went to the Safe Bin and nothing was renamed.",
+                shown(&plan.source_bytes()),
+                shown(&plan.target_bytes())
+            )
+        } else {
+            format!(
+                "{name}'s copy from {} into {} was stopped when TidyDrive took it up again: {why} {made} Nothing was removed.",
+                shown(&plan.source_bytes()),
+                shown(&plan.dest_bytes())
+            )
+        };
+        self.journal(id, json!({"stopped": true, "refused": why}))
+            .ok();
+        conn.execute(
+            "UPDATE copy_jobs SET state='stopped', finished=?2, message=?3 WHERE id=?1",
+            params![id, self.now(), text],
+        )?;
+        self.log(
+            Some(conn),
+            name,
+            "copy",
+            "",
+            &text,
+            json!({"job": id, "files": files}),
+        )?;
+        Ok(())
+    }
+
     pub(super) fn parts_made(&self, id: i64) -> Vec<(usize, Vec<u8>, i64, i64)> {
         let own = part_prefix(id);
         Journal::copies(&self.config.data_dir)
@@ -508,7 +702,11 @@ impl Engine {
             ));
         }
         match part.name_as(&parent, &parent, &name, "copy_rename") {
-            Ok(()) => Ok(Some(made)),
+            Ok(()) => {
+                // Test builds only: a stop right after the copy is named, before it is counted.
+                crate::safe::failpoint::hit("copy_named");
+                Ok(Some(made))
+            }
             Err(rustix::io::Errno::EXIST) => {
                 gone();
                 Ok(same_there(&parent)?.unwrap_or(None))
@@ -536,14 +734,20 @@ impl Engine {
         Ok(())
     }
 
-    /// A scan of the whole tree, so the index sees the copies (files read before keep their hashes).
-    pub(super) fn scan_now(&self, conn: &Connection, gate: &Gate) -> Result<()> {
-        let run = match crate::scan::unfinished(conn)? {
-            Some(r) => r,
-            None => crate::scan::begin(conn, &self.config)?,
-        };
-        crate::scan::run(db::open(&self.config.db_path())?, &self.config, gate, run)?;
-        Ok(())
+    /// A scan of the whole tree that began after `after` (the newest scan when the copies were
+    /// done), so the index sees the copies (files read before keep their hashes). A scan cut
+    /// short that began earlier is finished first, then one more is made.
+    pub(super) fn scan_after(&self, conn: &Connection, gate: &Gate, after: i64) -> Result<()> {
+        loop {
+            let (run, late) = match crate::scan::unfinished(conn)? {
+                Some(r) => (r, r > after),
+                None => (crate::scan::begin(conn, &self.config)?, true),
+            };
+            crate::scan::run(db::open(&self.config.db_path())?, &self.config, gate, run)?;
+            if late {
+                return Ok(());
+            }
+        }
     }
 
     pub(super) fn finish(
@@ -600,20 +804,42 @@ impl Engine {
             } else {
                 ""
             };
+            // A rename skipped at its step is said, with why (UI review of round 2, MUST 2).
+            let skipped = result
+                .get("renameSkippedWhy")
+                .and_then(|v| v.as_str())
+                .map(|w| format!(" {w}"))
+                .unwrap_or_default();
             format!(
-                "{name} merged {} into {final_name}: {} copied, then {} of {} went to the Safe Bin. None missing.{empties}{left}{space}",
+                "{name} merged {} into {final_name}: {} copied, then {} of {} went to the Safe Bin. None missing.{empties}{left}{skipped}{space}",
                 shown(&source),
                 count(files, "file", "files"),
                 count(moved, "file", "files"),
                 plan.source_name
             )
         } else {
+            // The same test as the Plan's words (ruling S(ii)): a folder that is or holds a hidden
+            // one does not go to the Safe Bin in one step, and family will see the copies
+            // (UI review of round 2, MUST 1; planning BH).
+            let keys = crate::db::hidden_keys(conn)?;
+            let hidden_here = crate::db::touches_prefix(&source, &keys);
+            let into_hidden = crate::db::under_prefix(&plan.dest_bytes(), &keys);
+            let after = if hidden_here && !into_hidden {
+                format!(
+                    "Family and viewers will see the copies there: they left a folder hidden by a setting. {} itself stays where it is.",
+                    plan.source_name
+                )
+            } else {
+                format!(
+                    "{} is now a whole copy and can go to the Safe Bin in one step.",
+                    plan.source_name
+                )
+            };
             format!(
-                "{name} copied {} from {} into {}. {} is now a whole copy and can go to the Safe Bin in one step.{space}",
+                "{name} copied {} from {} into {}. {after}{space}",
                 count(files, "file", "files"),
                 shown(&source),
                 shown(&plan.dest_bytes()),
-                plan.source_name
             )
         };
         conn.execute(

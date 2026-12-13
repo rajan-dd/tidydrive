@@ -102,6 +102,14 @@ CREATE TABLE IF NOT EXISTS drive_copies(
 CREATE TABLE IF NOT EXISTS drive_copy_folders(
   copy INTEGER NOT NULL, path BLOB NOT NULL, dev INTEGER, ino INTEGER,
   PRIMARY KEY(copy, path)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS drive_copy_links(
+  copy INTEGER NOT NULL, n INTEGER NOT NULL, path BLOB NOT NULL, named BLOB, dev INTEGER, ino INTEGER,
+  state TEXT NOT NULL, why TEXT, at INTEGER NOT NULL, job INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(copy, n)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS drive_copy_made(
+  copy INTEGER NOT NULL, n INTEGER NOT NULL, path BLOB NOT NULL, dev INTEGER NOT NULL,
+  ino INTEGER NOT NULL, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, ctime_ns INTEGER NOT NULL,
+  hash BLOB NOT NULL, PRIMARY KEY(copy, n)) WITHOUT ROWID;
 ";
 
 /// Said by the places, Scan and Copy to Archive alike when a drive's mount folder is a link:

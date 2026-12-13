@@ -21,6 +21,13 @@ fi
 if grep -nE 'renameat|unlinkat|mkdirat|RenameFlags' $(find src -name '*.rs' ! -path src/safe/disk.rs); then
   echo "PROBLEM: something other than safe/disk.rs renames or removes"; bad=1
 fi
+# Only safe/disk.rs makes a second name (a hard link), in link_new (file 15 E1).
+if grep -nE 'linkat|hard_link([^_]|$)' $(find src -name '*.rs' ! -path src/safe/disk.rs); then
+  echo "PROBLEM: something other than safe/disk.rs makes a second name"; bad=1
+fi
+if [ "$(grep -cE '(^|[^n])linkat\(' src/safe/disk.rs)" != 1 ] || [ "$(grep -c 'rustix::fs::linkat(' src/safe/disk.rs)" != 1 ] || grep -q 'hard_link' src/safe/disk.rs; then
+  echo "PROBLEM: safe/disk.rs links outside link_new"; bad=1
+fi
 # A rename in the tree never replaces anything.
 if grep -n 'renameat' src/safe/disk.rs | grep -v 'renameat_with' ; then
   echo "PROBLEM: safe/disk.rs has a rename that could replace"; bad=1

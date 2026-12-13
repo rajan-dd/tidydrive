@@ -1,6 +1,6 @@
 <script lang="ts">
   import { key, tip } from "../keytable";
-  import { problemText, send, type Me, type Selected } from "../api";
+  import { get, problemText, send, type HistoryLine, type Me, type Selected } from "../api";
   import { putBackItems } from "../safebin";
   import { flash } from "../live";
   import { places } from "../places.svelte";
@@ -9,6 +9,13 @@
   import DeleteNowDialog from "./DeleteNowDialog.svelte";
   import Icon from "./Icon.svelte";
   import { ops } from "../ops.svelte";
+  import { fjobs, follow, pickUp, stop } from "../filejobs.svelte";
+  import { clip } from "../clipboard.svelte";
+  import { clipWords } from "../clipboard";
+  import { EDIT_EVENT } from "../keys";
+  import { NOTHING_TO_UNDO, nextUndoable, undoJob, undoStep } from "../undo";
+  import UndoConfirm from "./UndoConfirm.svelte";
+  import { isLive, liveWords, stopTitle, titleOf } from "../jobwords";
   import type { Snippet } from "svelte";
 
   // What is ticked, in words, and what can be done with it here: in the Archive what it would
@@ -16,7 +23,7 @@
   // (for the owner) Delete for good, by the Safe Bin page's own rules (ruling J).
   // Two panels hands in its file actions (`tools`): the bar is then always drawn (05 section
   // 2.3). The last file action's words stay here with their Undo until the next one.
-  let { me = null, acted, tools, hint = "Nothing ticked: an action works on the row you are on." }: { me?: Me | null; acted?: (text: string) => void; tools?: Snippet; hint?: string } = $props();
+  let { me = null, acted, tools, paste, hint = "Nothing ticked: an action works on the row you are on." }: { me?: Me | null; acted?: (text: string) => void; tools?: Snippet; hint?: string; /** Paste into the folder shown (Ctrl+V): the Copy or Move dialog opens. */ paste?: () => void } = $props();
 
   let said = $state<Selected | null>(null);
   let problem = $state("");
@@ -25,6 +32,19 @@
   let counting = $state(false);
   let busy = $state(false);
   let deleting = $state<{ batch: string; n: number; path: string } | null>(null);
+
+  // A file job that runs: its line with Stop, wherever the dialog was closed (05 section 10).
+  const live = $derived(me?.owner && fjobs.live && isLive(fjobs.live) ? fjobs.live : null);
+  $effect(() => {
+    if (me?.owner) void pickUp((j) => acted?.(j.message));
+  });
+  async function stopLive() {
+    if (!live || busy) return;
+    busy = true;
+    const why = await stop(live.id);
+    if (why) done = why;
+    busy = false;
+  }
 
   const where = $derived(selection.place);
   const ticked = $derived(selection.count > 0);
@@ -97,9 +117,12 @@
     if (busy || seq == null) return;
     busy = true;
     try {
-      const out = await send<{ ok: boolean; text: string }>("/api/files/undo", { seq });
+      const out = await send<{ ok: boolean; text: string; job?: number | null }>("/api/files/undo", { seq });
       ops.last = { text: out.text, seq: null };
       acted?.(out.text);
+      // A big move's Undo runs as a job: the bar follows it, as it does a job started here.
+      const job = undoJob(out);
+      if (job != null) follow(job, (j) => acted?.(j.message));
     } catch (e) {
       ops.last = { text: problemText(e), seq: null };
     }
@@ -146,6 +169,36 @@
     };
   });
 
+  /** Ctrl+Z: Undo of the last action, or Put back after a delete: what the buttons beside the
+   *  last action's words do (05 section 1). */
+  function undoKey(event: Event) {
+    if ((event as CustomEvent<string>).detail !== "edit-undo" || !me?.owner) return;
+    const step = undoStep(ops.last, !!me?.owner);
+    if (step === "undo") void undoLast();
+    else if (step === "put-back") void putBackLast();
+    else if (step === "confirm") void askNext();
+
+  }
+  /** The next line of History this person may undo: asked, never done without the button. */
+  async function askNext() {
+    try {
+      const d = await get<{ lines: HistoryLine[] }>("/api/history", true);
+      const line = nextUndoable(d.lines, me?.name ?? "", Date.now() / 1000);
+      if (line) confirming = line;
+      else {
+        done = NOTHING_TO_UNDO;
+        flash(".action-bar", "swapped");
+      }
+    } catch (e) {
+      done = problemText(e);
+    }
+  }
+  let confirming = $state<HistoryLine | null>(null);
+  $effect(() => {
+    window.addEventListener(EDIT_EVENT, undoKey);
+    return () => window.removeEventListener(EDIT_EVENT, undoKey);
+  });
+
   const deleteWhy = $derived(
     !me?.owner ? `Only ${me?.ownerName ?? "the owner"} can delete for good.` : mayAct.length !== 1 ? "Tick one item to delete it for good: each asks for its own words." : "",
   );
@@ -157,6 +210,28 @@
       <span class="last-words">{ops.last.text}</span>
       {#if ops.last.seq != null && me?.owner}<button class="small quiet" disabled={busy} title="Put it back as it was before" onclick={undoLast}><Icon name="undo" />Undo</button>{/if}
       {#if ops.last.batch && me?.owner}<button class="small quiet" disabled={busy} title="Bring back everything this delete moved to the Safe Bin" onclick={putBackLast}><Icon name="undo" />Put back</button>{/if}
+    </p>
+  {/if}
+{/snippet}
+
+{#snippet clipChip()}
+  {#if clip.value && me?.owner}
+    <p class="muted fine last-done clip-chip" role="status">
+      <Icon name="copies" />
+      <span class="last-words">{clipWords(clip.value)}</span>
+      {#if paste}<button class="small quiet" title={tip("edit-paste", `Paste opens the ${clip.value.mode === "cut" ? "Move" : "Copy"} dialog into the folder shown. Nothing happens before its button`)} onclick={paste}><Icon name="back" />Paste</button>{/if}
+      <button class="small quiet" aria-label="Forget what was cut or copied" title="Forget what was cut or copied" onclick={() => clip.clear()}><Icon name="close" /></button>
+    </p>
+  {/if}
+{/snippet}
+
+{#snippet liveJob()}
+  {#if live}
+    <p class="muted fine last-done" role="status" data-live-job>
+      <span class="spin" aria-hidden="true"></span>
+      <span class="last-words" title={titleOf(live)}>{liveWords(live)}</span>
+      <button class="small quiet" disabled={busy || live.state === "stopping"} title={stopTitle(live)} onclick={stopLive}><Icon name="close" />{live.state === "stopping" ? "Stopping…" : "Stop"}</button>
+      <a href="#/jobs">Jobs</a>
     </p>
   {/if}
 {/snippet}
@@ -195,16 +270,32 @@
       {#if ticked}<button class="small quiet" data-key={key("clear-marks")} title={tip("clear-marks")} onclick={() => selection.clear()}><Icon name="close" />Clear ticks</button>{/if}
     </div>
     {#if ticked && where === "archive" && me?.everything}<p class="muted fine figures-note">The figures are what a move to the Safe Bin would mean.{me?.owner ? " Nothing moves until a button is pressed." : ""}</p>{/if}
+    {@render clipChip()}
     {@render lastDone()}
+    {@render liveJob()}
     {#if where === "bin" && me?.owner && mayAct.length > 1}<p class="muted fine">{deleteWhy}</p>{/if}
     {#if done}<p class="muted fine" role="status">{done}</p>{/if}
   </div>
-{:else if done || ops.last}
+{:else if done || ops.last || live || (clip.value && me?.owner)}
   <div class="action-bar" bind:this={bar} role="status">
     {#if done}<p>{done}</p>{/if}
+    {@render clipChip()}
     {@render lastDone()}
+    {@render liveJob()}
     <div class="buttons"><button class="small quiet" onclick={() => { done = ""; ops.last = null; }}><Icon name="check" />OK</button></div>
   </div>
+{/if}
+
+{#if confirming}
+  <UndoConfirm
+    line={confirming}
+    done={(text) => {
+      ops.last = { text, seq: null };
+      acted?.(text);
+      flash(".action-bar", "swapped");
+    }}
+    close={() => (confirming = null)}
+  />
 {/if}
 
 {#if deleting}
