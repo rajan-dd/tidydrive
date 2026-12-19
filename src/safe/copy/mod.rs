@@ -11,6 +11,9 @@
 //! - "merge": the files of one folder that the other lacks (by content, wherever they are in
 //!   it) are copied into the folder that stays, at the same place; the emptied folder goes to
 //!   the Safe Bin; the folder that stays may then take a new name in the same parent folder.
+//! - "merge_many" (group 3 T6): several folders merged into one by one press. It is only a Plan
+//!   and a record: the press turns it into one "merge" job per folder, in order, each with its
+//!   own Plan, checks, Safe Bin step and Undo. The worker never runs a "merge_many" row.
 //!
 //! Steps, each only after the one before succeeded, written down as they go so that a stop at
 //! any point goes on where it was: restore point, copy (each file checked), check, scan, and
@@ -41,10 +44,13 @@ mod merge;
 mod plan;
 mod queue;
 mod run;
+mod set;
 
 use queue::Flow;
-pub use queue::{LIVE, held};
+pub use queue::{LIVE, any_live, held};
+pub use set::{MOST_IN_SET, SetCount, set_count};
 
+use crate::paths::last_name;
 use crate::safe::leftovers::leftovers;
 
 /// A Plan is good for an hour, like a clean-up Plan.
@@ -55,10 +61,6 @@ const RECENT_NS: i64 = 10 * 60 * 1_000_000_000;
 const DAY_NS: i64 = 24 * 3600 * 1_000_000_000;
 /// Copying stops when less than this would be left on the disk.
 const KEEP_FREE: i64 = 1 << 30;
-
-fn last_name(path: &[u8]) -> Vec<u8> {
-    path.rsplit(|b| *b == b'/').next().unwrap_or(b"").to_vec()
-}
 
 fn parent_of(path: &[u8]) -> Vec<u8> {
     match path.iter().rposition(|b| *b == b'/') {
@@ -140,6 +142,17 @@ pub struct CopyPlan {
     /// copy or merge is skipped at its turn when they changed (16 B.1).
     #[serde(default)]
     pub source_sig: String,
+    /// A merge of a set (group 3 T6): its place in the set, 1 for the first; 0 for a merge on its
+    /// own. A later merge of a set may find copies an earlier one made (`queue::changed`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub set_nth: u32,
+    /// "merge_many": the merges of the set, in their order, each a merge Plan. Empty otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pairs: Vec<CopyPlan>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl CopyPlan {
@@ -164,6 +177,14 @@ pub struct WhoSaved {
     pub name: String,
     id: i64,
     folders: Vec<String>,
+}
+
+/// Ruling S(ii): copies out of a folder that is or holds a hidden one, into a place that is not
+/// hidden, are in sight of family and viewers where they arrive. One test for the Plan's words
+/// and the job's end words (code review of 848f94d, N3; group 3 T7).
+pub(super) fn copy_out_of_hidden(conn: &Connection, source: &[u8], dest: &[u8]) -> Result<bool> {
+    let keys = db::hidden_keys(conn)?;
+    Ok(db::touches_prefix(source, &keys) && !db::under_prefix(dest, &keys))
 }
 
 pub(crate) fn save_who(who: &Who, owner: &str) -> WhoSaved {
@@ -412,12 +433,30 @@ impl Engine {
         other: &[u8],
         renamed: Option<&str>,
     ) -> Result<()> {
+        self.merge_crossing(conn, seen, keep, other, renamed)
+            .map(|_| ())
+    }
+
+    /// `merge_allowed`, with what the new name does to the folder's sight: for the owner a new
+    /// name into or out of a hidden folder is allowed, and the merge Plan says so as a plain
+    /// rename's does (code review of the hotfix, NIT B; group 3 T7).
+    pub(crate) fn merge_crossing(
+        &self,
+        conn: &Connection,
+        seen: &Seen,
+        keep: &[u8],
+        other: &[u8],
+        renamed: Option<&str>,
+    ) -> Result<crate::safe::ops::guard::Crossing> {
         self.may_write_into(seen, keep)?;
+        let mut crossing = crate::safe::ops::guard::Crossing::default();
         if let Some(name) = renamed {
             self.may_change(seen, keep)?;
-            self.rename_rule(conn, seen, keep, &join(&parent_of(keep), name.as_bytes()))?;
+            crossing =
+                self.rename_rule(conn, seen, keep, &join(&parent_of(keep), name.as_bytes()))?;
         }
-        self.may_change(seen, other)
+        self.may_change(seen, other)?;
+        Ok(crossing)
     }
 
     /// The new name of the folder a merge keeps is a new place: it is asked the rule of a plain
@@ -431,7 +470,7 @@ impl Engine {
         seen: &Seen,
         keep: &[u8],
         place: &[u8],
-    ) -> Result<()> {
+    ) -> Result<crate::safe::ops::guard::Crossing> {
         let rules = crate::safe::ops::guard::Rules::load(conn)?;
         let cx = crate::places::Ctx {
             conn,
@@ -439,7 +478,7 @@ impl Engine {
             root_id: crate::scan::root_id(conn, &self.config)?,
             seen,
         };
-        rules.take(&cx, keep, place).map(|_| ())
+        rules.take(&cx, keep, place)
     }
 
     /// A job asked again when the worker takes it up (a restart included): the rule of the
@@ -515,7 +554,7 @@ fn free_part_name(parent: &Folder, job: i64, n: usize) -> Result<Vec<u8>> {
 }
 
 fn other_name_for(rel: &[u8], from: &str, n: usize) -> Vec<u8> {
-    other_name(&last_name(rel), from, n)
+    other_name(last_name(rel), from, n)
 }
 
 /// Jobs for the pages: the latest first.
@@ -558,6 +597,12 @@ pub fn jobs(conn: &Connection, who: &Who, limit: i64) -> Result<Vec<Value>> {
             id, &kind, &by.name, &state, &step, &plan, created, started, finished, done_files,
             done_bytes, cloned, &message, &result,
         );
+        // A set of merges: the card of its merges (group 3 T6); a merge of a set: which set.
+        if kind == "merge_many" {
+            j["set"] = set::set_card(conn, &plan, &result)?;
+        } else if let Some(set) = result.get("set") {
+            j["inSet"] = json!({"id": set, "nth": result.get("nth"), "of": result.get("of")});
+        }
         // Its place in the queue: 1 is the one going on (16 B.1). The number counts everyone's
         // jobs, so only the owner is given it; family see "waiting" only.
         if let Some(at) = order.iter().position(|o| *o == id) {
@@ -597,8 +642,11 @@ fn job_json(
     // A rename skipped at its step leaves the folder its old name: the job card must not head
     // "Merging b into <the new name>" then (safety review of the hotfix, note for the UI lens;
     // planning BF).
+    // Nor, once the job ended without its rename (it failed or was stopped before that step),
+    // may it name a name the folder never got (safety review of round 2, NIT 3; group 3 T7).
     let skipped = result.get("renameSkipped").is_some();
-    let new_name = if skipped {
+    let ended = matches!(state, "done" | "failed" | "stopped" | "skipped");
+    let new_name = if skipped || (ended && result.get("renamed").is_none()) {
         None
     } else {
         plan.new_name.as_deref()
@@ -633,6 +681,29 @@ pub fn job(conn: &Connection, who: &Who, id: i64) -> Result<Option<Value>> {
 
 /// The plan of a job, for the page.
 pub fn plan_json(id: i64, plan: &CopyPlan) -> Value {
+    if plan.kind == "merge_many" {
+        // A set (group 3 T6): the set's numbers (`set_count`) and one line per merge.
+        let c = set_count(&plan.pairs);
+        let mut v = plan_json_one(id, plan);
+        v["files"] = json!(c.files);
+        v["after"] = json!(plan.target_files + c.files + c.empty);
+        v["pairs"] = json!(
+            plan.pairs
+                .iter()
+                .map(|p| json!({
+                    "sourceName": p.source_name, "source": lossy(&p.source_bytes()),
+                    "files": p.items.iter().filter(|i| i.size > 0).count(), "bytes": p.bytes,
+                    "sourceFiles": p.source_files, "already": p.already, "twins": p.twins,
+                    "renamed": p.renamed.len(), "fresh": p.fresh,
+                }))
+                .collect::<Vec<_>>()
+        );
+        return v;
+    }
+    plan_json_one(id, plan)
+}
+
+fn plan_json_one(id: i64, plan: &CopyPlan) -> Value {
     json!({
         "id": id, "kind": plan.kind, "source": lossy(&plan.source_bytes()), "target": lossy(&plan.target_bytes()),
         "dest": lossy(&plan.dest_bytes()), "sourceName": plan.source_name, "targetName": plan.target_name,

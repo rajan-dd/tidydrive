@@ -39,9 +39,11 @@ use super::{FileJob, State, Step};
 use crate::db::name_key;
 use crate::gate::{Gate, Stopped};
 use crate::paths::join;
+use crate::paths::last_name as last;
 use crate::places::Ctx;
 use crate::safe::disk::Kind;
 use crate::safe::{Engine, Refusal, count, lossy, reindex};
+use crate::shield::parent;
 use anyhow::{Result, anyhow};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -55,20 +57,6 @@ fn refused(text: impl Into<String>) -> anyhow::Error {
 /// between places is not a job of this version.
 pub fn is_inside_one_place(job: &FileJob) -> bool {
     job.place_from == job.place_to
-}
-
-fn last(path: &[u8]) -> &[u8] {
-    match path.iter().rposition(|b| *b == b'/') {
-        Some(cut) => &path[cut + 1..],
-        None => path,
-    }
-}
-
-fn parent(path: &[u8]) -> &[u8] {
-    match path.iter().rposition(|b| *b == b'/') {
-        Some(cut) => &path[..cut],
-        None => b"",
-    }
 }
 
 /// What the journal says so far: the things moved (by their number in the Plan), with the

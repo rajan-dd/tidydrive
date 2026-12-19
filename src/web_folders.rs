@@ -638,7 +638,7 @@ async fn proof(
         let mark = roll.mark(id);
         let scan_at: Option<i64> = conn
             .query_row(
-                "SELECT finished FROM runs WHERE state='done' AND root_id=?1 ORDER BY id DESC LIMIT 1",
+                "SELECT finished FROM runs WHERE state='done' AND root_id=?1 AND scope IS NULL ORDER BY id DESC LIMIT 1",
                 [app.root_id],
                 |r| r.get(0),
             )

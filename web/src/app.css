@@ -519,7 +519,10 @@ dialog h1 { display: flex; align-items: center; gap: 0.55rem; font-size: 1.25rem
   .buttons.end button { flex: 1; }
   .split { grid-template-columns: minmax(0, 1fr); }
   .two { grid-template-columns: minmax(0, 1fr); }
-  .gap { flex-direction: row; order: 2; }
+  /* On a phone the rail (search, help, Merge) is a row above the panel shown, where it is
+     always in sight; below it, the panel's list ran under the fixed action bar and took the
+     rail with it (group 3 T6, BL.3 h). */
+  .gap { flex-direction: row; order: -1; }
   button.rail.help { margin: 0; }
   .scroller { flex: none; height: calc(100dvh - 20rem); }
   .prow .pfacts .muted, .status-line .legend { display: none; }
@@ -530,6 +533,9 @@ dialog h1 { display: flex; align-items: center; gap: 0.55rem; font-size: 1.25rem
   .action-bar { position: fixed; left: 0; right: 0; bottom: calc(4.2rem + env(safe-area-inset-bottom)); margin: 0; border-radius: 18px 18px 0 0; border-width: 1px 0 0; }
   /* The page ends above the fixed action bar, so nothing stays under it. */
   main { padding-bottom: calc(7rem + var(--action-bar-h, 0px)); }
+  /* Two panels fill the window and do not scroll as a page: they end above the fixed action
+     bar, so the Merge rail button is never under it (group 3 T6, BL.3 h). */
+  .panels-page { padding-bottom: var(--action-bar-h, 0px); }
   .palette { margin: auto 0 0; width: 100vw; max-width: 100vw; border-radius: 18px 18px 0 0; max-height: 80dvh; }
 
   .split .side { position: static; max-height: 45dvh; }

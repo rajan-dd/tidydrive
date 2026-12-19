@@ -33,6 +33,8 @@ pub struct App {
     pub engine: Arc<crate::safe::Engine>,
     /// The file streams of preview and download that are open now.
     pub streams: Arc<crate::view::Streams>,
+    /// The zip downloads asked for and not fetched yet (group 3 T5).
+    pub zips: crate::web_zip::Tickets,
 }
 
 pub type Shared = State<Arc<App>>;
@@ -106,6 +108,8 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(crate::web_drives::routes())
         .merge(crate::web_files::routes())
         .merge(crate::web_ops::routes())
+        .merge(crate::web_upload::routes())
+        .merge(crate::web_zip::routes())
         .merge(crate::web_safe::routes())
         .route("/api/spotcheck", get(spot_checks))
         .route("/api/spotcheck/new", post(new_spot_checks))
@@ -362,7 +366,7 @@ async fn progress(State(app): Shared) -> Answer {
     with_db(&app, |conn, app| {
         let run = conn
             .query_row(
-                "SELECT phase,state,message,bytes_read,bytes_total,started,generation,cursor FROM runs
+                "SELECT phase,state,message,bytes_read,bytes_total,started,generation,cursor,scope IS NOT NULL FROM runs
                   WHERE root_id=?1 ORDER BY id DESC LIMIT 1",
                 [app.root_id],
                 |r| {
@@ -375,6 +379,7 @@ async fn progress(State(app): Shared) -> Answer {
                         r.get::<_, i64>(5)?,
                         r.get::<_, i64>(6)?,
                         r.get::<_, i64>(7)?,
+                        r.get::<_, bool>(8)?,
                     ))
                 },
             )
@@ -385,7 +390,11 @@ async fn progress(State(app): Shared) -> Answer {
             "waiting": app.gate.is_waiting(), "mbPerS": app.gate.mb_per_s(),
             "limitMbPerS": app.gate.rate_now() / 1e6, "incomplete": false,
         });
-        if let Some((phase, state, message, bytes, total, started, generation, cursor)) = run {
+        if let Some((phase, state, message, bytes, total, started, generation, cursor, some)) = run
+        {
+            // A scan of some folders only (a merge's): the counts below are then of the whole
+            // index at once, so the page does not show them.
+            out["some"] = json!(some);
             let count = |sql: &str| conn.query_row(sql, [generation], |r| r.get::<_, i64>(0));
             let running = state == "running";
             if running {

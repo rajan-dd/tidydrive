@@ -13,6 +13,7 @@ use crate::config::{Config, RootConfig, ScanConfig};
 use crate::db;
 use crate::fsread::{ReadError, Tree};
 use crate::gate::{Gate, Stopped};
+use crate::paths::at_or_below;
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::time::{Duration, Instant};
@@ -86,13 +87,105 @@ pub fn begin(conn: &Connection, config: &Config) -> Result<i64> {
     Ok(id)
 }
 
+/// Why a scan of some folders only was not begun; the caller then scans the whole tree.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum NotScoped {
+    /// No scan of the whole tree has finished yet.
+    NoScanYet,
+    /// The newest scan did not finish (failed, or cut short): its rows are of two scans.
+    LastScanNotDone,
+    /// A folder asked for is the top folder, or is not in the index of the last scan.
+    FolderNotInIndex,
+    /// The caller wants a whole scan (its scan of some folders did not do).
+    WholeAsked,
+}
+
+/// Whether a finished scan listed every one of `folders` again: a whole scan did, and a scan of
+/// some folders did when each one is at or below a folder it listed.
+pub fn listed(conn: &Connection, run_id: i64, folders: &[Vec<u8>]) -> Result<bool> {
+    Ok(match scope_of(conn, run_id)? {
+        None => true,
+        Some(scope) => folders
+            .iter()
+            .all(|f| scope.iter().any(|s| at_or_below(f, s))),
+    })
+}
+
+/// The folders of a scan of some folders only, as stored: none for a whole scan.
+pub fn scope_of(conn: &Connection, run_id: i64) -> Result<Option<Vec<Vec<u8>>>> {
+    let text: Option<String> =
+        conn.query_row("SELECT scope FROM runs WHERE id=?1", [run_id], |r| r.get(0))?;
+    let Some(text) = text else { return Ok(None) };
+    let hexes: Vec<String> = serde_json::from_str(&text)?;
+    Ok(Some(
+        hexes.iter().map(hex::decode).collect::<Result<_, _>>()?,
+    ))
+}
+
+/// Records a scan of some folders only (paths below the top, no slash at either end): the
+/// walk lists these folders and all below them again, and every other row of the last scan is
+/// carried over as it is, unread (`walk::carry`); every later step works on the whole index as
+/// in any scan. For a caller that changed nothing outside these folders and needs the index
+/// right inside them. It never settles a wish for a whole scan (`reindex::want_scan`).
+///
+/// Begun only when the index is the work of one finished scan and holds each folder; else
+/// `Err(NotScoped)` says why, nothing is written, and the caller begins a whole scan.
+pub fn begin_scoped(
+    conn: &Connection,
+    config: &Config,
+    folders: &[Vec<u8>],
+) -> Result<std::result::Result<i64, NotScoped>> {
+    let root = root_id(conn, config)?;
+    let last: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT generation,state FROM runs WHERE root_id=?1 ORDER BY id DESC LIMIT 1",
+            [root],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let done = match last {
+        None => return Ok(Err(NotScoped::NoScanYet)),
+        Some((generation, state)) if state == "done" => generation,
+        Some(_) => return Ok(Err(NotScoped::LastScanNotDone)),
+    };
+    let mut scope: Vec<Vec<u8>> = Vec::new();
+    for folder in folders {
+        if folder.is_empty() || walk::scope_dir(conn, root, done, folder)?.is_none() {
+            return Ok(Err(NotScoped::FolderNotInIndex));
+        }
+        // A folder below another one asked for is listed with it.
+        if scope.iter().any(|s| at_or_below(folder, s)) {
+            continue;
+        }
+        scope.retain(|s| !at_or_below(s, folder));
+        scope.push(folder.clone());
+    }
+    if scope.is_empty() {
+        return Ok(Err(NotScoped::FolderNotInIndex));
+    }
+    let text = serde_json::to_string(&scope.iter().map(hex::encode).collect::<Vec<_>>())?;
+    conn.execute(
+        "INSERT INTO runs(root_id,started,phase,state,scope) VALUES(?1,?2,'walk','running',?3)",
+        params![root, db::now(), text],
+    )?;
+    let id = conn.last_insert_rowid();
+    conn.execute("UPDATE runs SET generation=id WHERE id=?1", [id])?;
+    Ok(Ok(id))
+}
+
 /// Runs (or goes on with) a scan to its end. A stop leaves it ready to go on.
 pub fn run(conn: Connection, config: &Config, gate: &Gate, run_id: i64) -> Result<()> {
-    let (root, generation, root_dev): (i64, i64, i64) = conn.query_row(
-        "SELECT root_id,generation,root_dev FROM runs WHERE id=?1",
+    let (root, generation, root_dev, state): (i64, i64, i64, String) = conn.query_row(
+        "SELECT root_id,generation,root_dev,state FROM runs WHERE id=?1",
         [run_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
+    // A scan that is over is never run again (group 3 panel, safety SHOULD 3): the start's
+    // whole scan, queued behind the merges, may have been run to its end by a merge's scan
+    // step first; running it again would write a finished scan down as failed.
+    if state != "running" {
+        return Ok(());
+    }
     let result = prepare(&conn, config, gate, run_id, root, generation, root_dev);
     let tree = match result {
         Ok(tree) => tree,
@@ -115,8 +208,14 @@ pub fn run(conn: Connection, config: &Config, gate: &Gate, run_id: i64) -> Resul
         last_commit: Instant::now(),
     };
     match scan.all_phases(&config.root) {
-        // A settling scan asked for before this one began is now done.
-        Ok(()) => crate::safe::reindex::scan_finished(&scan.conn, run_id),
+        // A settling scan asked for before this one began is now done; never by a scan of some
+        // folders only, which read nothing outside them.
+        Ok(()) => {
+            if scope_of(&scan.conn, run_id)?.is_some() {
+                return Ok(());
+            }
+            crate::safe::reindex::scan_finished(&scan.conn, run_id)
+        }
         Err(e) => {
             let stopped =
                 e.is::<Stopped>() || e.downcast_ref::<ReadError>() == Some(&ReadError::Stopped);

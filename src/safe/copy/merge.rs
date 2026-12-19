@@ -125,6 +125,10 @@ impl Engine {
         plan: &CopyPlan,
     ) -> Result<()> {
         let root = self.root()?;
+        // Test builds only: a failure after the Safe Bin move.
+        if crate::safe::failpoint::fails("merge_tidy") {
+            return Err(anyhow!("the disk did not answer"));
+        }
         let other = plan.source_bytes();
         let keep = plan.target_bytes();
         let mut left = 0i64;
@@ -178,10 +182,10 @@ impl Engine {
         &self,
         conn: &Connection,
         id: i64,
-        who: &Who,
-        name: &str,
+        saved: &WhoSaved,
         plan: &CopyPlan,
     ) -> Result<()> {
+        let name = saved.name.as_str();
         let Some(new_name) = &plan.new_name else {
             return Ok(());
         };
@@ -206,7 +210,10 @@ impl Engine {
             })
         });
         // Under the engine lock, the new place is asked the rule of a plain rename again, for
-        // the person whose job it is (security review of the hotfix, MUST 1; planning BC).
+        // the person whose job it is (security review of the hotfix, MUST 1; planning BC), and
+        // the rename is a new write: the person as they are now must still be allowed to change
+        // the folder that stays. One who left the People list, or may only look now, gets no
+        // rename; the merge stands (safety review of 848f94d, SHOULD; group 3 T7).
         let _lock = if made_before {
             None
         } else {
@@ -215,8 +222,11 @@ impl Engine {
         let rule = if made_before {
             Ok(())
         } else {
-            let seen = self.seen_of(conn, who)?;
-            self.rename_rule(conn, &seen, &keep, &new_path)
+            self.who_now(conn, saved).and_then(|who| {
+                let seen = self.seen_of(conn, &who)?;
+                self.may_change(&seen, &keep)?;
+                self.rename_rule(conn, &seen, &keep, &new_path).map(|_| ())
+            })
         };
         let renamed = if made_before {
             Ok(())
@@ -286,8 +296,37 @@ impl Engine {
             }
         };
         self.set_result(conn, id, &result)?;
-        self.log(Some(conn), name, "renamed", "", &text, json!({"job": id}))?;
+        // A skipped rename is said once, at the end of the merged line (UI review of 848f94d,
+        // NIT; group 3 T7); a rename made has its own line.
+        if result.get("renamed").is_some() {
+            self.log(Some(conn), name, "renamed", "", &text, json!({"job": id}))?;
+        }
         Ok(())
+    }
+
+    /// Whether this merge's Undo is the owner's alone now, for `who`: the folder it kept (by its
+    /// old name or the new one) is at or below a hidden folder, or holds one, so family's Undo
+    /// would bring what is kept there into sight (security review of the hotfix, MUST 1).
+    pub(super) fn only_owner_undoes(
+        &self,
+        conn: &Connection,
+        who: &Who,
+        keep: &[u8],
+        result: &Value,
+    ) -> Result<bool> {
+        if who.is_owner() {
+            return Ok(false);
+        }
+        let seen = self.seen_of(conn, who)?;
+        let now = result
+            .get("renamed")
+            .and_then(|v| v.as_str())
+            .and_then(|h| hex::decode(h).ok());
+        Ok([Some(keep.to_vec()), now]
+            .into_iter()
+            .flatten()
+            // holds_hidden covers hidden and below-hidden too (code review of the hotfix, NIT E).
+            .any(|p| holds_hidden(&seen, &p)))
     }
 
     /// Undo a merge: the name back first, then the other folder out of the Safe Bin.
@@ -321,24 +360,12 @@ impl Engine {
         // A folder the merge renamed that is now at or below a hidden folder, or holds one, is
         // the owner's: family's Undo would bring what is kept there into sight (security review
         // of the hotfix, MUST 1).
-        if !who.is_owner() {
-            let seen = self.seen_of(conn, who)?;
-            let now = result
-                .get("renamed")
-                .and_then(|v| v.as_str())
-                .and_then(|h| hex::decode(h).ok());
-            if [Some(keep.clone()), now]
-                .into_iter()
-                .flatten()
-                // holds_hidden covers hidden and below-hidden too (code review of the hotfix, NIT E).
-                .any(|p| holds_hidden(&seen, &p))
-            {
-                return Err(Refusal::not_allowed(format!(
-                    "This folder is hidden from family by a setting now, so only {} can undo this merge. Nothing was changed.",
-                    self.owner()
-                ))
-                .into());
-            }
+        if self.only_owner_undoes(conn, who, &keep, &result)? {
+            return Err(Refusal::not_allowed(format!(
+                "This folder is hidden from family by a setting now, so only {} can undo this merge. Nothing was changed.",
+                self.owner()
+            ))
+            .into());
         }
         if let Some(now) = result
             .get("renamed")
@@ -405,10 +432,30 @@ impl Engine {
             text.push(' ');
             text.push_str(&out.text);
         }
+        // A later merge of the same set may have renamed the folder that stays: the copies are
+        // there, under its name now (group 3 T6).
+        let now_called: Option<String> = match result.get("set").and_then(|v| v.as_i64()) {
+            Some(set) => conn
+                .query_row(
+                    "SELECT json_extract(result,'$.renamed') FROM copy_jobs
+                      WHERE kind='merge' AND json_extract(result,'$.set')=?1 AND id<>?2
+                        AND json_extract(result,'$.renamed') IS NOT NULL
+                        AND json_extract(result,'$.undone') IS NULL",
+                    params![set, id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|h| hex::decode(h).ok())
+                .map(|p| lossy(last_name(&p))),
+            None => None,
+        };
         text.push_str(&format!(
-            " The {} copied into {} stay there; they are copies.",
+            " The {} copied into {}{} stay there; they are copies.",
             count(plan.items.len() as i64, "file", "files"),
-            plan.target_name
+            plan.target_name,
+            now_called
+                .map(|n| format!(" (now called {n})"))
+                .unwrap_or_default()
         ));
         result["undone"] = json!(self.now());
         self.set_result(conn, id, &result)?;

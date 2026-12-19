@@ -26,6 +26,7 @@
   import { isCut, NOTHING_TO_CLIP, NOTHING_TO_PASTE } from "../clipboard";
   import { EDIT_EVENT } from "../keys";
   import { NOT_ARCHIVE } from "../rowmenu";
+  import { bringsFiles, fromDrop, uploads, type Picked } from "../upload.svelte";
 
   // The first screen: the tree with one mark for each folder on the left, what is in the folder
   // in the middle, and the proof on the right. One line at the bottom says what just happened
@@ -265,6 +266,17 @@
     const nothing = "Tick something, or open a folder or a file.";
     const why = whyNotDelete(fromTicks(), selection.place, placeId === null ? chosen : null, placeId === null ? nothing : ON_A_DRIVE);
     ops.del({ things: why ? undefined : chosen?.things, pick: why ? undefined : chosen?.pick, why, words: chosen?.words ?? selection.words(places.name(selection.place)), after: () => { selection.clear(); changed(); } });
+  }
+  /** Upload (group 3 T5): into the folder shown, the owner's only; files dropped on the page
+   *  from outside the browser open the dialog with them. */
+  function uploadIt(files?: Picked[]) {
+    if (!current || !mayChange) return;
+    uploads.ask({ to: archiveRef("folder", current.folder.id), toWords: current.top ? places.name("archive") : current.crumbs.map((c) => c.name).join(" > "), files, after: changed });
+  }
+  async function droppedFiles(e: DragEvent) {
+    if (!bringsFiles(e) || !e.dataTransfer || !mayChange) return;
+    e.preventDefault();
+    uploadIt(await fromDrop(e.dataTransfer));
   }
   function makeNew(action: "new_folder" | "new_file") {
     if (!current) return;
@@ -800,7 +812,7 @@
   }
 </script>
 
-<svelte:window onkeydown={onPageKey} />
+<svelte:window onkeydown={onPageKey} ondragover={(e) => { if (mayChange && bringsFiles(e)) e.preventDefault(); }} ondrop={droppedFiles} />
 
 <h1 class="offscreen">Folders</h1>
 <p class="lead offscreen" data-help>
@@ -810,7 +822,7 @@
 </p>
 
 {#snippet fileTools()}
-  <FileTools {chosen} nothing="Tick something, or open a folder or a file." moveWords={`Move ${chosen?.words ?? ""} into a folder you pick`} move={moveIt} copy={copyIt} many={manyIt} rename={renameIt} make={makeNew} del={deleteIt} />
+  <FileTools {chosen} nothing="Tick something, or open a folder or a file." moveWords={`Move ${chosen?.words ?? ""} into a folder you pick`} move={moveIt} copy={copyIt} many={manyIt} rename={renameIt} make={makeNew} del={deleteIt} upload={() => uploadIt()} />
 {/snippet}
 
 {#snippet deleteTool()}
@@ -1335,7 +1347,7 @@
     {/key}
   </p>
   {#if running && !copyFor}
-    <button class="ib" onclick={() => (copyFor = { kind: running.kind, dir: 0, other: null, job: running })}><span class="spin" aria-hidden="true"></span>{statusWords(running)}</button>
+    <button class="ib" onclick={() => (copyFor = { kind: running.kind === "gather" ? "gather" : "merge", dir: 0, other: null, job: running })}><span class="spin" aria-hidden="true"></span>{statusWords(running)}</button>
   {/if}
   {#if undo}<button class="ib" onclick={takeBack}><Icon name="undo" />Undo</button>{/if}
   {#if putBack}<button class="ib" onclick={() => bringBack(putBack!.batch, putBack!.name)}><Icon name="undo" />Put back</button>{/if}

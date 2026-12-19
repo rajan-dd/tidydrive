@@ -21,6 +21,7 @@
   import { NOTHING_TO_CLIP, NOTHING_TO_PASTE } from "../clipboard";
   import { EDIT_EVENT } from "../keys";
   import { NOT_ARCHIVE } from "../rowmenu";
+  import { bringsFiles, fromDrop, uploads, type Picked } from "../upload.svelte";
 
   // One engine for Two panels and for By folder; `dir` opens a folder in the second panel.
   let { preset, dir = null, me = null }: { preset: "panels" | "byfolder"; dir?: number | null; me?: Me | null } = $props();
@@ -169,6 +170,26 @@
   function makeNew(action: "new_folder" | "new_file") {
     ops.ask({ action, to: archiveRef("folder", side.dir), words: "", after: lit });
   }
+  /** Upload (group 3 T5): into the folder shown on side `n` (the panel you are on unless a
+   *  drop says which), when it shows the Archive; the dialog names that folder (05 section 2.5). */
+  function uploadIt(files?: Picked[], n: 0 | 1 = p.active) {
+    if (!me?.owner) return;
+    const s = p.sides[n];
+    if (s.place !== "archive") {
+      ops.last = { text: NOT_ARCHIVE, seq: null };
+      return;
+    }
+    const words = document.querySelector<HTMLElement>(`[data-panel][data-side="${n}"]`)?.dataset.words ?? "";
+    uploads.ask({ to: archiveRef("folder", s.dir), toWords: words, files, after: () => lit([]) });
+  }
+  /** Files dropped from the desktop go into the folder of the panel they were dropped on. */
+  async function droppedFiles(e: DragEvent) {
+    if (!bringsFiles(e) || !e.dataTransfer || !me?.owner) return;
+    e.preventDefault();
+    const at = (e.target as Element | null)?.closest?.("[data-panel]")?.getAttribute("data-side");
+    const n: 0 | 1 = at === "1" ? 1 : at === "0" ? 0 : p.active;
+    uploadIt(await fromDrop(e.dataTransfer), n);
+  }
 
   // ---- The row menu (05 section 7): the same actions as the bar, on the row clicked ----
   const ctx: PageCtx = {
@@ -220,12 +241,14 @@
 </script>
 
 {#snippet fileTools()}
-  <FileTools {chosen} nothing="Tick something, or put the cursor on a row." moveWords={there.place === "archive" ? "Move to the other side" : "Move into a folder you pick"} move={moveIt} copy={copyIt} copyWords={there.place === "archive" ? "Copy to the other side" : "Copy into a folder you pick"} many={manyIt} rename={renameIt} make={makeNew} del={deleteIt} />
+  <FileTools {chosen} nothing="Tick something, or put the cursor on a row." moveWords={there.place === "archive" ? "Move to the other side" : "Move into a folder you pick"} move={moveIt} copy={copyIt} copyWords={there.place === "archive" ? "Copy to the other side" : "Copy into a folder you pick"} many={manyIt} rename={renameIt} make={makeNew} del={deleteIt} upload={() => uploadIt()} />
 {/snippet}
 
 {#snippet deleteTool()}
   <FileTools chosen={null} nothing="" moveWords="" move={() => {}} rename={() => {}} make={() => {}} del={deleteIt} onlyDelete />
 {/snippet}
+
+<svelte:window ondragover={(e) => { if (me?.owner && bringsFiles(e)) e.preventDefault(); }} ondrop={droppedFiles} />
 
 <div class="panels-page">
   <h1 class="offscreen">{byFolder ? "By folder" : "Two panels"}</h1>

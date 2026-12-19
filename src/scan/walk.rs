@@ -5,7 +5,7 @@ use super::{Scan, set_phase};
 use crate::db::{self, Paths};
 use crate::fsread::{Facts, Kind, ReadError};
 use anyhow::{Result, bail};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 /// Never entered, wherever they are.
 pub const SAFE_BIN: &[u8] = b".tidydrive-safebin";
@@ -39,7 +39,13 @@ enum Found {
 }
 
 pub fn walk(scan: &mut Scan) -> Result<()> {
-    let root_dir = add_root(scan)?;
+    let root_dir = match super::scope_of(&scan.conn, scan.run_id)? {
+        Some(scope) => match carry(scan, &scope)? {
+            Some(root_dir) => root_dir,
+            None => add_root(scan)?,
+        },
+        None => add_root(scan)?,
+    };
     let mut found: Vec<Found> = Vec::new();
     let mut paths = Paths::default();
     loop {
@@ -93,6 +99,259 @@ pub fn walk(scan: &mut Scan) -> Result<()> {
         write(scan, &mut found)?;
     }
     finish(scan)
+}
+
+/// The folder at `path` when it is in the index of the scan `done` (not a row an older scan
+/// left), and so is every folder above it.
+pub(super) fn scope_dir(
+    conn: &Connection,
+    root_id: i64,
+    done: i64,
+    path: &[u8],
+) -> Result<Option<i64>> {
+    let Some(id) = db::dir_at(conn, root_id, path)? else {
+        return Ok(None);
+    };
+    let mut at = id;
+    loop {
+        let row: Option<(i64, i64)> = conn
+            .prepare_cached("SELECT parent_id,generation FROM dirs WHERE id=?1 AND root_id=?2")?
+            .query_row(params![at, root_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        match row {
+            Some((parent, generation)) if generation >= done => {
+                if parent == 0 {
+                    return Ok(Some(id));
+                }
+                at = parent;
+            }
+            _ => return Ok(None),
+        }
+    }
+}
+
+/// A scan of some folders only: every row of the last finished scan outside these folders is
+/// carried over to this scan as it is (status, hashes and all, unread), and the folders
+/// themselves are set to be listed again; the walk then lists them and all below them as in
+/// any scan, and what it does not find there is gone, as in any scan. One transaction, done
+/// once (the run's cursor says so), so a cut before it or after it goes on rightly.
+///
+/// None when it cannot be done rightly: the scan was then made a whole scan (in the same
+/// transaction) and the caller walks from the top. That is when the last finished scan is not
+/// the newest but one, when a folder is not in its index any more, or when the file system
+/// has another device number than the rows to carry (two names of one file would then look
+/// like two files).
+fn carry(scan: &mut Scan, scope: &[Vec<u8>]) -> Result<Option<i64>> {
+    let (run_id, root_id, generation, dev) =
+        (scan.run_id, scan.root_id, scan.generation, scan.tree.dev);
+    let top: Option<i64> = scan
+        .conn
+        .query_row(
+            "SELECT id FROM dirs WHERE root_id=?1 AND parent_id=0",
+            [root_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let carried: i64 =
+        scan.conn
+            .query_row("SELECT cursor FROM runs WHERE id=?1", [run_id], |r| {
+                r.get(0)
+            })?;
+    if carried == 1
+        && let Some(top) = top
+    {
+        return Ok(Some(top));
+    }
+    // Each folder asked for must still be an ordinary folder of this file system, as the
+    // listing of the folder above it would find it; anything else is for a whole scan.
+    let mut seen: Vec<Option<Facts>> = Vec::new();
+    for path in scope {
+        let mut names: Vec<Vec<u8>> = path
+            .split(|b| *b == b'/')
+            .filter(|n| !n.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect();
+        let Some(name) = names.pop() else {
+            seen.push(None);
+            continue;
+        };
+        scan.gate.before_stat()?;
+        let facts = match scan.tree.folder(&names).and_then(|f| f.stat(&name)) {
+            Ok(facts) if facts.kind == Kind::Folder && facts.dev == dev => Some(facts),
+            Err(ReadError::Stopped) => return Err(ReadError::Stopped.into()),
+            _ => None,
+        };
+        seen.push(facts);
+    }
+    let scope = scope.to_vec();
+    let mut whole = false;
+    scan.commit(|tx| {
+        let last: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT generation,state FROM runs WHERE root_id=?1 AND id<?2 ORDER BY id DESC LIMIT 1",
+                params![root_id, run_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let done = match last {
+            Some((done, state)) if state == "done" => Some(done),
+            _ => None,
+        };
+        let mut tops: Vec<i64> = Vec::new();
+        if let Some(done) = done {
+            for path in &scope {
+                match scope_dir(tx, root_id, done, path)? {
+                    Some(id) if Some(id) != top => tops.push(id),
+                    _ => {
+                        tops.clear();
+                        break;
+                    }
+                }
+            }
+        }
+        let other_dev: bool = match done {
+            Some(done) => tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM files f JOIN dirs d ON d.id=f.dir_id
+                   WHERE d.root_id=?1 AND f.generation>=?2 AND f.status<>'gone' AND f.dev<>?3)",
+                params![root_id, done, dev],
+                |r| r.get(0),
+            )?,
+            None => false,
+        };
+        let not_folders = seen.iter().any(Option::is_none);
+        let (Some(done), false, false, false) = (done, tops.is_empty(), other_dev, not_folders)
+        else {
+            tx.execute("UPDATE runs SET scope=NULL WHERE id=?1", [run_id])?;
+            whole = true;
+            return Ok(());
+        };
+        fill_scope_dirs(tx, &tops)?;
+        // Files first, while their folders still tell the rows to carry from the rest. A row
+        // outside that is another name of a file with a name inside is not carried: what is
+        // done to the file inside changes it too, so `relink` looks at it on the disk.
+        tx.execute(
+            "UPDATE files SET generation=?3 WHERE generation>=?2 AND generation<>?3 AND status<>'gone'
+               AND dir_id IN (SELECT id FROM dirs WHERE root_id=?1 AND generation>=?2)
+               AND dir_id NOT IN (SELECT id FROM scope_dirs)
+               AND NOT EXISTS(SELECT 1 FROM files s WHERE s.dev=files.dev AND s.ino=files.ino
+                    AND s.id<>files.id AND s.generation>=?2 AND s.status<>'gone'
+                    AND s.dir_id IN (SELECT id FROM scope_dirs))",
+            params![root_id, done, generation],
+        )?;
+        tx.execute(
+            "UPDATE skipped SET generation=?3 WHERE generation<>?3
+               AND dir_id IN (SELECT id FROM dirs WHERE root_id=?1 AND generation>=?2)
+               AND dir_id NOT IN (SELECT id FROM scope_dirs)",
+            params![root_id, done, generation],
+        )?;
+        tx.execute(
+            "UPDATE dirs SET generation=?3 WHERE root_id=?1 AND generation>=?2 AND generation<>?3
+               AND id NOT IN (SELECT id FROM scope_dirs)",
+            params![root_id, done, generation],
+        )?;
+        for (id, facts) in tops.iter().zip(&seen) {
+            let mtime_ns = facts.as_ref().map_or(0, |f| f.mtime_ns);
+            tx.execute(
+                "UPDATE dirs SET generation=?2, walked=0, mtime_ns=?3 WHERE id=?1",
+                params![id, generation, mtime_ns],
+            )?;
+        }
+        tx.execute_batch("DELETE FROM scope_dirs;")?;
+        tx.execute("UPDATE runs SET cursor=1 WHERE id=?1", [run_id])?;
+        Ok(())
+    })?;
+    if whole {
+        tracing::info!(run = run_id, "the scan of some folders became a whole scan");
+        return Ok(None);
+    }
+    Ok(top)
+}
+
+/// Every folder at and below `tops`, of any scan, into the temporary table `scope_dirs`.
+fn fill_scope_dirs(conn: &Connection, tops: &[i64]) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS scope_dirs(id INTEGER PRIMARY KEY);
+         DELETE FROM scope_dirs;",
+    )?;
+    for id in tops {
+        conn.execute(
+            "WITH RECURSIVE b(id) AS (SELECT ?1 UNION SELECT d.id FROM dirs d JOIN b ON d.parent_id=b.id)
+             INSERT OR IGNORE INTO scope_dirs SELECT id FROM b",
+            [id],
+        )?;
+    }
+    Ok(())
+}
+
+/// At the end of the walk of a scan of some folders: every file outside them that is (or at
+/// the last scan was) another name of a file with a name inside is looked at on the disk, as
+/// the walk of a whole scan would: a new name, a name taken away or a change made inside
+/// changes what is true of the other names too (link count, change time, content). A name
+/// that is still a file gets its row written as the walk writes one (its hashes stay only
+/// when nothing changed); one that is not there is gone. Doing it twice changes nothing.
+fn relink(scan: &mut Scan, scope: &[Vec<u8>]) -> Result<()> {
+    let (root_id, generation, run_id) = (scan.root_id, scan.generation, scan.run_id);
+    let mut tops = Vec::new();
+    for path in scope {
+        if let Some(id) = db::dir_at(&scan.conn, root_id, path)? {
+            tops.push(id);
+        }
+    }
+    let done: i64 = scan.conn.query_row(
+        "SELECT coalesce(max(generation),0) FROM runs WHERE state='done' AND root_id=?1 AND id<?2",
+        params![root_id, run_id],
+        |r| r.get(0),
+    )?;
+    fill_scope_dirs(&scan.conn, &tops)?;
+    let rows: Vec<(i64, i64, Vec<u8>)> = scan
+        .conn
+        .prepare(
+            "SELECT f.id,f.dir_id,f.name FROM files f JOIN dirs d ON d.id=f.dir_id
+              WHERE d.root_id=?1 AND d.generation=?3 AND f.status<>'gone'
+                AND f.dir_id NOT IN (SELECT id FROM scope_dirs)
+                AND ((f.generation>=?2 AND f.generation<>?3)
+                  OR (f.generation=?3 AND EXISTS(SELECT 1 FROM files s
+                        WHERE s.dev=f.dev AND s.ino=f.ino AND s.id<>f.id AND s.generation=?3
+                          AND s.status<>'gone' AND s.dir_id IN (SELECT id FROM scope_dirs))))
+              ORDER BY f.id",
+        )?
+        .query_map(params![root_id, done, generation], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    scan.conn.execute_batch("DELETE FROM scope_dirs;")?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut paths = Paths::default();
+    let mut found: Vec<Found> = Vec::new();
+    let mut gone: Vec<i64> = Vec::new();
+    for (id, dir_id, name) in rows {
+        let names = paths.names(&scan.conn, dir_id)?;
+        scan.gate.before_stat()?;
+        match scan.tree.folder(&names).and_then(|f| f.stat(&name)) {
+            Ok(facts) if facts.kind == Kind::File && facts.dev == scan.tree.dev => {
+                found.push(Found::File {
+                    dir_id,
+                    name,
+                    facts,
+                });
+            }
+            Err(ReadError::Stopped) => return Err(ReadError::Stopped.into()),
+            _ => gone.push(id),
+        }
+    }
+    let fresh_ns = scan.settings.fresh_minutes as i64 * 60_000_000_000;
+    let now_ns = chrono::Local::now().timestamp_nanos_opt().unwrap_or(0);
+    scan.commit(|tx| {
+        for row in found {
+            write_one(tx, root_id, generation, fresh_ns, now_ns, row)?;
+        }
+        for id in gone {
+            tx.execute("UPDATE files SET status='gone' WHERE id=?1", [id])?;
+        }
+        Ok(())
+    })
 }
 
 fn add_root(scan: &mut Scan) -> Result<i64> {
@@ -303,6 +562,9 @@ fn write_one(
 }
 
 fn finish(scan: &mut Scan) -> Result<()> {
+    if let Some(scope) = super::scope_of(&scan.conn, scan.run_id)? {
+        relink(scan, &scope)?;
+    }
     let (run_id, generation, root_id) = (scan.run_id, scan.generation, scan.root_id);
     let now_files: i64 = scan.conn.query_row(
         "SELECT count(*) FROM files WHERE generation=?1",

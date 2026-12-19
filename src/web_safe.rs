@@ -69,13 +69,16 @@ pub fn family_may_use(path: &str) -> bool {
                 | "/api/places"
                 | "/api/place/list"
                 | "/api/place/tree"
-                | "/api/view" // Not the file actions (/api/files/*, `web_ops::ROUTES`): they are the owner's
-                              // until family write access comes in its own stage (03 section 10).
+                | "/api/view"
+                // The zip of what a person chose (group 3 T5): what they are shown, no more.
+                | "/api/zip" // Not the file actions (/api/files/*, `web_ops::ROUTES`): they are the owner's
+                             // until family write access comes in its own stage (03 section 10).
         )
         || path.starts_with("/api/history/kept/")
         || path.starts_with("/api/tree/")
         || path.starts_with("/api/copy/jobs/")
         || path.starts_with("/api/drives/copy/")
+        || path.starts_with("/api/zip/")
 }
 
 /// A viewer looks and changes nothing: only reading, and never a download of a list or a look
@@ -84,6 +87,8 @@ pub fn viewer_may_use(path: &str, get: bool, everything: bool) -> bool {
     if path == "/api/logout"
         || path == "/api/main/preview"
         || (everything && path == "/api/selection")
+        // Asking for a zip changes nothing: it only counts what the viewer may see (T5).
+        || path == "/api/zip"
     {
         return true;
     }

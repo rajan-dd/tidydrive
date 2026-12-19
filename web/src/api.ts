@@ -9,6 +9,8 @@ export interface Progress {
   mbPerS: number;
   limitMbPerS: number;
   incomplete: boolean;
+  /** The scan lists some folders only (those of a merge); the counts are then not shown. */
+  some?: boolean;
   files?: number;
   folders?: number;
   filesLeft?: number;
@@ -388,6 +390,8 @@ export interface Run {
   bytes: number;
   files: number;
   dirs: number;
+  /** It listed some folders only (those of a merge or copy). */
+  some?: boolean;
 }
 
 export interface Skipped {
@@ -634,9 +638,31 @@ export interface FilesDone {
   seq: number | null;
   /** A job started (a copy): follow it at /api/files/jobs/{id}. */
   job?: number;
+  /** An upload: the job now waits for its files (group 3 T5). */
+  receiving?: boolean;
 }
 
-export type FileJobState = "waiting" | "running" | "stopping" | "done" | "failed" | "stopped";
+/** One file of an upload as the Plan is asked for it: hex of its name, its size, and hex of
+ *  the folder it is in below the folder dropped (none for a file chosen on its own). */
+export interface UploadFile {
+  name: string;
+  size: number;
+  rel?: string;
+}
+
+/** What `POST /api/zip` answers (group 3 T5): the count, and the token of the one GET. */
+export interface ZipAnswer {
+  token: string;
+  files: number;
+  folders: number;
+  bytes: number;
+  left: number;
+  words: string;
+  name: string;
+}
+
+/** `receiving`: an upload waiting for the browser to send its files (group 3 T5). */
+export type FileJobState = "waiting" | "running" | "stopping" | "receiving" | "done" | "failed" | "stopped";
 
 /** A file job (T1a route shapes, 3): the list answer, and with `?lists=1` also `lists`. */
 export interface FileJob {
@@ -961,11 +987,12 @@ export type CopyStep = "snapshot" | "copy" | "check" | "scan" | "bin" | "tidy" |
 
 export interface CopyJob {
   id: number;
-  kind: "gather" | "merge";
+  kind: "gather" | "merge" | "merge_many";
   by: string;
   /** "queued": waits its turn. "parked": its copies are made; it waits for a scan it shares
    *  with the merge after it. "skipped": its folders changed before its turn. "stopped": taken
-   *  out of the queue before it began. */
+   *  out of the queue before it began, or stopped when TidyDrive took it up again after it had
+   *  begun (then `started` is set; planning BH). */
   state: "planned" | "waiting" | "running" | "queued" | "parked" | "done" | "failed" | "skipped" | "stopped";
   step: CopyStep;
   source: string;
@@ -998,6 +1025,8 @@ export interface CopyJob {
 
 export interface CopyScan {
   phase: string;
+  /** It lists some folders only (those being merged); the counts are then not shown. */
+  some?: boolean;
   folders: number;
   files: number;
   filesLeft: number;

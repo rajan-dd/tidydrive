@@ -47,3 +47,60 @@ export function endTone(job: { kind: string; state: string; renameSkipped?: bool
   if (job.state === "failed" || job.state === "skipped" || job.state === "stopped") return "bad";
   return "none";
 }
+
+/** What a job card needs to know of a job, for its heading, status and steps. */
+interface JobLike {
+  kind: string;
+  state: string;
+  step: string;
+  sourceName: string;
+  targetName: string;
+  newName: string | null;
+  started: number | null;
+  doneFiles: number;
+}
+
+/** A job "stopped" when TidyDrive took it up again had begun; one taken out of the queue had
+ *  not (UI review of 848f94d, SHOULD; group 3 T7). */
+function begun(job: JobLike): boolean {
+  return job.started !== null || job.doneFiles > 0;
+}
+
+/** The waiting form: a job that has not begun, and will not now. */
+function waitingForm(job: JobLike): boolean {
+  return job.state === "queued" || job.state === "skipped" || (job.state === "stopped" && !begun(job));
+}
+
+/** "Merge b into a" before it begins, "Merging" while it runs or after it stopped, "Merged"
+ *  once done (UI review of round 2, NIT 9; group 3 T7). The same for a copy. */
+export function jobHeading(job: JobLike): string {
+  const form = waitingForm(job) ? 0 : job.state === "done" ? 2 : 1;
+  if (job.kind === "merge") return `${["Merge", "Merging", "Merged"][form]} ${job.sourceName} into ${job.newName ?? job.targetName}`;
+  // A set of merges (group 3 T6): the record of one press; its merges have their own cards.
+  if (job.kind === "merge_many") return `Merge ${job.sourceName} into ${job.newName ?? job.targetName}`;
+  return `${["Copy", "Copying", "Copied"][form]} into ${job.targetName}`;
+}
+
+/** The words beside the heading. */
+export function jobStatus(job: JobLike): string {
+  if (job.state === "done") return "done";
+  if (job.state === "failed") return "stopped";
+  if (job.state === "skipped") return "skipped";
+  if (job.state === "stopped") return begun(job) ? "stopped" : "taken out of the queue";
+  if (job.state === "queued") return "waits its turn";
+  return "you may close this; it goes on";
+}
+
+/** The step the card is at: all ticked once done, none for the waiting form, else the job's
+ *  own step (the ones before it are done). */
+export function stepAt(job: JobLike, steps: string[]): number {
+  if (job.state === "done") return steps.length;
+  if (waitingForm(job)) return -1;
+  return steps.indexOf(job.step);
+}
+
+/** A Plan card's count while there is none: "Counting…" only while it is asked; "…" once the
+ *  Plan was refused (UI review of round 2, NIT 7; group 3 T7). */
+export function countingWords(problem: string): string {
+  return problem ? "…" : "Counting…";
+}

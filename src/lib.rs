@@ -42,4 +42,7 @@ pub mod web_panels;
 pub mod web_people;
 pub mod web_plan;
 pub mod web_safe;
+pub mod web_upload;
+pub mod web_zip;
 pub mod worker;
+pub mod zipout;

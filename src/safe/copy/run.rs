@@ -22,7 +22,7 @@ impl Engine {
             return Err(Refusal::not_allowed("That Plan was made by someone else.").into());
         }
         if state != "planned" {
-            return refuse("That Plan was used already. Make a new one.");
+            return refuse(used_words(&state));
         }
         if expires < self.now() {
             return refuse(
@@ -30,6 +30,10 @@ impl Engine {
             );
         }
         let plan: CopyPlan = serde_json::from_str(&plan)?;
+        // A set is pressed by `start_merge_many`, never as one job (group 3 T6).
+        if plan.kind == "merge_many" {
+            return refuse("That is the Plan of a set of merges. Press its own button.");
+        }
         // Asked again at the press, by the person's view now (planning AZ).
         self.copy_allowed(conn, who, &plan)?;
         if confirm != plan.button {
@@ -65,7 +69,14 @@ impl Engine {
             [id],
         )?;
         if changed == 0 {
-            return refuse("That Plan was used already. Make a new one.");
+            // Another press of this same Plan took it a moment ago. The words say what that job
+            // is doing now (planning BL.1 point 1): going on, or ended.
+            let now: Option<String> = conn
+                .query_row("SELECT state FROM copy_jobs WHERE id=?1", [id], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            return refuse(used_words(now.as_deref().unwrap_or("done")));
         }
         let queued: bool = conn.query_row(
             "SELECT state='queued' FROM copy_jobs WHERE id=?1",
@@ -160,22 +171,28 @@ impl Engine {
         let asked = if may_stop {
             // First what the cut step already did, from the disk against the journal (planning
             // BH): a copy named at its place but not yet counted is counted.
-            if step == "copy" {
-                self.settle_named(conn, id, &plan)?;
-            }
-            match self
-                .who_now(conn, &saved)
-                .and_then(|who| self.job_allowed(conn, &who, &plan).map(|()| who))
-            {
+            let settled = if step == "copy" {
+                self.settle_named(conn, id, &plan)
+            } else {
+                Ok(())
+            };
+            // Any other error (the index or the journal could not be read) is not a refusal: it
+            // ends the job "failed" below with its words, as before the ask was added, rather
+            // than leaving it "running" and holding the queue (safety review of 848f94d, NIT;
+            // code NIT N2; group 3 T7).
+            match settled.and_then(|()| {
+                self.who_now(conn, &saved)
+                    .and_then(|who| self.job_allowed(conn, &who, &plan).map(|()| who))
+            }) {
                 Ok(who) => Ok(who),
-                Err(e) => {
-                    let why = match e.downcast_ref::<Refusal>() {
-                        Some(r) => r.text.clone(),
-                        None => return Err(e),
-                    };
-                    self.end_refused(conn, id, &saved.name, &plan, &why)?;
-                    return Ok(Flow::Ended);
-                }
+                Err(e) => match e.downcast_ref::<Refusal>() {
+                    Some(r) => {
+                        let why = r.text.clone();
+                        self.end_refused(conn, id, &saved.name, &plan, &why)?;
+                        return Ok(Flow::Ended);
+                    }
+                    None => Err(e),
+                },
             }
         } else {
             // Past that point it finishes as the person is now, or, if they are gone, as the
@@ -185,7 +202,7 @@ impl Engine {
                 .unwrap_or_else(|_| super::queue::saved_who(&saved)))
         };
 
-        match asked.and_then(|who| self.copy_steps(conn, gate, id, &who, &saved.name, &plan)) {
+        match asked.and_then(|who| self.copy_steps(conn, gate, id, &who, &saved, &plan)) {
             Ok(flow) => Ok(flow),
             Err(e) if e.is::<Stopped>() => {
                 self.journal(id, json!({"stopped": true})).ok();
@@ -204,9 +221,10 @@ impl Engine {
                 let text = if plan.kind == "merge" {
                     match binned {
                         Some(_) => format!(
-                            "The merge of {} into {} stopped after the move to the Safe Bin: {why} Nothing is lost; Undo merge or Put back still work.",
+                            "The merge of {} into {} stopped after the move to the Safe Bin: {why} Nothing is lost; {}",
                             shown(&plan.source_bytes()),
-                            shown(&plan.target_bytes())
+                            shown(&plan.target_bytes()),
+                            self.undo_words(conn, id, &saved, &plan)
                         ),
                         None => format!(
                             "The merge of {} into {} stopped: {why} Nothing was removed.",
@@ -238,15 +256,31 @@ impl Engine {
         }
     }
 
+    /// Who can still undo a merge that failed after its Safe Bin move: the person, or, when
+    /// the folder is or holds a hidden one now (or they are gone), only the owner (safety review
+    /// of round 2, NIT 4; group 3 T7).
+    fn undo_words(&self, conn: &Connection, id: i64, saved: &WhoSaved, plan: &CopyPlan) -> String {
+        let theirs = self.who_now(conn, saved).and_then(|who| {
+            let result = self.result_of(conn, id)?;
+            Ok(!self.only_owner_undoes(conn, &who, &plan.target_bytes(), &result)?)
+        });
+        if matches!(theirs, Ok(true)) {
+            "Undo merge or Put back still work.".to_string()
+        } else {
+            format!("{} can undo it with Undo merge or Put back.", self.owner())
+        }
+    }
+
     pub(super) fn copy_steps(
         &self,
         conn: &Connection,
         gate: &Gate,
         id: i64,
         who: &Who,
-        name: &str,
+        saved: &WhoSaved,
         plan: &CopyPlan,
     ) -> Result<Flow> {
+        let name = saved.name.as_str();
         loop {
             if gate.stopping() {
                 return Err(Stopped.into());
@@ -274,12 +308,12 @@ impl Engine {
                     // may be shared with the merges behind it: this job then waits for it.
                     let after = self.copied_at(conn, id)?;
                     let mut scanned = false;
-                    if !self.scanned_after(conn, after)? {
+                    if !self.scanned_after(conn, after, plan)? {
                         if self.may_wait_for_scan(conn, id, plan)? {
                             self.park(conn, id)?;
                             return Ok(Flow::Parked);
                         }
-                        self.scan_after(conn, gate, after)?;
+                        self.scan_after(conn, gate, id, after, plan)?;
                         scanned = true;
                     }
                     self.set_step(conn, id, if plan.kind == "merge" { "bin" } else { "end" })?;
@@ -294,7 +328,7 @@ impl Engine {
                     // that rule has no mark and did its scan already).
                     let after = self.copied_at_if_any(conn, id)?;
                     if let Some(after) = after
-                        && !self.scanned_after(conn, after)?
+                        && !self.scanned_after(conn, after, plan)?
                     {
                         self.set_step(conn, id, "scan")?;
                         continue;
@@ -307,7 +341,7 @@ impl Engine {
                     self.set_step(conn, id, "rename")?;
                 }
                 "rename" => {
-                    self.merge_rename(conn, id, who, name, plan)?;
+                    self.merge_rename(conn, id, saved, plan)?;
                     self.set_step(conn, id, "end")?;
                 }
                 "end" => {
@@ -449,7 +483,6 @@ impl Engine {
         Journal::copies(&self.config.data_dir).last(id)
     }
 
-    /// The part-files this job wrote down as made: (item, name, device, inode).
     /// The copies a cut copy step had named at their places but not yet counted: each next
     /// item whose place now holds this job's own part-file (its device and inode, from the
     /// journal) is counted, in order (planning BH).
@@ -460,10 +493,15 @@ impl Engine {
             .into_iter()
             .map(|(n, _, dev, ino)| (n, (dev, ino)))
             .collect();
-        let (mut done, mut bytes): (i64, i64) = conn.query_row(
-            "SELECT done_files,done_bytes FROM copy_jobs WHERE id=?1",
+        let clones: std::collections::HashSet<usize> = Journal::copies(&self.config.data_dir)
+            .lines(id)
+            .into_iter()
+            .filter_map(|v| v.get("cloned")?.as_u64().map(|n| n as usize))
+            .collect();
+        let (mut done, mut bytes, mut cloned): (i64, i64, i64) = conn.query_row(
+            "SELECT done_files,done_bytes,cloned_bytes FROM copy_jobs WHERE id=?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         while let Some(item) = plan.items.get(done.max(0) as usize) {
             let Some(&(dev, ino)) = parts.get(&(done as usize)) else {
@@ -475,12 +513,19 @@ impl Engine {
             }) {
                 break;
             }
-            self.journal(id, json!({"n": done, "to": item.to, "made": "written"}))?;
+            let was_cloned = clones.contains(&(done as usize));
+            self.journal(
+                id,
+                json!({"n": done, "to": item.to, "made": if was_cloned { "cloned" } else { "written" }}),
+            )?;
             done += 1;
             bytes += item.size;
+            if was_cloned {
+                cloned += item.size;
+            }
             conn.execute(
-                "UPDATE copy_jobs SET done_files=?2, done_bytes=?3 WHERE id=?1",
-                params![id, done, bytes],
+                "UPDATE copy_jobs SET done_files=?2, done_bytes=?3, cloned_bytes=?4 WHERE id=?1",
+                params![id, done, bytes, cloned],
             )?;
         }
         Ok(())
@@ -545,6 +590,7 @@ impl Engine {
         Ok(())
     }
 
+    /// The part-files this job wrote down as made: (item, name, device, inode).
     pub(super) fn parts_made(&self, id: i64) -> Vec<(usize, Vec<u8>, i64, i64)> {
         let own = part_prefix(id);
         Journal::copies(&self.config.data_dir)
@@ -687,6 +733,15 @@ impl Engine {
             }
         };
         drop(out);
+        // A clone shares disk blocks: written down before the copy gets its name, so a copy
+        // counted at a restart (`settle_named`) says so too (safety review of 848f94d, NIT;
+        // group 3 T7). Nothing is written for a plain copy.
+        if made == Made::Cloned
+            && let Err(e) = self.journal(id, json!({"cloned": n}))
+        {
+            gone();
+            return Err(e);
+        }
         // Read back what is on the disk now, and the source again.
         let got = part.open(&parent).and_then(|fd| disk::hash_open(&fd));
         let again = disk::hash_open(&src);
@@ -734,20 +789,56 @@ impl Engine {
         Ok(())
     }
 
-    /// A scan of the whole tree that began after `after` (the newest scan when the copies were
-    /// done), so the index sees the copies (files read before keep their hashes). A scan cut
-    /// short that began earlier is finished first, then one more is made.
-    pub(super) fn scan_after(&self, conn: &Connection, gate: &Gate, after: i64) -> Result<()> {
-        loop {
-            let (run, late) = match crate::scan::unfinished(conn)? {
-                Some(r) => (r, r > after),
-                None => (crate::scan::begin(conn, &self.config)?, true),
+    /// A scan that began after `after` (the newest scan when the copies were done) and lists
+    /// this job's folders, so the index sees the copies (files read before keep their hashes).
+    ///
+    /// It lists only the folders of this job and of the merges that wait for this same scan
+    /// (`scan::begin_scoped`): a job changes nothing outside its folders, and the step that
+    /// follows trusts the index inside them alone (`plan_folder_into` counts only copies in the
+    /// folder that stays, and its run reads each file and the copy that stays on the disk
+    /// again). A whole scan is asked for first (`reindex::want_scan`), for when the queue is
+    /// empty (`worker`). Whenever a scan of some folders cannot be begun rightly
+    /// (`scan::NotScoped`) or becomes a whole scan on its way, it is a whole scan. A scan cut
+    /// short is finished first; when that one does not count for this job (it began earlier,
+    /// or listed other folders), one more is made, and the one after that is a whole scan.
+    pub(super) fn scan_after(
+        &self,
+        conn: &Connection,
+        gate: &Gate,
+        id: i64,
+        after: i64,
+        plan: &CopyPlan,
+    ) -> Result<()> {
+        let mut made = 0;
+        for _ in 0..4 {
+            let run = match crate::scan::unfinished(conn)? {
+                Some(r) => r,
+                None => {
+                    made += 1;
+                    crate::safe::reindex::want_scan(conn)?;
+                    let folders = self.scan_folders(conn, id, plan)?;
+                    let some = match made {
+                        1 => crate::scan::begin_scoped(conn, &self.config, &folders)?,
+                        _ => Err(crate::scan::NotScoped::WholeAsked),
+                    };
+                    match some {
+                        Ok(run) => run,
+                        Err(why) => {
+                            tracing::info!(job = id, ?why, "a whole scan, not one of some folders");
+                            crate::scan::begin(conn, &self.config)?
+                        }
+                    }
+                }
             };
             crate::scan::run(db::open(&self.config.db_path())?, &self.config, gate, run)?;
-            if late {
+            if self.scanned_after(conn, after, plan)? {
+                // Which scan let the Safe Bin step go on, in the job's own journal before that
+                // step's lines (group 3 panel, code SHOULD 3).
+                self.journal(id, json!({"scanned": run}))?;
                 return Ok(());
             }
         }
+        Err(anyhow!("no scan listed the folders of this job"))
     }
 
     pub(super) fn finish(
@@ -821,10 +912,7 @@ impl Engine {
             // The same test as the Plan's words (ruling S(ii)): a folder that is or holds a hidden
             // one does not go to the Safe Bin in one step, and family will see the copies
             // (UI review of round 2, MUST 1; planning BH).
-            let keys = crate::db::hidden_keys(conn)?;
-            let hidden_here = crate::db::touches_prefix(&source, &keys);
-            let into_hidden = crate::db::under_prefix(&plan.dest_bytes(), &keys);
-            let after = if hidden_here && !into_hidden {
+            let after = if super::copy_out_of_hidden(conn, &source, &plan.dest_bytes())? {
                 format!(
                     "Family and viewers will see the copies there: they left a folder hidden by a setting. {} itself stays where it is.",
                     plan.source_name
@@ -859,5 +947,17 @@ impl Engine {
         self.log(Some(conn), name, kind, &batch, &text, json!({"job": id}))?;
         self.journal(id, json!({"done": true}))?;
         Ok(())
+    }
+}
+
+/// The words for a press of a Plan that is no longer `planned` (UI review of round 2, NIT 8;
+/// planning BL.1 point 1): while its job waits, is queued, parked, runs or stops, it is going
+/// on and needs no second press; once it has ended, the Plan is spent and a new one is made.
+fn used_words(state: &str) -> &'static str {
+    match state {
+        "waiting" | "queued" | "parked" | "running" | "stopping" => {
+            "That Plan was used already: it was just started, and it is going on. There is no need to press again."
+        }
+        _ => "That Plan was used already. Make a new one.",
     }
 }

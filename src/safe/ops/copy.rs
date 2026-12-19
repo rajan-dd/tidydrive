@@ -22,13 +22,12 @@
 //! - `end`: nothing of its own; the job's one History line is written when it ends, however
 //!   it ends (done, stopped, failed), in `copy_history`.
 
-use super::copy_list::{Counted, FolderDone, LeftOut, Replay, Work};
+use super::copy_list::{Counted, FolderDone, Replay, Work};
 use super::plan::{FileTaken, FolderTaken, Plan, Taken};
 use super::refs::said;
 use super::{FileJob, Step};
 use crate::gate::{Gate, Stopped};
 use crate::paths::join;
-use crate::places::Ctx;
 use crate::safe::disk::{self, Folder, Kind, Stat};
 use crate::safe::transfer::{self, Filled, Part};
 use crate::safe::{Engine, Refusal, reindex, size_words};
@@ -42,20 +41,16 @@ pub const MOST_FILES: i64 = 200_000;
 /// The counters of a running job are written at most this often (milliseconds).
 const TICK_MS: u128 = 500;
 
-fn refused(text: impl Into<String>) -> anyhow::Error {
+pub(super) fn refused(text: impl Into<String>) -> anyhow::Error {
     Refusal::new(text).into()
 }
 
-fn names_of(path: &[u8]) -> Vec<Vec<u8>> {
+pub(super) fn names_of(path: &[u8]) -> Vec<Vec<u8>> {
     crate::drives::split_all(path)
 }
 
-fn last(path: &[u8]) -> Vec<u8> {
-    path.rsplit(|b| *b == b'/').next().unwrap_or(&[]).to_vec()
-}
-
 /// Our own names never go into a copy: a part-file, the Safe Bin, `.zfs`.
-fn ours(name: &[u8]) -> bool {
+pub(super) fn ours(name: &[u8]) -> bool {
     name.starts_with(crate::scan::walk::PART_FILE)
         || name == crate::scan::walk::SAFE_BIN
         || name == b".zfs"
@@ -74,14 +69,23 @@ enum Decided {
 /// The open folders of one job, by path, so each file does not open its way again; and the
 /// names in the open folder by their key in any capitals (`db::name_key`), read once per
 /// folder, so a big folder is not listed again for each file (planning AE MUST 3).
-struct Dirs {
+pub(super) struct Dirs {
     root: Folder,
     open: Option<(Vec<u8>, Folder)>,
     keys: Option<HashMap<String, Vec<u8>>>,
 }
 
 impl Dirs {
-    fn at(&mut self, path: &[u8]) -> Result<&Folder> {
+    /// The folders of the Archive from its root, none open yet.
+    pub(super) fn of(root: Folder) -> Dirs {
+        Dirs {
+            root,
+            open: None,
+            keys: None,
+        }
+    }
+
+    pub(super) fn at(&mut self, path: &[u8]) -> Result<&Folder> {
         if self.open.as_ref().is_none_or(|(p, _)| p != path) {
             let dir = self
                 .root
@@ -187,7 +191,7 @@ impl Engine {
         Ok(())
     }
 
-    fn copy_note(&self, id: i64, line: Value) -> Result<()> {
+    pub(super) fn copy_note(&self, id: i64, line: Value) -> Result<()> {
         self.files_journal().add(id, line, self.now())
     }
 
@@ -220,338 +224,6 @@ impl Engine {
             Step::Check => self.copy_check(job),
             Step::Index => self.copy_index(conn, job),
             Step::End | Step::Bin => Ok(()),
-        }
-    }
-
-    /// The count step: the work list, from the disk as it is now.
-    fn copy_count(&self, conn: &Connection, job: &FileJob, plan: &Plan) -> Result<()> {
-        let root = self.root()?;
-        if root.is_read_only().unwrap_or(true) {
-            return Err(refused(format!(
-                "{} is mounted read-only, so nothing can be copied.",
-                self.config.root.name
-            )));
-        }
-        let to = plan
-            .to
-            .as_ref()
-            .ok_or_else(|| refused(super::refs::PICK_FOLDER))?;
-        let to_path = to.path_bytes();
-        let target = root.open_names(&names_of(&to_path)).map_err(|_| {
-            refused(format!(
-                "{} is not there any more. Nothing was copied.",
-                said(&to_path)
-            ))
-        })?;
-        let tst = target.stat_self().map_err(|e| anyhow!("{e}"))?;
-        if (tst.dev, tst.ino) != (to.dev, to.ino) {
-            return Err(refused(format!(
-                "{} changed since the Plan was made. Nothing was copied; make a new Plan.",
-                said(&to_path)
-            )));
-        }
-        // Planning AE MUST 1: the Plan waited for the worker (it lives an hour), so before
-        // anything is written the rules are asked again, as `checked_again` does for an instant
-        // action: nothing goes into a folder left alone, and the hidden-folder answer must still
-        // be what the Plan said.
-        let shield = crate::shield::Shield::load(conn, &self.config.root)?;
-        super::instant::writes_into(&shield, &to_path)?;
-        // With a layout, the folders below the target too (planning AS MUST 1).
-        for f in super::overlap::arrival_folders(plan) {
-            super::instant::writes_into(&shield, &f)?;
-        }
-        let (seen, root_id) = self.owner_seen(conn)?;
-        let cx = Ctx {
-            conn,
-            config: &self.config,
-            root_id,
-            seen: &seen,
-        };
-        let now = self.path_rules(&cx, plan)?;
-        if now.leaves_hidden != plan.leaves_hidden || now.enters_hidden != plan.enters_hidden {
-            return Err(refused(super::guard::CHANGED_SINCE));
-        }
-        let mut c = Counted::default();
-        let mut decided: Vec<Vec<u8>> = target.names().map_err(|e| anyhow!("{e}"))?;
-        // A copy that keeps the layout (T1b-2): the folders below the target each thing goes
-        // into, as folders of the work list made as needed (or gone inside when there), each
-        // with its source folder's mode and time; by their path below the target.
-        let mut shells: std::collections::HashMap<Vec<u8>, usize> = Default::default();
-        for (i, t) in plan.things.iter().enumerate() {
-            let path = t.path_bytes();
-            let found = crate::safe::verify::find(&root, &path).map_err(|_| {
-                refused(format!(
-                    "{} is not there any more. Nothing was copied.",
-                    said(&path)
-                ))
-            })?;
-            if (found.stat.dev, found.stat.ino) != (t.dev, t.ino)
-                || found.stat.kind != if t.folder { Kind::Folder } else { Kind::File }
-            {
-                return Err(refused(format!(
-                    "{} changed since the Plan was made. Nothing was copied; make a new Plan.",
-                    said(&path)
-                )));
-            }
-            let own = last(&path);
-            let rel = plan
-                .layout
-                .get(i)
-                .and_then(|h| hex::decode(h).ok())
-                .unwrap_or_default();
-            if !rel.is_empty() {
-                let up = self.shell_works(&root, &path, &rel, &mut shells, &mut c)?;
-                self.walk(
-                    &found.parent,
-                    &own,
-                    &path,
-                    Some(up),
-                    &own,
-                    None,
-                    plan,
-                    &mut c,
-                    &join(&join(&to_path, &rel), &own),
-                    &shield,
-                )?;
-                if c.files > MOST_FILES {
-                    return Err(refused(format!(
-                        "This copy holds more than {MOST_FILES} files. Copy them in parts. Nothing was copied."
-                    )));
-                }
-                continue;
-            }
-            // The name it arrives under at the top, settled on the disk as it is now.
-            let (name, inside) = if t.folder {
-                self.folder_arrival(&target, &decided, &own, plan)?
-            } else {
-                (own.clone(), None)
-            };
-            decided.push(name.clone());
-            // Planning AX 4: a name other than the Plan's (taken there since) is asked of the
-            // hidden-folder rules again; a different answer refuses the job, nothing written.
-            let planned = plan.arrive_as.get(i).and_then(|h| hex::decode(h).ok());
-            if let Some(planned) = planned
-                && planned != name
-            {
-                let rules = super::guard::Rules::load(conn)?;
-                let was = rules.take(&cx, &path, &join(&to_path, &planned));
-                let now = rules.take(&cx, &path, &join(&to_path, &name));
-                if !matches!((was, now), (Ok(a), Ok(b)) if a == b) {
-                    return Err(refused(super::guard::CHANGED_SINCE));
-                }
-            }
-            self.walk(
-                &found.parent,
-                &own,
-                &path,
-                None,
-                &name,
-                inside,
-                plan,
-                &mut c,
-                &join(&to_path, &name),
-                &shield,
-            )?;
-            if c.files > MOST_FILES {
-                return Err(refused(format!(
-                    "This copy holds more than {MOST_FILES} files. Copy them in parts. Nothing was copied."
-                )));
-            }
-        }
-        let free = crate::drives::free_space(&target)?;
-        if !super::plan::enough(free, c.bytes) {
-            return Err(refused(format!(
-                "There is not enough free space: {} is needed, and 1 GiB is always kept free; {} is free. Nothing was copied.",
-                size_words(c.bytes),
-                size_words(free)
-            )));
-        }
-        conn.execute(
-            "UPDATE file_jobs SET files=?2, bytes=?3, skipped=?4, done_files=0, done_bytes=0
-              WHERE id=?1",
-            params![job.id, c.files, c.bytes, c.left.len() as i64],
-        )?;
-        self.copy_note(job.id, json!({"counted": c}))
-    }
-
-    /// The name a chosen or inner folder arrives under in `dir` (which holds `taken_names`),
-    /// and the folder there it goes inside when the answer is "inside" and a folder has the
-    /// name (in any capitals).
-    fn folder_arrival(
-        &self,
-        dir: &Folder,
-        taken_names: &[Vec<u8>],
-        own: &[u8],
-        plan: &Plan,
-    ) -> Result<(Vec<u8>, Option<Folder>)> {
-        let key = crate::db::name_key(own);
-        let same = taken_names
-            .iter()
-            .find(|n| crate::db::name_key(n) == key)
-            .cloned();
-        if let Some(there) = same {
-            // Inside: when that answer was chosen, or when the folder there is one the stopped
-            // copy this one finishes made itself ("Copy the rest").
-            let st = dir.stat(&there).ok().filter(|s| s.kind == Kind::Folder);
-            if let Some(st) = st
-                && (plan.taken.folder == FolderTaken::Inside
-                    || plan.own.iter().any(|o| (o.dev, o.ino) == (st.dev, st.ino)))
-            {
-                let inner = dir.open(&there).map_err(|e| anyhow!("{e}"))?;
-                return Ok((there, Some(inner)));
-            }
-            return Ok((
-                super::instant::first_free_name(taken_names, own, true)?,
-                None,
-            ));
-        }
-        Ok((own.to_vec(), None))
-    }
-
-    /// The folders of a copy that keeps the layout (T1b-2): for a thing at `path` that goes into
-    /// `rel` below the target, a folder work for each part of `rel` not yet listed, with the
-    /// mode and time of the same folder at the source; gives the work of the last. Each goes
-    /// inside a folder of its name there (never numbered), or is made.
-    fn shell_works(
-        &self,
-        root: &Folder,
-        path: &[u8],
-        rel: &[u8],
-        shells: &mut std::collections::HashMap<Vec<u8>, usize>,
-        c: &mut Counted,
-    ) -> Result<usize> {
-        let up = match path.iter().rposition(|b| *b == b'/') {
-            Some(cut) => &path[..cut],
-            None => &b""[..],
-        };
-        let anchor = &up[..up.len().saturating_sub(rel.len())];
-        let anchor = anchor.strip_suffix(b"/").unwrap_or(anchor);
-        let mut at: Vec<u8> = Vec::new();
-        let mut parent: Option<usize> = None;
-        for comp in rel.split(|b| *b == b'/').filter(|p| !p.is_empty()) {
-            at = join(&at, comp);
-            if let Some(&n) = shells.get(&at) {
-                parent = Some(n);
-                continue;
-            }
-            let src = join(anchor, &at);
-            let st = crate::safe::verify::find(root, &src)
-                .map(|f| f.stat)
-                .map_err(|e| anyhow!("cannot look at {}: {e}", said(&src)))?;
-            let n = c.work.len();
-            c.work.push(Work {
-                n,
-                up: parent,
-                from: hex::encode(&src),
-                name: hex::encode(comp),
-                folder: true,
-                inside: true,
-                size: 0,
-                mtime: st.mtime_ns,
-                dev: st.dev,
-                ino: st.ino,
-                mode: st.mode,
-            });
-            shells.insert(at.clone(), n);
-            parent = Some(n);
-        }
-        parent.ok_or_else(|| anyhow!("a layout with no folder"))
-    }
-
-    /// Walks one thing of the source live (never through a link), adding to the work list.
-    /// `inside`: the folder there it goes into, when it goes inside one.
-    #[allow(clippy::too_many_arguments)]
-    fn walk(
-        &self,
-        parent_dir: &Folder,
-        own: &[u8],
-        from: &[u8],
-        up: Option<usize>,
-        name: &[u8],
-        inside: Option<Folder>,
-        plan: &Plan,
-        c: &mut Counted,
-        at: &[u8],
-        shield: &crate::shield::Shield,
-    ) -> Result<()> {
-        let st = parent_dir
-            .stat(own)
-            .map_err(|e| anyhow!("cannot look at {}: {e}", said(from)))?;
-        let n = c.work.len();
-        let mut work = Work {
-            n,
-            up,
-            from: hex::encode(from),
-            name: hex::encode(name),
-            folder: false,
-            inside: false,
-            size: st.size,
-            mtime: st.mtime_ns,
-            dev: st.dev,
-            ino: st.ino,
-            mode: st.mode,
-        };
-        match st.kind {
-            Kind::File => {
-                c.files += 1;
-                c.bytes += st.size;
-                c.work.push(work);
-                Ok(())
-            }
-            Kind::Symlink | Kind::Special => {
-                c.left.push(LeftOut {
-                    from: hex::encode(from),
-                    why: "it is a link or a special file, which is never copied".into(),
-                });
-                Ok(())
-            }
-            Kind::Folder => {
-                // Planning AX 6: a folder there that this one goes inside ("Inside") is written
-                // into: one left alone refuses the whole job, before anything is written.
-                if inside.is_some() {
-                    super::instant::writes_into(shield, at)?;
-                }
-                work.folder = true;
-                work.inside = inside.is_some();
-                work.size = 0;
-                c.work.push(work);
-                let dir = parent_dir
-                    .open(own)
-                    .map_err(|e| anyhow!("cannot open {}: {e}", said(from)))?;
-                let mut names = dir
-                    .names()
-                    .map_err(|e| anyhow!("cannot read {}: {e}", said(from)))?;
-                names.sort();
-                let mut there: Vec<Vec<u8>> = match &inside {
-                    Some(d) => d.names().map_err(|e| anyhow!("{e}"))?,
-                    None => Vec::new(),
-                };
-                for child in names.iter().filter(|c| !ours(c)) {
-                    let child_from = join(from, child);
-                    let kind = dir.stat(child).map(|s| s.kind).unwrap_or(Kind::Special);
-                    let (child_name, child_inside) = match (&inside, kind) {
-                        (Some(d), Kind::Folder) => {
-                            let (nm, ins) = self.folder_arrival(d, &there, child, plan)?;
-                            there.push(nm.clone());
-                            (nm, ins)
-                        }
-                        _ => (child.clone(), None),
-                    };
-                    self.walk(
-                        &dir,
-                        child,
-                        &child_from,
-                        Some(n),
-                        &child_name,
-                        child_inside,
-                        plan,
-                        c,
-                        &join(at, &child_name),
-                        shield,
-                    )?;
-                }
-                Ok(())
-            }
         }
     }
 
@@ -721,7 +393,7 @@ impl Engine {
     }
 
     /// Makes one folder of the work list (or goes inside the one there), never over anything.
-    fn place_folder(
+    pub(super) fn place_folder(
         &self,
         id: i64,
         dirs: &mut Dirs,
@@ -816,9 +488,15 @@ impl Engine {
             let free = super::instant::first_free_name(&names, &name, true)?;
             self.copy_note(
                 id,
-                json!({"making_folder": {"n": w.n, "as": hex::encode(&free), "part": hex::encode(&part), "dev": part_st.dev, "ino": part_st.ino}}),
+                json!({"making_folder": {"n": w.n, "as": hex::encode(&free), "part": hex::encode(&part), "dev": part_st.dev, "ino": part_st.ino, "in": hex::encode(into)}}),
             )?;
-            match disk::rename_new(dir, &part, dir, &free, "copy_folder") {
+            // Test builds only: the naming fails as a disk error would.
+            let named = if crate::safe::failpoint::fails("name_part_folder") {
+                Err(rustix::io::Errno::IO)
+            } else {
+                disk::rename_new(dir, &part, dir, &free, "copy_folder")
+            };
+            match named {
                 Ok(()) => {
                     let st = dir.stat(&free).map_err(|e| anyhow!("{e}"))?;
                     return done(join(into, &free), st, true);

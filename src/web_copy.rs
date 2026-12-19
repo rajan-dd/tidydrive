@@ -31,12 +31,17 @@ struct PlanForm {
     kind: String,
     /// Gather: the folder to copy from. Merge: the folder that stays.
     dir: i64,
-    /// Gather: the Main folder. Merge: the folder that goes to the Safe Bin.
+    /// Gather: the Main folder. Merge: the folder that goes to the Safe Bin. Not sent for a
+    /// set ("merge_many" sends `others`).
+    #[serde(default)]
     other: i64,
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
     days: Option<i64>,
+    /// "merge_many" (group 3 T6): the folders that go, in order; `dir` is the folder that stays.
+    #[serde(default)]
+    others: Vec<i64>,
 }
 
 async fn plan(
@@ -52,7 +57,23 @@ async fn plan(
         // name it: so trying ids tells nothing (security review of group 2, MUST 1; of the
         // hotfix, NIT 2; planning AZ, BC).
         let seen = crate::web_folders::seen(conn, caller, access)?;
-        for dir in [form.dir, form.other] {
+        if form.kind == "merge_many" && form.others.len() > copy::MOST_IN_SET {
+            return Err(problem(
+                StatusCode::BAD_REQUEST,
+                &format!(
+                    "At most {} folders can be merged into one at once.",
+                    copy::MOST_IN_SET
+                ),
+            ));
+        }
+        let asked: Vec<i64> = if form.kind == "merge_many" {
+            std::iter::once(form.dir)
+                .chain(form.others.iter().copied())
+                .collect()
+        } else {
+            vec![form.dir, form.other]
+        };
+        for dir in asked {
             let exists: bool = conn.query_row(
                 "SELECT count(*) FROM dirs WHERE id=?1 AND root_id=?2",
                 [dir, app.root_id],
@@ -77,6 +98,19 @@ async fn plan(
                     .unwrap_or(app.config.safety.default_retention_days);
                 app.engine
                     .plan_merge(conn, &who, form.dir, form.other, form.name.as_deref(), days)
+            }
+            "merge_many" => {
+                let days = form
+                    .days
+                    .unwrap_or(app.config.safety.default_retention_days);
+                app.engine.plan_merge_many(
+                    conn,
+                    &who,
+                    form.dir,
+                    &form.others,
+                    form.name.as_deref(),
+                    days,
+                )
             }
             _ => return Err(problem(StatusCode::BAD_REQUEST, "Copy or merge, please.")),
         }
@@ -113,6 +147,24 @@ async fn run(
                 StatusCode::CONFLICT,
                 "Type MOVE in capital letters to confirm this Plan.",
             ));
+        }
+        let set: bool = conn
+            .query_row(
+                "SELECT kind='merge_many' FROM copy_jobs WHERE id=?1",
+                [form.id],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if set {
+            // A set: one merge job each, in the queue in order (group 3 T6).
+            let ids = app
+                .engine
+                .start_merge_many(conn, &who, form.id, &form.confirm)
+                .map_err(answer)?;
+            for id in &ids {
+                app.worker.add(Job::Copy(*id));
+            }
+            return Ok(Json(json!({"ok": true, "id": form.id, "jobs": ids})));
         }
         let queued = app
             .engine
@@ -191,10 +243,15 @@ async fn undo(
     with_db(&app, move |conn, app| {
         let who = who(conn, caller)?;
         let text = app.engine.undo_merge(conn, &who, form.id).map_err(answer)?;
-        // The index learns of the name and the files that came back.
+        // The index learns of the name and the files that came back: by a whole scan now, or,
+        // when a scan is going on (it can be a merge's scan of its own folders only, or be
+        // past these folders already), by the whole scan asked for here, which follows it.
         if crate::scan::unfinished(conn)?.is_none() {
             let run = crate::scan::begin(conn, &app.config)?;
             app.worker.add(Job::Scan(run));
+        } else {
+            crate::safe::reindex::want_scan(conn)?;
+            app.engine.changed_now();
         }
         Ok(Json(json!({"ok": true, "text": text})))
     })

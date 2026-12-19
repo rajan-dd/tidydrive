@@ -73,11 +73,23 @@ impl Engine {
     pub fn recover_files(&self, conn: &Connection) -> Result<Vec<String>> {
         self.ids_stay_new(conn)?;
         let mut notes = self.recover_instant(conn)?;
+        let ids: Vec<i64> = conn
+            .prepare(&format!(
+                "SELECT id FROM file_jobs WHERE state IN {BUSY} ORDER BY id"
+            ))?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        // Uploads in any state too (group 3 panel, safety MUST 1): an upload that ended (Stop)
+        // while a file was still coming leaves that file's part-file to its writer, and a stop
+        // of the program before the writer took it away leaves it open in the journal. Nothing
+        // writes at this start, so every open part of an upload goes, by name, device and inode.
         let busy: Vec<(i64, String, String)> = conn
             .prepare(&format!(
-                "SELECT id,state,action FROM file_jobs WHERE state IN {BUSY} ORDER BY id"
+                "SELECT id,state,action FROM file_jobs WHERE state IN {BUSY} OR action=?1 ORDER BY id"
             ))?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .query_map([super::Action::Upload.word()], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
             .collect::<Result<_, _>>()?;
         let journal = self.files_journal();
         for (id, state, action) in busy {
@@ -185,6 +197,20 @@ impl Engine {
                       WHERE id=?1 AND state='stopping'",
                     params![id, self.now(), STOPPED],
                 )?;
+            }
+        }
+        // An upload that was receiving: nothing waits for bytes that will not come (BL.2).
+        notes.extend(self.upload_recover(conn)?);
+        // A job ended at this start: its empty part-folders go too (group 3 T7). One that goes
+        // on keeps them; it names them when it gets there.
+        for id in ids {
+            let ended: bool = conn.query_row(
+                &format!("SELECT state NOT IN {BUSY} FROM file_jobs WHERE id=?1"),
+                [id],
+                |r| r.get(0),
+            )?;
+            if ended {
+                notes.extend(self.sweep_part_folders(id));
             }
         }
         Ok(notes)
@@ -438,4 +464,91 @@ fn made_meanwhile(root: &crate::safe::disk::Folder, step: &Value) -> Option<supe
             })
         }
     }
+}
+
+impl Engine {
+    /// The empty part-folders a file job made and could not name (a name kept being taken, a
+    /// refusal, a disk error), taken away once the job has ended: each only while its part-name
+    /// still holds that very folder and it is empty (`disk::remove_part_folder`). 03 section 4
+    /// rule 2: part-names are cleaned at the end, after a stop and at start-up (safety review of
+    /// group 2, NIT 8; group 3 T7). Done once per job (a `parts_swept` line); a note for each
+    /// that could not be looked at.
+    pub(crate) fn sweep_part_folders(&self, id: i64) -> Vec<String> {
+        let journal = self.files_journal();
+        let lines = journal.lines(id);
+        if lines.iter().any(|l| l.get("parts_swept").is_some()) {
+            return Vec::new();
+        }
+        // A job that made no part-folder gets no journal line: its journal stays as it was.
+        let parts = part_folders(&lines);
+        if parts.is_empty() {
+            return Vec::new();
+        }
+        let mut notes = Vec::new();
+        let mut gone = 0i64;
+        for (above, part, dev, ino) in parts {
+            let names: Vec<Vec<u8>> = if above.is_empty() {
+                Vec::new()
+            } else {
+                above.split(|b| *b == b'/').map(<[u8]>::to_vec).collect()
+            };
+            // A folder not there any more holds nothing of it to take away.
+            if let Ok(dir) = self
+                .root()
+                .and_then(|r| r.open_names(&names).map_err(|e| anyhow::anyhow!("{e}")))
+            {
+                match crate::safe::disk::remove_part_folder(&dir, &part, dev, ino) {
+                    Ok(true) => gone += 1,
+                    Ok(false) => {}
+                    Err(e) => notes.push(format!(
+                        "file job {id}: the empty part-folder {} was not taken away: {e}",
+                        String::from_utf8_lossy(&part)
+                    )),
+                }
+            }
+        }
+        if journal
+            .add(id, json!({"parts_swept": gone}), self.now())
+            .is_err()
+        {
+            notes.push(format!("file job {id}: the journal could not be written"));
+        }
+        notes
+    }
+}
+
+/// The part-folders a job's journal says it made: (folder it is in, part-name, device, inode).
+/// A copy's line names its folder (`in`); a move's line names the folder to be made, whose
+/// parent it is in. Lines of an older version without either are passed by.
+fn part_folders(lines: &[Value]) -> Vec<(Vec<u8>, Vec<u8>, i64, i64)> {
+    let mut out = Vec::new();
+    for l in lines {
+        let Some(m) = l.get("making_folder") else {
+            continue;
+        };
+        let (above, at) = match m.as_str() {
+            Some(path) => {
+                let Ok(path) = hex::decode(path) else {
+                    continue;
+                };
+                (crate::shield::parent(&path).to_vec(), l)
+            }
+            None => match m.get("in").and_then(Value::as_str).map(hex::decode) {
+                Some(Ok(into)) => (into, m),
+                _ => continue,
+            },
+        };
+        let part = at
+            .get("part")
+            .and_then(Value::as_str)
+            .and_then(|h| hex::decode(h).ok());
+        let (dev, ino) = (
+            at.get("dev").and_then(Value::as_i64),
+            at.get("ino").and_then(Value::as_i64),
+        );
+        if let (Some(part), Some(dev), Some(ino)) = (part, dev, ino) {
+            out.push((above, part, dev, ino));
+        }
+    }
+    out
 }

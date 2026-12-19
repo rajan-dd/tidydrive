@@ -58,6 +58,15 @@ fn live_jobs(conn: &Connection) -> Result<Vec<Live>> {
         .collect())
 }
 
+/// Whether any copy or merge is not over.
+pub fn any_live(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM copy_jobs WHERE state IN {LIVE})"),
+        [],
+        |r| r.get(0),
+    )?)
+}
+
 /// The ids of the jobs that are not over, in their order.
 pub(super) fn order(conn: &Connection) -> Result<Vec<i64>> {
     Ok(live_jobs(conn)?.into_iter().map(|j| j.id).collect())
@@ -75,6 +84,17 @@ pub fn held(plan: &CopyPlan) -> Vec<Vec<u8>> {
         out.push(join(&parent_of(&plan.target_bytes()), n.as_bytes()));
     }
     out
+}
+
+/// The folders a job's scan must list again before its next step: the folder copied from, and
+/// the folder that stays or the Main folder (the folder the copies land in is that one, or is
+/// in it). Not the name a merge gives at the end, which is no folder yet.
+pub(super) fn scanned_folders(plan: &CopyPlan) -> Vec<Vec<u8>> {
+    [&plan.source, &plan.target]
+        .into_iter()
+        .filter_map(|h| hex::decode(h).ok())
+        .filter(|p| !p.is_empty())
+        .collect()
 }
 
 /// Whether `next` may make its copies before the scan of `before` (and then share it): only
@@ -96,6 +116,12 @@ fn may_share<'a>(next: &CopyPlan, mut before: impl Iterator<Item = &'a CopyPlan>
 /// (or the Main folder) may have gained files, as an earlier merge into it does; then fewer
 /// files are copied. Anything else is a change: a file it lost, a file that would be copied now
 /// but was not in the Plan, a copy that would arrive under another name.
+///
+/// A later merge of a set (`set_nth` > 1) is compared the same way, with one difference: the
+/// merges before it in the set copied files into the folder that stays, so a file of its own
+/// may now arrive under "(from <its folder>)" where an earlier copy took the name, and fewer
+/// files may be copied (their content is there now). The folder that goes must still be just
+/// as it was, and nothing may be copied that was not in the Plan.
 fn changed(old: &CopyPlan, new: &CopyPlan) -> Option<String> {
     let source = shown(&old.source_bytes());
     let target = shown(&old.target_bytes());
@@ -134,6 +160,8 @@ fn changed(old: &CopyPlan, new: &CopyPlan) -> Option<String> {
                     "{from} would be copied now, but it was not in the Plan."
                 ));
             }
+            // An earlier merge of the same set took the name: the copy arrives beside it.
+            Some(o) if o.to != item.to && old.set_nth > 1 && item.renamed => {}
             Some(o) if o.to != item.to => {
                 return Some(format!(
                     "{from} would arrive as {} now, not as {}.",
@@ -177,31 +205,36 @@ fn first_up(s: &str) -> String {
 }
 
 /// The scan going on, for the Merge box while "Scan again" runs: its phase and how many
-/// folders and files it has so far (as /api/progress counts them).
+/// folders and files it has so far (as /api/progress counts them). `some` says it lists some
+/// folders only; the counts are then of the whole index (the rows carried over count at once),
+/// so the page does not show them. Which folders is not said: they can be another person's.
 pub(super) fn scan_progress(conn: &Connection) -> Result<Value> {
-    let run: Option<(String, i64, i64, i64, i64, i64)> = conn
+    let run: Option<((String, i64, i64, i64, i64, i64), bool)> = conn
         .query_row(
-            "SELECT phase,generation,cursor,bytes_read,bytes_total,started FROM runs
+            "SELECT phase,generation,cursor,bytes_read,bytes_total,started,scope IS NOT NULL FROM runs
               WHERE state='running' ORDER BY id DESC LIMIT 1",
             [],
             |r| {
                 Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
+                    (
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ),
+                    r.get::<_, bool>(6)?,
                 ))
             },
         )
         .optional()?;
-    let Some((phase, generation, cursor, bytes, total, started)) = run else {
+    let Some(((phase, generation, cursor, bytes, total, started), some)) = run else {
         return Ok(Value::Null);
     };
     let n = |sql: &str, v: i64| conn.query_row(sql, [v], |r| r.get::<_, i64>(0));
     Ok(json!({
-        "phase": phase,
+        "phase": phase, "some": some,
         "folders": n("SELECT count(*) FROM dirs WHERE generation=?1", generation)?,
         "files": n("SELECT count(*) FROM files WHERE generation=?1", generation)?,
         "filesLeft": n("SELECT count(*) FROM queue WHERE seq>?1", cursor)?,
@@ -227,7 +260,7 @@ impl Engine {
                     }
                 }
                 Some(Turn::Begin(id)) => {
-                    if !self.begin_queued(conn, id)? {
+                    if !self.begin_queued(conn, gate, id)? {
                         return Ok(());
                     }
                 }
@@ -321,18 +354,93 @@ impl Engine {
             .and_then(|v| v.as_i64()))
     }
 
-    /// Whether a scan that began after `after` has finished.
-    pub(super) fn scanned_after(&self, conn: &Connection, after: i64) -> Result<bool> {
-        Ok(conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runs WHERE id>?1 AND state='done')",
-            [after],
-            |r| r.get(0),
-        )?)
+    /// Whether a scan that began after `after` has finished and listed this job's folders
+    /// again: a whole scan, or a scan of some folders that held both of them. A scan of other
+    /// merges' folders says nothing of this one's.
+    pub(super) fn scanned_after(
+        &self,
+        conn: &Connection,
+        after: i64,
+        plan: &CopyPlan,
+    ) -> Result<bool> {
+        let runs: Vec<i64> = conn
+            .prepare("SELECT id FROM runs WHERE id>?1 AND state='done' ORDER BY id")?
+            .query_map([after], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        let folders = scanned_folders(plan);
+        for run in runs {
+            if crate::scan::listed(conn, run, &folders)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The folders the scan of job `id` lists: its own, and those of the merges that wait for
+    /// this same scan (parked at their scan step), so that one scan does for all of them.
+    pub(super) fn scan_folders(
+        &self,
+        conn: &Connection,
+        id: i64,
+        plan: &CopyPlan,
+    ) -> Result<Vec<Vec<u8>>> {
+        let mut out = scanned_folders(plan);
+        for j in live_jobs(conn)? {
+            if j.id != id && j.state == "parked" && j.step == "scan" {
+                out.extend(scanned_folders(&j.plan));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Before a queued copy or merge is planned again at its turn: a scan that lists its two
+    /// folders again (group 3 panel, code MUST 1). The scan inside each merge lists only that
+    /// merge's own two folders (T3b), so a later merge of a set, or any job that waited, would
+    /// otherwise be planned again from index rows read before its Plan, and a file added to its
+    /// folder, or changed, would not be seen until after its copies. A scan cut short is
+    /// finished first. When a scan of some folders cannot be begun rightly, it is a whole scan.
+    /// A folder that is not on the disk any more needs no scan: `plan_again` says so.
+    fn scan_before_turn(&self, conn: &Connection, gate: &Gate, id: i64) -> Result<()> {
+        let plan: Option<String> = conn
+            .query_row(
+                "SELECT plan FROM copy_jobs WHERE id=?1 AND state='queued'",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(plan) = plan else {
+            return Ok(());
+        };
+        let plan: CopyPlan = serde_json::from_str(&plan)?;
+        if crate::safe::failpoint::fails("scan_before_turn") {
+            anyhow::bail!("is it mounted? (a test step)");
+        }
+        if let Some(run) = crate::scan::unfinished(conn)? {
+            crate::scan::run(db::open(&self.config.db_path())?, &self.config, gate, run)?;
+        }
+        let root = self.root()?;
+        let folders = scanned_folders(&plan);
+        if folders.is_empty() || !folders.iter().all(|f| on_disk(&root, f)) {
+            return Ok(());
+        }
+        crate::safe::reindex::want_scan(conn)?;
+        let run = match crate::scan::begin_scoped(conn, &self.config, &folders)? {
+            Ok(run) => run,
+            Err(why) => {
+                tracing::info!(
+                    job = id,
+                    ?why,
+                    "a whole scan before its turn, not one of some folders"
+                );
+                crate::scan::begin(conn, &self.config)?
+            }
+        };
+        crate::scan::run(db::open(&self.config.db_path())?, &self.config, gate, run)
     }
 
     /// A queued job's turn: planned again from scratch, for the person as they are now. True
     /// when it goes on with the new Plan; false when it was skipped (or stopped just now).
-    fn begin_queued(&self, conn: &Connection, id: i64) -> Result<bool> {
+    fn begin_queued(&self, conn: &Connection, gate: &Gate, id: i64) -> Result<bool> {
         let row: Option<(String, String)> = conn
             .query_row(
                 "SELECT who,plan FROM copy_jobs WHERE id=?1 AND state='queued'",
@@ -345,7 +453,15 @@ impl Engine {
         };
         let saved: WhoSaved = serde_json::from_str(&by)?;
         let old: CopyPlan = serde_json::from_str(&plan)?;
-        match self.plan_again(conn, &saved, &old) {
+        // Its folders scanned again first; a scan that fails (not a stop) skips the job with
+        // words, as a changed folder does: it never waits in the queue with nothing to take it
+        // up (group 3 panel round 2, code SHOULD).
+        let planned = match self.scan_before_turn(conn, gate, id) {
+            Ok(()) => self.plan_again(conn, &saved, &old),
+            Err(e) if e.is::<Stopped>() => return Err(e),
+            Err(e) => Err(anyhow!("The scan of its folders failed: {e:#}")),
+        };
+        match planned {
             Ok(new) => {
                 let n = conn.execute(
                     "UPDATE copy_jobs SET state='waiting', step='snapshot', plan=?2 WHERE id=?1 AND state='queued'",
@@ -447,6 +563,8 @@ impl Engine {
         } else {
             self.make_gather(conn, &who, dirs[0], dirs[1])?
         };
+        let mut new = new;
+        new.set_nth = old.set_nth;
         if let Some(why) = changed(old, &new) {
             return refuse(why);
         }
@@ -480,6 +598,10 @@ impl Engine {
         let by: WhoSaved = serde_json::from_str(&by)?;
         if by.key != who.key() && !who.is_owner() {
             return Err(Refusal::not_allowed("Someone else asked for that one.").into());
+        }
+        // A set: "Stop the rest" (group 3 T6).
+        if serde_json::from_str::<CopyPlan>(&plan).is_ok_and(|p| p.kind == "merge_many") {
+            return self.stop_set(conn, who, id);
         }
         let waits = state == "queued" || (state == "waiting" && step == "snapshot");
         if !waits {

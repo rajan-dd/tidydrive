@@ -394,8 +394,29 @@ fn family_cannot_undo_a_merge_whose_folder_is_now_hidden() {
         });
     assert_eq!(j["state"], "done", "{j}");
     assert!(w.has("Kids/Ravi/c/x.txt"));
-    // The owner hides Kids/Ravi/c and keeps something there.
+    // The owner hides Kids/Ravi/c and keeps something there. From group 3 on (T3b), a whole
+    // scan follows a merge once no merge is left, and a scan writes the settings file's hidden
+    // folders into `roots` at its end: wait until that scan is over, so it cannot write over
+    // the setting changed here (as the program's own settings change would come at rest).
     let conn = tidydrive::db::open(&w.config.db_path()).unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let running: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE state='running')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if !running && !tidydrive::safe::reindex::scan_wanted(&conn).unwrap() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < end,
+            "the scan after the merge did not end within 30 s"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     conn.execute(
         "UPDATE roots SET hidden_prefixes='[\"Owner/Private\",\"Owner/Old/Secret\",\"Kids/Ravi/c\"]'",
         [],
@@ -502,6 +523,12 @@ fn the_rename_step_asks_the_rename_rule_again() {
     );
     let history = String::from_utf8_lossy(&server.get("/api/history", &owner).body).into_owned();
     assert!(history.contains("kept for the owner"), "{history}");
+    // Said once, at the end of the merged line (UI review of 848f94d, NIT; group 3 T7).
+    assert_eq!(
+        history.matches("could not be renamed to c").count(),
+        1,
+        "{history}"
+    );
 }
 
 /// Security review of group 2, SHOULD 6 (planning AZ, ruling S(ii)): the owner's copy out of a
@@ -750,6 +777,27 @@ fn no_part_files(place: &Place) -> bool {
 /// rename step asks its own rule): with the person's folders changed meanwhile, it still ends
 /// "done", with its rename and its batch written down, so Undo merge works.
 fn cut_merge_then_restart(point: &str, name: Option<&str>) -> (Value, Place) {
+    cut_merge_then_restart_with(
+        point,
+        name,
+        "UPDATE people SET folders='[\"Kids/Other\"]' WHERE name='Ravi'",
+    )
+}
+
+/// The same, with `change` done to the database while the program is down.
+fn cut_merge_then_restart_with(point: &str, name: Option<&str>, change: &str) -> (Value, Place) {
+    cut_merge_then_restart_full(point, name, change, None, &[])
+}
+
+/// The same, with the settings file's text `edit` (from, to) changed too, and `env` for the
+/// program that comes back.
+fn cut_merge_then_restart_full(
+    point: &str,
+    name: Option<&str>,
+    change: &str,
+    edit: Option<(&str, &str)>,
+    env: &[(&str, String)],
+) -> (Value, Place) {
     let place = Place::new();
     place.put("Kids/Ravi/a/x.txt", &noise(17, 3000));
     place.put("Kids/Ravi/b/y.txt", &noise(18, 3000));
@@ -802,15 +850,16 @@ fn cut_merge_then_restart(point: &str, name: Option<&str>) -> (Value, Place) {
     }
     let port = server.port;
     drop(server);
-    // Kids/Ravi is taken from Ravi before the program comes back.
-    conn.execute(
-        "UPDATE people SET folders='[\"Kids/Other\"]' WHERE name='Ravi'",
-        [],
-    )
-    .unwrap();
+    // For example, Kids/Ravi is taken from Ravi before the program comes back.
+    conn.execute(change, []).unwrap();
     drop(conn);
     let path = place.dir.path().join("data.toml");
-    let server = launch(&path, port, &[]);
+    if let Some((from, to)) = edit {
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(from), "{text}");
+        std::fs::write(&path, text.replace(from, to)).unwrap();
+    }
+    let server = launch(&path, port, env);
     let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
         assert!(std::time::Instant::now() < end);
@@ -819,9 +868,116 @@ fn cut_merge_then_restart(point: &str, name: Option<&str>) -> (Value, Place) {
     let owner = server.login();
     let pid = plan["id"].as_i64().unwrap();
     let j = server.wait_for(&owner, &format!("/api/copy/jobs/{pid}"), |j| {
-        matches!(j["state"].as_str(), Some("done" | "failed"))
+        matches!(j["state"].as_str(), Some("done" | "failed" | "stopped"))
     });
     (j, place)
+}
+
+/// Safety review of round 2, NIT 3 (group 3 T7): a merge stopped before its rename step names
+/// no new name on its card: the folder never got it.
+#[test]
+fn a_merge_stopped_before_its_rename_names_no_new_name() {
+    let (j, place) = cut_merge_then_restart("copy_named", Some("c"));
+    assert_eq!(j["state"], "stopped", "{j}");
+    assert!(j["newName"].is_null(), "{j}");
+    assert!(place.root().join("Kids/Ravi/a").exists(), "{j}");
+}
+
+/// Safety review of round 2, NIT 4 (group 3 T7): a merge of Ravi's that fails after its Safe
+/// Bin move, whose folder is hidden now, does not promise Ravi an Undo he may not do: only Sam
+/// can undo it.
+#[test]
+fn a_merge_failed_after_its_safe_bin_move_says_who_can_undo_it() {
+    let (j, _place) = cut_merge_then_restart_full(
+        "rename:2",
+        None,
+        "UPDATE people SET name=name WHERE 0",
+        Some((
+            "hidden_prefixes=['Owner/Private']",
+            "hidden_prefixes=['Owner/Private', 'Kids/Ravi/a']",
+        )),
+        &[("TIDYDRIVE_FAILSTEP", "merge_tidy:1".into())],
+    );
+    assert_eq!(j["state"], "failed", "{j}");
+    let words = j["message"].as_str().unwrap_or_default();
+    assert!(words.contains("Sam can undo it"), "{j}");
+    assert!(!words.contains("Undo merge or Put back still work"), "{j}");
+}
+
+/// The same failure for a merge whose folder is not hidden: Ravi may undo it himself.
+#[test]
+fn a_merge_failed_after_its_safe_bin_move_says_the_person_can_undo_it() {
+    let (j, _place) = cut_merge_then_restart_full(
+        "rename:2",
+        None,
+        "UPDATE people SET name=name WHERE 0",
+        None,
+        &[("TIDYDRIVE_FAILSTEP", "merge_tidy:1".into())],
+    );
+    assert_eq!(j["state"], "failed", "{j}");
+    let words = j["message"].as_str().unwrap_or_default();
+    assert!(words.contains("Undo merge or Put back still work"), "{j}");
+}
+
+/// Code review of 848f94d, N2; safety NIT (group 3 T7): an error at the resume ask that is not
+/// a refusal (here the People list cannot be read) ends the job "failed" with its words, and
+/// does not leave it "running", holding the queue.
+#[test]
+fn an_error_at_the_resume_ask_ends_the_job_failed() {
+    let (j, _place) = cut_merge_then_restart_with(
+        "copy_named",
+        None,
+        "ALTER TABLE people RENAME COLUMN folders TO folders_gone",
+    );
+    assert_eq!(j["state"], "failed", "{j}");
+    assert!(
+        j["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("stopped"),
+        "{j}"
+    );
+}
+
+/// Safety review of 848f94d, SHOULD (group 3 T7): past its Safe Bin move a merge finishes, but
+/// its rename is a new write, asked for the person as they are now. Ravi lost Kids/Ravi while
+/// the program was down: the merge ends done, the folder keeps its name, and the card and the
+/// end words say the rename was skipped and why.
+#[test]
+fn a_merge_past_its_safe_bin_move_renames_only_if_the_person_may_still_change_the_folder() {
+    let (j, place) = cut_merge_then_restart("rename:2", Some("c"));
+    assert_eq!(j["state"], "done", "{j}");
+    assert!(j["batch"].is_string(), "{j}");
+    assert_eq!(j["renameSkipped"], true, "{j}");
+    assert!(j["renamed"].is_null(), "{j}");
+    assert!(place.root().join("Kids/Ravi/a/x.txt").exists(), "{j}");
+    assert!(!place.root().join("Kids/Ravi/c").exists(), "{j}");
+    let words = j["message"].as_str().unwrap_or_default();
+    assert!(
+        words.contains("Only Sam can change that folder"),
+        "the end words say why: {j}"
+    );
+}
+
+/// The same when the person left the People list: the job finishes as the person who pressed
+/// it, but gives no new name.
+#[test]
+fn a_merge_past_its_safe_bin_move_gives_no_new_name_once_the_person_is_gone() {
+    let (j, place) = cut_merge_then_restart_with(
+        "rename:2",
+        Some("c"),
+        "DELETE FROM people WHERE name='Ravi'",
+    );
+    assert_eq!(j["state"], "done", "{j}");
+    assert!(j["batch"].is_string(), "{j}");
+    assert_eq!(j["renameSkipped"], true, "{j}");
+    assert!(!place.root().join("Kids/Ravi/c").exists(), "{j}");
+    assert!(place.root().join("Kids/Ravi/a/y.txt").exists(), "{j}");
+    let words = j["message"].as_str().unwrap_or_default();
+    assert!(
+        words.contains("Ravi is no longer on the People list"),
+        "{j}"
+    );
 }
 
 #[test]
@@ -1006,4 +1162,123 @@ fn the_copy_offer_asks_the_folder_copied_from_as_the_plan_does() {
     );
     // The owner is offered it, and may copy it.
     assert_eq!(child(&owner, "Album")["roll"]["chiefMainDir"], keep);
+}
+
+/// Safety review of 848f94d, NIT (group 3 T7): a copy counted at a restart (named at its place
+/// before the cut, not yet counted) keeps its "shares disk blocks" count when it was a clone.
+#[test]
+fn a_cloned_copy_counted_at_a_restart_still_counts_as_cloned() {
+    let place = Place::new();
+    place.put("Kids/Ravi/Album/k.txt", &noise(40, 3000));
+    place.put("Kids/Ravi/old/p.txt", &noise(41, 3000));
+    place.put("Kids/Ravi/old/q.txt", &noise(42, 2000));
+    let (mut server, config) = serve_root(
+        &place,
+        "hidden_prefixes=['Owner/Private']",
+        "[safety]\nsnapshots='off'\nowner_name='Sam'\n",
+        &[
+            ("TIDYDRIVE_FAILPOINT", "copy_named:1".into()),
+            ("TIDYDRIVE_FAILSTEP", "pretend_clone:1".into()),
+        ],
+    );
+    let owner = server.login();
+    server.scan(&owner);
+    let conn = tidydrive::db::open(&config.db_path()).unwrap();
+    let root = tidydrive::scan::root_id(&conn, &config).unwrap();
+    let id = |p: &str| {
+        tidydrive::db::dir_at(&conn, root, p.as_bytes())
+            .unwrap()
+            .unwrap()
+    };
+    let r = server.post(
+        "/api/main/set",
+        &owner,
+        &json!({"dir": id("Kids/Ravi/Album"), "main": true}).to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    let r = server.post(
+        "/api/copy/plan",
+        &owner,
+        &json!({"kind": "gather", "dir": id("Kids/Ravi/old"), "other": id("Kids/Ravi/Album")})
+            .to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    let plan = r.json();
+    let r = server.post(
+        "/api/copy/run",
+        &owner,
+        &json!({"id": plan["id"], "confirm": plan["button"]}).to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while server.child.try_wait().unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < end,
+            "the failpoint was not reached"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let port = server.port;
+    drop(server);
+    drop(conn);
+    let path = place.dir.path().join("data.toml");
+    let server = launch(&path, port, &[]);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(std::time::Instant::now() < end);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let owner = server.login();
+    let pid = plan["id"].as_i64().unwrap();
+    let j = server.wait_for(&owner, &format!("/api/copy/jobs/{pid}"), |j| {
+        matches!(j["state"].as_str(), Some("done" | "failed" | "stopped"))
+    });
+    assert_eq!(j["state"], "done", "{j}");
+    assert_eq!(j["doneFiles"], 2, "{j}");
+    let first = plan["items"][0]["size"].as_i64().unwrap_or(0);
+    assert!(
+        j["clonedBytes"].as_i64().unwrap_or(0) > 0,
+        "the clone counted at the restart is still a clone: {j} (first item {first} bytes)"
+    );
+    assert!(
+        j["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("shares disk blocks"),
+        "{j}"
+    );
+}
+
+/// Code review of the hotfix, NIT B (group 3 T7): the owner's merge whose new name is a hidden
+/// folder's says, as a plain rename's Plan does, that family and viewers will no longer see it.
+#[test]
+fn the_owners_merge_into_a_hidden_name_says_family_will_no_longer_see_it() {
+    let w = world();
+    let conn = tidydrive::db::open(&w.config.db_path()).unwrap();
+    conn.execute(
+        "UPDATE roots SET hidden_prefixes='[\"Owner/Private\",\"Owner/Old/Secret\",\"Kids/Ravi/c\"]'",
+        [],
+    )
+    .unwrap();
+    let (a, b) = (w.id("Kids/Ravi/a"), w.id("Kids/Ravi/b"));
+    let r = w.server.post(
+        "/api/copy/plan",
+        &w.owner,
+        &json!({"kind": "merge", "dir": a, "other": b, "name": "c", "days": 30}).to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    let plan = r.json();
+    let lines = plan["lines"].to_string();
+    assert!(
+        lines.contains("Family and viewers will no longer see it there"),
+        "{plan}"
+    );
+    // Without a new name, or with a name that is not hidden, no such line.
+    let r = w.server.post(
+        "/api/copy/plan",
+        &w.owner,
+        &json!({"kind": "merge", "dir": a, "other": b, "name": "d", "days": 30}).to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert!(!r.json()["lines"].to_string().contains("no longer see it"));
 }

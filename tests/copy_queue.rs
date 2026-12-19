@@ -36,6 +36,11 @@ struct World {
 
 /// Pairs of folders to merge, each with its own files: (keep, goes).
 fn world(pairs: &[(&str, &str)]) -> World {
+    world_plus(pairs, |_| {})
+}
+
+/// `world`, with more put into the tree before its first scan.
+fn world_plus(pairs: &[(&str, &str)], more: impl FnOnce(&Place)) -> World {
     let place = Place::new();
     // Pair k: its own names, k0.jpg and k1.jpg to copy, k2.jpg in both (matched by content).
     for (k, (keep, goes)) in pairs.iter().enumerate() {
@@ -46,6 +51,7 @@ fn world(pairs: &[(&str, &str)]) -> World {
         place.put(&format!("{keep}/{}.jpg", n + 2), &noise(n + 4, 1700));
         place.put(&format!("{goes}/{}.jpg", n + 2), &noise(n + 4, 1700));
     }
+    more(&place);
     let config = place.config(&safety_extra(""));
     let conn = place.scan(&config);
     let root_id = tidydrive::scan::root_id(&conn, &config).unwrap();
@@ -288,7 +294,9 @@ fn a_queued_merge_whose_folder_changed_is_skipped_and_nothing_is_done() {
     }
     assert_eq!(w.state(a.0), "done", "{}", w.message(a.0));
     for (id, why) in [
-        (b.0, "Backup 2020/10.jpg changed since the Plan."),
+        // Group 3 panel, code MUST 1: the queued merge's own folders are scanned again before
+        // its turn, so the index holds the change when it is planned again.
+        (b.0, "Files in Backup 2020 changed since the Plan."),
         (c.0, "Old PC dump is not there any more."),
     ] {
         assert_eq!(w.state(id), "skipped");
@@ -535,11 +543,32 @@ fn merges_in_a_row_share_one_scan_only_when_their_folders_are_apart() {
     assert_eq!(w.state(b.0), "parked", "its copies made, the scan shared");
     w.turn();
     assert_eq!(w.state(b.0), "done", "{}", w.message(b.0));
-    assert_eq!(w.runs_done().len(), scans + 1, "one scan for both");
+    // Group 3 panel, code MUST 1: b's own two folders were scanned once before its turn (it
+    // waited in the queue); after the copies of both, one scan for both.
+    assert_eq!(
+        w.runs_done().len(),
+        scans + 2,
+        "b's scan before its turn, then one scan for both"
+    );
     let shared = *w.runs_done().last().unwrap();
     for id in [a.0, b.0] {
         assert!(w.result(id)["copiedAt"].as_i64().unwrap() < shared);
     }
+    let first_copies = w.result(a.0)["copiedAt"].as_i64().unwrap();
+    assert_eq!(
+        w.runs_done().iter().filter(|r| **r > first_copies).count(),
+        2,
+        "after a's copies: b's scan before its turn and the shared one, no other"
+    );
+    assert_eq!(
+        scope_of(&w, shared),
+        Some(
+            ["Keep", "Other", "Backup 2019", "Backup 2020"]
+                .map(String::from)
+                .into()
+        ),
+        "the shared scan lists both merges' folders"
+    );
     assert_eq!(w.merged(), vec![a.0, b.0]);
 
     // Into the same folder: no sharing, a scan each.
@@ -555,7 +584,252 @@ fn merges_in_a_row_share_one_scan_only_when_their_folders_are_apart() {
     );
     w.turn();
     assert_eq!(w.state(d.0), "done", "{}", w.message(d.0));
-    assert_eq!(w.runs_done().len(), scans + 2);
+    // A scan each after its copies, and d's own scan before its turn.
+    assert_eq!(w.runs_done().len(), scans + 3);
+}
+
+/// The folders a finished scan listed, from its `scope`; None for a whole scan.
+fn scope_of(w: &World, run: i64) -> Option<std::collections::BTreeSet<String>> {
+    let text: Option<String> = w
+        .conn
+        .query_row("SELECT scope FROM runs WHERE id=?1", [run], |r| r.get(0))
+        .unwrap();
+    let hexes: Vec<String> = serde_json::from_str(&text?).unwrap();
+    Some(
+        hexes
+            .iter()
+            .map(|h| String::from_utf8(hex::decode(h).unwrap()).unwrap())
+            .collect(),
+    )
+}
+
+/// The scan inside a merge lists the folders of the merges it serves and no others. A scan
+/// that did not list a merge's own two folders never frees its Safe Bin step: that merge
+/// scans again, its own folders.
+#[test]
+fn a_scan_counts_for_a_merge_only_when_it_listed_both_of_its_folders() {
+    let w = world(&[
+        ("Keep", "Other"),
+        ("Backup 2019", "Backup 2020"),
+        ("Elsewhere", "Elsewhere too"),
+    ]);
+    // One merge alone: its two folders.
+    let e = w.merge(&Who::Owner, "Elsewhere", "Elsewhere too");
+    w.start(&Who::Owner, &e);
+    w.turn();
+    assert_eq!(w.state(e.0), "done", "{}", w.message(e.0));
+    let own = *w.runs_done().last().unwrap();
+    assert_eq!(
+        scope_of(&w, own),
+        Some(["Elsewhere", "Elsewhere too"].map(String::from).into())
+    );
+    assert!(
+        tidydrive::safe::reindex::scan_wanted(&w.conn).unwrap(),
+        "a whole scan is owed"
+    );
+
+    // Two that share a scan: all four folders.
+    let a = w.merge(&Who::Owner, "Keep", "Other");
+    let b = w.merge(&Who::Owner, "Backup 2019", "Backup 2020");
+    w.start(&Who::Owner, &a);
+    w.start(&Who::Owner, &b);
+    w.turn();
+    assert_eq!(w.state(a.0), "done", "{}", w.message(a.0));
+    assert_eq!(w.state(b.0), "parked");
+    let shared = *w.runs_done().last().unwrap();
+    assert_eq!(
+        scope_of(&w, shared),
+        Some(
+            ["Keep", "Other", "Backup 2019", "Backup 2020"]
+                .map(String::from)
+                .into()
+        )
+    );
+    // As if that scan had listed the first merge's folders only.
+    w.conn
+        .execute(
+            "UPDATE runs SET scope=?2 WHERE id=?1",
+            rusqlite::params![
+                shared,
+                serde_json::to_string(&[hex::encode("Keep"), hex::encode("Other")]).unwrap()
+            ],
+        )
+        .unwrap();
+    assert!(w.exists("Backup 2020"));
+    w.turn();
+    assert_eq!(w.state(b.0), "done", "{}", w.message(b.0));
+    let again = *w.runs_done().last().unwrap();
+    assert!(again > shared, "it scanned again");
+    assert_eq!(
+        scope_of(&w, again),
+        Some(["Backup 2019", "Backup 2020"].map(String::from).into())
+    );
+    assert!(!w.exists("Backup 2020"));
+}
+
+/// When a scan of the two folders cannot be begun rightly, the merge's scan is a whole scan.
+#[test]
+fn a_merge_scans_the_whole_archive_when_the_last_scan_did_not_finish() {
+    let w = world(&[("Keep", "Other")]);
+    let a = w.merge(&Who::Owner, "Keep", "Other");
+    let failed = tidydrive::scan::begin(&w.conn, &w.config).unwrap();
+    w.conn
+        .execute("UPDATE runs SET state='failed' WHERE id=?1", [failed])
+        .unwrap();
+    w.start(&Who::Owner, &a);
+    w.turn();
+    assert_eq!(w.state(a.0), "done", "{}", w.message(a.0));
+    let run = *w.runs_done().last().unwrap();
+    assert_eq!(scope_of(&w, run), None);
+    assert!(!tidydrive::safe::reindex::scan_wanted(&w.conn).unwrap());
+    assert!(!w.exists("Other"));
+}
+
+/// Every name below the top folder that is not in the Safe Bin, sorted.
+fn names_now(w: &World) -> Vec<String> {
+    fn walk(dir: &std::path::Path, top: &std::path::Path, out: &mut Vec<String>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = e.path();
+            let rel = path
+                .strip_prefix(top)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            if rel.starts_with(".tidydrive") {
+                continue;
+            }
+            if path.is_dir() {
+                walk(&path, top, out);
+            }
+            out.push(rel);
+        }
+    }
+    let mut out = Vec::new();
+    let root = w.place.root();
+    walk(&root, &root, &mut out);
+    out.sort();
+    out
+}
+
+/// One merge of Other into Keep, after `by_hand` changed the tree behind the index's back.
+/// With `whole`, its scan is a whole scan (the newest scan is made one that failed). What it
+/// left: the job's end, how many files went and stayed, and every name on the disk.
+fn merge_after(
+    before: impl FnOnce(&Place),
+    by_hand: impl FnOnce(&Place),
+    whole: bool,
+) -> (String, i64, i64, Vec<String>, Option<bool>) {
+    let w = world_plus(&[("Keep", "Other")], before);
+    by_hand(&w.place);
+    let a = w.merge(&Who::Owner, "Keep", "Other");
+    if whole {
+        let failed = tidydrive::scan::begin(&w.conn, &w.config).unwrap();
+        w.conn
+            .execute("UPDATE runs SET state='failed' WHERE id=?1", [failed])
+            .unwrap();
+    }
+    w.start(&Who::Owner, &a);
+    w.turn();
+    let r = w.result(a.0);
+    let run = *w.runs_done().last().unwrap();
+    (
+        w.state(a.0),
+        r["moved"].as_i64().unwrap_or(0),
+        r["stayed"].as_i64().unwrap_or(0),
+        names_now(&w),
+        scope_of(&w, run).map(|_| true),
+    )
+}
+
+/// Planning BK MUST 3: second names made or taken away by hand, across the edge of the merge's
+/// folders, behind the index's back. The merge ends as it does with a whole scan, or with
+/// more left in place; never with more moved.
+#[test]
+fn second_names_changed_by_hand_across_the_edge_end_as_after_a_whole_scan_or_more_carefully() {
+    type Step = fn(&Place);
+    // A file of the folder that goes, with a copy in the folder that stays (so it can go),
+    // and one of the folder that stays, with a copy in the folder that goes.
+    let both: Step = |p| {
+        p.put("Other/twin.jpg", &noise(700, 3000));
+        p.put("Keep/twin.jpg", &noise(700, 3000));
+        p.put("Other/dup.jpg", &noise(701, 3100));
+        p.put("Keep/dup.jpg", &noise(701, 3100));
+        p.put("Outside/unrelated.txt", &noise(702, 900));
+    };
+    let cases: [(&str, Step, Step); 6] = [
+        (
+            "a: the outside name of a file that goes was taken away",
+            |p| p.link("Other/twin.jpg", "Outside/twin again.jpg"),
+            |p| std::fs::remove_file(p.root().join("Outside/twin again.jpg")).unwrap(),
+        ),
+        (
+            "b: a file that goes got an outside name the index does not know",
+            |_| {},
+            |p| p.link("Other/twin.jpg", "Outside/twin new.jpg"),
+        ),
+        (
+            "a: the outside name of a file that stays was taken away",
+            |p| p.link("Keep/dup.jpg", "Outside/dup again.jpg"),
+            |p| std::fs::remove_file(p.root().join("Outside/dup again.jpg")).unwrap(),
+        ),
+        (
+            "b: a file that stays got an outside name the index does not know",
+            |_| {},
+            |p| p.link("Keep/dup.jpg", "Outside/dup new.jpg"),
+        ),
+        (
+            "a: the outside name of a file that is copied was taken away",
+            |p| p.link("Other/0.jpg", "Outside/0 again.jpg"),
+            |p| std::fs::remove_file(p.root().join("Outside/0 again.jpg")).unwrap(),
+        ),
+        (
+            "b: a file that is copied got an outside name the index does not know",
+            |_| {},
+            |p| p.link("Other/0.jpg", "Outside/0 new.jpg"),
+        ),
+    ];
+    for (what, link, by_hand) in cases {
+        let before = |p: &Place| {
+            both(p);
+            link(p);
+        };
+        let some = merge_after(before, by_hand, false);
+        let whole = merge_after(before, by_hand, true);
+        assert_eq!(
+            some.4,
+            Some(true),
+            "{what}: its scan listed the two folders only"
+        );
+        assert_eq!(
+            whole.4, None,
+            "{what}: the other one's scan was a whole scan"
+        );
+        assert_eq!(some.0, whole.0, "{what}: the job's end");
+        assert!(
+            some.1 <= whole.1,
+            "{what}: {} went after a scan of two folders, {} after a whole scan",
+            some.1,
+            whole.1
+        );
+        if some.1 == whole.1 {
+            assert_eq!(some.3, whole.3, "{what}: the names on the disk");
+            assert_eq!(some.2, whole.2, "{what}: how many stayed");
+        }
+        // Whatever went, its content is still under a name outside the Safe Bin.
+        for name in ["twin.jpg", "dup.jpg", "0.jpg"] {
+            assert!(
+                some.3
+                    .iter()
+                    .any(|n| n.ends_with(name) || n.contains(&name.replace(".jpg", " "))),
+                "{what}: {name} is nowhere: {:?}",
+                some.3
+            );
+        }
+        println!(
+            "{what}: {} went, {} stayed (whole scan: {} went, {} stayed)",
+            some.1, some.2, whole.1, whole.2
+        );
+    }
 }
 
 // ---- Through the server: the routes, the roles, and the scan's progress in the job ----
@@ -832,6 +1106,12 @@ fn a_plan_pressed_twice_at_once_starts_once_and_says_so_once() {
         sorted[1].1.contains("That Plan was used already"),
         "{answers:?}"
     );
+    // It says the first press is going on, not to make a new one (UI review of round 2, NIT 8;
+    // group 3 T7).
+    assert!(
+        sorted[1].1.contains("it is going on") && !sorted[1].1.contains("Make a new one"),
+        "{answers:?}"
+    );
     let started: i64 = conn
         .query_row(
             "SELECT count(*) FROM history WHERE text LIKE '%started merging%'",
@@ -840,6 +1120,67 @@ fn a_plan_pressed_twice_at_once_starts_once_and_says_so_once() {
         )
         .unwrap();
     assert_eq!(started, 1);
+}
+
+/// Planning BL.1 point 1 (TRACK T7 OK): the double-press words are true for the job as it is
+/// now. A press that finds its Plan taken while it waited, by a job that has ended since, gets
+/// the old words, not "it is going on"; so does a press after the job ended.
+#[test]
+fn a_press_that_finds_its_plan_taken_by_a_job_that_ended_says_make_a_new_one() {
+    let place = Place::new();
+    place.put("Keep/notes.txt", &noise(1, 1500));
+    place.put("Other/a.jpg", &noise(2, 2500));
+    let (server, config) = serve_root(
+        &place,
+        "",
+        &safety_extra(""),
+        &[("TIDYDRIVE_SLOW", "copy_press:1500".into())],
+    );
+    let owner = server.login();
+    server.scan(&owner);
+    let conn = tidydrive::db::open(&config.db_path()).unwrap();
+    let root = tidydrive::scan::root_id(&conn, &config).unwrap();
+    let id = |p: &str| {
+        tidydrive::db::dir_at(&conn, root, p.as_bytes())
+            .unwrap()
+            .unwrap()
+    };
+    let r = server.post(
+        "/api/copy/plan",
+        &owner,
+        &json!({"kind": "merge", "dir": id("Keep"), "other": id("Other"), "days": 30}).to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    let plan = r.json();
+    let job = plan["id"].as_i64().unwrap();
+    let body = json!({"id": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string();
+    // The press waits in its slow step with the Plan still planned; meanwhile the Plan is taken
+    // by a job that runs and ends (as another press of the same Plan would, a moment before).
+    let (code, words) = std::thread::scope(|s| {
+        let press = s.spawn(|| {
+            let r = server.post("/api/copy/run", &owner, &body);
+            (r.code, String::from_utf8_lossy(&r.body).into_owned())
+        });
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        conn.execute("UPDATE copy_jobs SET state='done' WHERE id=?1", [job])
+            .unwrap();
+        press.join().unwrap()
+    });
+    assert_eq!(code, 409, "{words}");
+    assert!(
+        words.contains("That Plan was used already. Make a new one."),
+        "the job has ended: the old words, {words}"
+    );
+    assert!(!words.contains("going on"), "nothing is going on: {words}");
+    // A press after the job ended gets the same words.
+    let r = server.post("/api/copy/run", &owner, &body);
+    let again = String::from_utf8_lossy(&r.body).into_owned();
+    assert_eq!(r.code, 409, "{again}");
+    assert!(
+        again.contains("That Plan was used already. Make a new one.")
+            && !again.contains("going on"),
+        "{again}"
+    );
 }
 
 /// Security review of group 2, NIT 7 (planning AZ): the owner's file job that holds a family
@@ -1014,4 +1355,265 @@ fn a_file_job_busy_over_a_queued_merge_at_its_turn_skips_it() {
         "nothing of b was done"
     );
     assert!(w.exists("Backup 2020/10.jpg"));
+}
+
+/// The tree for the tests of a move while a merge's scan runs: Keep and Other with enough files
+/// for the scan to be caught part-way, a folder in each, and one outside them.
+fn tree_for_moves(p: &Place) {
+    for i in 0..150u64 {
+        p.put(&format!("Keep/bulk/k{i}.bin"), &noise(2000 + i, 900));
+        p.put(&format!("Other/bulk/o{i}.bin"), &noise(3000 + i, 900));
+    }
+    // Other's files whose only copies in Keep are in Keep/sub.
+    for i in 0..6u64 {
+        p.put(&format!("Other/s{i}.jpg"), &noise(4000 + i, 2100));
+        p.put(&format!("Keep/sub/s{i}.jpg"), &noise(4000 + i, 2100));
+    }
+    // A folder of Other: some of it Keep has, some not.
+    for i in 0..6u64 {
+        p.put(&format!("Other/part/p{i}.jpg"), &noise(5000 + i, 2200));
+    }
+    p.put("Keep/p0.jpg", &noise(5000, 2200));
+    // Outside both: copies of files of Other, and files of its own.
+    for i in 0..4u64 {
+        p.put(
+            &format!("Outside/in/s{i} again.jpg"),
+            &noise(4000 + i, 2100),
+        );
+        p.put(&format!("Outside/in/own{i}.txt"), &noise(6000 + i, 800));
+    }
+    p.put("Outside/unrelated.txt", &noise(6100, 700));
+}
+
+/// Planning BK MUST 4, the first half: while a merge waits or its scan of two folders runs, the
+/// program moves no folder out of its folders and none into them. Elsewhere is free.
+#[test]
+fn while_a_merges_scan_runs_the_program_moves_nothing_out_of_or_into_its_folders() {
+    let w = world_plus(&[("Keep", "Other")], tree_for_moves);
+    let a = w.merge(&Who::Owner, "Keep", "Other");
+    w.start(&Who::Owner, &a);
+    let run =
+        tidydrive::scan::begin_scoped(&w.conn, &w.config, &[b"Keep".to_vec(), b"Other".to_vec()])
+            .unwrap()
+            .expect("a scan of the two folders");
+    assert_eq!(tidydrive::scan::unfinished(&w.conn).unwrap(), Some(run));
+    let seen: Seen = tidydrive::access::seen(&w.conn, Caller(0), Access::Owner)
+        .ok()
+        .unwrap();
+    let cx = Ctx {
+        conn: &w.conn,
+        config: &w.config,
+        root_id: w.root_id,
+        seen: &seen,
+    };
+    let problem = |req: Value| {
+        let req: Request = serde_json::from_value(req).unwrap();
+        w.engine.plan_files(&w.conn, &cx, &req).unwrap().1.problem
+    };
+    let wait = "Wait for the copy into the Main folder, or the merge, to finish.";
+    for (what, thing, to) in [
+        ("out of the folder that stays", "Keep/sub", "Outside"),
+        ("out of the folder that goes", "Other/part", "Outside"),
+        ("into the folder that stays", "Outside/in", "Keep"),
+        ("into the folder that goes", "Outside/in", "Other"),
+        ("between the two", "Other/part", "Keep"),
+    ] {
+        assert_eq!(
+            problem(json!({"action": "move", "things": [rel(thing)], "to": rel(to)})),
+            wait,
+            "{what}"
+        );
+    }
+    assert_eq!(
+        problem(json!({"action": "rename", "things": [rel("Keep/sub")], "name": hex_of(b"sub 2")})),
+        wait
+    );
+    assert_eq!(
+        problem(json!({"action": "move", "things": [rel("Outside/in")], "to": rel("")})),
+        "",
+        "elsewhere is free"
+    );
+}
+
+/// Every file below the top folder that is not in the Safe Bin: its path and its bytes.
+fn files_now(w: &World) -> Vec<(String, Vec<u8>)> {
+    names_now(w)
+        .into_iter()
+        .filter_map(|n| {
+            let p = w.place.root().join(&n);
+            p.is_file().then(|| (n, std::fs::read(p).unwrap()))
+        })
+        .collect()
+}
+
+/// One merge of Other into Keep whose scan of the two folders is cut short after it carried
+/// the rest of the index over; then `from` is moved to `to` (with `follows`, the index follows
+/// as the program's own move does; without, it is a move by hand), and the merge goes on.
+/// None when the scan was not caught part-way this time.
+fn merge_with_a_move_in_its_scan(
+    from: &str,
+    to: &str,
+    follows: bool,
+) -> Option<(String, i64, i64, String)> {
+    let mut w = world_plus(&[("Keep", "Other")], tree_for_moves);
+    let before = files_now(&w);
+    let a = w.merge(&Who::Owner, "Keep", "Other");
+    w.start(&Who::Owner, &a);
+    let db_path = w.config.db_path();
+    let caught = std::thread::scope(|s| {
+        let gate = &w.gate;
+        let watch = s.spawn(move || {
+            let conn = tidydrive::db::open(&db_path).unwrap();
+            loop {
+                if gate.stopping() {
+                    return false;
+                }
+                let carried: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM runs WHERE state='running'
+                           AND scope IS NOT NULL AND phase='walk' AND cursor=1)",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(false);
+                if carried {
+                    gate.stop();
+                    return true;
+                }
+                std::hint::spin_loop();
+            }
+        });
+        let turn = w.engine.run_copy_queue(&w.conn, &w.gate);
+        w.gate.stop();
+        let caught = watch.join().unwrap();
+        caught && turn.is_err()
+    });
+    let part_way: bool = w
+        .conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE state='running' AND scope IS NOT NULL
+               AND phase='walk' AND cursor=1)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    if !caught || !part_way {
+        return None;
+    }
+    w.restart();
+    tidydrive::safe::reindex::want_scan(&w.conn).unwrap();
+    std::fs::rename(w.place.root().join(from), w.place.root().join(to)).unwrap();
+    if follows {
+        assert!(
+            tidydrive::safe::reindex::renamed(
+                &w.conn,
+                &w.config,
+                from.as_bytes(),
+                to.as_bytes(),
+                None
+            )
+            .unwrap(),
+            "the index followed the move"
+        );
+    }
+    w.turn();
+    let state = w.state(a.0);
+    let r = w.result(a.0);
+    let run = *w.runs_done().last().unwrap();
+    assert!(
+        scope_of(&w, run).is_some(),
+        "the scan stayed one of two folders"
+    );
+    assert!(
+        tidydrive::safe::reindex::scan_wanted(&w.conn).unwrap(),
+        "a whole scan stays owed"
+    );
+    // Nothing is lost from sight: every content there was is still there outside the Safe Bin,
+    // and each file of Other that went has its content in Keep.
+    let after = files_now(&w);
+    let moved_path = |p: &str| match p.strip_prefix(from) {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{to}{rest}"),
+        _ => p.to_string(),
+    };
+    for (path, bytes) in &before {
+        assert!(
+            after.iter().any(|(_, b)| b == bytes),
+            "the content of {path} is nowhere outside the Safe Bin"
+        );
+        let now = moved_path(path);
+        if path.starts_with("Other/") && !after.iter().any(|(p, _)| *p == now) {
+            assert!(
+                after
+                    .iter()
+                    .any(|(p, b)| p.starts_with("Keep/") && b == bytes),
+                "{path} went to the Safe Bin with no copy in Keep"
+            );
+        }
+        if !path.starts_with("Other/") {
+            assert!(
+                after.iter().any(|(p, b)| *p == now && b == bytes),
+                "{path} is not where it was (or was moved to)"
+            );
+        }
+    }
+    // The whole scan that follows leaves what an independent reading of the tree finds, and
+    // one more whole scan finds nothing to change.
+    drop(w.place.scan(&w.config));
+    let conn = tidydrive::db::open(&w.config.db_path()).unwrap();
+    assert!(!tidydrive::safe::reindex::scan_wanted(&conn).unwrap());
+    assert_eq!(
+        groups(&conn, "file", "1"),
+        expected_files(&w.place.root()),
+        "after the whole scan that follows"
+    );
+    let first = picture(&conn);
+    drop(conn);
+    let conn = w.place.scan(&w.config);
+    assert_eq!(
+        picture(&conn),
+        first,
+        "one more whole scan changed the index"
+    );
+    Some((
+        state,
+        r["moved"].as_i64().unwrap_or(0),
+        r["stayed"].as_i64().unwrap_or(0),
+        w.message(a.0),
+    ))
+}
+
+/// Planning BK MUST 4, the second half: were a folder moved all the same while the scan of the
+/// two folders runs, after the rest of the index was carried over (by hand over the share, or
+/// with the index following as the program's own move does): no file goes to the Safe Bin
+/// without its copy in the folder that stays, nothing else moves, and the whole scan that
+/// follows leaves a whole scan's index.
+#[test]
+fn a_folder_moved_during_a_merges_scan_sends_nothing_to_the_safe_bin_wrongly() {
+    let cases = [
+        ("out of the folder that stays", "Keep/sub", "Outside/sub"),
+        ("out of the folder that goes", "Other/part", "Outside/part"),
+        ("into the folder that stays", "Outside/in", "Keep/in"),
+        ("into the folder that goes", "Outside/in", "Other/in"),
+    ];
+    for (what, from, to) in cases {
+        for follows in [true, false] {
+            let mut got = None;
+            for _ in 0..40 {
+                got = merge_with_a_move_in_its_scan(from, to, follows);
+                if got.is_some() {
+                    break;
+                }
+            }
+            let (state, moved, stayed, message) =
+                got.unwrap_or_else(|| panic!("{what}: the scan was never caught part-way"));
+            println!(
+                "{what}, {}: the merge ended {state}, {moved} went, {stayed} stayed. {message}",
+                if follows {
+                    "the index follows"
+                } else {
+                    "by hand"
+                }
+            );
+        }
+    }
 }

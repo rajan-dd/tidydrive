@@ -2,7 +2,7 @@
   import { get, problemText, send, type FileJob, type JobLists } from "../api";
   import { fjobs, follow, loadJobs, older, stop } from "../filejobs.svelte";
   import { undoJob } from "../undo";
-  import { BIG_PAGE, COPIED_HEAD, copiedCsv, csvName, hasLists, isLive, joinPages, nextOffset, sentenceOf, skippedCsv, STATE_WORDS, stopLabel, stopTitle, titleOf, undoWhyOf, canUndoNow } from "../jobwords";
+  import { BIG_PAGE, COPIED_HEAD, copiedCsv, csvName, hasLists, isLive, joinPages, nextOffset, sentenceOf, skippedCsv, STATE_WORDS, stopLabel, stopTitle, titleOf, undoWhyOf, canUndoNow, saidIsStale } from "../jobwords";
   import { count, plural, size, when } from "../words";
   import Empty from "./Empty.svelte";
   import Icon from "./Icon.svelte";
@@ -17,6 +17,14 @@
   let said = $state("");
   /** The line says a refusal (shown as one, not as news; UI review of round 2, SHOULD 3). */
   let saidBad = $state(false);
+  /** The Undo job the line names, if it names one: the line goes when that job ends. */
+  let saidJob = $state<number | null>(null);
+  $effect(() => {
+    if (saidIsStale(saidJob, fjobs.list)) {
+      said = "";
+      saidJob = null;
+    }
+  });
   let busy = $state(0);
   /** The jobs whose result lists are open, with the lists read so far (the server gives them
    *  in pages of 1000, the same offset for both lists). */
@@ -48,6 +56,7 @@
     const why = await stop(j.id);
     if (why) {
       said = why;
+      saidJob = null;
       saidBad = true;
     }
     busy = 0;
@@ -63,9 +72,11 @@
       await loadJobs();
       // A big move's Undo runs as a job: followed here and in the bar.
       const job = undoJob(out);
+      saidJob = job ?? null;
       if (job != null) follow(job);
     } catch (e) {
       said = problemText(e);
+      saidJob = null;
       saidBad = true;
     }
     busy = 0;
@@ -88,6 +99,7 @@
     } catch (e) {
       delete open[j.id];
       said = problemText(e);
+      saidJob = null;
     }
   }
 
@@ -105,6 +117,7 @@
         open[j.id] = { copied: [...lists.copied, ...more.copied], skipped: [...lists.skipped, ...more.skipped], offset: more.offset, limit: more.limit, total: more.total };
       } catch (e) {
         said = problemText(e);
+        saidJob = null;
         return;
       }
     }
@@ -131,6 +144,7 @@
       save(kind === "copied" ? copiedCsv(all) : skippedCsv(all), csvName(kind, j.id));
     } catch (e) {
       said = problemText(e);
+      saidJob = null;
     }
     reading = 0;
   }

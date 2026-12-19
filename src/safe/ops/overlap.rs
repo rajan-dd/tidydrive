@@ -222,29 +222,21 @@ impl Engine {
             plan.action,
             Action::Move | Action::Rename | Action::RenameMany | Action::Delete
         );
-        let mine: Vec<(String, Vec<u8>, bool)> = plan
-            .things
-            .iter()
-            .map(|t| (t.place.clone(), t.path_bytes(), takes))
-            .chain(
-                plan.to
-                    .iter()
-                    .map(|t| (t.place.clone(), t.path_bytes(), false)),
-            )
-            // Where things arrive, as if they were there: nothing is made at, or above, what a
-            // running copy is about to make (safety review 3a SHOULD 6).
-            .chain(
-                arrivals(plan)
-                    .into_iter()
-                    .map(|(_, to, place)| (place, to, true)),
-            )
-            .collect();
+        let mut mine = Mine::default();
+        for t in &plan.things {
+            mine.add(&t.place, t.path_bytes(), takes);
+        }
+        if let Some(t) = &plan.to {
+            mine.add(&t.place, t.path_bytes(), false);
+        }
+        // Where things arrive, as if they were there: nothing is made at, or above, what a
+        // running copy is about to make (safety review 3a SHOULD 6).
+        for (_, to, place) in arrivals(plan) {
+            mine.add(&place, to, true);
+        }
+        let mine = mine.sorted();
         let in_file_job = file_job_over(conn, except, &|place: &str, theirs: &[u8]| {
-            mine.iter().any(|(p, path, holds)| {
-                p == place
-                    && (crate::paths::within(path, theirs)
-                        || (*holds && crate::paths::within(theirs, path)))
-            })
+            mine.hits(place, theirs)
         })?;
         if in_file_job.is_some() {
             return Ok(in_file_job);
@@ -253,13 +245,7 @@ impl Engine {
         // handover #15): a Copy to Archive into its folder, a copy into a Main folder or a
         // merge. A Copy to Archive still waiting finds its picked folder again by its id when it
         // starts (3a must-fix b), so only a running one holds its folder.
-        let hits = |theirs: &[u8]| {
-            mine.iter().any(|(place, path, holds)| {
-                place == "archive"
-                    && (crate::paths::within(path, theirs)
-                        || (*holds && crate::paths::within(theirs, path)))
-            })
-        };
+        let hits = |theirs: &[u8]| mine.hits("archive", theirs);
         // A delete running inside its request (3b; the job of 3c takes this over): what it
         // holds is held (safety 6, section Z).
         if let Some(why) = running_delete_over(conn, &hits)? {
@@ -295,5 +281,138 @@ impl Engine {
             }
         }
         Ok(None)
+    }
+}
+
+/// A Plan's paths, for the overlap rule (code review of group 2, NIT 14; group 3 T7): asked of
+/// each path a busy job holds, without going through every pair. `theirs` is hit when one of
+/// mine is at or below it (a sorted list: the paths below it are together), or when one of mine
+/// that takes things away (a move, rename or delete, or where things arrive) is at or above it
+/// (each of its own folders up to the top, looked up in a set).
+#[derive(Default)]
+struct Mine {
+    all: Vec<(String, Vec<u8>)>,
+    holds: std::collections::HashSet<(String, Vec<u8>)>,
+}
+
+impl Mine {
+    fn add(&mut self, place: &str, path: Vec<u8>, holds: bool) {
+        if holds {
+            self.holds.insert((place.to_string(), path.clone()));
+        }
+        self.all.push((place.to_string(), path));
+    }
+
+    fn sorted(mut self) -> Self {
+        self.all.sort();
+        self.all.dedup();
+        self
+    }
+
+    /// `crate::paths::within(path, theirs) || (holds && within(theirs, path))` for some
+    /// (place, path, holds) of mine, with `place` the same.
+    fn hits(&self, place: &str, theirs: &[u8]) -> bool {
+        let at = |path: &[u8]| {
+            self.all
+                .partition_point(|(p, q)| (p.as_str(), q.as_slice()) < (place, path))
+        };
+        // One of mine at theirs, or below it: the paths that start with "theirs/" sort together.
+        // The top folder "" holds everything in its place.
+        let i = at(theirs);
+        if self
+            .all
+            .get(i)
+            .is_some_and(|(p, q)| p == place && (q.as_slice() == theirs || (theirs.is_empty())))
+        {
+            return true;
+        }
+        if !theirs.is_empty() {
+            let slash = [theirs, b"/"].concat();
+            if self
+                .all
+                .get(at(&slash))
+                .is_some_and(|(p, q)| p == place && q.starts_with(&slash))
+            {
+                return true;
+            }
+        }
+        // One of mine that takes things away, at or above theirs (the top "" included).
+        if self.holds.is_empty() {
+            return false;
+        }
+        let mut up: &[u8] = theirs;
+        loop {
+            if self.holds.contains(&(place.to_string(), up.to_vec())) {
+                return true;
+            }
+            match up.iter().rposition(|b| *b == b'/') {
+                Some(i) => up = &up[..i],
+                None => break,
+            }
+        }
+        self.holds.contains(&(place.to_string(), Vec::new()))
+    }
+}
+
+#[cfg(test)]
+mod mine_tests {
+    use super::Mine;
+
+    fn naive(mine: &[(&str, &str, bool)], place: &str, theirs: &str) -> bool {
+        mine.iter().any(|(p, path, holds)| {
+            *p == place
+                && (crate::paths::within(path.as_bytes(), theirs.as_bytes())
+                    || (*holds && crate::paths::within(theirs.as_bytes(), path.as_bytes())))
+        })
+    }
+
+    #[test]
+    fn the_index_answers_as_every_pair_does() {
+        let mine = [
+            ("archive", "Photos/Trip", true),
+            ("archive", "Photos/Trip 2", false),
+            ("archive", "Photos/Trip-x/a.jpg", false),
+            ("archive", "Docs", false),
+            ("drive", "Cam/DCIM", true),
+            ("archive", "Old/sub/deep/f.txt", true),
+        ];
+        let mut m = Mine::default();
+        for (p, path, holds) in mine {
+            m.add(p, path.as_bytes().to_vec(), holds);
+        }
+        let m = m.sorted();
+        for place in ["archive", "drive"] {
+            for theirs in [
+                "",
+                "Photos",
+                "Photos/Trip",
+                "Photos/Trip/x",
+                "Photos/Trip 2",
+                "Photos/Trip 2/y",
+                "Photos/Tri",
+                "Photos/Trip-x",
+                "Docs",
+                "Docs/a",
+                "Doc",
+                "Cam",
+                "Cam/DCIM/1.jpg",
+                "Old",
+                "Old/sub",
+                "Old/sub/deep/f.txt",
+                "Old/sub/deep/f.txt/no",
+                "Other",
+            ] {
+                assert_eq!(
+                    m.hits(place, theirs.as_bytes()),
+                    naive(&mine, place, theirs),
+                    "{place} {theirs}"
+                );
+            }
+        }
+        let mut top = Mine::default();
+        top.add("archive", Vec::new(), true);
+        let top = top.sorted();
+        assert!(top.hits("archive", b"Anything/at/all"));
+        assert!(!top.hits("drive", b"Anything"));
     }
 }

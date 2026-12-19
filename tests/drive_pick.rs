@@ -1122,7 +1122,7 @@ fn a_copy_cut_inside_a_folder_it_made_says_it_is_not_whole_and_a_new_folder_brin
     let next = b.plan(&b.owner, json!({})).json();
     assert_eq!(next["lastTarget"], Value::Null, "{next}");
     // The Archive's index learns what the first copy brought.
-    b.server.scan(&b.owner);
+    b.server.scan_when_free(&b.owner);
     // The same picked folder again keeps them out again; a new folder takes them.
     let second = b.copy(
         &b.owner,

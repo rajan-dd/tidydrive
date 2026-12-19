@@ -642,7 +642,12 @@ pub fn fill_part_file(
         Made::Cloned
     } else {
         copy_written(out, src, dir, from.mode, from.mtime_ns)?;
-        Made::Written
+        // Test builds only: a written copy taken as a clone, on a file system without clones.
+        if failpoint::fails("pretend_clone") {
+            Made::Cloned
+        } else {
+            Made::Written
+        }
     };
     match rustix::fs::fchown(
         out,
@@ -727,6 +732,28 @@ pub fn remove_made_folder(dir: &Folder, name: &[u8], dev: i64, ino: i64) -> Resu
         _ => return Ok(false),
     }
     failpoint::hit("remove_made_folder");
+    match rustix::fs::unlinkat(&dir.fd, &*c_name(name)?, AtFlags::REMOVEDIR) {
+        Ok(()) => {
+            dir.sync()?;
+            Ok(true)
+        }
+        Err(Errno::NOTEMPTY) | Err(Errno::EXIST) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Takes away an empty part-folder this program made (`make_part_folder`) and could not name:
+/// only while the part-name still holds that very folder (device and inode, as written down)
+/// and it is empty. False when it is not there, is another one, or holds something; then it
+/// stays. A name without the part-file prefix is refused (safety review of group 2, NIT 8).
+pub fn remove_part_folder(dir: &Folder, name: &[u8], dev: i64, ino: i64) -> Result<bool, Errno> {
+    if !name.starts_with(crate::scan::walk::PART_FILE) {
+        return Err(Errno::INVAL);
+    }
+    match dir.stat_maybe(name)? {
+        Some(st) if st.kind == Kind::Folder && st.dev == dev && st.ino == ino => {}
+        _ => return Ok(false),
+    }
     match rustix::fs::unlinkat(&dir.fd, &*c_name(name)?, AtFlags::REMOVEDIR) {
         Ok(()) => {
             dir.sync()?;

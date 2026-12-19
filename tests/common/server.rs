@@ -220,6 +220,29 @@ impl Server {
         assert_eq!(self.post("/api/scan/start", cookie, "{}").code, 200);
         self.wait_for(cookie, "/api/progress", |p| p["state"] == "done");
     }
+    /// A scan started right after a copy or a job (planning BL.1 point 3): the settling scan the
+    /// copy asked for may still run, or begin a moment later (`/api/scan/start` answers 409
+    /// "A scan is already running."). Waits, at most 30 s, while a scan runs; then starts one
+    /// and asserts 200 as `scan` does. When the wait runs out it fails in words.
+    pub fn scan_when_free(&self, cookie: &str) {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            let p = self.get("/api/progress", cookie).json();
+            if p["state"] != "running" {
+                let r = self.post("/api/scan/start", cookie, "{}");
+                if r.code != 409 || Instant::now() >= end {
+                    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < end,
+                "a scan was still running after 30 s, so no scan could be started: {p}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        self.wait_for(cookie, "/api/progress", |p| p["state"] == "done");
+    }
 }
 
 impl Server {

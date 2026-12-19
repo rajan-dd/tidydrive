@@ -104,6 +104,15 @@ pub fn with_tag(name: &[u8], tag: &str, folder: bool) -> Vec<u8> {
     [stem, b" (", tag.as_bytes(), b")", ext].concat()
 }
 
+/// The last name of a path: the whole path when it has one name only (code review of group 2,
+/// NIT 9; group 3 T7: one helper in place of six).
+pub fn last_name(path: &[u8]) -> &[u8] {
+    match path.iter().rposition(|b| *b == b'/') {
+        Some(cut) => &path[cut + 1..],
+        None => path,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

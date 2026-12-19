@@ -234,6 +234,9 @@ impl Engine {
               WHERE id=?1 AND state IN ('waiting','running','stopping')",
             params![job.id, state.word(), self.now(), message],
         )?;
+        for note in self.sweep_part_folders(job.id) {
+            tracing::warn!("{note}");
+        }
         Ok(())
     }
 }

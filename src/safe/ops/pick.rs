@@ -103,16 +103,7 @@ impl Engine {
             }
         };
         let layout: Vec<Vec<u8>> = paths.iter().map(|p| rel(p)).collect();
-        let wires = paths
-            .iter()
-            .map(|p| RefWire {
-                place: "archive".into(),
-                id: None,
-                rel: Some(hex::encode(p)),
-                batch: None,
-                n: None,
-            })
-            .collect();
+        let wires = paths.iter().map(|p| RefWire::archive(p)).collect();
         if layout.iter().all(|l| l.is_empty()) {
             return Ok((wires, Vec::new()));
         }
@@ -151,16 +142,7 @@ impl Engine {
             seen: &seen,
         };
         let out = self.pick_paths(&cx, pick)?;
-        Ok(out
-            .into_iter()
-            .map(|p| RefWire {
-                place: "archive".into(),
-                id: None,
-                rel: Some(hex::encode(p)),
-                batch: None,
-                n: None,
-            })
-            .collect())
+        Ok(out.into_iter().map(|p| RefWire::archive(&p)).collect())
     }
 
     /// The whole things of a tick selection, found on the disk one name at a time (planning

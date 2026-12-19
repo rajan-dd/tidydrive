@@ -10,11 +10,11 @@ use super::copy_list::Replay;
 use super::plan::RefWire;
 use super::refs::{self, ToChange, said};
 use super::undo::{Item, refused, rel};
-use crate::places::{self, Ctx, Need, Place, Ref};
+use crate::places::Ctx;
 use crate::safe::disk::{Folder, Kind};
 use crate::safe::history::Line;
 use crate::safe::plan::PlanBody;
-use crate::safe::{Engine, Refusal, count};
+use crate::safe::{Engine, count};
 use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::Value;
@@ -132,29 +132,7 @@ impl Engine {
                 said(&item.to)
             ))
         };
-        let names = item.to.split(|b| *b == b'/').map(<[u8]>::to_vec).collect();
-        let r = Ref::Rel {
-            place: Place::Archive,
-            names,
-        };
-        let open = match places::resolve(cx, &r, Need::Change) {
-            Ok(o) => o,
-            Err(e) => match e.downcast::<Refusal>() {
-                Ok(r) if r.text == places::NOT_HERE => return Err(gone()),
-                Ok(r) => return Err(r.into()),
-                Err(e) => return Err(e),
-            },
-        };
-        if !open.writable {
-            return Err(refused(format!(
-                "{} is mounted read-only, so nothing can be changed.",
-                self.config.root.name
-            )));
-        }
-        let tc = refs::open_to_change(self, &open)?;
-        if tc.stat.kind != item.kind || (tc.stat.dev, tc.stat.ino) != (item.dev, item.ino) {
-            return Err(gone());
-        }
+        let tc = self.still_there(cx, item, gone)?;
         if item.kind == Kind::File
             && (Some(tc.stat.size) != item.size || Some(tc.stat.mtime_ns) != item.mtime)
         {

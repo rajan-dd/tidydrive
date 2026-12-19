@@ -11,12 +11,14 @@
 //! A step of another job that has work to do refuses in words until its stage brings it.
 
 pub mod copy;
+mod copy_count;
 mod copy_end;
 pub mod copy_list;
 mod copy_plan;
 pub mod delete_job;
 pub mod guard;
 pub mod instant;
+mod instant_many;
 pub mod job;
 mod job_lists;
 pub mod kinds;
@@ -27,12 +29,14 @@ pub mod names;
 pub mod overlap;
 mod pick;
 pub mod plan;
+pub mod plan_wire;
 pub mod recover;
 pub mod refs;
 pub mod things;
 mod things_facts;
 pub mod undo;
 mod undo_copy;
+pub mod upload;
 pub mod view;
 
 use super::{Engine, Refusal, Who};
@@ -102,7 +106,7 @@ impl Action {
     }
 }
 
-/// Where a file job is. `waiting`, `running` and `stopping` are busy (`BUSY`).
+/// Where a file job is. `waiting`, `running`, `stopping` and `receiving` are busy (`BUSY`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     /// A Plan, not started; it expires after an hour.
@@ -111,17 +115,21 @@ pub enum State {
     Running,
     /// A stop was asked; the job ends after the file it is on.
     Stopping,
+    /// An upload whose Plan was pressed: it takes the browser's files, one request each, and
+    /// never waits for the worker (group 3 T5, BL.2 a).
+    Receiving,
     Done,
     Failed,
     Stopped,
 }
 
 impl State {
-    pub const ALL: [State; 7] = [
+    pub const ALL: [State; 8] = [
         State::Planned,
         State::Waiting,
         State::Running,
         State::Stopping,
+        State::Receiving,
         State::Done,
         State::Failed,
         State::Stopped,
@@ -133,6 +141,7 @@ impl State {
             State::Waiting => "waiting",
             State::Running => "running",
             State::Stopping => "stopping",
+            State::Receiving => "receiving",
             State::Done => "done",
             State::Failed => "failed",
             State::Stopped => "stopped",
@@ -145,7 +154,10 @@ impl State {
 
     /// The job holds its things and its drives: Eject, Read-only and overlapping actions wait.
     pub fn busy(self) -> bool {
-        matches!(self, State::Waiting | State::Running | State::Stopping)
+        matches!(
+            self,
+            State::Waiting | State::Running | State::Stopping | State::Receiving
+        )
     }
 
     /// The job is over and changes no more.
@@ -155,7 +167,7 @@ impl State {
 }
 
 /// The busy states, for SQL.
-pub const BUSY: &str = "('waiting','running','stopping')";
+pub const BUSY: &str = "('waiting','running','stopping','receiving')";
 
 /// The steps of a job, in order (03 section 7). A step that does not apply is skipped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -419,6 +431,8 @@ impl Engine {
                 "UPDATE file_jobs SET state='stopping' WHERE id=?1 AND state='running'",
                 [id],
             )?,
+            // An upload: it ends at once; what arrived stays, a file in flight goes (BL.2 f).
+            State::Receiving => self.upload_stop(conn, id)?,
             State::Stopping => 1,
             _ => 0,
         };

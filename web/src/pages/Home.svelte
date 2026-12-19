@@ -146,6 +146,8 @@
           {size(progress.bytesRead ?? 0)} of {size(total)},
           {plural(progress.filesLeft ?? 0, "file", "files")} left
         </p>
+      {:else if progress.some}
+        <p class="muted">Only the folders of a merge or copy are listed. A scan of the whole Archive follows.</p>
       {:else}
         <p class="muted">
           {plural(progress.files ?? 0, "file", "files")} in

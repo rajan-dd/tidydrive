@@ -52,7 +52,7 @@
         {#each runs as r (r.id)}
           <li class="line-row" data-row tabindex="-1" title={r.message ?? undefined}>
             <span class={["chip", r.state === "running" ? "warning" : r.message ? "bad" : "keep"]}>{r.state === "running" ? `running, step ${r.phase}` : r.state}</span>
-            <span class="name"><b>{when(r.started)}</b> <span class="muted">{r.state === "running" ? "" : `ended ${when(r.finished)} · `}{plural(r.files, "file", "files")}, {plural(r.dirs, "folder", "folders")}, {size(r.bytes)} read{r.message ? ` · ${r.message}` : ""}</span></span>
+            <span class="name"><b>{when(r.started)}</b> <span class="muted">{r.some ? "the folders of a merge or copy only · " : ""}{r.state === "running" ? "" : `ended ${when(r.finished)} · `}{plural(r.files, "file", "files")}, {plural(r.dirs, "folder", "folders")}, {size(r.bytes)} read{r.message ? ` · ${r.message}` : ""}</span></span>
           </li>
         {/each}
         {#if runs.length === 0}<li class="line-row muted">No scan has run yet.</li>{/if}

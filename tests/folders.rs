@@ -453,6 +453,9 @@ fn a_viewer_can_look_at_everything_and_change_nothing() {
         "/api/logout",
         "/api/main/preview",
         "/api/selection",
+        // Asking for a zip (group 3 T5) only counts what the viewer may see; it changes
+        // nothing (tests/zip.rs: what a viewer gets, and nothing more).
+        "/api/zip",
         "/api/login",
         // Open to anyone with a one-time link, logged in or not; they change only that person.
         "/api/invite/name",

@@ -89,9 +89,20 @@ fn export(conn: &Connection, config: &Config, gate: &Gate, job: i64) -> Result<(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some((generation, scanned)) = last else {
+    let Some((generation, finished)) = last else {
         bail!("there is no finished scan to export")
     };
+    // The time the lists name is that of the last whole scan: a scan of some folders only
+    // (a merge's) listed nothing else again, so the rest is as old as the whole scan before it.
+    let scanned: i64 = conn
+        .query_row(
+            "SELECT finished FROM runs WHERE state='done' AND root_id=?1 AND scope IS NULL
+              ORDER BY id DESC LIMIT 1",
+            [root],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(finished);
     let newer: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM runs WHERE generation>?1 AND phase<>'walk')",
         [generation],

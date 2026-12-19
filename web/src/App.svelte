@@ -33,6 +33,8 @@
   import RowMenu from "./pages/RowMenu.svelte";
   import RenameMany from "./pages/RenameMany.svelte";
   import { ops } from "./ops.svelte";
+  import UploadDialog from "./pages/UploadDialog.svelte";
+  import { uploads } from "./upload.svelte";
 
   const OWNER_TABS: { at: string; name: string; icon: IconName }[] = [
     { at: "", name: "Folders", icon: "tree" },
@@ -319,6 +321,10 @@
 
 {#if ops.want && me}
   {#key ops.want}<OpsDialog want={ops.want} {me} />{/key}
+{/if}
+
+{#if uploads.want && me?.owner}
+  {#key uploads.want}<UploadDialog want={uploads.want} />{/key}
 {/if}
 
 {#if ops.many && me?.owner}

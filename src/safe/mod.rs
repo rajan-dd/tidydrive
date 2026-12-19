@@ -177,6 +177,8 @@ pub struct Engine {
     /// What holds the lock in this program now, for the words of a refusal (security review
     /// 3a NIT 5): "the change", "the Undo"; none for a Safe Bin run.
     holder: std::sync::Mutex<Option<&'static str>>,
+    /// The uploads receiving files in this program (group 3 T5).
+    pub(crate) uploads: std::sync::Arc<ops::upload::Uploads>,
 }
 
 /// While it lives, the lock's holder is named (`Engine::holding`).
@@ -204,6 +206,7 @@ impl Engine {
             clock,
             settle_at: std::sync::atomic::AtomicI64::new(0),
             holder: std::sync::Mutex::new(None),
+            uploads: Default::default(),
         }
     }
 

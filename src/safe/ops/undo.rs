@@ -25,6 +25,7 @@ use super::kinds::{UNDONE, offers_undo};
 use super::plan::{Ran, RefWire, Request};
 use super::refs::{self, said};
 use crate::access::Seen;
+use crate::paths::last_name as last;
 use crate::places::{self, Ctx, Need, Place, Ref};
 use crate::safe::disk::Kind;
 use crate::safe::history::{self, Line};
@@ -96,21 +97,8 @@ fn items(line: &Line) -> Result<Vec<Item>> {
         .collect()
 }
 
-fn last(path: &[u8]) -> &[u8] {
-    match path.iter().rposition(|b| *b == b'/') {
-        Some(cut) => &path[cut + 1..],
-        None => path,
-    }
-}
-
 pub(super) fn rel(path: &[u8]) -> RefWire {
-    RefWire {
-        place: "archive".into(),
-        id: None,
-        rel: Some(hex::encode(path)),
-        batch: None,
-        n: None,
-    }
+    RefWire::archive(path)
 }
 
 /// A move or Rename many line of more things than this gets the cheap Undo state in a list
@@ -238,7 +226,8 @@ impl Engine {
                     self.reverse_plan(conn, &cx, line.seq, action, &list, false)?;
                 }
                 // A list asks often: the cheap answer (planning AE MUST 4); the press asks all.
-                Action::Copy => {
+                // An upload is undone as a copy is (03 section 7, group 3 T5).
+                Action::Copy | Action::Upload => {
                     self.copy_list_state(&cx, &list)?;
                 }
                 _ => {
@@ -310,41 +299,54 @@ impl Engine {
     /// modified time), open to change, in the words of the full check (`reverse_plan`).
     fn moved_list_state(&self, cx: &Ctx, list: &[Item]) -> Result<()> {
         for item in list {
-            let gone = || {
-                refused(format!(
-                    "{} is not as the action left it any more, so Undo would not put back what was there. Nothing was changed.",
-                    said(&item.to)
-                ))
-            };
-            let names = item.to.split(|b| *b == b'/').map(<[u8]>::to_vec).collect();
-            let r = Ref::Rel {
-                place: Place::Archive,
-                names,
-            };
-            let open = match places::resolve(cx, &r, Need::Change) {
-                Ok(o) => o,
-                Err(e) => match e.downcast::<Refusal>() {
-                    Ok(r) if r.text == places::NOT_HERE => return Err(gone()),
-                    Ok(r) => return Err(r.into()),
-                    Err(e) => return Err(e),
-                },
-            };
-            if !open.writable {
-                return Err(refused(format!(
-                    "{} is mounted read-only, so nothing can be changed.",
-                    self.config.root.name
-                )));
-            }
-            let tc = refs::open_to_change(self, &open)?;
-            let same = tc.stat.kind == item.kind
-                && (tc.stat.dev, tc.stat.ino) == (item.dev, item.ino)
-                && (item.kind == Kind::Folder
-                    || (Some(tc.stat.size), Some(tc.stat.mtime_ns)) == (item.size, item.mtime));
-            if !same {
+            // Under a button nobody pressed, the reason is enough: no "Nothing was changed."
+            // (UI review of round 2, NIT 9; group 3 T7).
+            let gone = || not_as_left(item, false);
+            let tc = self.still_there(cx, item, gone)?;
+            if item.kind != Kind::Folder
+                && (Some(tc.stat.size), Some(tc.stat.mtime_ns)) != (item.size, item.mtime)
+            {
                 return Err(gone());
             }
         }
         Ok(())
+    }
+
+    /// The thing an action made or left at `item.to`: still there, the very same thing (its
+    /// kind, device and inode) and open to change; `gone()` when it is not there or not the
+    /// same. The callers compare a file's size and modified time in their own words. One check
+    /// for a move's Undo state, a made thing's Undo and a copy's Undo (code review of round 2,
+    /// NIT 2; group 3 T7).
+    pub(super) fn still_there(
+        &self,
+        cx: &Ctx,
+        item: &Item,
+        gone: impl Fn() -> anyhow::Error,
+    ) -> Result<refs::ToChange> {
+        let names = item.to.split(|b| *b == b'/').map(<[u8]>::to_vec).collect();
+        let r = Ref::Rel {
+            place: Place::Archive,
+            names,
+        };
+        let open = match places::resolve(cx, &r, Need::Change) {
+            Ok(o) => o,
+            Err(e) => match e.downcast::<Refusal>() {
+                Ok(r) if r.text == places::NOT_HERE => return Err(gone()),
+                Ok(r) => return Err(r.into()),
+                Err(e) => return Err(e),
+            },
+        };
+        if !open.writable {
+            return Err(refused(format!(
+                "{} is mounted read-only, so nothing can be changed.",
+                self.config.root.name
+            )));
+        }
+        let tc = refs::open_to_change(self, &open)?;
+        if tc.stat.kind != item.kind || (tc.stat.dev, tc.stat.ino) != (item.dev, item.ino) {
+            return Err(gone());
+        }
+        Ok(tc)
     }
 
     /// The reverse of a rename or a move, as a Plan of its own made with every check of an
@@ -411,13 +413,9 @@ impl Engine {
             },
             new_names: Vec::new(),
             layout,
+            files: Vec::new(),
         };
-        let gone = |i: &Item| {
-            refused(format!(
-                "{} is not as the action left it any more, so Undo would not put back what was there. Nothing was changed.",
-                said(&i.to)
-            ))
-        };
+        let gone = |i: &Item| not_as_left(i, true);
         let plan = match self.make_plan(conn, cx, &req) {
             Ok(p) => p,
             Err(e) => {
@@ -466,29 +464,7 @@ impl Engine {
                     said(&item.to)
                 ))
             };
-            let names = item.to.split(|b| *b == b'/').map(<[u8]>::to_vec).collect();
-            let r = Ref::Rel {
-                place: Place::Archive,
-                names,
-            };
-            let open = match places::resolve(cx, &r, Need::Change) {
-                Ok(o) => o,
-                Err(e) => match e.downcast::<Refusal>() {
-                    Ok(r) if r.text == places::NOT_HERE => return Err(gone()),
-                    Ok(r) => return Err(r.into()),
-                    Err(e) => return Err(e),
-                },
-            };
-            if !open.writable {
-                return Err(refused(format!(
-                    "{} is mounted read-only, so nothing can be changed.",
-                    self.config.root.name
-                )));
-            }
-            let tc = refs::open_to_change(self, &open)?;
-            if tc.stat.kind != item.kind || (tc.stat.dev, tc.stat.ino) != (item.dev, item.ino) {
-                return Err(gone());
-            }
+            let tc = self.still_there(cx, item, gone)?;
             if item.kind == Kind::File
                 && (Some(tc.stat.size) != item.size || Some(tc.stat.mtime_ns) != item.mtime)
             {
@@ -564,7 +540,7 @@ impl Engine {
             }
             // What the copy made goes by the delete's Plan and run, as a new folder does: the
             // keeper rule decides extra or only copy, and its History line names this line.
-            Action::Copy => {
+            Action::Copy | Action::Upload => {
                 let Some(lock) = self.try_lock()? else {
                     return Err(refused(self.busy_words()));
                 };
@@ -574,7 +550,15 @@ impl Engine {
                 // What was undone, after "undid": a copy says so (planning AE SHOULD 5).
                 let of = UndoOf {
                     seq,
-                    what: format!("the copy of {}", self.made_words(&list)),
+                    what: format!(
+                        "the {} of {}",
+                        if action == Action::Upload {
+                            "upload"
+                        } else {
+                            "copy"
+                        },
+                        self.made_words(&list)
+                    ),
                 };
                 let said = self.undo_by_delete(&lock, conn, who, &of, &list, body)?;
                 self.changed_now();
@@ -668,4 +652,15 @@ impl Engine {
             self.made_words(list)
         ))
     }
+}
+
+/// "<thing> is not as the action left it any more, so Undo would not put back what was there."
+/// One sentence for the press and the list (code review of round 2, NIT 2); the press says
+/// "Nothing was changed." too, the list does not (UI review of round 2, NIT 9; group 3 T7).
+pub(super) fn not_as_left(item: &Item, pressed: bool) -> anyhow::Error {
+    refused(format!(
+        "{} is not as the action left it any more, so Undo would not put back what was there.{}",
+        said(&item.to),
+        if pressed { " Nothing was changed." } else { "" }
+    ))
 }

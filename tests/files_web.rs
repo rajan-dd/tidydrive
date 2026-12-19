@@ -83,13 +83,27 @@ fn the_file_actions_are_the_owners_and_undo_is_offered_in_history() {
         }
     }
     assert!(!place.root().join("Kids/Asha/Album").exists());
-    // A Plan of an action this version does not take is refused in words.
-    let copy = server.post(
+    // A Plan of an action this version does not take is refused in words. (Before T5 the
+    // case was "upload"; every action of the list is taken now, so an action word that is not
+    // one is asked, and an upload with no files is refused in words too.)
+    let other = server.post(
+        "/api/files/plan",
+        &owner,
+        &json!({"action": "zip", "to": rel("Kids")}).to_string(),
+    );
+    assert_eq!(other.code, 400);
+    assert!(
+        other.json()["error"]
+            .as_str()
+            .is_some_and(|w| !w.is_empty())
+    );
+    let empty = server.post(
         "/api/files/plan",
         &owner,
         &json!({"action": "upload", "to": rel("Kids")}).to_string(),
     );
-    assert_eq!(copy.code, 400);
+    assert_eq!(empty.code, 409, "{}", String::from_utf8_lossy(&empty.body));
+    assert_eq!(empty.json()["error"], "Choose the files to upload.");
 
     // The owner: Plan, then run, as the page does. The Folders screen was open before.
     let before = runs(&config);

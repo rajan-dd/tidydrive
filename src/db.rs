@@ -155,7 +155,7 @@ pub fn index_changes(conn: &Connection) -> Result<(i64, Vec<u8>)> {
 }
 
 /// Columns that indexes made by an earlier version do not have yet.
-const ADDED: [(&str, &str, &str); 36] = [
+const ADDED: [(&str, &str, &str); 37] = [
     ("sessions", "who", "INTEGER NOT NULL DEFAULT 0"),
     ("groups", "rule", "TEXT NOT NULL DEFAULT ''"),
     ("groups", "confidence", "TEXT NOT NULL DEFAULT ''"),
@@ -194,6 +194,8 @@ const ADDED: [(&str, &str, &str); 36] = [
     // The device of a Safe Bin item, from its manifest: names are counted by device and inode
     // (planning AG SHOULD 7). Written again from the manifests at every start.
     ("bin_items", "dev", "INTEGER"),
+    // A scan of some folders only (scan::begin_scoped): their paths, as JSON of hex. NULL: whole.
+    ("runs", "scope", "TEXT"),
 ];
 
 pub fn open(path: &Path) -> Result<Connection> {

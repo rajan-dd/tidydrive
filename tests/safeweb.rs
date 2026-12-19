@@ -746,7 +746,7 @@ fn an_empty_plan_after_the_next_scan_knows_main_folders_exist() {
         &json!({"plan": made["id"], "confirm": made["button"], "typed": "MOVE"}).to_string(),
     );
     assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));
-    server.scan(&owner);
+    server.scan_when_free(&owner);
     let plan = server.get("/api/plan", &owner).json();
     assert_eq!(plan["total"], 0, "{plan}");
     assert_eq!(

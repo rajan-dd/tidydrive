@@ -511,6 +511,8 @@
 <section
   class={["panel", active && "active"]}
   data-panel
+  data-side={i}
+  data-words={archive ? (head?.path ? place(head.path) : places.name("archive")) : ""}
   data-active={active ? "" : undefined}
   aria-label={`Panel ${i + 1}: ${archive ? (head?.path ? place(head.path) : "Archive") : places.name(me.place)}`}
   onfocusin={() => (p.active = i)}

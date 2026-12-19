@@ -313,7 +313,7 @@ pub const STALL: Duration = Duration::from_secs(60);
 /// Hands one block to the answer, waiting while the person's side is full, but never past a
 /// cut and never longer than `stall`. False when the block cannot go: the person left, the
 /// stream was cut, or nothing was taken for `stall`.
-fn hand_over(
+pub(crate) fn hand_over(
     send: &tokio::sync::mpsc::Sender<Result<Vec<u8>, std::io::Error>>,
     mut block: Result<Vec<u8>, std::io::Error>,
     cut: &AtomicBool,

@@ -10,7 +10,7 @@
 use crate::access::seen;
 use crate::places::Ctx;
 use crate::safe::ops::Action;
-use crate::safe::ops::plan::{MOST_BODY, Ran, Request};
+use crate::safe::ops::plan::{MOST_PLAN_BODY, Ran, Request};
 use crate::web::{Answer, App, Problem, Shared, problem, with_db};
 use crate::web_safe::{Access, Caller, answer, who};
 use axum::extract::rejection::JsonRejection;
@@ -24,8 +24,9 @@ use serde_json::json;
 use std::sync::Arc;
 
 /// The routes of this module, for the role tests.
-pub const ROUTES: [&str; 6] = [
+pub const ROUTES: [&str; 7] = [
     "/api/files/plan",
+    "/api/files/upload",
     "/api/files/run",
     "/api/files/undo",
     "/api/files/jobs",
@@ -34,20 +35,21 @@ pub const ROUTES: [&str; 6] = [
 ];
 
 /// The actions these routes take in this version.
-pub const ACTIONS: [Action; 6] = [
+pub const ACTIONS: [Action; 7] = [
     Action::NewFolder,
     Action::NewFile,
     Action::Rename,
     Action::RenameMany,
     Action::Move,
     Action::Copy,
+    Action::Upload,
 ];
 
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .route(
             "/api/files/plan",
-            post(plan).layer(DefaultBodyLimit::max(MOST_BODY)),
+            post(plan).layer(DefaultBodyLimit::max(MOST_PLAN_BODY)),
         )
         .route("/api/files/run", post(run))
         .route("/api/files/undo", post(undo))
@@ -87,11 +89,14 @@ async fn plan(
     got: Result<Json<Request>, JsonRejection>,
 ) -> Answer {
     owner_only(access, app.engine.owner())?;
-    let req = body(got, crate::drive_copy::pick::TOO_MANY)?;
+    let req = body(
+        got,
+        "Too much for one Plan: tick whole folders instead, or upload fewer files at once.",
+    )?;
     if !ACTIONS.contains(&req.action) {
         return Err(problem(
             StatusCode::BAD_REQUEST,
-            "This version can make a new folder or file, rename (one thing or many), move and copy inside the Archive.",
+            "This version can make a new folder or file, rename (one thing or many), move and copy inside the Archive, and upload into it.",
         ));
     }
     with_db(&app, move |conn, app| {
@@ -161,6 +166,13 @@ async fn run(
             // A job (a copy, a delete, a move of more than 200 things or one that keeps the
             // layout): it waits for the one worker.
             Ran::Job(id) => {
+                // An upload takes the browser's files from now on, one request each
+                // (`/api/files/upload`); it never waits for the worker.
+                if crate::safe::ops::load(conn, id)?
+                    .is_some_and(|j| j.state == crate::safe::ops::State::Receiving)
+                {
+                    return Ok(Json(json!({"ok": true, "job": id, "receiving": true})));
+                }
                 app.worker.add(crate::worker::Job::Files(id));
                 Ok(Json(json!({"ok": true, "job": id})))
             }

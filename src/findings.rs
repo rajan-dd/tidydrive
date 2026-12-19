@@ -252,7 +252,7 @@ impl<'a> View<'a> {
 
     pub fn last_scan(&self) -> Result<Option<i64>> {
         Ok(self.conn.query_row(
-            "SELECT max(finished) FROM runs WHERE state='done' AND root_id=?1",
+            "SELECT max(finished) FROM runs WHERE state='done' AND root_id=?1 AND scope IS NULL",
             [self.root_id],
             |r| r.get(0),
         )?)
@@ -689,7 +689,7 @@ impl<'a> View<'a> {
         let rows: Vec<Value> = self
             .conn
             .prepare(
-                "SELECT id,started,finished,phase,state,message,bytes_read,files_seen,dirs_seen FROM runs
+                "SELECT id,started,finished,phase,state,message,bytes_read,files_seen,dirs_seen,scope IS NOT NULL FROM runs
                   WHERE root_id=?1 ORDER BY id DESC LIMIT 20",
             )?
             .query_map([self.root_id], |r| {
@@ -698,6 +698,7 @@ impl<'a> View<'a> {
                     "finished": r.get::<_, Option<i64>>(2)?, "phase": r.get::<_, String>(3)?,
                     "state": r.get::<_, String>(4)?, "message": r.get::<_, Option<String>>(5)?,
                     "bytes": r.get::<_, i64>(6)?, "files": r.get::<_, i64>(7)?, "dirs": r.get::<_, i64>(8)?,
+                    "some": r.get::<_, bool>(9)?,
                 }))
             })?
             .collect::<Result<_, _>>()?;

@@ -60,7 +60,7 @@ impl Engine {
         let roll = rollup::get(conn, root_id, &mains, &Scope(None))?;
         let done = done_generation(conn, root_id)?;
         let root = self.root()?;
-        let source_name = lossy(&last_name(&source));
+        let source_name = lossy(last_name(&source));
         // The new folder: "From <name>", or "From <name> 2" when that is taken.
         let mut dest = Vec::new();
         for n in 0..100 {
@@ -87,7 +87,7 @@ impl Engine {
             target: hex::encode(&target),
             dest: hex::encode(&dest),
             source_name: source_name.clone(),
-            target_name: lossy(&last_name(&target)),
+            target_name: lossy(last_name(&target)),
             ..Default::default()
         };
         plan.source_sig = signature(&files, &in_bin);
@@ -212,10 +212,7 @@ impl Engine {
         // in sight of family and viewers where they arrive, and the Plan says so; a folder that
         // is or holds a hidden one never goes to the Safe Bin in one step (HIDDEN_HELD_BIN), so
         // that is not promised.
-        let keys = db::hidden_keys(conn)?;
-        let hidden_here = db::touches_prefix(&source, &keys);
-        let into_hidden = db::under_prefix(&target, &keys);
-        if hidden_here && !into_hidden {
+        if copy_out_of_hidden(conn, &source, &target)? {
             plan.lines.push(
                 "Family and viewers will see the copies there: they leave a folder hidden by a setting."
                     .into(),
@@ -294,9 +291,9 @@ impl Engine {
         // Bin, so it must be one they may change: never the top of their own folders, never
         // shared, nothing hidden in either.
         let seen = self.seen_of(conn, who)?;
-        let keep_name = lossy(&last_name(&keep));
+        let keep_name = lossy(last_name(&keep));
         let final_name = renamed_to(new_name, &keep_name);
-        self.merge_allowed(conn, &seen, &keep, &other, final_name)?;
+        let crossing = self.merge_crossing(conn, &seen, &keep, &other, final_name)?;
         if within(&keep, &other) || within(&other, &keep) {
             return refuse("One folder is inside the other, so they cannot be merged.");
         }
@@ -327,7 +324,7 @@ impl Engine {
                 shown(&other)
             ));
         }
-        let other_name = lossy(&last_name(&other));
+        let other_name = lossy(last_name(&other));
         let root = self.root()?;
         if let Some(n) = final_name {
             check_new_name(n)?;
@@ -534,6 +531,15 @@ impl Engine {
             plan.lines.push(format!(
                 "Last, {keep_name} is renamed to {n}. Marks, protection and History follow the new name. Apps, shortcuts, sync and backup jobs that use the old name must be pointed at the new one."
             ));
+            // The owner's new name into or out of a hidden folder: the lines of a plain rename.
+            if crossing.leaves_hidden {
+                plan.lines
+                    .push(crate::safe::ops::guard::LEAVES_HIDDEN.into());
+            }
+            if crossing.enters_hidden {
+                plan.lines
+                    .push(crate::safe::ops::guard::ENTERS_HIDDEN.into());
+            }
         }
         plan.lines.push("Each copy is checked against the original by content. Modified dates, owner and permissions are kept. Hidden files count like any other; empty folders are not copied.".into());
         self.space_line(&mut plan);

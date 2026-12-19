@@ -274,13 +274,7 @@ pub(crate) fn delete_plan(cx: &Ctx, chosen: &[Vec<u8>]) -> OpsPlan {
     let things = chosen
         .iter()
         .map(|p| super::plan::Thing {
-            r: RefWire {
-                place: "archive".into(),
-                id: None,
-                rel: Some(hex::encode(p)),
-                batch: None,
-                n: None,
-            },
+            r: RefWire::archive(p),
             place: "archive".into(),
             path: hex::encode(p),
             shown: lossy(p),
@@ -320,5 +314,6 @@ pub(crate) fn delete_plan(cx: &Ctx, chosen: &[Vec<u8>]) -> OpsPlan {
         rest_of: None,
         own: Vec::new(),
         layout: Vec::new(),
+        upload: None,
     }
 }

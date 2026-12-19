@@ -2,7 +2,7 @@
   import { key, match } from "../keytable";
   import { get, problemText, send, type CopyJob, type CopyPlanAnswer, type MainChoice, type Me } from "../api";
   import { copying, ended, follow, lineWords, STEP_WORDS, stepsOf, stopWaiting } from "../copyjob.svelte";
-  import { endTone, noMainWords, renameStep } from "../copywords";
+  import { countingWords, endTone, jobHeading, jobStatus, noMainWords, renameStep, stepAt } from "../copywords";
   import { reveal } from "../dialogs";
   import { count, dateWords, phaseWords, plural, said, size } from "../words";
   import Icon from "./Icon.svelte";
@@ -205,8 +205,7 @@
   }
 
   const steps = $derived(job ? stepsOf(job) : []);
-  const waiting = $derived(!!job && (job.state === "queued" || job.state === "stopped" || job.state === "skipped"));
-  const at = $derived(job ? (ended(job) && job.state === "done" ? steps.length : waiting ? -1 : steps.indexOf(job.step)) : -1);
+  const at = $derived(job ? stepAt(job, steps) : -1);
   const scanning = $derived(job && job.step === "scan" && job.state === "running" ? (job.scan ?? null) : null);
   const reading = $derived(!!scanning && ["partial", "full"].includes(scanning.phase));
   const share = $derived(job && job.bytes > 0 ? Math.min(1, job.doneBytes / job.bytes) : job && job.files > 0 ? Math.min(1, job.doneFiles / job.files) : 0);
@@ -229,7 +228,7 @@
               <div>
                 <span class="lbl">Goes to the Safe Bin</span>
                 <b class="ell" title={plan?.source}>{plan?.sourceName ?? "…"}</b>
-                <span>{plan ? `${plural(plan.sourceFiles, "file", "files")} · ${plural(plan.files, "is", "are")} copied over first` : "Counting…"}</span>
+                <span>{plan ? `${plural(plan.sourceFiles, "file", "files")} · ${plural(plan.files, "is", "are")} copied over first` : countingWords(problem)}</span>
               </div>
             </div>
             <button type="button" class="flip" onclick={flip} disabled={making || busy} data-tip="Switch which folder stays" aria-label="Switch which folder stays"><Icon name="swap" /></button>
@@ -238,7 +237,7 @@
               <div>
                 <span class="lbl">Stays</span>
                 <b class="ell" title={plan?.target}>{plan?.targetName ?? "…"}</b>
-                <span>{plan ? `${plural(plan.targetFiles, "file", "files")} · its layout wins` : "Counting…"}</span>
+                <span>{plan ? `${plural(plan.targetFiles, "file", "files")} · its layout wins` : countingWords(problem)}</span>
               </div>
             </div>
           </div>
@@ -281,7 +280,7 @@
               <div>
                 <span class="lbl">Copied from</span>
                 <b class="ell" title={plan?.source}>{plan?.sourceName ?? "…"}</b>
-                <span>{plan ? `${plural(plan.files, "file has", "files have")} no copy in a Main folder` : "Counting…"}</span>
+                <span>{plan ? `${plural(plan.files, "file has", "files have")} no copy in a Main folder` : countingWords(problem)}</span>
               </div>
             </div>
             <span class="arrow" aria-hidden="true">→</span>
@@ -386,19 +385,19 @@
   {:else}
     <div class="run">
       <header class="top">
-        <h1 id="cplan-title"><Icon name={merge || job.kind === "merge" ? "merge" : "gather"} />{job.kind === "merge" ? `${waiting ? "Merge" : "Merging"} ${job.sourceName} into ${job.newName ?? job.targetName}` : `${waiting ? "Copy" : "Copying"} into ${job.targetName}`}</h1>
-        <span class="muted">{job.state === "done" ? "done" : job.state === "failed" ? "stopped" : job.state === "skipped" ? "skipped" : job.state === "stopped" ? "taken out of the queue" : job.state === "queued" ? "waits its turn" : "you may close this; it goes on"}</span>
+        <h1 id="cplan-title"><Icon name={merge || job.kind === "merge" ? "merge" : "gather"} />{jobHeading(job)}</h1>
+        <span class="muted">{jobStatus(job)}</span>
       </header>
       <div class="body">
         <ol class="steps">
           {#each steps as s, i (s)}
-            {@const state = s === "rename" && renameStep(job).skipped && i < at ? "warn" : job.state === "failed" && i === at ? "bad" : i < at ? "done" : i === at ? "now" : "later"}
+            {@const state = s === "rename" && renameStep(job).skipped && i < at ? "warn" : (job.state === "failed" || job.state === "stopped") && i === at ? "bad" : i < at ? "done" : i === at ? "now" : "later"}
             <li class={state}>
               <span class="dot">{#if state === "done"}<Icon name="check" />{:else if state === "bad" || state === "warn"}<Icon name="warn" />{:else}{i + 1}{/if}</span>
               <span>{s === "snapshot" && !me.snapshots ? "Get ready" : s === "rename" ? renameStep(job).label : STEP_WORDS[s]}</span>
               {#if s === "copy" && (state === "now" || state === "done")}
                 <span class="muted small">{count(job.doneFiles)} of {plural(job.files, "file", "files")} · {size(job.doneBytes)} of {size(job.bytes)}</span>
-              {:else if s === "scan" && state === "now" && scanning}
+              {:else if s === "scan" && state === "now" && scanning && !scanning.some}
                 <span class="muted small">{plural(scanning.folders, "folder", "folders")} · {plural(scanning.files, "file", "files")} so far</span>
               {/if}
             </li>
@@ -412,7 +411,7 @@
         {#if scanning}
           <div class="scan" role="status">
             <span><b>{phaseWords(scanning.phase)}</b>{reading ? ` · ${plural(scanning.filesLeft, "file", "files")} left to read` : ""}</span>
-            <span class="fine muted">The scan lists the whole Archive, but reads only new and changed files.</span>
+            <span class="fine muted">{scanning.some ? `The scan lists only the folders of this ${job.kind === "merge" ? "merge" : "copy"}, and reads only new files. A scan of the whole Archive follows when the work is over.` : "The scan lists the whole Archive, but reads only new and changed files."}</span>
           </div>
         {/if}
         {#if job.step === "copy" && !ended(job)}
@@ -461,13 +460,15 @@
 
 <style>
   dialog { width: min(48rem, calc(100vw - 2rem)); padding: 0; }
-  form, .run { display: grid; grid-template-columns: minmax(0, 1fr); }
+  /* Header, body and footer are three rows inside the screen: the footer can never lie over the end of
+     the body (a refusal notice there was covered on a phone), and only the body scrolls. */
+  form, .run { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto; max-height: calc(100dvh - 2.5rem); }
   .top { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; padding: 0.8rem 1rem; border-bottom: 1px solid var(--line); }
   .top h1 { font-size: 1.05rem; margin: 0; display: flex; gap: 0.5rem; align-items: center; min-width: 0; }
   .top h1 :global(.icon) { color: var(--accent); flex: none; }
   .top > span { white-space: nowrap; font-size: 0.88rem; }
   .ell { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-  .body { display: grid; gap: 0.75rem; padding: 0.9rem 1rem; transition: opacity 160ms; max-height: calc(100vh - 10rem); overflow: auto; }
+  .body { display: grid; gap: 0.75rem; padding: 0.9rem 1rem; transition: opacity 160ms; min-height: 0; overflow: auto; }
   .body.making { opacity: 0.55; }
   .flow { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: 0.6rem; align-items: center; }
   .card { display: flex; gap: 0.65rem; align-items: center; padding: 0.65rem 0.85rem; border: 1px solid var(--line); border-radius: 10px; min-width: 0; }
@@ -539,7 +540,6 @@
     .flow { grid-template-columns: 1fr; }
     .arrow, .flip { transform: rotate(90deg); justify-self: center; }
     .top > span { display: none; }
-    .body { max-height: calc(100dvh - 9.5rem); }
     .bar { flex-direction: column-reverse; }
     .bar button { width: 100%; }
     .bar .go { white-space: normal; line-height: 1.25; }

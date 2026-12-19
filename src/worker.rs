@@ -97,6 +97,13 @@ fn work(config: &Config, gate: &Gate, engine: &Engine, jobs: &Receiver<Job>) {
         let job = match jobs.recv_timeout(std::time::Duration::from_millis(300)) {
             Ok(job) => job,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !gate.stopping() => {
+                // An upload that got no byte for 10 minutes ends (group 3 T5, BL.2 b).
+                if engine.uploads_receiving()
+                    && let Err(e) =
+                        db::open(&config.db_path()).and_then(|conn| engine.upload_idle(&conn))
+                {
+                    tracing::warn!(problem = %e, "an idle upload could not be ended");
+                }
                 // The settling scan, 60 seconds after the last instant change of the Archive.
                 if engine.settle_due()
                     && let Err(e) =
@@ -119,7 +126,14 @@ fn work(config: &Config, gate: &Gate, engine: &Engine, jobs: &Receiver<Job>) {
             Job::Export(id) => export::run(conn, config, gate, id),
             // The queue of copies and merges decides which one goes: never two at once, in
             // their order (16 B.1). The worker is told once for each.
-            Job::Copy(_) => engine.run_copy_queue(&conn, gate),
+            // Then, once no copy or merge is left, the whole scan they asked for: each one
+            // scanned its own folders only (`scan_after`).
+            Job::Copy(_) => engine.run_copy_queue(&conn, gate).and_then(|()| {
+                if crate::safe::copy::any_live(&conn)? {
+                    return Ok(());
+                }
+                settle(&conn, config, gate)
+            }),
             Job::DriveScan(id) => crate::drives::run_scan(&conn, config, gate, id),
             Job::DriveCopy(id) => {
                 crate::drive_copy::run_copy(&conn, engine, gate, id).and_then(|copied| {

@@ -18,15 +18,16 @@ function size(bytes: number): string {
   return `${n.toFixed(i === 0 || n >= 100 ? 0 : n >= 10 ? 1 : 2)} ${units[i]}`;
 }
 
-/** Waiting, running or stopping: the job is not over. */
+/** Waiting, running, stopping or receiving (an upload): the job is not over. */
 export function isLive(j: Pick<FileJob, "state">): boolean {
-  return j.state === "waiting" || j.state === "running" || j.state === "stopping";
+  return j.state === "waiting" || j.state === "running" || j.state === "stopping" || j.state === "receiving";
 }
 
 export const STATE_WORDS: Record<FileJob["state"], string> = {
   waiting: "Waiting",
   running: "Running",
   stopping: "Stopping",
+  receiving: "Receiving files",
   done: "Done",
   failed: "Stopped with a problem",
   stopped: "Stopped",
@@ -45,7 +46,7 @@ export const STEP_WORDS: Record<string, string> = {
 
 /** "Copy 12 files to Photos > 2024", "Move 201 files to the Safe Bin": what the job is. */
 export function titleOf(j: Pick<FileJob, "action" | "from" | "to" | "files" | "undoOf">): string {
-  const verb = j.action === "copy" ? "Copy" : j.action === "move" || j.action === "delete" ? "Move" : j.action;
+  const verb = j.action === "copy" ? "Copy" : j.action === "upload" ? "Upload" : j.action === "move" || j.action === "delete" ? "Move" : j.action;
   const what = j.from.length === 1 ? `'${j.from[0]!.split(" > ").at(-1)}'` : j.files > 0 ? plural(j.files, "file", "files") : plural(j.from.length, "thing", "things");
   // An Undo that runs as a job (UI review of group 2, SHOULD 5).
   if (j.undoOf != null && j.action === "move") return `Undo: move ${what} back to ${j.to}`;
@@ -55,7 +56,7 @@ export function titleOf(j: Pick<FileJob, "action" | "from" | "to" | "files" | "u
 /** The bar's words for the job going on: what it does, and how far it is. */
 export function liveWords(j: FileJob): string {
   if (j.state === "waiting") return progressWords(j);
-  const doing = j.action === "delete" ? "Moving to the Safe Bin" : j.action === "move" ? "Moving" : "Copying";
+  const doing = j.action === "delete" ? "Moving to the Safe Bin" : j.action === "move" ? "Moving" : j.action === "upload" ? "Receiving files" : "Copying";
   return `${doing} · ${progressWords(j)}`;
 }
 
@@ -177,7 +178,6 @@ export function endLine(j: Pick<FileJob, "action" | "skipped">): { text: string;
   return { text: `${plural(j.skipped, "thing", "things")} stayed where ${j.skipped === 1 ? "it was" : "they were"}.`, lists: false };
 }
 
-/** The reason under a job's greyed Undo, while another job undoes it. */
 /** Whether the original's Undo may be pressed now: the server says it can, and no Undo job of
  *  it waits or runs (the server's cheap answer for a big move does not look at jobs; UI
  *  review of round 2, SHOULD 3; planning BH). */
@@ -186,7 +186,16 @@ export function canUndoNow(j: Pick<FileJob, "seq" | "canUndo">, jobs: Pick<FileJ
   return !(j.seq !== null && jobs.some((o) => o.undoOf === j.seq && isLive(o)));
 }
 
+/** The reason under a job's greyed Undo, while another job undoes it. */
 export function undoWhyOf(j: Pick<FileJob, "seq" | "undoWhy">, jobs: Pick<FileJob, "state" | "undoOf">[]): string {
   if (j.seq !== null && jobs.some((o) => o.undoOf === j.seq && isLive(o))) return "Being undone: see the job above.";
   return j.undoWhy;
+}
+
+/** The status line names an Undo job (`job`): once that job is listed as ended, the line is
+ *  stale and goes (UI review of round 2, NIT 9; group 3 T7). */
+export function saidIsStale(job: number | null, jobs: Pick<FileJob, "id" | "state">[]): boolean {
+  if (job === null) return false;
+  const j = jobs.find((o) => o.id === job);
+  return !!j && !isLive(j);
 }

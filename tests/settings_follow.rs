@@ -113,7 +113,7 @@ fn an_owners_rename_of_a_hidden_folder_keeps_it_hidden_and_undo_puts_it_back() {
     assert!(place.root().join("Private 2/diary.txt").is_file());
     let root = names(&server, &viewer, "");
     assert!(!root.contains(&"Private 2".to_string()), "{root:?}");
-    server.scan(&owner);
+    server.scan_when_free(&owner);
     let root = names(&server, &viewer, "");
     assert!(
         !root.contains(&"Private 2".to_string()),
@@ -124,7 +124,7 @@ fn an_owners_rename_of_a_hidden_folder_keeps_it_hidden_and_undo_puts_it_back() {
     let undo = server.post("/api/files/undo", &owner, &json!({"seq": seq}).to_string());
     assert_eq!(undo.code, 200, "{}", String::from_utf8_lossy(&undo.body));
     assert!(place.root().join("Private/diary.txt").is_file());
-    server.scan(&owner);
+    server.scan_when_free(&owner);
     let root = names(&server, &viewer, "");
     assert!(!root.contains(&"Private".to_string()), "{root:?}");
 }

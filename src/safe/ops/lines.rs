@@ -6,18 +6,11 @@ use super::instant::{Done, quoted};
 use super::kinds::{Detail, UNDONE};
 use super::plan::Plan;
 use super::refs::said;
+use crate::paths::last_name;
 use crate::safe::count;
 use crate::safe::disk::Kind;
 use crate::shield::parent;
 use serde_json::{Value, json};
-
-/// The last name of a path.
-fn last_name(path: &[u8]) -> &[u8] {
-    match path.iter().rposition(|b| *b == b'/') {
-        Some(cut) => &path[cut + 1..],
-        None => path,
-    }
-}
 
 /// The History kind and detail of what an instant action did: its own kind, or `undone` for
 /// an Undo, with every thing done (`items`) so Undo can read it.

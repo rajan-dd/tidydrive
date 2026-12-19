@@ -431,4 +431,13 @@ fn the_jobs_poll_answers_a_big_moves_undo_state_without_the_whole_plan() {
             .contains("000.txt is not as the action left it"),
         "{row}"
     );
+    // Under a button nobody pressed, no "Nothing was changed." (UI review of round 2, NIT 9;
+    // group 3 T7).
+    assert!(
+        !row["undoWhy"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Nothing was changed"),
+        "{row}"
+    );
 }

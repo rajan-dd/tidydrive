@@ -17,6 +17,10 @@
   import UndoConfirm from "./UndoConfirm.svelte";
   import { isLive, liveWords, stopTitle, titleOf } from "../jobwords";
   import type { Snippet } from "svelte";
+  import type { ZipAnswer } from "../api";
+  import { zipRefs } from "../transfer";
+  import MergeSet from "./MergeSet.svelte";
+  import { setFrom, setWhy } from "../mergeset";
 
   // What is ticked, in words, and what can be done with it here: in the Archive what it would
   // mean in the Plan; on a drive, Copy to Archive of just that; in the Safe Bin, Put back and
@@ -109,6 +113,47 @@
       // Without session storage the Drives page opens with everything chosen; it says so.
     }
     location.hash = "#/drives";
+  }
+
+  /** Download as zip (group 3 T5): what is ticked, whole, as one zip; for anyone who may see
+   *  it. The server counts first and answers in words; the download then starts by itself. */
+  const mayZip = $derived(ticked && where !== "bin" && !(where.startsWith("drive:") && me?.role === "viewer"));
+  async function zipTicked() {
+    if (busy) return;
+    const ask = zipRefs(where, selection.list());
+    if (!ask.things) {
+      done = ask.why;
+      return;
+    }
+    busy = true;
+    try {
+      const z = await send<ZipAnswer>("/api/zip", { things: ask.things }, true);
+      const a = document.createElement("a");
+      a.href = `/api/zip/${z.token}`;
+      a.download = z.name;
+      document.body.append(a);
+      a.click();
+      a.remove();
+      done = `${z.words} The download has started.`;
+    } catch (e) {
+      done = problemText(e);
+    }
+    busy = false;
+    flash(".action-bar", "swapped");
+  }
+
+  /** Merge several ticked folders into one (group 3 T6): for those who may merge. */
+  const set = $derived(where === "archive" && ticked ? setFrom(selection.list() as never) : null);
+  const mayMergeSet = $derived(!!me && me.role !== "viewer" && !!set && set.folders.length >= 2);
+  let merging = $state<ReturnType<typeof setFrom> | null>(null);
+  function mergeTicked() {
+    if (!set) return;
+    const why = setWhy(set);
+    if (why) {
+      done = why;
+      return;
+    }
+    merging = set;
   }
 
   /** Undo of the last file action, from the bar (04 I: the same Undo as on its History line). */
@@ -267,6 +312,8 @@
       {:else if where.startsWith("drive:") && me?.role !== "viewer"}
         <button class="small" title="Copy what is ticked to the Archive: only what the Archive does not have yet" onclick={copyChosen}><Icon name="copies" />Copy to Archive…</button>
       {/if}
+      {#if mayZip}<button class="small quiet" disabled={busy} title="Download what is ticked as one zip file" onclick={zipTicked}><Icon name="save" />Download zip</button>{/if}
+      {#if mayMergeSet}<button class="small quiet" title="Merge the ticked folders into one of them: you choose which stays, and see the Plan first" onclick={mergeTicked}><Icon name="merge" />Merge folders…</button>{/if}
       {#if ticked}<button class="small quiet" data-key={key("clear-marks")} title={tip("clear-marks")} onclick={() => selection.clear()}><Icon name="close" />Clear ticks</button>{/if}
     </div>
     {#if ticked && where === "archive" && me?.everything}<p class="muted fine figures-note">The figures are what a move to the Safe Bin would mean.{me?.owner ? " Nothing moves until a button is pressed." : ""}</p>{/if}
@@ -284,6 +331,10 @@
     {@render liveJob()}
     <div class="buttons"><button class="small quiet" onclick={() => { done = ""; ops.last = null; }}><Icon name="check" />OK</button></div>
   </div>
+{/if}
+
+{#if merging && me}
+  <MergeSet folders={merging.folders} files={merging.files} {me} close={() => { merging = null; selection.clear(); }} />
 {/if}
 
 {#if confirming}

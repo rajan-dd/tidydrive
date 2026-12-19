@@ -1454,3 +1454,198 @@ fn a_half_made_copy_of_an_older_program_is_named_and_never_removed() {
         assert!(root.join(format!("Other/f{i}.bin")).exists());
     }
 }
+
+/// The scan inside a merge lists its two folders only, and a whole scan follows when the
+/// merge is over.
+#[test]
+fn a_merge_scans_its_two_folders_only_and_a_whole_scan_follows() {
+    let place = Place::new();
+    for i in 0..4u64 {
+        place.put(&format!("Phones/Old/{i}.jpg"), &noise(60 + i, 4000));
+    }
+    place.put("Phones/New/0.jpg", &noise(60, 4000));
+    place.put("Phones/New/own.jpg", &noise(70, 4000));
+    place.put("Elsewhere/doc.txt", &noise(71, 3000));
+    let (server, config) = serve(
+        &place,
+        "data",
+        "",
+        "[safety]\nsnapshots='off'\nowner_name='Sam'\n",
+    );
+    let owner = server.login();
+    server.scan(&owner);
+    // Made after the scan, outside both folders: only a whole scan can find it.
+    place.put("Elsewhere/late.txt", &noise(72, 3000));
+    let keep = id_of(&server, &owner, "Phones/Old");
+    let other = id_of(&server, &owner, "Phones/New");
+    let plan = server
+        .post(
+            "/api/copy/plan",
+            &owner,
+            &json!({"kind": "merge", "dir": keep, "other": other, "days": 30}).to_string(),
+        )
+        .json();
+    let run = server.post(
+        "/api/copy/run",
+        &owner,
+        &json!({"id": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
+    );
+    assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));
+    let job = wait_job(&server, &owner, plan["id"].as_i64().unwrap());
+    assert_eq!(job["state"], "done", "{job}");
+    assert!(place.root().join("Phones/Old/own.jpg").exists());
+    assert!(!place.root().join("Phones/New").exists());
+
+    let conn = tidydrive::db::open(&config.db_path()).unwrap();
+    let mut whole_after = false;
+    for _ in 0..600 {
+        let runs: Vec<(i64, Option<String>, String)> = conn
+            .prepare("SELECT id,scope,state FROM runs ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(runs.len() >= 2, "{runs:?}");
+        let want =
+            serde_json::to_string(&[hex::encode("Phones/New"), hex::encode("Phones/Old")]).unwrap();
+        assert_eq!(runs[1].1.as_deref(), Some(want.as_str()), "{runs:?}");
+        assert_eq!(runs[1].2, "done");
+        if runs.len() == 3 && runs[2].2 == "done" {
+            assert_eq!(runs[2].1, None, "a whole scan");
+            whole_after = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(whole_after, "no whole scan followed the merge");
+    let late: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM files WHERE name=CAST('late.txt' AS BLOB) AND status='ok'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(late, 1);
+}
+
+/// Every place that reads the record of scans, where a scan of some folders must not count as
+/// a whole scan: the time of the last scan on Overview, in a folder's proof and in an export;
+/// and where it must be told apart: Advanced, and the scan's progress. A scan that is going
+/// on counts as a scan going on, and Undo merge then asks for a whole scan of its own.
+#[test]
+fn a_scan_of_some_folders_is_never_taken_for_a_whole_scan_by_the_pages_or_the_lists() {
+    let place = Place::new();
+    for i in 0..4u64 {
+        place.put(&format!("Phones/Old/{i}.jpg"), &noise(80 + i, 4000));
+    }
+    place.put("Phones/New/0.jpg", &noise(80, 4000));
+    place.put("Phones/New/own.jpg", &noise(90, 4000));
+    place.put("Elsewhere/a.txt", &noise(91, 3000));
+    place.put("Elsewhere too/a.txt", &noise(91, 3000));
+    let (server, config) = serve(
+        &place,
+        "data",
+        "",
+        "[safety]\nsnapshots='off'\nowner_name='Sam'\n",
+    );
+    let owner = server.login();
+    server.scan(&owner);
+    let keep = id_of(&server, &owner, "Phones/Old");
+    let other = id_of(&server, &owner, "Phones/New");
+    let plan = server
+        .post(
+            "/api/copy/plan",
+            &owner,
+            &json!({"kind": "merge", "dir": keep, "other": other, "days": 30}).to_string(),
+        )
+        .json();
+    let run = server.post(
+        "/api/copy/run",
+        &owner,
+        &json!({"id": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
+    );
+    assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));
+    let merge = plan["id"].as_i64().unwrap();
+    assert_eq!(wait_job(&server, &owner, merge)["state"], "done");
+    // The whole scan after the merge.
+    server.wait_for(&owner, "/api/advanced/runs", |j| {
+        j.as_array().is_some_and(|a| a.len() == 3) && j[0]["state"] == "done"
+    });
+    let runs = server.get("/api/advanced/runs", &owner).json();
+    assert_eq!(
+        (&runs[0]["some"], &runs[1]["some"], &runs[2]["some"]),
+        (&json!(false), &json!(true), &json!(false)),
+        "{runs}"
+    );
+
+    let export = |server: &Server| -> String {
+        assert_eq!(server.post("/api/exports/new", &owner, "{}").code, 200);
+        let jobs = server.wait_for(&owner, "/api/exports", |j| {
+            j[0]["state"] == "done" || j[0]["state"] == "failed"
+        });
+        assert_eq!(jobs[0]["state"], "done", "{jobs}");
+        let id = jobs[0]["id"].as_i64().unwrap();
+        server
+            .get(&format!("/api/exports/{id}/json"), &owner)
+            .json()["scanFinished"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let last = |server: &Server| server.get("/api/home", &owner).json()["lastScan"].clone();
+    let proof = |server: &Server| {
+        let dir = id_of(server, &owner, "Elsewhere");
+        server.get(&format!("/api/tree/{dir}/proof"), &owner).json()["scanAt"].clone()
+    };
+    let (last_whole, proof_whole, export_whole) = (last(&server), proof(&server), export(&server));
+    assert!(last_whole.is_i64() && proof_whole.is_i64());
+
+    // A scan of two folders, finished two hours later.
+    let conn = tidydrive::db::open(&config.db_path()).unwrap();
+    let folders = [b"Elsewhere".to_vec(), b"Elsewhere too".to_vec()];
+    let some = tidydrive::scan::begin_scoped(&conn, &config, &folders)
+        .unwrap()
+        .unwrap();
+    tidydrive::scan::run(
+        tidydrive::db::open(&config.db_path()).unwrap(),
+        &config,
+        &place.gate(&config),
+        some,
+    )
+    .unwrap();
+    conn.execute("UPDATE runs SET finished=finished+7200 WHERE id=?1", [some])
+        .unwrap();
+    assert_eq!(last(&server), last_whole, "Overview");
+    assert_eq!(proof(&server), proof_whole, "a folder's proof");
+    assert_eq!(export(&server), export_whole, "the lists of an export");
+    assert_eq!(
+        server.get("/api/advanced/runs", &owner).json()[0]["some"],
+        true
+    );
+    let progress = server.get("/api/progress", &owner).json();
+    assert_eq!(
+        (&progress["state"], &progress["some"]),
+        (&json!("done"), &json!(true))
+    );
+
+    // One that is going on: it is a scan going on.
+    let going = tidydrive::scan::begin_scoped(&conn, &config, &folders)
+        .unwrap()
+        .unwrap();
+    let progress = server.get("/api/progress", &owner).json();
+    assert_eq!(
+        (&progress["state"], &progress["some"]),
+        (&json!("running"), &json!(true))
+    );
+    assert_eq!(server.post("/api/scan/start", &owner, "{}").code, 409);
+    assert_eq!(server.post("/api/exports/new", &owner, "{}").code, 409);
+    // Undo merge while it goes on: that scan lists other folders, so a whole scan is owed.
+    assert!(!tidydrive::safe::reindex::scan_wanted(&conn).unwrap());
+    let undo = server.post("/api/copy/undo", &owner, &json!({"id": merge}).to_string());
+    assert_eq!(undo.code, 200, "{}", String::from_utf8_lossy(&undo.body));
+    assert!(place.root().join("Phones/New/own.jpg").exists());
+    assert!(tidydrive::safe::reindex::scan_wanted(&conn).unwrap());
+    conn.execute("UPDATE runs SET state='failed' WHERE id=?1", [going])
+        .unwrap();
+}

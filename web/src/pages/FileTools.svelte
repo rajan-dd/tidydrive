@@ -8,7 +8,7 @@
   // Delete is never greyed: it always opens its dialog, which shows the Plan or says why not
   // (planning ruling W(e)). Where the other actions do not work (a drive), only Delete is
   // drawn (`onlyDelete`), so the dialog can say so.
-  let { chosen, nothing, moveWords, move, rename, make, del, copy, copyWords = "", many, onlyDelete = false }: {
+  let { chosen, nothing, moveWords, move, rename, make, del, copy, copyWords = "", many, upload, onlyDelete = false }: {
     chosen: Chosen | null;
     /** Why there is nothing to act on. */
     nothing: string;
@@ -23,6 +23,8 @@
     copyWords?: string;
     /** Rename many… (Shift+F2): drawn when more than one thing is chosen. */
     many?: () => void;
+    /** Upload… (group 3 T5): files from this device into the folder shown. */
+    upload?: () => void;
     onlyDelete?: boolean;
   } = $props();
 
@@ -37,6 +39,7 @@
 {#if many && chosen && chosen.n > 1}<button class="small" data-key={key("file-rename-many")} title={tip("file-rename-many", `Rename ${chosen.words} with one rule`)} aria-label="Rename many…" onclick={many}><Icon name="pencil" /><span class="word">Rename many…</span></button>{/if}
 <button class="small quiet" data-key={key("new-folder")} title={tip("new-folder")} aria-label="New folder" onclick={() => make("new_folder")}><Icon name="folder" /><span class="word">New folder</span></button>
 <button class="small quiet" data-key={key("new-file")} title={tip("new-file")} aria-label="New file" onclick={() => make("new_file")}><Icon name="file" /><span class="word">New file</span></button>
+{#if upload}<button class="small quiet" title="Upload files or a folder from this device into the folder shown (or drop them on the page); you see the Plan first" aria-label="Upload…" onclick={upload}><Icon name="upload" /><span class="word">Upload…</span></button>{/if}
 {/if}
 <button class="small quiet" data-key={key("file-delete")} title={tip("file-delete", `Delete ${chosen?.words ?? "what is ticked"}: see the Plan first`)} aria-label="Delete…" onclick={del}><Icon name="bin" /><span class="word">Delete…</span></button>
 {#if said && !onlyDelete}<span class="why-not muted fine">{said}</span>{/if}
