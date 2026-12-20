@@ -27,6 +27,8 @@
   import { EDIT_EVENT } from "../keys";
   import { NOT_ARCHIVE } from "../rowmenu";
   import { bringsFiles, fromDrop, uploads, type Picked } from "../upload.svelte";
+  import { CLEARED, clearsTicks, hiddenWords, hidesNode, hideWhy, noteKey, readHide, splitRows, writeHide } from "../hidebin";
+  import ViewBar from "./ViewBar.svelte";
 
   // The first screen: the tree with one mark for each folder on the left, what is in the folder
   // in the middle, and the proof on the right. One line at the bottom says what just happened
@@ -76,6 +78,10 @@
   let lit = $state<Set<number>>(new Set());
 
   const viewer = $derived(me.role === "viewer");
+
+  // Hide Safe Bin folders: a view only, kept per person in this browser; off as before.
+  // svelte-ignore state_referenced_locally
+  let hideBin = $state(readHide(me));
 
   // A note the owner left for a family member: copies they may want to look at. Saying no is silent.
   let notes = $state<PersonNote[]>([]);
@@ -461,22 +467,31 @@
     parentWhole: boolean;
   }
 
-  const lines = $derived.by(() => {
+  /** The folder on show and the folders above it: never hidden by Hide Safe Bin folders. */
+  const keepIds = $derived(new Set<number>(current ? [...current.crumbs.map((c) => c.id), current.folder.id] : []));
+
+  const tree = $derived.by(() => {
     const out: Line[] = [];
-    const walk = (id: number, depth: number, parentWhole: boolean) => {
+    const hidden: TreeNode[] = [];
+    const walk = (id: number, depth: number, parentWhole: boolean, underKept: boolean) => {
       const t = trees[id];
       if (!t || depth > 30) return;
       let kids = [...t.children];
       if (bySize) kids.sort((a, b) => b.roll.copyBytes - a.roll.copyBytes || b.roll.size - a.roll.size);
       for (const c of kids) {
         if (filter !== "all" && !matches(c) && !(open.has(c.id) && anyBelow(c.id))) continue;
+        if (hidesNode(c, hideBin, keepIds, underKept)) {
+          hidden.push(c);
+          continue;
+        }
         out.push({ node: c, depth, parentWhole });
-        if (open.has(c.id) && c.more) walk(c.id, depth + 1, c.roll.mark === "whole");
+        if (open.has(c.id) && c.more) walk(c.id, depth + 1, c.roll.mark === "whole", underKept || (keepIds.has(c.id) && c.roll.mark === "binned"));
       }
     };
-    if (rootId !== null) walk(rootId, 0, false);
-    return out;
+    if (rootId !== null) walk(rootId, 0, false, false);
+    return { lines: out, hidden };
   });
+  const lines = $derived(tree.lines);
 
   function onTreeKey(event: KeyboardEvent, n: TreeNode) {
     const k = match(event, "tree");
@@ -737,6 +752,8 @@
     if (onDrive && placeId) {
       dropped = selection.set(placeId, hexKey(rel), { kind: "folder", rel, name: driveName || places.name(placeId) }, true);
     } else if (current && hereKey !== null) {
+      // As one tick also while Hide Safe Bin folders hides rows (`tickAllWay`): the server never
+      // takes a Safe Bin item with it (src/safe/copy/plan.rs:82-98, src/safe/run.rs:446).
       dropped = selection.set("archive", hereKey, { kind: "folder", id: current.folder.id, name: current.top ? places.name("archive") : current.folder.path }, true);
     } else return;
     if (dropped) light(".action-bar");
@@ -746,9 +763,35 @@
 
   const cur = $derived(current?.folder ?? null);
   const curSaid = $derived(cur ? folderSaid(cur, false) : null);
-  const onlyRows = $derived(shownRows.filter((r) => r.kind === "file" && r.state === "only"));
-  const otherFiles = $derived(shownRows.filter((r) => r.kind === "file" && r.state !== "only"));
-  const folderRows = $derived(shownRows.filter((r): r is TreeNode & { kind: "folder" } => r.kind === "folder"));
+  /** The rows of the folder on show, less what Hide Safe Bin folders hides; inside a folder that
+   *  is itself in the Safe Bin everything shows. */
+  const listSplit = $derived(splitRows(shownRows, hideBin && !onDrive, cur?.roll.mark === "binned"));
+  const onlyRows = $derived(listSplit.shown.filter((r) => r.kind === "file" && r.state === "only"));
+  const otherFiles = $derived(listSplit.shown.filter((r) => r.kind === "file" && r.state !== "only"));
+  const folderRows = $derived(listSplit.shown.filter((r): r is TreeNode & { kind: "folder" } => r.kind === "folder"));
+  const listHidden = $derived(hiddenWords(listSplit.folders, listSplit.files));
+  const treeHidden = $derived(hiddenWords(tree.hidden.length, 0));
+
+  /** Hide Safe Bin folders. Turning it on clears the ticks in the Archive, so that nothing
+   *  hidden stays ticked, and says so. */
+  let hideNote = $state("");
+  /** The line goes at the next tick, or when another folder opens (`noteKey`). */
+  let noteAt = "";
+  const hereNow = $derived(`${dir}|${placeId}|${rel}`);
+  function setHide(on: boolean) {
+    hideBin = on;
+    writeHide(me, on);
+    hideNote = "";
+    if (clearsTicks(on, selection.place, selection.count)) {
+      selection.clear();
+      hideNote = CLEARED;
+      noteAt = noteKey(selection.version, hereNow);
+    }
+  }
+  $effect(() => {
+    if (hideNote && noteKey(selection.version, hereNow) !== noteAt) hideNote = "";
+  });
+  const hideWhyHere = $derived(hideWhy(onDrive ? (placeId ?? "drive") : "archive", false));
   let showAllOnly = $state(false);
 
   /** Every file, as the other screens count them: the roll-up keeps the empty ones apart. */
@@ -842,6 +885,8 @@
   </div>
 {/each}
 
+<ViewBar hide={hideBin} {setHide} why={hideWhyHere} note={hideNote} />
+
 <div class={["fold-page", dir === null && !onDrive ? "at-tree" : "at-folder"]}>
   <section class="pane tree-pane" aria-label="Folders">
     <div class="ph">
@@ -861,6 +906,7 @@
         <span>{bySize ? "size of copies" : "by name"}</span>
       </div>
     {/if}
+    {#if treeHidden}<p class="muted fine bin-hidden" role="status">{treeHidden}</p>{/if}
     <div class="tree-scroll" role="tree" aria-label="Folders">
       <a class={["tr", "place-row", !onDrive && dir === null && "sel"]} href="#/folders" data-row style:padding-left="0.4rem" {@attach dropOn(() => dropRef(rootId ?? 0), dropTo)}>
         <span class="cv"></span><span class="mk"><Icon name="home" /></span><span class="nm">{places.name("archive")}</span><span class="w"></span>
@@ -1096,6 +1142,7 @@
         </div>
       {/if}
 
+      {#if listHidden}<p class="muted fine bin-hidden" role="status">{listHidden}</p>{/if}
       <div class="rows">
         {#each folderRows as n (n.id)}
           {@const s = folderSaid(n, r.mark === "whole")}
@@ -1393,10 +1440,11 @@
 {/if}
 
 {#if palette}
-  <Palette commands={[...(me.owner && mayChange ? [{ name: "Copy what is ticked, or what is shown, into a folder", key: keyWords("file-copy"), run: copyIt }] : []), { name: "Tick all", key: keyWords("tick-all"), run: tickAll }, { name: "Clear ticks", key: keyWords("clear-marks"), run: () => selection.clear() }, ...(me.owner ? [{ name: "Delete what is ticked, or what is shown", key: keyWords("file-delete"), run: deleteIt }] : []), ...mainCommands]} found={(f) => { palette = false; go(f.kind === "folder" ? f.id : f.dir); }} close={() => (palette = false)} />
+  <Palette commands={[...(me.owner && mayChange ? [{ name: "Copy what is ticked, or what is shown, into a folder", key: keyWords("file-copy"), run: copyIt }] : []), { name: "Tick all", key: keyWords("tick-all"), run: tickAll }, { name: "Unselect all", key: keyWords("clear-marks"), run: () => selection.clear() }, ...(hideWhyHere ? [] : [{ name: hideBin ? "Show Safe Bin folders" : "Hide Safe Bin folders", run: () => setHide(!hideBin) }]), ...(me.owner ? [{ name: "Delete what is ticked, or what is shown", key: keyWords("file-delete"), run: deleteIt }] : []), ...mainCommands]} found={(f) => { palette = false; go(f.kind === "folder" ? f.id : f.dir); }} close={() => (palette = false)} />
 {/if}
 
 <style>
+  .bin-hidden { margin: 0; padding: 0.25rem 0.75rem; }
   .person-note { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.75rem; margin: 0 0 0.6rem; padding: 0.55rem 0.8rem; border-radius: 12px; background: var(--keep-soft); color: var(--ink); border: 1px solid color-mix(in srgb, var(--keep) 35%, var(--line)); }
   .person-note > span { flex: 1 1 20rem; }
   .person-note :global(.icon) { color: var(--keep); }

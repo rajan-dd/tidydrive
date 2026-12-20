@@ -308,6 +308,8 @@ export interface PanelSlice {
   offset: number;
   total: number;
   found?: number | null;
+  /** Asked with hideBin=1 (Hide Safe Bin folders): how many rows of this folder were left out. */
+  binHidden?: { folders: number; files: number };
   // With the first slice only.
   path?: string;
   top?: boolean;

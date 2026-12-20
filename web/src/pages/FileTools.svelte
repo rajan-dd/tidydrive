@@ -47,7 +47,7 @@
 <style>
   /* The reason is the tooltip on a desktop; on a phone, where nothing is pointed at, it shows. */
   .why-not { display: none; }
-  /* After every button of the row (Clear ticks too), on a line of its own (UI review 3a R2-3). */
+  /* After every button of the row (Unselect all too), on a line of its own (UI review 3a R2-3). */
   @media (max-width: 760px) {
     .why-not { display: block; flex-basis: 100%; order: 99; }
   }

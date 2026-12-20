@@ -100,7 +100,7 @@ export const KEYS = {
   "new-file": { keys: ["Shift+F4"], what: "Make a new, empty file in the folder shown", parts: ["folders", "panels"], who: "owner" },
   "file-delete": { keys: ["F8", "Delete"], what: "Delete what is ticked, or the row you are on: it goes to the Safe Bin, and Put back brings it back. The Plan always shows first; an only copy stays there until you delete it by hand", parts: ["folders", "panels"], who: "owner" },
   "tick-all": { keys: ["Alt+A"], what: "Tick everything in the folder shown; with a name typed or Only here, every row shown", parts: ["panels", "folders"] },
-  "clear-marks": { keys: ["Alt+U"], what: "Clear ticks", parts: ["panels", "folders"] },
+  "clear-marks": { keys: ["Alt+U"], what: "Unselect all: untick everything that is ticked", parts: ["panels", "folders"] },
   // The clipboard and Undo: heard in a list or a tree, never while a name is typed or text is selected.
   "edit-copy": { keys: ["Ctrl+C"], what: "Copy what is ticked, or the row you are on, to the clipboard; nothing happens to the files until you paste", parts: ["folders", "panels"], group: "edit", who: "owner" },
   "edit-cut": { keys: ["Ctrl+X"], what: "Cut what is ticked, or the row you are on: the rows show dimmed until you paste or clear them; nothing is moved until you paste", parts: ["folders", "panels"], group: "edit", who: "owner" },

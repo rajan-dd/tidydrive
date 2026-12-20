@@ -69,6 +69,9 @@ struct PanelAsk {
     /// "1": the other way round.
     #[serde(default)]
     desc: String,
+    /// "1": leave out what waits in the Safe Bin (Hide Safe Bin folders).
+    #[serde(default, rename = "hideBin")]
+    hide_bin: String,
 }
 fn sixty() -> usize {
     60
@@ -87,6 +90,7 @@ async fn panel(State(app): Shared, Path(dir): Path<i64>, Query(q): Query<PanelAs
             only: q.only == "1",
             vs: q.vs,
             counts: q.counts == "1",
+            hide_bin: q.hide_bin == "1",
             find: match q.find.split_at_checked(1) {
                 Some(("d", id)) => id.parse().ok().map(|id| (true, id)),
                 Some(("f", id)) => id.parse().ok().map(|id| (false, id)),

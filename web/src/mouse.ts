@@ -78,7 +78,7 @@ export const MOUSE: readonly MouseRow[] = [
   { mouse: "Click Merge on the middle rail", touch: "Tap Merge between the panels", what: "Join this side's folder into the one opposite; you see the Plan first", parts: ["panels"], who: "changes" },
   { mouse: "Click ? on the middle rail", touch: "Tap ? between the panels", what: "What the badges and words of the panels mean", parts: ["panels"] },
   { mouse: "Click a command or a name in Commands and names", touch: "Tap a command or a name in Commands and names", what: "Run it, or open it", parts: ["panels", "folders"] },
-  { mouse: "Click Clear ticks", touch: "Tap Clear ticks", what: "Clear ticks", parts: ["panels", "folders"] },
+  { mouse: "Click Unselect all", touch: "Tap Unselect all", what: "Unselect all: untick everything that is ticked", parts: ["panels", "folders"] },
 
   // ---- Preview ----
   { mouse: "Click the picture", touch: "Tap the picture", what: "Real size, or fit to the pane again", parts: ["preview"] },

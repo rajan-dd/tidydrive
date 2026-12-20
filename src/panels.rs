@@ -36,6 +36,10 @@ pub struct Ask<'a> {
     pub find: Option<(bool, i64)>,
     /// The order asked for; by name otherwise. Folders always come first.
     pub order: Option<crate::places::Order>,
+    /// Leave out what waits in the Safe Bin (the Hide Safe Bin folders switch): a folder whose
+    /// mark is "binned", as the Folders page says it, and a file that waits there. Inside a
+    /// folder that is itself in the Safe Bin nothing is left out. A view only.
+    pub hide_bin: bool,
 }
 
 /// Where else a row is: the grey word beside its badge.
@@ -153,6 +157,11 @@ impl View<'_> {
             }
             folders = keep;
         }
+        let bin_hidden = if ask.hide_bin {
+            Some(self.leave_out_binned(dir, &mut folders, &mut files)?)
+        } else {
+            None
+        };
         if let Some(order) = ask.order {
             let mtimes: HashMap<i64, i64> = self
                 .conn
@@ -229,7 +238,35 @@ impl View<'_> {
         out["rows"] = json!(rows);
         out["offset"] = json!(ask.offset);
         out["total"] = json!(total);
+        if let Some((folders, files)) = bin_hidden {
+            out["binHidden"] = json!({"folders": folders, "files": files});
+        }
         Ok(Some(out))
+    }
+
+    /// Hide Safe Bin folders: drops the folders whose mark is "binned" (everything that was in
+    /// them waits in the Safe Bin, the Folders page's rule) and the files that wait there, and
+    /// says how many of each went. Nothing is left out inside a folder that is itself binned.
+    /// It only narrows what this person is shown already: it never adds a row.
+    fn leave_out_binned<K>(
+        &self,
+        dir: i64,
+        folders: &mut Vec<(i64, Vec<u8>, i64, i64)>,
+        files: &mut Vec<(File, K)>,
+    ) -> Result<(usize, usize)> {
+        use crate::rollup::{self, Mark, Scope};
+        let mains = rollup::main_paths(self.conn)?;
+        let roll = rollup::get(self.conn, self.root_id, &mains, &Scope(None))?;
+        if roll.mark(dir) == Mark::Binned {
+            return Ok((0, 0));
+        }
+        // Files by their path in the Safe Bin, as the Folders screen and every plan say it.
+        let (_, bin_files) = crate::safe::mirror::in_bin_ids(self.conn, self.root_id)?;
+        let before = (folders.len(), files.len());
+        // Folders by the mark alone, exactly as the Folders screen hides them.
+        folders.retain(|f| roll.mark(f.0) != Mark::Binned);
+        files.retain(|(f, _)| !bin_files.contains(&f.id));
+        Ok((before.0 - folders.len(), before.1 - files.len()))
     }
 
     /// Every copy of one file or folder, and how many are in each place.

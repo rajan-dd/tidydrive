@@ -24,8 +24,12 @@
   import type { RowTarget } from "../fileacts";
   import { clip } from "../clipboard.svelte";
   import { isCut } from "../clipboard";
+  import { hiddenWords, tickAllWay } from "../hidebin";
 
-  let { p, i, counts = false, labels = false, menuFor, dragFor, dropTo }: {
+  let { p, i, counts = false, labels = false, hideBin = false, menuFor, dragFor, dropTo }: {
+    /** Hide Safe Bin folders: the Archive's rows that wait in the Safe Bin are left out by the
+     *  server; a drive and the Safe Bin itself are not touched. */
+    hideBin?: boolean;
     /** What dragging a row carries (the ticks when it is ticked), and what a drop does: it
      *  opens the dialog, always (05 section 2.5). */
     dragFor?: (target: RowTarget) => Dragging | null;
@@ -79,7 +83,7 @@
   // What the rows depend on; a change starts the folder again.
   const vs = $derived(them.mode === "list" && archive && them.place === "archive" ? them.dir : null);
   const key = $derived(
-    `${p.stamp}|${me.place}|${me.dir}|${me.rel}|${me.bin?.batch}/${me.bin?.n}|${me.sort?.by}${me.sort?.desc}|${me.name}|${me.only}|${vs}|${me.mode}|${me.find}`,
+    `${p.stamp}|${me.place}|${me.dir}|${me.rel}|${me.bin?.batch}/${me.bin?.n}|${me.sort?.by}${me.sort?.desc}|${me.name}|${me.only}|${vs}|${me.mode}|${me.find}|${archive && hideBin}`,
   );
 
   function url(offset: number, find: string): string {
@@ -95,6 +99,7 @@
     q.set("only", me.only ? "1" : "");
     if (vs !== null) q.set("vs", String(vs));
     if (counts) q.set("counts", "1");
+    if (hideBin) q.set("hideBin", "1");
     if (find) q.set("find", find);
     return `/api/panel/${me.dir}?${q}`;
   }
@@ -300,9 +305,13 @@
   /** Alt+A ticks all in the list shown (10 A): the folder shown as one tick, or, while a name
    *  filter or Only here leaves rows out (UI review 2b #7) and in the Safe Bin's list, each row
    *  shown, one by one, so nothing hidden is ticked. */
+  const binHidden = $derived(archive && hideBin && head?.binHidden ? head.binHidden : null);
+  const binWords = $derived(binHidden ? hiddenWords(binHidden.folders, binHidden.files) : "");
+  // Rows left out by Hide Safe Bin folders are not a filter: Tick all still ticks the folder as
+  // one (`tickAllWay`); the server never takes a Safe Bin item with it.
   const filtered = $derived(!!me.name || (archive && me.only));
   function tickAll() {
-    if (me.place === "bin" || filtered) {
+    if (tickAllWay(filtered, me.place === "bin") === "each") {
       if (me.bin) return;
       let dropped = false;
       for (const row of Object.values(rows)) {
@@ -478,6 +487,7 @@
 </script>
 
 <style>
+  .bin-hidden { margin: 0; padding: 0 0.6rem; }
   .sort-heads { display: flex; align-items: center; gap: 0.2rem; padding: 0 0.1rem; }
   .sort-heads button[aria-pressed="true"] { color: var(--accent); font-weight: 700; }
   .sort-heads .tick-all { margin-left: auto; }
@@ -607,6 +617,7 @@
 
   {#if note}<p class="notice" role="status">{note}</p>{/if}
   {#if problem}<p class="notice" role="alert">{problem}</p>{/if}
+  {#if binWords && me.mode === "list"}<p class="bin-hidden muted fine" role="status">{binWords}</p>{/if}
 
   {#if me.mode === "list"}
     <div

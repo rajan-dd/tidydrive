@@ -15,6 +15,8 @@
   import StatusLine from "./StatusLine.svelte";
   import Palette, { type Command } from "./Palette.svelte";
   import Panel from "./Panel.svelte";
+  import ViewBar from "./ViewBar.svelte";
+  import { CLEARED, clearsTicks, noteKey, panelsHideWhy, readHide, writeHide } from "../hidebin";
   import { selection } from "../selection.svelte";
   import { dragOf, dropped, menuSpec, type PageCtx, type RowTarget } from "../fileacts";
   import { clip, pasteInto } from "../clipboard.svelte";
@@ -34,6 +36,40 @@
   if (byFolder) p.active = 1;
 
   let palette = $state(false);
+  const phone = matchMedia("(max-width: 760px)");
+  let narrow = $state(phone.matches);
+  $effect(() => {
+    const changed = () => (narrow = phone.matches);
+    phone.addEventListener("change", changed);
+    return () => phone.removeEventListener("change", changed);
+  });
+  // Hide Safe Bin folders: the same setting as on Folders, kept per person in this browser. Read
+  // before the panels first load, so they do not load once without it.
+  // svelte-ignore state_referenced_locally
+  let hideBin = $state(me ? readHide(me) : false);
+  $effect(() => {
+    if (me) hideBin = readHide(me);
+  });
+  /** The switch works while any panel on screen is an Archive list (on a phone: the one shown). */
+  const hideWhyHere = $derived(panelsHideWhy(p.sides, p.active, narrow));
+  /** Turning it on clears the ticks in the Archive, so that nothing hidden stays ticked. */
+  let hideNote = $state("");
+  /** The line goes at the next tick, or when a panel opens another folder or mode (`noteKey`). */
+  let noteAt = "";
+  const hereNow = $derived(p.sides.map((s) => `${s.place}:${s.dir}:${s.rel}:${s.mode}`).join(";"));
+  function setHide(on: boolean) {
+    hideBin = on;
+    if (me) writeHide(me, on);
+    hideNote = "";
+    if (clearsTicks(on, selection.place, selection.count)) {
+      selection.clear();
+      hideNote = CLEARED;
+      noteAt = noteKey(selection.version, hereNow);
+    }
+  }
+  $effect(() => {
+    if (hideNote && noteKey(selection.version, hereNow) !== noteAt) hideNote = "";
+  });
   // Merge: the folder on the active side goes into the folder opposite, which stays.
   let merging = $state<{ keep: number; goes: number; side: 0 | 1 } | null>(null);
   const mayMerge = $derived(!!me && me.role !== "viewer");
@@ -48,13 +84,6 @@
     else for (const i of [0, 1] as const) p.open(i, p.sides[i].dir);
     flash("[data-panel]", "swapped");
   }
-  const phone = matchMedia("(max-width: 760px)");
-  let narrow = $state(phone.matches);
-  $effect(() => {
-    const changed = () => (narrow = phone.matches);
-    phone.addEventListener("change", changed);
-    return () => phone.removeEventListener("change", changed);
-  });
 
   function mode(m: Mode) {
     p.setMode(p.active, m);
@@ -92,7 +121,8 @@
     ...(me?.owner ? [{ name: "Delete what is ticked, or the row you are on", key: keyWords("file-delete"), run: deleteIt }] : []),
     { name: "Go to the top folder", run: () => p.open(p.active, 0) },
     { name: "Tick all", key: keyWords("tick-all"), run: () => document.querySelector<HTMLButtonElement>("[data-panel][data-active] .tick-all")?.click() },
-    { name: "Clear ticks", key: keyWords("clear-marks"), run: () => selection.clear() },
+    { name: "Unselect all", key: keyWords("clear-marks"), run: () => selection.clear() },
+    ...(me && !hideWhyHere ? [{ name: hideBin ? "Show Safe Bin folders" : "Hide Safe Bin folders", run: () => setHide(!hideBin) }] : []),
     { name: "Open the Plan", run: () => (location.hash = "#/plan") },
     { name: "Go to Main folders", run: () => (location.hash = "#/homes") },
     { name: "Go to Findings", run: () => (location.hash = "#/findings") },
@@ -252,17 +282,24 @@
 
 <div class="panels-page">
   <h1 class="offscreen">{byFolder ? "By folder" : "Two panels"}</h1>
+  {#snippet bar()}<ViewBar hide={hideBin} setHide={me ? setHide : undefined} why={hideWhyHere} note={hideNote} />{/snippet}
   {#if narrow}
-    <div class="pager" role="tablist" aria-label="Panels">
-      {#each [0, 1] as const as n (n)}
-        <button role="tab" class={["dot-button", p.active === n && "on"]} aria-selected={p.active === n} aria-label={`Panel ${n + 1}`} onclick={() => (p.active = n)}></button>
-      {/each}
+    <!-- On a phone the switch sits in the row of the pager dots, so the list loses no height. -->
+    <div class="pager-row">
+      <div class="pager" role="tablist" aria-label="Panels">
+        {#each [0, 1] as const as n (n)}
+          <button role="tab" class={["dot-button", p.active === n && "on"]} aria-selected={p.active === n} aria-label={`Panel ${n + 1}`} onclick={() => (p.active = n)}></button>
+        {/each}
+      </div>
+      {@render bar()}
     </div>
+  {:else}
+    {@render bar()}
   {/if}
   <div class={["two", narrow && "one-at-a-time"]}>
-    {#if !narrow || p.active === 0}<Panel {p} i={0} counts={byFolder} {menuFor} {dragFor} {dropTo} />{/if}
+    {#if !narrow || p.active === 0}<Panel {p} i={0} counts={byFolder} {hideBin} {menuFor} {dragFor} {dropTo} />{/if}
     <Gap {p} search={() => (palette = true)} {help} merge={mayMerge && !byFolder ? merge : undefined} />
-    {#if !narrow || p.active === 1}<Panel {p} i={1} counts={byFolder} labels={byFolder} {menuFor} {dragFor} {dropTo} />{/if}
+    {#if !narrow || p.active === 1}<Panel {p} i={1} counts={byFolder} labels={byFolder} {hideBin} {menuFor} {dragFor} {dropTo} />{/if}
   </div>
   <StatusLine {p} />
   <ActionBar {me} paste={pasteIt} acted={() => p.reload()} tools={mayChange ? fileTools : me?.owner && side.place.startsWith("drive:") ? deleteTool : undefined} />
@@ -275,3 +312,8 @@
 {#if palette}
   <Palette {commands} {found} close={() => (palette = false)} />
 {/if}
+
+<style>
+  .pager-row { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+  .pager-row .pager { margin: 0; }
+</style>

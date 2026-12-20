@@ -314,7 +314,7 @@
       {/if}
       {#if mayZip}<button class="small quiet" disabled={busy} title="Download what is ticked as one zip file" onclick={zipTicked}><Icon name="save" />Download zip</button>{/if}
       {#if mayMergeSet}<button class="small quiet" title="Merge the ticked folders into one of them: you choose which stays, and see the Plan first" onclick={mergeTicked}><Icon name="merge" />Merge folders…</button>{/if}
-      {#if ticked}<button class="small quiet" data-key={key("clear-marks")} title={tip("clear-marks")} onclick={() => selection.clear()}><Icon name="close" />Clear ticks</button>{/if}
+      {#if ticked}<button class="small quiet" data-key={key("clear-marks")} title={tip("clear-marks", "Unselect all")} onclick={() => selection.clear()}><Icon name="close" />Unselect all</button>{/if}
     </div>
     {#if ticked && where === "archive" && me?.everything}<p class="muted fine figures-note">The figures are what a move to the Safe Bin would mean.{me?.owner ? " Nothing moves until a button is pressed." : ""}</p>{/if}
     {@render clipChip()}

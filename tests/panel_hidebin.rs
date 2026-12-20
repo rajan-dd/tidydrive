@@ -1,0 +1,232 @@
+//! Hide Safe Bin folders on Two panels: `/api/panel/{dir}?hideBin=1` leaves out a folder whose
+//! mark is "binned" (everything that was in it waits in the Safe Bin, as the Folders page says
+//! it) and a file that waits there; without the flag the answer is as before. Inside a folder
+//! that is itself in the Safe Bin nothing is left out. It narrows, never widens: the owner and
+//! a viewer of everything get the same rows, and family and a viewer of some folders are
+//! refused the route with the flag exactly as without it. It reads only. Made-up names only
+//! (file 13).
+
+mod common;
+#[path = "common/server.rs"]
+mod running;
+#[path = "common/safe.rs"]
+mod safe_kit;
+
+use common::*;
+use running::*;
+use safe_kit::*;
+use serde_json::{Value, json};
+
+fn names(panel: &Value) -> Vec<String> {
+    let mut out: Vec<String> = panel["rows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no rows in {panel}"))
+        .iter()
+        .map(|r| r["name"].as_str().unwrap().to_string())
+        .collect();
+    out.sort();
+    out
+}
+
+fn id_of(panel: &Value, name: &str) -> i64 {
+    panel["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == name)
+        .unwrap_or_else(|| panic!("no {name} in {panel}"))["id"]
+        .as_i64()
+        .unwrap()
+}
+
+/// Moves these Archive paths to the Safe Bin through the app's own Delete, as the owner.
+fn to_bin(server: &Server, owner: &str, paths: &[&str]) {
+    let things: Vec<Value> = paths
+        .iter()
+        .map(|p| json!({"place": "archive", "rel": hex_of(p.as_bytes())}))
+        .collect();
+    let plan = server.post(
+        "/api/cleanup/plan",
+        owner,
+        &json!({"ask": {"kind": "things", "things": things}, "days": 30}).to_string(),
+    );
+    assert_eq!(plan.code, 200, "{}", String::from_utf8_lossy(&plan.body));
+    let plan = plan.json();
+    let mut run = json!({"plan": plan["id"], "confirm": plan["button"]});
+    if plan["typed"] == true {
+        run["typed"] = json!("MOVE");
+    }
+    let ran = server.post("/api/cleanup/run", owner, &run.to_string());
+    assert_eq!(ran.code, 200, "{}", String::from_utf8_lossy(&ran.body));
+}
+
+#[test]
+fn hide_bin_leaves_out_what_waits_in_the_safe_bin_and_nothing_else() {
+    let place = Place::new();
+    place.put("Photos/a.jpg", &noise(1, 3000));
+    place.put("Photos/b.jpg", &noise(2, 3000));
+    place.put("Photos/Trip 2019/0.jpg", &noise(3, 3000));
+    place.put("Photos/Old/0.jpg", &noise(4, 3000));
+    place.put("Photos/Old/1.jpg", &noise(5, 3000));
+    // A folder that goes file by file: its mark becomes "binned" all the same.
+    place.put("Photos/Spare/2.jpg", &noise(6, 3000));
+    let (server, _config) = serve_env(&place, "data", "", &safety_extra(""), &[]);
+    let owner = server.login();
+    server.scan(&owner);
+    let top = server.get("/api/panel/0", &owner).json();
+    let photos = id_of(&top, "Photos");
+    let url = |flag: &str| format!("/api/panel/{photos}{flag}");
+
+    let before = server.get(&url(""), &owner);
+    assert_eq!(before.code, 200);
+    let before = before.json();
+    assert_eq!(
+        names(&before),
+        ["Old", "Spare", "Trip 2019", "a.jpg", "b.jpg"]
+    );
+
+    to_bin(
+        &server,
+        &owner,
+        &["Photos/Old", "Photos/a.jpg", "Photos/Spare/2.jpg"],
+    );
+
+    // Without the flag: every row, as before, and no new key in the answer.
+    let plain = server.get(&url(""), &owner).json();
+    assert_eq!(
+        names(&plain),
+        ["Old", "Spare", "Trip 2019", "a.jpg", "b.jpg"]
+    );
+    assert_eq!(plain["total"], 5);
+    assert!(plain.get("binHidden").is_none(), "{plain}");
+    let zero = server.get(&url("?hideBin=0"), &owner).json();
+    assert_eq!(zero, plain, "hideBin=0 is the same as no flag");
+
+    // With it: the binned folder, the folder emptied file by file and the binned file go.
+    let hidden = server.get(&url("?hideBin=1"), &owner).json();
+    assert_eq!(names(&hidden), ["Trip 2019", "b.jpg"], "{hidden}");
+    assert_eq!(hidden["total"], 2);
+    assert_eq!(hidden["binHidden"], json!({"folders": 2, "files": 1}));
+
+    // Inside a folder that is itself in the Safe Bin, nothing is left out.
+    let old = id_of(&plain, "Old");
+    let inside = server
+        .get(&format!("/api/panel/{old}?hideBin=1"), &owner)
+        .json();
+    assert_eq!(names(&inside), ["0.jpg", "1.jpg"], "{inside}");
+    assert_eq!(inside["binHidden"], json!({"folders": 0, "files": 0}));
+
+    // Every role: the same rows as the owner, or the same refusal as without the flag.
+    let tara = server.person(&owner, "Tara", "viewer", &[]);
+    let asha = server.person(&owner, "Asha", "family", &["Photos"]);
+    let neha = server.person(&owner, "Neha", "viewer", &["Photos"]);
+    let seen = server.get(&url("?hideBin=1"), &tara);
+    assert_eq!(seen.code, 200);
+    assert_eq!(
+        seen.json(),
+        hidden,
+        "a viewer of everything sees what the owner sees"
+    );
+    assert_eq!(server.get(&url(""), &tara).json(), plain);
+    for (who, cookie) in [("family", &asha), ("viewer of some", &neha)] {
+        let without = server.get(&url(""), cookie);
+        let with = server.get(&url("?hideBin=1"), cookie);
+        assert_ne!(without.code, 200, "{who}: the panel route is not theirs");
+        assert_eq!(
+            with.code, without.code,
+            "{who}: the flag gives no new reach"
+        );
+        assert_eq!(with.body, without.body, "{who}");
+    }
+
+    // It only reads: what is on the disk and in the Safe Bin is as it was.
+    assert!(place.root().join("Photos/b.jpg").exists());
+    assert!(!place.root().join("Photos/a.jpg").exists());
+    assert_eq!(server.get(&url(""), &owner).json(), plain);
+}
+
+/// The names a screen hides with the switch on: on the panel, the rows that go with
+/// `hideBin=1`; on the Folders screen, the rows it marks "binned" (a file's state, a folder's
+/// mark), which `hidebin.ts` hides.
+fn hidden_on_both(server: &Server, owner: &str, dir: i64) -> (Vec<String>, Vec<String>) {
+    let plain = server.get(&format!("/api/panel/{dir}"), owner).json();
+    let shown = names(
+        &server
+            .get(&format!("/api/panel/{dir}?hideBin=1"), owner)
+            .json(),
+    );
+    let panel: Vec<String> = names(&plain)
+        .into_iter()
+        .filter(|n| !shown.contains(n))
+        .collect();
+    let rows = server.get(&format!("/api/tree/{dir}/rows"), owner).json();
+    let mut folders: Vec<String> = rows["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["state"] == "binned" || r["roll"]["mark"] == "binned")
+        .map(|r| r["name"].as_str().unwrap().to_string())
+        .collect();
+    folders.sort();
+    (panel, folders)
+}
+
+/// Review round 2: both screens hide by one rule, today's. With hideBin=1 the panel hides
+/// exactly what the Folders screen marks binned: a folder by its mark only (a folder binned
+/// whole inside a Main folder keeps the mark "in a Main folder" and shows on both), a file by
+/// its path. A NEW file made later at a binned file's path is still treated as in the Safe Bin,
+/// by the screens and by the plans alike (they all match by path); one rule for both that tells
+/// them apart is carried to planning.
+#[test]
+fn both_screens_hide_what_the_folders_screen_marks_binned() {
+    let place = Place::new();
+    place.put("Photos/a.jpg", &noise(1, 3000));
+    place.put("Photos/b.jpg", &noise(2, 3000));
+    place.put("Photos/Trip 2019/0.jpg", &noise(3, 3000));
+    place.put("Photos/Old/0.jpg", &noise(4, 3000));
+    place.put("Photos/Spare/2.jpg", &noise(6, 3000));
+    place.put("Keep/Album/1.jpg", &noise(7, 3000));
+    place.put("Keep/notes.txt", &noise(8, 3000));
+    let (server, _config) = serve_env(&place, "data", "", &safety_extra(""), &[]);
+    let owner = server.login();
+    server.scan(&owner);
+    let top = server.get("/api/panel/0", &owner).json();
+    let (photos, keep) = (id_of(&top, "Photos"), id_of(&top, "Keep"));
+    let main = server.post(
+        "/api/main/set",
+        &owner,
+        &json!({"dir": keep, "main": true}).to_string(),
+    );
+    assert_eq!(main.code, 200, "{}", String::from_utf8_lossy(&main.body));
+    to_bin(
+        &server,
+        &owner,
+        &[
+            "Photos/Old",
+            "Photos/a.jpg",
+            "Photos/Spare/2.jpg",
+            "Keep/Album",
+        ],
+    );
+
+    let (panel, folders) = hidden_on_both(&server, &owner, photos);
+    assert_eq!(panel, ["Old", "Spare", "a.jpg"]);
+    assert_eq!(panel, folders, "the same rows on both screens");
+    let (panel, folders) = hidden_on_both(&server, &owner, keep);
+    assert!(
+        panel.is_empty(),
+        "a binned folder inside a Main folder shows: {panel:?}"
+    );
+    assert_eq!(panel, folders);
+
+    // A new a.jpg where the binned one was, then a scan: still "in the Safe Bin" on both
+    // screens, as the plans say too (carried to planning).
+    place.put("Photos/a.jpg", &noise(11, 2000));
+    server.scan_when_free(&owner);
+    let (panel, folders) = hidden_on_both(&server, &owner, photos);
+    assert!(panel.contains(&"a.jpg".to_string()), "{panel:?}");
+    assert_eq!(
+        panel, folders,
+        "the same rows on both screens after the scan"
+    );
+}

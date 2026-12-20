@@ -149,6 +149,12 @@ export function phaseWords(phase: string): string {
   return STEPS[phase] ?? "Working";
 }
 
+/** The head of a Copy's or a Merge's scan line: while the scan waits in the nightly pause it says
+ *  until when (`pausedUntil` as /api/progress gives it, "HH:MM"); else the step it is on. */
+export function scanHead(phase: string, pausedUntil: string | null | undefined): string {
+  return pausedUntil ? `Paused for the night until ${pausedUntil}` : phaseWords(phase);
+}
+
 /** What the scan is doing, in words. */
 export function scanWords(p: Progress): string {
   if (p.state === "never") return "No scan has run yet.";

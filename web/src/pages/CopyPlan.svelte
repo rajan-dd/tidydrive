@@ -1,10 +1,10 @@
 <script lang="ts">
   import { key, match } from "../keytable";
-  import { get, problemText, send, type CopyJob, type CopyPlanAnswer, type MainChoice, type Me } from "../api";
+  import { get, problemText, send, type CopyJob, type CopyPlanAnswer, type MainChoice, type Me, type Progress } from "../api";
   import { copying, ended, follow, lineWords, STEP_WORDS, stepsOf, stopWaiting } from "../copyjob.svelte";
   import { countingWords, endTone, jobHeading, jobStatus, noMainWords, renameStep, stepAt } from "../copywords";
   import { reveal } from "../dialogs";
-  import { count, dateWords, phaseWords, plural, said, size } from "../words";
+  import { count, dateWords, plural, said, scanHead, size } from "../words";
   import Icon from "./Icon.svelte";
   import Mark from "./Mark.svelte";
 
@@ -207,7 +207,26 @@
   const steps = $derived(job ? stepsOf(job) : []);
   const at = $derived(job ? stepAt(job, steps) : -1);
   const scanning = $derived(job && job.step === "scan" && job.state === "running" ? (job.scan ?? null) : null);
-  const reading = $derived(!!scanning && ["partial", "full"].includes(scanning.phase));
+  // The job's scan does not say whether it waits in the nightly pause; the scan's progress does.
+  // App.svelte polls /api/progress too, but keeps it to itself; this small poll runs only while
+  // this dialog shows a scan, so no shared store is added for it in a hotfix.
+  let pausedUntil = $state<string | null>(null);
+  const scanOn = $derived(!!scanning);
+  $effect(() => {
+    if (!scanOn) {
+      pausedUntil = null;
+      return;
+    }
+    let late = false;
+    const look = () => void get<Progress>("/api/progress", true).then((p) => { if (!late) pausedUntil = p.pausedUntil; }, () => {});
+    look();
+    const t = setInterval(look, 5000);
+    return () => {
+      late = true;
+      clearInterval(t);
+    };
+  });
+  const reading = $derived(!!scanning && !pausedUntil && ["partial", "full"].includes(scanning.phase));
   const share = $derived(job && job.bytes > 0 ? Math.min(1, job.doneBytes / job.bytes) : job && job.files > 0 ? Math.min(1, job.doneFiles / job.files) : 0);
   const title = $derived(merge ? "Merge · join two folders into one" : "Copy into a Main folder");
 </script>
@@ -410,7 +429,7 @@
         {/if}
         {#if scanning}
           <div class="scan" role="status">
-            <span><b>{phaseWords(scanning.phase)}</b>{reading ? ` · ${plural(scanning.filesLeft, "file", "files")} left to read` : ""}</span>
+            <span><b>{scanHead(scanning.phase, pausedUntil)}</b>{reading ? ` · ${plural(scanning.filesLeft, "file", "files")} left to read` : ""}</span>
             <span class="fine muted">{scanning.some ? `The scan lists only the folders of this ${job.kind === "merge" ? "merge" : "copy"}, and reads only new files. A scan of the whole Archive follows when the work is over.` : "The scan lists the whole Archive, but reads only new and changed files."}</span>
           </div>
         {/if}
