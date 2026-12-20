@@ -4,7 +4,7 @@
   import Chip from "./Chip.svelte";
   import Icon from "./Icon.svelte";
   import Sureness from "./Sureness.svelte";
-  import PathText from "./PathText.svelte";
+  import PathPair from "./PathPair.svelte";
 
   // With `pick`, choosing a row shows it beside the list instead of leaving the list.
   let { finding, pick, on = false }: { finding: Finding; pick?: (id: number) => boolean; on?: boolean } = $props();
@@ -14,11 +14,7 @@
   <a href={`#/finding/${finding.id}`} aria-current={on ? "true" : undefined} onclick={(e) => { if (pick?.(finding.id)) e.preventDefault(); }}>
     <span class={["badge", finding.kind]}><Icon name={finding.kind} /></span>
     <span class="what">
-      <span class="lines">
-        <PathText path={finding.other ?? "Another place"} />
-        <span class="muted">{isCopyOf(finding)}</span>
-        <PathText path={finding.keep ?? "a kept place"} />
-      </span>
+      <span class="lines"><PathPair a={finding.other ?? "Another place"} b={finding.keep ?? "a kept place"} joiner={isCopyOf(finding)} /></span>
       <span class="chips">
         <span class="muted">{finding.kind === "folder" ? "Folder" : "File"}, {amount(finding)} each</span>
         {#if !finding.guard}<Sureness confidence={finding.confidence} />{/if}

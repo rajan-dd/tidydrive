@@ -24,6 +24,8 @@
   --leave-soft: light-dark(#f4ebf9, #38264a);
   --keep: light-dark(#1b6a36, #7fd89a);
   --keep-soft: light-dark(#e3f4e8, #17371f);
+  --pair-a: light-dark(#2b5cb8, #8db4f5);
+  --pair-b: light-dark(#b0480a, #f2a46b);
   --extra: light-dark(#8a4a08, #f2b873);
   --extra-soft: light-dark(#fdf0dd, #40290f);
   --check: light-dark(#8a4a08, #f2b873);
@@ -59,6 +61,22 @@ ul { padding-left: 1.2rem; }
 .muted { color: var(--muted); }
 .path, .hash { overflow-wrap: anywhere; }
 .path .above { color: var(--muted); }
+/* "X is an exact copy of Y": two blocks, the joiner between on its own line. A is a solid bar and a square tag, B a dashed bar and a round tag. */
+.pair { display: flex; flex-direction: column; gap: 0.15rem; min-width: 0; white-space: normal; }
+.pp { display: flex; align-items: baseline; gap: 0.5rem; min-width: 0; padding: 0.1rem 0 0.1rem 0.6rem; border-left: 4px solid var(--pair-a); border-radius: 2px; }
+.pp-b { border-left-style: dashed; border-left-color: var(--pair-b); }
+.pp-tag { flex: none; display: inline-grid; place-items: center; width: 1.2rem; height: 1.2rem; border: 1.5px solid var(--pair-a); border-radius: 3px; color: var(--pair-a); font-size: 0.7rem; font-weight: 700; line-height: 1; }
+.pp-b .pp-tag { border-color: var(--pair-b); color: var(--pair-b); border-radius: 50%; }
+/* A word never breaks: a line wraps after a "/" or at a space. Only one word wider than its whole line is cut with "…" in the list, or scrolls inside its block on the finding's page; the full path is the tooltip. */
+.pp-text { min-width: 0; overflow-wrap: normal; word-break: normal; }
+.pp-text .nm { white-space: nowrap; }
+.summary .pp-text { overflow-x: auto; text-overflow: ellipsis; }
+/* The same rule for a path in a copy card: a word never breaks; one wider than the line is cut with "…" and scrolls. */
+.path.kw { display: block; overflow-wrap: normal; word-break: normal; overflow-x: auto; text-overflow: ellipsis; }
+.path.kw .nm { white-space: nowrap; }
+.path.kw.kept { display: inline-block; max-width: 100%; vertical-align: bottom; }
+.pp-joiner { font-size: 0.82rem; padding-left: 0.6rem; margin-left: 4px; }
+.finding .pair .pp-text { overflow: hidden; text-overflow: ellipsis; }
 .hash { font-family: ui-monospace, monospace; font-size: 0.85rem; white-space: pre-wrap; }
 .offscreen { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 textarea.offscreen { position: fixed; top: 0; left: 0; }
@@ -694,7 +712,7 @@ main .lead { display: none; }
 .finding.on a { background: var(--accent-soft); box-shadow: inset 4px 0 0 var(--accent); }
 .finding .badge { width: 1.5rem; height: 1.5rem; border-radius: 6px; background: transparent; color: var(--muted); }
 .finding .what { display: flex; align-items: center; gap: 0.6rem; min-width: 0; }
-.finding .lines { display: block; flex: 1 1 0; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.finding .lines { display: block; flex: 1 1 0; min-width: 0; white-space: normal; overflow: hidden; }
 .finding .chips { flex: none; flex-wrap: nowrap; margin: 0; font-size: 0.82rem; white-space: nowrap; }
 .finding .frees { display: flex; align-items: baseline; justify-content: flex-end; gap: 0.5rem; min-width: 6.5rem; }
 .finding .frees strong { font-size: 1rem; }

@@ -7,6 +7,8 @@
   import Icon, { type IconName } from "./Icon.svelte";
   import Loading from "./Loading.svelte";
   import Notice from "./Notice.svelte";
+  import PathPair from "./PathPair.svelte";
+  import PathWords from "./PathWords.svelte";
   import PathText from "./PathText.svelte";
   import Sureness from "./Sureness.svelte";
   import ProtectDialog from "./ProtectDialog.svelte";
@@ -75,11 +77,7 @@
   <section class="card summary">
     <span class={["badge", "large", finding.kind]}><Icon name={finding.kind} /></span>
     <div>
-      <h1>
-        <PathText path={finding.other ?? "Another place"} />
-        <span class="muted">{isCopyOf(finding)}</span>
-        <PathText path={finding.keep ?? "a kept place"} />
-      </h1>
+      <h1><PathPair a={finding.other ?? "Another place"} b={finding.keep ?? "a kept place"} joiner={isCopyOf(finding)} /></h1>
       <p class="muted">
         {finding.kind === "folder" ? "Folder" : "File"}, {amount(finding)} each,
         {plural(finding.members, "copy", "copies")} in all
@@ -102,7 +100,7 @@
       {:else if finding.guard === "both"}
         <Icon name="both" /><span><b>Both stay.</b> {finding.reason}</span>
       {:else}
-        <Icon name="check" /><span>Suggested to keep: <b class="path">{finding.keep}</b>. {finding.reason}</span>
+        <Icon name="check" /><span>Suggested to keep: <b class="path kw kept" title={finding.keep} tabindex="-1"><PathWords text={finding.keep ?? ""} /></b>. {finding.reason}</span>
       {/if}
       <Sureness confidence={finding.guard ? "" : finding.confidence} />
     </p>
@@ -115,7 +113,7 @@
     {#each finding.list as copy (copy.item)}
       <li class={["card", "copy", copy.bin ? "binned" : tone(copy)]} data-row tabindex="-1">
         <div class="what">
-          <PathText path={copy.path} />
+          <PathText path={copy.path} words />
           <p class="muted">
             {size(copy.size)}{copy.files > 1 ? `, ${plural(copy.files, "file", "files")}` : ""}, modified
             {when(copy.modified)}
