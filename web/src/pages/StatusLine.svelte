@@ -3,10 +3,13 @@
   import type { Panels } from "../panels.svelte";
   import { places } from "../places.svelte";
   import { count, place } from "../words";
+  import { panelsLine } from "../foldstatus";
   import Icon from "./Icon.svelte";
 
   // One line under both panels: how the two sides relate. Long sentences are cut; More shows all.
-  let { p }: { p: Panels } = $props();
+  // `note`: Hide Safe Bin folders' "Ticks were cleared…", or why it cannot hide here; said
+  // before the sentence about the two sides, never instead of it.
+  let { p, note = "" }: { p: Panels; note?: string } = $props();
 
   let compared = $state<Compared | null>(null);
   let open = $state(false);
@@ -53,13 +56,14 @@
     if (s === 0) return `${a} and ${b} have nothing in common.`;
     return `${count(s)} of ${count(na)} files in ${a} are also in ${b}`;
   });
+  const line = $derived(panelsLine(note, sentence));
 </script>
 
 <div class={["status-line", open && "open"]}>
   <Icon name="info" />
-  <p class="path" role="status" aria-live="polite" title={sentence}>{sentence}</p>
+  <p class="path" role="status" aria-live="polite" title={line}>{line}</p>
   <span class="legend"><Icon name="one" />only copy</span>
-  {#if sentence.length > 60}
+  {#if line.length > 60}
     <button class="bare-more" aria-expanded={open} onclick={() => (open = !open)}>{open ? "Less" : "More"}</button>
   {/if}
 </div>

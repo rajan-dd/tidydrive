@@ -15,7 +15,7 @@
   import StatusLine from "./StatusLine.svelte";
   import Palette, { type Command } from "./Palette.svelte";
   import Panel from "./Panel.svelte";
-  import ViewBar from "./ViewBar.svelte";
+  import { useBar } from "../barctl.svelte";
   import { CLEARED, clearsTicks, noteKey, panelsHideWhy, readHide, writeHide } from "../hidebin";
   import { selection } from "../selection.svelte";
   import { dragOf, dropped, menuSpec, type PageCtx, type RowTarget } from "../fileacts";
@@ -70,6 +70,27 @@
   $effect(() => {
     if (hideNote && noteKey(selection.version, hereNow) !== noteAt) hideNote = "";
   });
+  // Unselect all and Hide Safe Bin folders sit in the top bar (item 16). A press on the greyed
+  // toggle says why, in the status line under the panels.
+  $effect(() =>
+    useBar({
+      hide: me
+        ? {
+            get on() {
+              return hideBin;
+            },
+            get why() {
+              return hideWhyHere;
+            },
+            set: setHide,
+            explain: () => {
+              hideNote = hideWhyHere;
+              noteAt = noteKey(selection.version, hereNow);
+            },
+          }
+        : null,
+    }),
+  );
   // Merge: the folder on the active side goes into the folder opposite, which stays.
   let merging = $state<{ keep: number; goes: number; side: 0 | 1 } | null>(null);
   const mayMerge = $derived(!!me && me.role !== "viewer");
@@ -282,26 +303,19 @@
 
 <div class="panels-page">
   <h1 class="offscreen">{byFolder ? "By folder" : "Two panels"}</h1>
-  {#snippet bar()}<ViewBar hide={hideBin} setHide={me ? setHide : undefined} why={hideWhyHere} note={hideNote} />{/snippet}
   {#if narrow}
-    <!-- On a phone the switch sits in the row of the pager dots, so the list loses no height. -->
-    <div class="pager-row">
-      <div class="pager" role="tablist" aria-label="Panels">
-        {#each [0, 1] as const as n (n)}
-          <button role="tab" class={["dot-button", p.active === n && "on"]} aria-selected={p.active === n} aria-label={`Panel ${n + 1}`} onclick={() => (p.active = n)}></button>
-        {/each}
-      </div>
-      {@render bar()}
+    <div class="pager" role="tablist" aria-label="Panels">
+      {#each [0, 1] as const as n (n)}
+        <button role="tab" class={["dot-button", p.active === n && "on"]} aria-selected={p.active === n} aria-label={`Panel ${n + 1}`} onclick={() => (p.active = n)}></button>
+      {/each}
     </div>
-  {:else}
-    {@render bar()}
   {/if}
   <div class={["two", narrow && "one-at-a-time"]}>
     {#if !narrow || p.active === 0}<Panel {p} i={0} counts={byFolder} {hideBin} {menuFor} {dragFor} {dropTo} />{/if}
     <Gap {p} search={() => (palette = true)} {help} merge={mayMerge && !byFolder ? merge : undefined} />
     {#if !narrow || p.active === 1}<Panel {p} i={1} counts={byFolder} labels={byFolder} {hideBin} {menuFor} {dragFor} {dropTo} />{/if}
   </div>
-  <StatusLine {p} />
+  <StatusLine {p} note={hideNote} />
   <ActionBar {me} paste={pasteIt} acted={() => p.reload()} tools={mayChange ? fileTools : me?.owner && side.place.startsWith("drive:") ? deleteTool : undefined} />
 </div>
 
@@ -312,8 +326,3 @@
 {#if palette}
   <Palette {commands} {found} close={() => (palette = false)} />
 {/if}
-
-<style>
-  .pager-row { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
-  .pager-row .pager { margin: 0; }
-</style>

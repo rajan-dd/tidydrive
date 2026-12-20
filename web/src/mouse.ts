@@ -20,6 +20,7 @@ export const MOUSE: readonly MouseRow[] = [
   { mouse: "Point at an icon button", touch: null, what: "Its name and its key show", parts: ["everywhere"] },
   { mouse: "Point at ? in the top bar", touch: null, what: "What this page is for", parts: ["everywhere"] },
   { mouse: "Click the shield line in the top bar", touch: "Tap the shield line in the top bar", what: "Open the Safe Bin", parts: ["everywhere"] },
+  { mouse: "Click the warning sign in the top bar", touch: "Tap the warning sign in the top bar", what: "Open the Safe Bin: a kept copy was lost, or an item is held to look at; pointing at it says which", parts: ["everywhere"] },
   { mouse: "Click Drives in the top bar", touch: "Tap Drives in the top bar", what: "Open the Drives page; it shows while a USB drive is connected", parts: ["everywhere"] },
   { mouse: "Click … in a long path", touch: "Tap … in a long path", what: "Show the folders in between; pick one to go there", parts: ["everywhere"] },
   { mouse: "Click a folder in a path", touch: "Tap a folder in a path", what: "Go to that folder", parts: ["everywhere"] },
@@ -78,7 +79,9 @@ export const MOUSE: readonly MouseRow[] = [
   { mouse: "Click Merge on the middle rail", touch: "Tap Merge between the panels", what: "Join this side's folder into the one opposite; you see the Plan first", parts: ["panels"], who: "changes" },
   { mouse: "Click ? on the middle rail", touch: "Tap ? between the panels", what: "What the badges and words of the panels mean", parts: ["panels"] },
   { mouse: "Click a command or a name in Commands and names", touch: "Tap a command or a name in Commands and names", what: "Run it, or open it", parts: ["panels", "folders"] },
-  { mouse: "Click Unselect all", touch: "Tap Unselect all", what: "Unselect all: untick everything that is ticked", parts: ["panels", "folders"] },
+  { mouse: "Click Unselect all (the × in the top bar, or in the bar below)", touch: "Tap Unselect all in the bar below", what: "Unselect all: untick everything that is ticked", parts: ["panels", "folders"] },
+  { mouse: "Click Hide Safe Bin folders (the bin) in the top bar", touch: "Tap Hide Safe Bin folders (the bin) in the top bar", what: "Hide the folders and files that wait in the Safe Bin, or show them again; only this screen changes", parts: ["panels", "folders"] },
+  { mouse: "Click Panel on the right (the i) in the top bar", touch: null, what: "Hide the panel on the right, so the tree and the list get its room; again to show it", parts: ["folders"] },
 
   // ---- Preview ----
   { mouse: "Click the picture", touch: "Tap the picture", what: "Real size, or fit to the pane again", parts: ["preview"] },

@@ -103,6 +103,17 @@ header nav a[aria-current="page"] { background: var(--accent-soft); color: var(-
 @keyframes chip-in { from { opacity: 0; transform: translateY(-3px); } }
 .drives-chip:hover, .drives-chip[aria-current="page"] { background: var(--accent-soft); }
 @media (max-width: 940px) { .drives-chip span { display: none; } .drives-chip { padding: 0.3rem 0.45rem; } }
+/* A kept copy lost, or an item held in the Safe Bin: a small sign with the count in the bar; its
+   words are its tooltip and its name (item 16; it was a red line as wide as 26rem). */
+.warn-chip { display: inline-flex; align-items: center; justify-content: center; gap: 0.3rem; flex: none; min-height: 2.3rem; min-width: 2.3rem; padding: 0 0.55rem; border-radius: 9px; background: var(--danger-soft); color: var(--danger); font-weight: 750; font-size: 0.88rem; font-variant-numeric: tabular-nums; text-decoration: none; white-space: nowrap; }
+.warn-chip { position: relative; }
+.warn-chip:hover { box-shadow: inset 0 0 0 1.5px var(--danger); }
+/* Its words in the bar's own dark tooltip, at once on hover and on keyboard focus (review round 1). */
+.warn-chip::after { display: none; }
+.warn-chip:hover::after, .warn-chip:focus-visible::after { content: attr(data-tip); position: absolute; top: calc(100% + 0.4rem); right: 0; z-index: 9; display: block; width: max-content; max-width: min(24rem, 80vw); padding: 0.45rem 0.65rem; border-radius: 8px; background: var(--ink); color: var(--card); font: 600 0.82rem/1.4 system-ui, sans-serif; text-align: left; white-space: normal; pointer-events: none; }
+@media (max-width: 940px) { .warn-chip { min-height: 2.75rem; min-width: 2.75rem; } }
+@media (max-width: 760px) { .warn-chip:hover::after, .warn-chip:focus-visible::after { position: fixed; top: 3.7rem; left: 0.75rem; right: 0.75rem; width: auto; max-width: none; } }
+
 .pill.busy { background: var(--accent-soft); color: var(--accent); }
 .pill.busy::before { content: ""; width: 0.55rem; height: 0.55rem; border-radius: 50%; background: currentColor; animation: pulse 1.6s ease-in-out infinite; }
 .narrow-only { display: none; }
@@ -947,3 +958,23 @@ button.ib[aria-pressed="true"] { background: var(--accent-soft); color: var(--ac
 .prow.cut, .tr.cut, .row.cut { opacity: 0.5; }
 /* A folder a drag may be dropped on lights up with the accent; a drop never acts alone: it opens the dialog. */
 .drop-on { outline: 2px solid var(--accent); outline-offset: -2px; background: var(--accent-soft) !important; }
+
+/* A phone's top bar with the page's controls, a drive or a scan in it: the brand keeps its logo
+   and its word goes (still the link's name), so Log out always shows and nothing scrolls
+   sideways (review round 1). The shield line keeps room for its icon. */
+@media (max-width: 760px) {
+  header:has(.hide-bin, .drives-chip, .pill) .brand-word { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  header .safety { flex: 0 1 auto; min-width: 2.75rem; min-height: 2.75rem; justify-content: center; }
+  header .pill { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+}
+
+/* The green line on a desktop: its first words show whole, the rest shortens first; where the bar
+   is full with a drive, the tab icons give way before the words (review round 1). */
+@media (min-width: 1251px) {
+  header .safety { min-width: min-content; }
+  header .safety > span { display: flex; flex: 1 1 auto; min-width: 0; }
+  header .safety .first { flex: none; }
+  header .safety .rest { flex: 1 1 0; width: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: pre; }
+}
+@media (min-width: 941px) and (max-width: 1400px) { header:has(.drives-chip) nav .icon { display: none; } }
+@media (max-width: 1250px) and (min-width: 941px) { header .safety { flex: none; } }

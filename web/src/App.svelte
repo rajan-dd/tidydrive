@@ -23,6 +23,8 @@
   import Trust from "./pages/Trust.svelte";
   import TwoPanels from "./pages/TwoPanels.svelte";
   import TrustTest from "./pages/TrustTest.svelte";
+  import ViewBar from "./pages/ViewBar.svelte";
+  import { greenWords, warnChip } from "./topbar";
   import { HELP_EVENT, onKey } from "./keys";
   import { key, tip } from "./keytable";
   import { partOf } from "./help";
@@ -52,6 +54,8 @@
   let me = $state<Me | null>(null);
   let line = $state<SafetyLine | null>(null);
   const tabs = $derived(me && !me.owner ? FAMILY_TABS : OWNER_TABS);
+  /** A kept copy lost, or an item held: the line in the bar is a warning sign (item 16). */
+  const warn = $derived(warnChip(line));
 
   let hash = $state(location.hash.slice(2));
   let progress = $state<Progress | null>(null);
@@ -240,7 +244,7 @@
       <rect class="one" x="7" y="7" width="13" height="13" rx="2.5" />
       <rect class="two" x="12" y="12" width="13" height="13" rx="2.5" />
     </svg>
-    TidyDrive
+    <span class="brand-word">TidyDrive</span>
   </a>
   <nav aria-label="Pages">
     {#each tabs as t (t.at)}
@@ -251,9 +255,14 @@
   {#if drives > 0}
     <a class="drives-chip" href="#/drives" aria-current={parts[0] === "drives" ? "page" : undefined} title="USB drives connected to the server"><Icon name="drive" /><span>Drives · {drives}</span></a>
   {/if}
-  {#if line && line.items > 0}
-    <a class={["safety", line.keepers_missing || line.held ? "bad" : "good"]} href="#/safebin" title={line.text}><Icon name="shield" /><span>{line.text}</span></a>
+  {#if warn}
+    <!-- Something in the Safe Bin needs a look: a small sign with the count, its words in the tooltip (item 16). -->
+    <a class="warn-chip" href={warn.href} data-tip={warn.words} aria-label={warn.label}><Icon name="warn" /><span>{warn.count}</span></a>
+  {:else if line && line.items > 0}
+    {@const g = greenWords(line.text)}
+    <a class={["safety", "good"]} href="#/safebin" title={line.text}><Icon name="shield" /><span><span class="first">{g.first}</span><span class="rest">{g.rest}</span></span></a>
   {/if}
+  <ViewBar />
   <button class="quiet small bar-button" data-key={key("help")} data-tip={help ? `${help} ${tip("help", "Keys and mouse")}` : tip("help", "Keys and mouse")} aria-label={help ? `Keys and mouse. About this page: ${help}` : "Keys and mouse"} aria-haspopup="dialog" aria-expanded={!!keysHelp} onpointerenter={readHelp} onfocus={readHelp} onclick={openHelp}><Icon name="help" /></button>
   <button class="quiet small bar-button" data-key={key("logout")} data-tip={tip("logout")} aria-label="Log out" onclick={logOut}><Icon name="out" /></button>
 </header>

@@ -2,7 +2,7 @@
   import { aria, key, match, tip, keyWords } from "../keytable";
   import { get, placeQuery, problemText, send, type PlaceList, type PlaceRow, type PlaceTree, type CopyJob, type CopyPlanAnswer, type MainPreview, type MainSet, type MarkWord, type Me, type MoveOutcome, type PersonNote, type Proof, type Roll, type TreeAnswer, type TreeFile, type TreeNode, type TreeRow, type TreeRows } from "../api";
   import { light, lightNames } from "../live";
-  import { count, dateWords, folderSaid, markName, place, plural, said, size } from "../words";
+  import { count, dateWords, folderSaid, markName, place, plural, said as saidOf, size } from "../words";
   import { copying, ended, pickUp, statusWords } from "../copyjob.svelte";
   import CopyPlan from "./CopyPlan.svelte";
   import Crumbs from "./Crumbs.svelte";
@@ -28,7 +28,9 @@
   import { NOT_ARCHIVE } from "../rowmenu";
   import { bringsFiles, fromDrop, uploads, type Picked } from "../upload.svelte";
   import { CLEARED, clearsTicks, hiddenWords, hidesNode, hideWhy, noteKey, readHide, splitRows, writeHide } from "../hidebin";
-  import ViewBar from "./ViewBar.svelte";
+  import { useBar } from "../barctl.svelte";
+  import { statusIdle, statusSays } from "../foldstatus";
+  import { paneShown, paneWhy, readPane, writePane } from "../topbar";
 
   // The first screen: the tree with one mark for each folder on the left, what is in the folder
   // in the middle, and the proof on the right. One line at the bottom says what just happened
@@ -64,6 +66,12 @@
   let problem = $state("");
   let message = $state("");
   let messageBad = $state(false);
+  /** When the message, the Hide Safe Bin folders note and merge picking were said: the newest
+   *  of them shows in the status line (foldstatus.ts). */
+  let saidSeq = 0;
+  let messageAt = $state(0);
+  let hideSaidAt = $state(0);
+  let pickingAt = $state(0);
   let undo = $state<{ dir: number; was: string; name: string; main: boolean } | null>(null);
   let putBack = $state<{ batch: string; name: string } | null>(null);
   let decide = $state<{ node: TreeNode; top: number; left: number; preview: MainPreview | null; busy: boolean } | null>(null);
@@ -524,6 +532,9 @@
   function say(text: string, bad = false) {
     message = text;
     messageBad = bad;
+    messageAt = ++saidSeq;
+    // The newest wins: a Hide Safe Bin folders note said before this goes (review round 1).
+    hideNote = "";
   }
 
   async function makeMain(n: TreeNode) {
@@ -535,7 +546,7 @@
       undo = { dir: n.id, was: r.was, name: r.name, main: true };
       putBack = null;
       const changed = r.changes.length;
-      say(`${r.name} is now a Main folder. Nothing has moved.${changed ? ` ${plural(changed, "folder", "folders")} changed, lit on the left.` : ""}${r.twin ? ` ${said(r.twin)} is not one any more.` : ""}`);
+      say(`${r.name} is now a Main folder. Nothing has moved.${changed ? ` ${plural(changed, "folder", "folders")} changed, lit on the left.` : ""}${r.twin ? ` ${saidOf(r.twin)} is not one any more.` : ""}`);
       await again([n.id, ...r.changes.map((c) => c.id)]);
     } catch (e) {
       if (decide) decide.busy = false;
@@ -714,7 +725,7 @@
   function driveWords(r: PlaceRow): string {
     if (r.kind === "link") return "a shortcut (link): not followed";
     if (r.kind === "other") return "not a file TidyDrive opens";
-    if (r.note === "in the Archive") return r.where ? `in the Archive: ${said(r.where)}` : "in the Archive";
+    if (r.note === "in the Archive") return r.where ? `in the Archive: ${saidOf(r.where)}` : "in the Archive";
     return r.note ?? "";
   }
 
@@ -785,6 +796,7 @@
     if (clearsTicks(on, selection.place, selection.count)) {
       selection.clear();
       hideNote = CLEARED;
+      hideSaidAt = ++saidSeq;
       noteAt = noteKey(selection.version, hereNow);
     }
   }
@@ -792,7 +804,84 @@
     if (hideNote && noteKey(selection.version, hereNow) !== noteAt) hideNote = "";
   });
   const hideWhyHere = $derived(hideWhy(onDrive ? (placeId ?? "drive") : "archive", false));
+  /** A press on the greyed toggle says why, in the status line, until the next tick or folder. */
+  function explainHide() {
+    hideNote = hideWhyHere;
+    hideSaidAt = ++saidSeq;
+    noteAt = noteKey(selection.version, hereNow);
+  }
+  // The start of merge picking is newer than any note: its instruction shows.
+  $effect(() => {
+    if (!picking) return;
+    pickingAt = ++saidSeq;
+    hideNote = "";
+  });
+
+  // The panel on the right (section 3) can be switched off; the tree and the list take its
+  // room. Kept per person in this browser; on as before. It shows while two folders are chosen
+  // for a merge, whose Merge button is there.
+  // svelte-ignore state_referenced_locally
+  let paneOn = $state(readPane(me));
+  function setPane(on: boolean) {
+    paneOn = on;
+    writePane(me, on);
+  }
+  /** Switched off, the panel still shows while a file is pressed (its details and preview are
+   *  there) or two folders are chosen for a merge (its Merge button is there). */
+  const paneWhyNow = $derived(paneWhy(!!pair, !!file || !!driveFile));
+  const paneVisible = $derived(paneShown(paneOn, paneWhyNow !== ""));
+  /** The switch is offered only where the panel sits beside the lists. */
+  const widePane = matchMedia("(min-width: 1181px)");
+  let wide = $state(widePane.matches);
+  $effect(() => {
+    const changed = () => (wide = widePane.matches);
+    widePane.addEventListener("change", changed);
+    return () => widePane.removeEventListener("change", changed);
+  });
+
+  // Unselect all, Hide Safe Bin folders and the panel switch sit in the top bar (item 16).
+  $effect(() =>
+    useBar({
+      hide: {
+        get on() {
+          return hideBin;
+        },
+        get why() {
+          return hideWhyHere;
+        },
+        set: setHide,
+        explain: explainHide,
+      },
+      pane: {
+        get on() {
+          return paneOn;
+        },
+        get why() {
+          return paneWhyNow;
+        },
+        set: setPane,
+      },
+    }),
+  );
   let showAllOnly = $state(false);
+
+  // ---- The status line: something to say, or no room at all (item 16) ----
+  const said = $derived(
+    statusSays({
+      note: hideNote,
+      message,
+      bad: messageBad,
+      drive: onDrive ? { name: driveName, writable: !!drive?.writable, fileShown: !!driveFile } : null,
+      picking: picking && cur ? cur.name : null,
+      wholeCopyAt: target && currentId !== target.id ? target.said : null,
+      viewerOf: viewer ? me.ownerName : null,
+      noteAt: hideSaidAt,
+      messageAt,
+      pickingAt,
+    }),
+  );
+  const saidKey = $derived(JSON.stringify(said));
+  const idle = $derived(statusIdle(said, { next: !!summary?.next && !viewer && !onDrive, running: !!running && !copyFor, undo: !!undo, putBack: !!putBack, target: !!target }));
 
   /** Every file, as the other screens count them: the roll-up keeps the empty ones apart. */
   function filesOf(r: Roll): number {
@@ -885,9 +974,7 @@
   </div>
 {/each}
 
-<ViewBar hide={hideBin} {setHide} why={hideWhyHere} note={hideNote} />
-
-<div class={["fold-page", dir === null && !onDrive ? "at-tree" : "at-folder"]}>
+<div class={["fold-page", dir === null && !onDrive ? "at-tree" : "at-folder", !paneVisible && "no-detail"]}>
   <section class="pane tree-pane" aria-label="Folders">
     <div class="ph">
       <div class="seg" role="group" aria-label="Show">
@@ -1080,9 +1167,9 @@
         <div class="ban">
           <span class="big"><Mark name="whole" /></span>
           <div>
-            <h2>Everything here is also kept in {proof.counterpart ? proof.counterpart.said : said(r.chiefMain ?? "a Main folder")}</h2>
+            <h2>Everything here is also kept in {proof.counterpart ? proof.counterpart.said : saidOf(r.chiefMain ?? "a Main folder")}</h2>
             <p>All {count(r.files)} files are identical, checked by content. You do not need to go through them one by one.</p>
-            {#if current.topOfCopy}<p>The copy starts higher up, at <b>{said(current.topOfCopy.path)}</b>.</p>{/if}
+            {#if current.topOfCopy}<p>The copy starts higher up, at <b>{saidOf(current.topOfCopy.path)}</b>.</p>{/if}
             <div class="btns left">
               {#if current.topOfCopy}<button class="ib sm" onclick={() => go(current.topOfCopy!.id)}><Icon name="back" />Go to the top of this copy</button>{/if}
               {#if proof.counterpart && me.everything}<button class="ib sm" onclick={sideBySide}><Icon name="both" />See both side by side</button>{/if}
@@ -1093,7 +1180,7 @@
         <div class="ban">
           <span class="big"><Mark name="part" /></span>
           <div>
-            <h2>{plural(r.only, "file exists", "files exist")} only here. The other {count(r.copies)} {r.chiefMain && r.inMain === r.copies ? `are also kept in ${said(r.chiefMain)}` : r.chiefMain && r.inMain > 0 ? `have copies elsewhere, ${count(r.inMain)} of them in ${said(r.chiefMain)}` : "have copies elsewhere"}{r.empty ? `; ${plural(r.empty, "file is", "files are")} empty` : ""}.</h2>
+            <h2>{plural(r.only, "file exists", "files exist")} only here. The other {count(r.copies)} {r.chiefMain && r.inMain === r.copies ? `are also kept in ${saidOf(r.chiefMain)}` : r.chiefMain && r.inMain > 0 ? `have copies elsewhere, ${count(r.inMain)} of them in ${saidOf(r.chiefMain)}` : "have copies elsewhere"}{r.empty ? `; ${plural(r.empty, "file is", "files are")} empty` : ""}.</h2>
             <p>{r.only === 1 ? "The one that is only here stays where it is" : `The ${count(r.only)} that are only here stay where they are`}, whatever you do with the rest.</p>
             {#if gather}<div class="btns left"><button class="ib sm pri" onclick={() => (copyFor = { kind: "gather", dir: gather.id, other: gather.intoDir, job: null })}><Icon name="gather" />Copy {gather.files === 1 ? "the one file" : `the ${count(gather.files)} files`} that are not in a Main folder{gather.into ? ` into ${place(gather.into).split(" > ").at(-1)}` : ""}…</button></div>{/if}
           </div>
@@ -1219,7 +1306,7 @@
             {#if f.kind === "file"}<dt>Size</dt><dd>{size(f.size)}</dd>{/if}
             <dt>Changed</dt><dd>{dateWords(f.modified)}</dd>
             {#if f.kind !== "file"}<dt>What it is</dt><dd>{driveWords(f)}</dd>{/if}
-            {#if f.note}<dt>Archive</dt><dd>{f.note === "new" ? "Not in the Archive, as of the drive's last scan." : f.where ? `In the Archive: ${said(f.where)}` : "In the Archive."}</dd>{/if}
+            {#if f.note}<dt>Archive</dt><dd>{f.note === "new" ? "Not in the Archive, as of the drive's last scan." : f.where ? `In the Archive: ${saidOf(f.where)}` : "In the Archive."}</dd>{/if}
           </dl>
         </div>
       </div>
@@ -1243,7 +1330,7 @@
             {@const s = folderSaid(n, false)}
             <div class="pair-row">
               <span class="mk"><Mark name={s.mark} /></span>
-              <span class="ell"><b>{n.name}</b><br /><span class="muted fine">{said(n.path)}</span></span>
+              <span class="ell"><b>{n.name}</b><br /><span class="muted fine">{saidOf(n.path)}</span></span>
               <span class="g">{plural(filesOf(n.roll), "file", "files")}<br /><span class="muted fine">{size(n.roll.size)}</span></span>
             </div>
             {#if i === 0}<div class="plus" aria-hidden="true">+</div>{/if}
@@ -1382,14 +1469,14 @@
 
 <ActionBar {me} paste={pasteIt} acted={() => void again()} tools={mayChange ? fileTools : me.owner && placeId !== null ? deleteTool : undefined} hint={chosen ? `Nothing ticked: Rename, Move and Delete work on ${chosen.words}.` : "Nothing ticked: open a folder or a file to rename, move or delete it."} />
 
-<div class="st">
+<div class={["st", idle && "idle"]}>
   {#if summary?.next && !viewer && !onDrive}
     <button class="ib next" onclick={() => go(summary.next!.id)}>Next: decide {summary.next.name}{summary.next.bytes ? ` · up to ${size(summary.next.bytes)}` : ""}<Icon name="next" /></button>
   {/if}
-  <p title={message || undefined} class={["msg", messageBad && "bad", !message && !picking && !(target && currentId !== target.id) && !viewer && !onDrive && "none"]} role="status" aria-live="polite">
-    {#key message}
+  <p title={said.kind === "message" || said.kind === "note" ? said.text : undefined} class={["msg", said.kind === "message" && said.bad && "bad", said.kind === "none" && "none"]} role="status" aria-live="polite">
+    {#key saidKey}
       <span class="pop-in">
-        {#if onDrive && !message}<span class="muted">{drive?.writable ? `Changes are allowed on ${driveName}.` : `TidyDrive only reads ${driveName || "this drive"}.`}{driveFile ? "" : " Press a file to see it."}</span>{:else if picking && cur}Press the folder to merge with <b>{cur.name}</b>. Esc stops.{:else if message}{message}{:else if target && currentId !== target.id}The whole copy starts at <b>{target.said}</b>. Handle it there, in one step.{:else if viewer}You can look; changes are for {me.ownerName}.{:else if !summary?.next}<span class="muted">{cur ? "The mark of each folder is explained on the right." : "Press a folder to see why it has its mark."}</span>{/if}
+        {#if said.kind === "note"}{said.text}{:else if said.kind === "drive"}<span class="muted">{said.text}</span>{:else if said.kind === "picking"}Press the folder to merge with <b>{said.name}</b>. Esc stops.{:else if said.kind === "message"}{said.text}{:else if said.kind === "whole-copy"}The whole copy starts at <b>{said.at}</b>. Handle it there, in one step.{:else if said.kind === "viewer"}{said.text}{/if}
       </span>
     {/key}
   </p>
@@ -1422,7 +1509,7 @@
           </li>
         {/each}
       </ul>{/if}
-      {#if d.preview.twin}<p class="muted fine">{said(d.preview.twin)} is nearly the same and stops being a Main folder.</p>{/if}
+      {#if d.preview.twin}<p class="muted fine">{saidOf(d.preview.twin)} is nearly the same and stops being a Main folder.</p>{/if}
     {/if}
     <div class="btns">
       <button class="ib" onclick={() => (decide = null)}>Not now</button>
@@ -1440,7 +1527,7 @@
 {/if}
 
 {#if palette}
-  <Palette commands={[...(me.owner && mayChange ? [{ name: "Copy what is ticked, or what is shown, into a folder", key: keyWords("file-copy"), run: copyIt }] : []), { name: "Tick all", key: keyWords("tick-all"), run: tickAll }, { name: "Unselect all", key: keyWords("clear-marks"), run: () => selection.clear() }, ...(hideWhyHere ? [] : [{ name: hideBin ? "Show Safe Bin folders" : "Hide Safe Bin folders", run: () => setHide(!hideBin) }]), ...(me.owner ? [{ name: "Delete what is ticked, or what is shown", key: keyWords("file-delete"), run: deleteIt }] : []), ...mainCommands]} found={(f) => { palette = false; go(f.kind === "folder" ? f.id : f.dir); }} close={() => (palette = false)} />
+  <Palette commands={[...(me.owner && mayChange ? [{ name: "Copy what is ticked, or what is shown, into a folder", key: keyWords("file-copy"), run: copyIt }] : []), { name: "Tick all", key: keyWords("tick-all"), run: tickAll }, { name: "Unselect all", key: keyWords("clear-marks"), run: () => selection.clear() }, ...(hideWhyHere ? [] : [{ name: hideBin ? "Show Safe Bin folders" : "Hide Safe Bin folders", run: () => setHide(!hideBin) }]), ...(wide ? [{ name: paneOn ? "Hide the panel on the right" : "Show the panel on the right", run: () => setPane(!paneOn) }] : []), ...(me.owner ? [{ name: "Delete what is ticked, or what is shown", key: keyWords("file-delete"), run: deleteIt }] : []), ...mainCommands]} found={(f) => { palette = false; go(f.kind === "folder" ? f.id : f.dir); }} close={() => (palette = false)} />
 {/if}
 
 <style>
@@ -1561,6 +1648,8 @@
   .facts dd { margin: 0; overflow-wrap: anywhere; }
   .st { display: flex; align-items: center; gap: 0.6rem; padding: 0.35rem 0.4rem 0.35rem 0.5rem; background: var(--card); border: 1px solid var(--line); border-radius: 12px; font-size: 0.9rem; min-height: 3.1rem; box-shadow: var(--shadow); }
   .st .msg { flex: 1; min-width: 0; margin: 0; }
+  /* Nothing to say and no button: no room, no border; still read out the moment it speaks. */
+  .st.idle { position: absolute; width: 1px; height: 1px; min-height: 0; margin: -1px; padding: 0; border: 0; box-shadow: none; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .st .msg.bad { color: var(--danger); font-weight: 600; }
   .pop-in { display: inline-block; animation: popin 260ms cubic-bezier(0.2, 0.7, 0.3, 1); }
   @keyframes popin { from { opacity: 0; transform: translateY(4px); } }
@@ -1575,6 +1664,13 @@
   .pop p { margin: 0 0 0.45rem; font-size: 0.88rem; }
   .pop ul { margin: 0 0 0.6rem; padding: 0; list-style: none; font-size: 0.88rem; }
   .pop li { display: flex; gap: 0.45rem; align-items: center; padding: 0.12rem 0 !important; border: 0 !important; }
+  /* The panel on the right switched off: the tree and the list share its room. */
+  @media (min-width: 1181px) {
+    /* The tree's search button stays inside its pane also with the panel on (review round 1). */
+    .tree-pane .seg button { padding: 0 0.5rem; }
+    .fold-page.no-detail { grid-template-columns: minmax(20rem, 1fr) minmax(22rem, 1.6fr); }
+    .fold-page.no-detail .proof-pane { display: none; }
+  }
   @media (max-width: 1180px) and (min-width: 941px) {
     .fold-page { grid-template-columns: minmax(18rem, 1fr) minmax(20rem, 1.3fr); }
     .proof-pane { display: none; }
@@ -1599,6 +1695,8 @@
     .row .g:not(.sz) { display: none; }
     /* The filter bar fits a 390 px phone with 44 px buttons; on a narrower screen it scrolls. */
     .ph, .prog { gap: 0.3rem; padding-inline: 0.45rem; }
+    /* The progress words wrap on a narrow phone instead of widening the page (review round 1). */
+    .prog { flex-wrap: wrap; }
     .seg { flex: 1 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
     .seg button { flex: 1 1 auto; min-height: 2.75rem; padding: 0 0.2rem; font-size: 0.8rem; }
     .tree-pane .ph .sp { display: none; }
