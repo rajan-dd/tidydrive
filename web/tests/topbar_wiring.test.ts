@@ -63,7 +63,7 @@ test("the panel on the right can be switched off; sections 1 and 2 widen", () =>
   assert.match(f, /paneShown\(paneOn, paneWhyNow !== ""\)/);
   assert.match(f, /paneWhy\(!!pair, !!file \|\| !!driveFile\)/);
   assert.match(f, /!paneVisible && "no-detail"/);
-  assert.match(f, /\.fold-page\.no-detail \{ grid-template-columns: minmax\(20rem, 1fr\) minmax\(22rem, 1\.6fr\); \}/);
+  assert.match(f, /\.fold-page\.no-detail \{ grid-template-columns: minmax\(20rem, var\(--w1, 1fr\)\) minmax\(22rem, 1\.6fr\); \}/);
   assert.match(f, /\.fold-page\.no-detail \.proof-pane \{ display: none; \}/);
   assert.match(f, /writePane\(me, on\)/);
 });

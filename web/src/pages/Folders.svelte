@@ -31,6 +31,7 @@
   import { useBar } from "../barctl.svelte";
   import { statusIdle, statusSays } from "../foldstatus";
   import { paneShown, paneWhy, readPane, writePane } from "../topbar";
+  import { MIN_PANEL, MIN_TREE, fit, keyWidths, readWidths, setWidth, writeWidths, type Which, type Widths } from "../widths";
 
   // The first screen: the tree with one mark for each folder on the left, what is in the folder
   // in the middle, and the proof on the right. One line at the bottom says what just happened
@@ -830,6 +831,45 @@
    *  there) or two folders are chosen for a merge (its Merge button is there). */
   const paneWhyNow = $derived(paneWhy(!!pair, !!file || !!driveFile));
   const paneVisible = $derived(paneShown(paneOn, paneWhyNow !== ""));
+  // The widths of the tree and the panel on the right, set by dragging a handle (remembered per person).
+  // svelte-ignore state_referenced_locally
+  let widths = $state<Widths>(readWidths(me));
+  let pageW = $state(0);
+  let treeW = $state(0);
+  let proofW = $state(0);
+  const fitted = $derived(fit(widths, pageW, paneVisible));
+  const sizeStyle = $derived([fitted.tree !== null && `--w1:${fitted.tree}px`, fitted.panel !== null && paneVisible && `--w3:${fitted.panel}px`].filter(Boolean).join(";") || undefined);
+  let drag: { which: Which; x: number; w: number } | null = null;
+  const otherOf = (which: Which) => (paneVisible ? (which === "tree" ? proofW : treeW) : null);
+  function startDrag(e: PointerEvent, which: Which) {
+    if (e.button !== 0) return;
+    // No text selection or native drag may start under the handle (it would cancel the drag).
+    e.preventDefault();
+    (e.currentTarget as HTMLElement).focus({ preventScroll: true });
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    drag = { which, x: e.clientX, w: which === "tree" ? treeW : proofW };
+  }
+  function moveDrag(e: PointerEvent) {
+    if (!drag) return;
+    const dx = e.clientX - drag.x;
+    widths = setWidth(widths, drag.which, drag.w + (drag.which === "tree" ? dx : -dx), pageW, paneVisible, otherOf(drag.which));
+  }
+  function endDrag() {
+    if (!drag) return;
+    drag = null;
+    writeWidths(me, widths);
+  }
+  function resetWidth(which: Which) {
+    widths = { ...widths, [which]: null };
+    writeWidths(me, widths);
+  }
+  function keyDrag(e: KeyboardEvent, which: Which) {
+    const next = keyWidths(widths, which, e.key, which === "tree" ? treeW : proofW, pageW, paneVisible, otherOf(which));
+    if (!next) return;
+    e.preventDefault();
+    widths = next;
+    writeWidths(me, widths);
+  }
   /** The switch is offered only where the panel sits beside the lists. */
   const widePane = matchMedia("(min-width: 1181px)");
   let wide = $state(widePane.matches);
@@ -974,8 +1014,8 @@
   </div>
 {/each}
 
-<div class={["fold-page", dir === null && !onDrive ? "at-tree" : "at-folder", !paneVisible && "no-detail"]}>
-  <section class="pane tree-pane" aria-label="Folders">
+<div class={["fold-page", dir === null && !onDrive ? "at-tree" : "at-folder", !paneVisible && "no-detail"]} style={sizeStyle} bind:clientWidth={pageW}>
+  <section class="pane tree-pane" aria-label="Folders" bind:offsetWidth={treeW}>
     <div class="ph">
       <div class="seg" role="group" aria-label="Show">
         {#each FILTERS as x (x.f)}
@@ -1293,7 +1333,7 @@
     {/if}
   </section>
 
-  <aside class="pane proof-pane" aria-label="Why">
+  <aside class="pane proof-pane" aria-label="Why" bind:offsetWidth={proofW}>
     {#if onDrive && driveFile}
       {@const f = driveFile}
       <div class="ph"><b class="ell">{f.name}</b><span class="sp"></span><button class="ib q sm" aria-label="Close" onclick={() => (driveFile = null)}><Icon name="close" /></button></div>
@@ -1465,6 +1505,20 @@
       <p class="pad muted" role="status">Reading the proof…</p>
     {/if}
   </aside>
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions, a11y_no_noninteractive_tabindex -->
+  <div class="grip" role="separator" aria-orientation="vertical" tabindex="0" aria-label="Resize the folders tree"
+    aria-valuenow={Math.round(treeW)} aria-valuemin={MIN_TREE} aria-valuemax={Math.round(Math.max(MIN_TREE, pageW - 8 - 352 - (paneVisible ? proofW + 8 : 0)))}
+    style={`left: calc(${treeW}px + 0.25rem - 4px)`}
+    onpointerdown={(e) => startDrag(e, "tree")} onpointermove={moveDrag} onpointerup={endDrag} onpointercancel={endDrag}
+    ondblclick={() => resetWidth("tree")} onkeydown={(e) => keyDrag(e, "tree")}></div>
+  {#if paneVisible}
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions, a11y_no_noninteractive_tabindex -->
+    <div class="grip" role="separator" aria-orientation="vertical" tabindex="0" aria-label="Resize the panel on the right"
+      aria-valuenow={Math.round(proofW)} aria-valuemin={MIN_PANEL} aria-valuemax={Math.round(Math.max(MIN_PANEL, pageW - 16 - 352 - treeW))}
+      style={`left: calc(${pageW - proofW}px - 0.25rem - 4px)`}
+      onpointerdown={(e) => startDrag(e, "panel")} onpointermove={moveDrag} onpointerup={endDrag} onpointercancel={endDrag}
+      ondblclick={() => resetWidth("panel")} onkeydown={(e) => keyDrag(e, "panel")}></div>
+  {/if}
 </div>
 
 <ActionBar {me} paste={pasteIt} acted={() => void again()} tools={mayChange ? fileTools : me.owner && placeId !== null ? deleteTool : undefined} hint={chosen ? `Nothing ticked: Rename, Move and Delete work on ${chosen.words}.` : "Nothing ticked: open a folder or a file to rename, move or delete it."} />
@@ -1535,7 +1589,7 @@
   .person-note { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.75rem; margin: 0 0 0.6rem; padding: 0.55rem 0.8rem; border-radius: 12px; background: var(--keep-soft); color: var(--ink); border: 1px solid color-mix(in srgb, var(--keep) 35%, var(--line)); }
   .person-note > span { flex: 1 1 20rem; }
   .person-note :global(.icon) { color: var(--keep); }
-  .fold-page { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(20rem, 1fr) minmax(22rem, 1.2fr) minmax(18rem, 0.8fr); gap: 0.5rem; }
+  .fold-page { position: relative; flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(20rem, 1fr) minmax(22rem, 1.2fr) minmax(18rem, 0.8fr); gap: 0.5rem; }
   .pane { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: var(--card); border: 1px solid var(--line); border-radius: var(--round); box-shadow: var(--shadow); overflow: hidden; }
   .ph { display: flex; align-items: center; gap: 0.5rem; padding: 0.4rem 0.6rem; border-bottom: 1px solid var(--line); min-height: 2.9rem; }
   .ph b { font-size: 0.98rem; }
@@ -1666,11 +1720,20 @@
   .pop li { display: flex; gap: 0.45rem; align-items: center; padding: 0.12rem 0 !important; border: 0 !important; }
   /* The panel on the right switched off: the tree and the list share its room. */
   @media (min-width: 1181px) {
+    /* Widths set by the handles (--w1, --w3 are set only when the person moved one). */
+    .fold-page { grid-template-columns: minmax(20rem, var(--w1, 1fr)) minmax(22rem, 1.2fr) minmax(18rem, var(--w3, 0.8fr)); }
+    .fold-page .grip { display: block; }
     /* The tree's search button stays inside its pane also with the panel on (review round 1). */
     .tree-pane .seg button { padding: 0 0.5rem; }
-    .fold-page.no-detail { grid-template-columns: minmax(20rem, 1fr) minmax(22rem, 1.6fr); }
+    .fold-page.no-detail { grid-template-columns: minmax(20rem, var(--w1, 1fr)) minmax(22rem, 1.6fr); }
     .fold-page.no-detail .proof-pane { display: none; }
   }
+  /* The handles between the sections: invisible until hover or focus; only where all sit side by side. */
+  .grip { display: none; position: absolute; top: 0; bottom: 0; width: 8px; z-index: 2; cursor: col-resize; touch-action: none; user-select: none; background: transparent; }
+  .grip::after { content: ""; position: absolute; top: 0; bottom: 0; left: 3px; width: 2px; background: transparent; border-radius: 1px; }
+  .grip:hover::after { background: var(--line); }
+  .grip:focus-visible::after { background: var(--focus); }
+  .grip:focus-visible { outline: 3px solid var(--focus); outline-offset: 0; }
   @media (max-width: 1180px) and (min-width: 941px) {
     .fold-page { grid-template-columns: minmax(18rem, 1fr) minmax(20rem, 1.3fr); }
     .proof-pane { display: none; }
