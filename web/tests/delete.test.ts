@@ -3,8 +3,12 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { IN_THE_BIN, ON_A_DRIVE, said, sortPlan, whyNotDelete } from "../src/delete.ts";
 import { KEYS, keyWords } from "../src/keytable.ts";
+import { useRunes } from "./runes.ts";
+
+// delete.ts imports a value of rowmenu.ts: the pages' own loader finds it.
+useRunes();
+const { IN_THE_BIN, ON_A_DRIVE, said, sortPlan, whyNotDelete } = await import("../src/delete.ts");
 
 const page = (name: string) => readFileSync(new URL(`../src/pages/${name}`, import.meta.url), "utf8");
 
@@ -87,14 +91,27 @@ test("U1: once the Plan is shown and MOVE is not asked, the focus is on the go b
   assert.match(dialog, /!plan\.typed/, "only when MOVE is not asked (Enter in the MOVE field submits)");
 });
 
+// (T8 changed what this pins: a drive is a full file-manager place now, so on a drive the owner
+// gets the whole tool set, greyed with words while changes are not allowed; Delete is in it and
+// is never greyed, so F8 and Delete still always say something.)
 test("U2: on a drive the owner has Delete whatever is ticked, so F8 and Delete always say something", () => {
   for (const name of ["Folders.svelte", "TwoPanels.svelte"]) {
     const src = page(name);
-    const at = src.indexOf("deleteTool : undefined");
-    assert.ok(at > 0, `${name}: the Delete tool is handed to the bar`);
-    const line = src.slice(src.lastIndexOf("\n", at), at);
-    assert.ok(!line.includes("selection.count"), `${name}: the Delete tool on a drive waits for ticks: ${line}`);
+    // (After the merge with T9: a Windows share, never changed, gets only its Copy to Archive
+    // button, for the owner and family; the file tools stay gated by mayChange alone.)
+    const bar = name === "Folders.svelte"
+      ? 'const shareTools = $derived(me.role !== "viewer" && onShare(placeId));'
+      : 'const shareTools = $derived(!!me && me.role !== "viewer" && onShare(side.place));';
+    assert.ok(src.includes("tools={mayChange ? fileTools : shareTools ? shareTool : undefined}"), `${name}: the bar takes the file tools or the share's`);
+    const at = src.indexOf(bar);
+    assert.ok(at > 0, `${name}: who gets the share button`);
+    const may = src.slice(src.indexOf("const mayChange"), src.indexOf("\n", src.indexOf("const mayChange")));
+    assert.ok(/placeId !== null|startsWith\("drive:"\)|sideDrive/.test(may), `${name}: on a drive the owner has the tools: ${may}`);
+    assert.ok(!may.includes("selection.count"), `${name}: the tools on a drive wait for ticks: ${may}`);
   }
+  const tools = page("FileTools.svelte");
+  const del = tools.slice(tools.indexOf('aria-label="Delete…"') - 300, tools.indexOf('aria-label="Delete…"'));
+  assert.ok(!del.includes("disabled"), "Delete is never greyed");
 });
 
 test("UI NITs: true words on Folders and History, and the focus after the days", () => {

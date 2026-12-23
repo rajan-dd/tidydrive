@@ -15,7 +15,10 @@ mod copy_count;
 mod copy_end;
 pub mod copy_list;
 mod copy_plan;
+pub mod copy_sides;
 pub mod delete_job;
+pub mod drive_delete;
+pub mod drive_job;
 pub mod guard;
 pub mod instant;
 mod instant_many;
@@ -24,6 +27,7 @@ mod job_lists;
 pub mod kinds;
 mod lines;
 mod many;
+pub mod move_across;
 pub mod move_job;
 pub mod names;
 pub mod overlap;
@@ -58,7 +62,24 @@ CREATE TABLE IF NOT EXISTS file_jobs(
   done_files INTEGER NOT NULL DEFAULT 0, done_bytes INTEGER NOT NULL DEFAULT 0,
   skipped INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT '', seq INTEGER);
 CREATE INDEX IF NOT EXISTS file_jobs_state ON file_jobs(state);
+CREATE TRIGGER IF NOT EXISTS file_jobs_away_kept BEFORE DELETE ON file_jobs
+  WHEN old.state='planned' AND CASE WHEN json_valid(old.result)
+       THEN json_extract(old.result,'$.away') END IS NOT NULL
+BEGIN SELECT RAISE(IGNORE); END;
 ";
+
+/// A job that waits for its drive (brief 18 i; planning, T8 part 4, question A) is kept as a
+/// `planned` row with `result.away` and an expiry long past (`AWAY_EXPIRES`): the older program
+/// (pkg-fbdd518) never runs a planned row from its worker or its start, and refuses to press
+/// one past its hour. This program reads such a row as `State::Waiting` (`load`) and never
+/// looks at its expiry. The trigger `file_jobs_away_kept` keeps the row when the older program
+/// clears Plans past their hour. For SQL: the rows that wait for a drive.
+pub const AWAY_ROW: &str = "(state='planned' AND CASE WHEN json_valid(result) \
+     THEN json_extract(result,'$.away') END IS NOT NULL)";
+
+/// The expiry of a row that waits for its drive: long past, so the older program refuses to
+/// press it ("more than an hour old").
+pub const AWAY_EXPIRES: i64 = 1;
 
 /// What a person asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +189,12 @@ impl State {
 
 /// The busy states, for SQL.
 pub const BUSY: &str = "('waiting','running','stopping','receiving')";
+
+/// The rows of busy jobs and of jobs waiting for a drive (`AWAY_ROW`), for SQL: they hold
+/// their things and their drives.
+pub fn busy_or_away() -> String {
+    format!("(state IN {BUSY} OR {AWAY_ROW})")
+}
 
 /// The steps of a job, in order (03 section 7). A step that does not apply is skipped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,14 +352,20 @@ pub fn load(conn: &Connection, id: i64) -> Result<Option<FileJob>> {
         return Ok(None);
     };
     let bad = |what: &str| anyhow::anyhow!("file job {id} has an unknown {what}");
+    let result: Value = serde_json::from_str(&result).unwrap_or_default();
+    let mut state = State::parse(&state).ok_or_else(|| bad("state"))?;
+    // A job waiting for its drive is kept as a planned row (`AWAY_ROW`): it is a waiting job.
+    if state == State::Planned && result.get("away").is_some_and(|a| !a.is_null()) {
+        state = State::Waiting;
+    }
     Ok(Some(FileJob {
         id,
         action: Action::parse(&action).ok_or_else(|| bad("action"))?,
         who: serde_json::from_str(&who)?,
-        state: State::parse(&state).ok_or_else(|| bad("state"))?,
+        state,
         step,
         body: serde_json::from_str(&body)?,
-        result: serde_json::from_str(&result).unwrap_or_default(),
+        result,
         place_from,
         place_to,
         drive_from,
@@ -371,7 +404,9 @@ impl Engine {
     pub fn store_files_plan(&self, conn: &Connection, who: &Who, job: &NewJob) -> Result<i64> {
         let now = self.now();
         conn.execute(
-            "DELETE FROM file_jobs WHERE state='planned' AND expires<?1",
+            &format!(
+                "DELETE FROM file_jobs WHERE state='planned' AND expires<?1 AND NOT {AWAY_ROW}"
+            ),
             [now],
         )?;
         conn.execute(
@@ -404,7 +439,18 @@ impl Engine {
         if !who.is_owner() && job.who.key != who.key() {
             return Err(Refusal::not_allowed("That job was started by someone else.").into());
         }
+        let away = job.result.get("away").is_some_and(|a| !a.is_null());
         let changed = match job.state {
+            // A job waiting for its drive (brief 18 i): the worker ends it at its next idle
+            // look, with what it did said and kept; never undone blind.
+            State::Waiting if away => {
+                let n = conn.execute(
+                    &format!("UPDATE file_jobs SET state='stopping' WHERE id=?1 AND {AWAY_ROW}"),
+                    [id],
+                )?;
+                drive_job::look_for_away_now();
+                n
+            }
             // A delete waiting for the worker spends its Plan: nothing was moved.
             State::Waiting if job.action == Action::Delete => {
                 let changed = conn.execute(
@@ -454,12 +500,130 @@ pub fn unfinished(conn: &Connection) -> Result<Vec<i64>> {
         .collect::<Result<_, _>>()?)
 }
 
+/// What a job does to the drive `key`, naming the kind and the direction, for the words of
+/// Eject and Read-only (planning, part 2 ruling 3): "A copy to this drive", "A copy from this
+/// drive", "A move on this drive", "A delete on this drive", "An upload to this drive".
+pub fn job_on_drive(action: &str, from: &str, to: &str, key: &str) -> String {
+    let kind = match Action::parse(action) {
+        Some(Action::Copy) => "A copy",
+        Some(Action::Move) => "A move",
+        Some(Action::Delete) => return "A delete on this drive".into(),
+        Some(Action::Upload) => return "An upload to this drive".into(),
+        Some(Action::Rename | Action::RenameMany) => return "A rename on this drive".into(),
+        _ => return "A change on this drive".into(),
+    };
+    let way = match (from == key, to == key) {
+        (true, true) => "on",
+        (false, true) => "to",
+        _ => "from",
+    };
+    format!("{kind} {way} this drive")
+}
+
+/// The words of a busy file job on the drive `key` (`drives::busy_on`), or None. A job that
+/// waits for this drive to come back counts only with `away_too`.
+pub fn busy_on_drive_words(conn: &Connection, key: &str, away_too: bool) -> Result<Option<String>> {
+    let rows: Vec<(String, String, String, String, String)> = conn
+        .prepare_cached(&format!(
+            "SELECT action,state,coalesce(result,''),drive_from,drive_to FROM file_jobs
+              WHERE {} AND ?1<>'' AND (drive_from=?1 OR drive_to=?1) ORDER BY id",
+            busy_or_away()
+        ))?
+        .query_map([key], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    for (action, state, result, from, to) in rows {
+        let away = state == State::Planned.word()
+            && serde_json::from_str::<Value>(&result)
+                .ok()
+                .is_some_and(|r| r.get("away").is_some_and(|a| !a.is_null()));
+        if away && !away_too {
+            continue;
+        }
+        let what = job_on_drive(&action, &from, &to, key);
+        return Ok(Some(if away {
+            format!("{what} is waiting. Let it finish or press Stop on the Jobs page first.")
+        } else {
+            let now = match state.as_str() {
+                "waiting" => "is waiting its turn",
+                "receiving" => "is receiving files",
+                "stopping" => "is stopping",
+                _ => "is running",
+            };
+            format!("{what} {now}. Stop it on the Jobs page first; nothing was changed.")
+        }));
+    }
+    Ok(None)
+}
+
+/// The file jobs on the drive `key` for the Drives page (UI review round 1 MUST 6): those that
+/// read or write it now ("A copy to this drive is running"), and those that wait for it to come
+/// back or for changes to be allowed again.
+pub fn file_jobs_on_drive(conn: &Connection, key: &str) -> Result<(Vec<String>, Vec<String>)> {
+    let rows: Vec<(String, String, String, String, String)> = conn
+        .prepare_cached(&format!(
+            "SELECT action,state,coalesce(result,''),drive_from,drive_to FROM file_jobs
+              WHERE {} AND ?1<>'' AND (drive_from=?1 OR drive_to=?1) ORDER BY id",
+            busy_or_away()
+        ))?
+        .query_map([key], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    let (mut busy, mut waits) = (Vec::new(), Vec::new());
+    for (action, state, result, from, to) in rows {
+        let what = job_on_drive(&action, &from, &to, key);
+        let away = state == State::Planned.word()
+            && serde_json::from_str::<Value>(&result)
+                .ok()
+                .is_some_and(|r| r.get("away").is_some_and(|a| !a.is_null()));
+        if away {
+            waits.push(format!(
+                "{what} waits for it: allow changes to let it go on, or press Stop on the Jobs page"
+            ));
+            continue;
+        }
+        let now = match state.as_str() {
+            "waiting" => "is waiting its turn",
+            "receiving" => "is receiving files",
+            "stopping" => "is stopping",
+            _ => "is running",
+        };
+        busy.push(format!("{what} {now}"));
+    }
+    Ok((busy, waits))
+}
+
+/// What job waits for one of these drives to come back, naming its kind and direction ("A
+/// copy to this drive", ...), for the question of Eject and the words of Read-only (planning
+/// BT.1 1; part 2 rulings 1 and 3); None when none waits.
+pub fn waiting_for(conn: &Connection, keys: &[String]) -> Result<Option<String>> {
+    for key in keys {
+        let row: Option<(String, String, String)> = conn
+            .query_row(
+                &format!(
+                    "SELECT action,drive_from,drive_to FROM file_jobs WHERE {AWAY_ROW} AND ?1<>''
+                       AND (drive_from=?1 OR drive_to=?1) ORDER BY id LIMIT 1"
+                ),
+                [key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((a, from, to)) = row {
+            return Ok(Some(job_on_drive(&a, &from, &to, key)));
+        }
+    }
+    Ok(None)
+}
+
 /// Whether a busy file job reads or writes the drive with this key (for `drives::busy_on`).
 pub fn busy_on_drive(conn: &Connection, key: &str) -> Result<bool> {
     Ok(conn
         .prepare_cached(&format!(
-            "SELECT EXISTS(SELECT 1 FROM file_jobs WHERE state IN {BUSY}
-               AND ?1<>'' AND (drive_from=?1 OR drive_to=?1))"
+            "SELECT EXISTS(SELECT 1 FROM file_jobs WHERE {}
+               AND ?1<>'' AND (drive_from=?1 OR drive_to=?1))",
+            busy_or_away()
         ))?
         .query_row([key], |r| r.get(0))?)
 }

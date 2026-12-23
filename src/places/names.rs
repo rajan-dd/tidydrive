@@ -21,16 +21,39 @@ pub fn names_from_hex(hex: &str) -> Result<Vec<Vec<u8>>, Refusal> {
     }
     let bytes =
         hex::decode(hex).map_err(|_| Refusal::new("That path is not one TidyDrive can read."))?;
+    split_names(&bytes).map_err(|fault| {
+        Refusal::new(match fault {
+            NameFault::Nowhere => "That path leads nowhere TidyDrive may go.",
+            NameFault::TooLong => "A name in that path is too long.",
+            NameFault::Ours => "That is TidyDrive's own and is not shown.",
+        })
+    })
+}
+
+/// Why a path's names are refused (`split_names`); each caller says it in its own words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameFault {
+    /// An empty name, ".", ".." or NUL: the path would leave its place.
+    Nowhere,
+    /// A name over `MOST_NAME` bytes.
+    TooLong,
+    /// One of TidyDrive's own names (`ours`).
+    Ours,
+}
+
+/// THE rule of a path's names, on raw bytes below a place's top (not empty): the one check of
+/// `names_from_hex`, and of an Immich item's path (T15, `immich::map`).
+pub fn split_names(bytes: &[u8]) -> Result<Vec<Vec<u8>>, NameFault> {
     let mut names = Vec::new();
     for name in bytes.split(|b| *b == b'/') {
         if name.is_empty() || name == b"." || name == b".." || name.contains(&0) {
-            return Err(Refusal::new("That path leads nowhere TidyDrive may go."));
+            return Err(NameFault::Nowhere);
         }
         if name.len() > MOST_NAME {
-            return Err(Refusal::new("A name in that path is too long."));
+            return Err(NameFault::TooLong);
         }
         if ours(name) {
-            return Err(Refusal::new("That is TidyDrive's own and is not shown."));
+            return Err(NameFault::Ours);
         }
         names.push(name.to_vec());
     }

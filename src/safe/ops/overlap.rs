@@ -2,8 +2,8 @@
 //! things of a Plan arrive, and whether a busy job holds any of it. Asked when the Plan is made
 //! and again under the lock.
 
+use super::Action;
 use super::plan::{Plan, said};
-use super::{Action, BUSY};
 use crate::safe::Engine;
 use crate::shield::parent;
 use anyhow::Result;
@@ -153,7 +153,8 @@ fn file_job_over(
 ) -> Result<Option<String>> {
     let busy: Vec<(i64, String)> = conn
         .prepare(&format!(
-            "SELECT id,body FROM file_jobs WHERE state IN {BUSY} AND id<>?1 ORDER BY id"
+            "SELECT id,body FROM file_jobs WHERE {} AND id<>?1 ORDER BY id",
+            super::busy_or_away()
         ))?
         .query_map(params![except.unwrap_or(0)], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;

@@ -37,12 +37,13 @@ impl Engine {
         before: Option<i64>,
     ) -> Result<Vec<Value>> {
         let ids: Vec<i64> = conn
-            .prepare(
+            .prepare(&format!(
                 "SELECT id FROM file_jobs
-                  WHERE state<>'planned' AND (?1 OR json_extract(who,'$.key')=?2)
-                    AND json_extract(body,'$.instant')=0 AND id<?4
-                  ORDER BY id DESC LIMIT ?3",
-            )?
+                      WHERE (state<>'planned' OR {}) AND (?1 OR json_extract(who,'$.key')=?2)
+                        AND json_extract(body,'$.instant')=0 AND id<?4
+                      ORDER BY id DESC LIMIT ?3",
+                super::AWAY_ROW
+            ))?
             .query_map(
                 rusqlite::params![
                     who.is_owner(),
@@ -127,7 +128,11 @@ impl Engine {
             // of group 2, SHOULD 5).
             "undoOf": job.body.get("undo_of").and_then(serde_json::Value::as_i64),
         });
+        // A job waiting for its drive says so in its message; it waits for no scan or job
+        // (code review round 1 NIT 1).
+        let away = job.result.get("away").is_some_and(|a| !a.is_null());
         if job.state == State::Waiting
+            && !away
             && let Some(what) = self.waiting_for(conn, job.id)?
         {
             out["waitingFor"] = json!(what);

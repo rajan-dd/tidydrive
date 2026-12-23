@@ -151,8 +151,14 @@ async fn upload(
                 match take.blocking_recv() {
                     Some(Block::Bytes(b)) => {
                         if let Err(e) = rec.write(&b) {
-                            let words = format!("{e:#}");
-                            app.engine.upload_cut(&conn, rec, &words);
+                            // The plain words; the disk's own error decides ruling B.
+                            let words = e.to_string();
+                            let io = e.chain().any(|c| {
+                                c.downcast_ref::<rustix::io::Errno>().is_some_and(|x| {
+                                    matches!(*x, rustix::io::Errno::IO | rustix::io::Errno::ROFS)
+                                })
+                            });
+                            app.engine.upload_cut_io(&conn, rec, &words, io);
                             return Err(problem(
                                 StatusCode::CONFLICT,
                                 &format!("The file was not kept: {words}."),

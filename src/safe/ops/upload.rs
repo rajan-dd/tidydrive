@@ -47,6 +47,8 @@ pub const SENT_ALREADY: &str = "That file of the upload was sent already.";
 pub const IDLE_WORDS: &str = "No file arrived for 10 minutes, so the upload ended";
 /// Said when the person stopped the upload.
 pub const STOPPED_WORDS: &str = "Stopped by the person";
+/// Why an upload to a drive ended when the drive went away (planning BT.1 5).
+pub const DRIVE_GONE: &str = "The drive is gone";
 
 /// The upload part of a Plan: the work list (folders before what is in them) and, for each of
 /// the browser's files in its order, the work item it is.
@@ -110,6 +112,8 @@ struct Live {
     last: i64,
     ending: bool,
     folders: HashMap<usize, FolderDone>,
+    /// An upload to a drive (T8): its key and the device of the Plan.
+    drive: Option<(String, i64)>,
 }
 
 impl Uploads {
@@ -301,6 +305,8 @@ pub struct Receiving {
     at: i64,
     /// Finished or cut: nothing left to clean.
     over: bool,
+    /// An upload to a drive: its key and the device of the Plan (T8).
+    drive: Option<(String, i64)>,
 }
 
 impl Receiving {
@@ -310,11 +316,23 @@ impl Receiving {
         if self.written > self.work.size {
             return Err(anyhow!("more bytes came than the file has"));
         }
-        self.file
+        let file = self
+            .file
             .as_mut()
-            .ok_or_else(|| anyhow!("the part-file is closed"))?
-            .write(bytes)
-            .map_err(|e| anyhow!("it could not be written: {}", super::instant::plain(e)))
+            .ok_or_else(|| anyhow!("the part-file is closed"))?;
+        // Test builds: the drive's write error (code review round 1 SHOULD 3).
+        let wrote = if crate::safe::failpoint::fails("upload_write_eio") {
+            Err(rustix::io::Errno::IO)
+        } else {
+            file.write(bytes)
+        };
+        // The disk's own error is kept in the chain (ruling B reads it); the words are plain.
+        wrote.map_err(|e| {
+            anyhow::Error::new(e).context(format!(
+                "it could not be written: {}",
+                super::instant::plain(e)
+            ))
+        })
     }
 
     pub fn job(&self) -> i64 {
@@ -396,13 +414,41 @@ impl Engine {
                 .as_ref()
                 .map(|t| crate::drives::split_all(&t.path_bytes()))
                 .unwrap_or_default();
-            let target_dir = self
-                .root()?
+            // On a drive: its top under its lock, the very drive of the Plan (T8); it keeps
+            // the smaller of 256 MiB and 5 percent free (BT.1 6).
+            let drive = match to.map(|o| &o.place) {
+                Some(crate::places::Place::Drive(key)) => {
+                    Some((key.clone(), to.map_or(0, |o| o.dev)))
+                }
+                _ => None,
+            };
+            let (_lock, top, keep) = self.upload_top(&drive)?;
+            let target_dir = top
                 .open_names(&names)
                 .map_err(|e| refused(format!("The folder cannot be opened: {e}")))?;
             let free = crate::drives::free_space(&target_dir)?;
             plan.free = Some(free);
-            if !enough(free, plan.bytes) {
+            if drive.is_some() {
+                if free < plan.bytes.saturating_add(keep) {
+                    plan.problem = format!(
+                        "There is not enough space on the drive: {} to upload, {} free, and {} is kept free.",
+                        size_words(plan.bytes),
+                        size_words(free),
+                        size_words(keep)
+                    );
+                }
+                if to.is_some_and(|o| o.fs_kind == FsKind::Windows(places::WinFs::Vfat))
+                    && up
+                        .work
+                        .iter()
+                        .any(|w| !w.folder && w.size > super::copy_sides::FAT_MOST)
+                {
+                    plan.problem = format!(
+                        "A file of 4 GiB or more cannot go onto this drive: {}. Nothing was changed.",
+                        super::copy_sides::TOO_LARGE
+                    );
+                }
+            } else if !enough(free, plan.bytes) {
                 plan.problem = format!(
                     "There is not enough space: {} to upload, {} free, and 1 GB is kept free.",
                     size_words(plan.bytes),
@@ -423,20 +469,41 @@ impl Engine {
             .upload
             .as_ref()
             .ok_or_else(|| refused("This Plan has no files to upload. Make a new one."))?;
-        let root = self.root()?;
-        if root.is_read_only().unwrap_or(true) {
-            return Err(refused(format!(
-                "{} is mounted read-only, so nothing can be uploaded. Nothing was changed.",
-                self.config.root.name
-            )));
+        // An upload to a drive (T8, brief 18 n): the drive there, the same one, open for
+        // changes and probed; no restore point (a drive has none) and no scan of the Archive.
+        let drive = match plan
+            .to
+            .as_ref()
+            .map(|t| crate::places::Place::parse(&t.place))
+        {
+            Some(Some(crate::places::Place::Drive(key))) => {
+                let dev = plan.to.as_ref().map_or(0, |t| t.dev);
+                drop(self.upload_top(&Some((key.clone(), dev)))?);
+                Some((key, dev))
+            }
+            _ => None,
+        };
+        if drive.is_none() {
+            let root = self.root()?;
+            if root.is_read_only().unwrap_or(true) {
+                return Err(refused(format!(
+                    "{} is mounted read-only, so nothing can be uploaded. Nothing was changed.",
+                    self.config.root.name
+                )));
+            }
         }
         let who: String = conn.query_row(
             "SELECT json_extract(who,'$.key') FROM file_jobs WHERE id=?1",
             [id],
             |r| r.get(0),
         )?;
-        let point = self.ensure_restore_point(conn)?;
-        reindex::want_scan(conn)?;
+        let point = if drive.is_none() {
+            let p = self.ensure_restore_point(conn)?;
+            reindex::want_scan(conn)?;
+            Some(p)
+        } else {
+            None
+        };
         let claimed = conn.execute(
             "UPDATE file_jobs SET state='receiving', step='copy', started=?2
               WHERE id=?1 AND state='planned'",
@@ -445,7 +512,10 @@ impl Engine {
         if claimed == 0 {
             return Err(refused("That Plan was used already. Make a new one."));
         }
-        self.copy_note(id, json!({"restorePoint": point}))?;
+        super::recover::live_here(id, self.files_journal().lines(id).len());
+        if let Some(point) = point {
+            self.copy_note(id, json!({"restorePoint": point}))?;
+        }
         self.copy_note(id, json!({"counted": up.counted()}))?;
         let now = self.now();
         let to = plan.to.as_ref().map(|t| t.path_bytes()).unwrap_or_default();
@@ -464,6 +534,7 @@ impl Engine {
                     last: now,
                     ending: false,
                     folders: HashMap::new(),
+                    drive,
                 },
             );
         });
@@ -485,7 +556,7 @@ impl Engine {
         size: i64,
     ) -> Result<Receiving> {
         enum Ask {
-            Go(Arc<UploadPlan>, usize, Vec<u8>),
+            Go(Arc<UploadPlan>, usize, Vec<u8>, Option<(String, i64)>),
             Wrong(usize, i64),
         }
         let now = self.now();
@@ -510,10 +581,15 @@ impl Engine {
             }
             live.flight.insert(n);
             live.last = now;
-            Ok(Ask::Go(live.up.clone(), n, live.to.clone()))
+            Ok(Ask::Go(
+                live.up.clone(),
+                n,
+                live.to.clone(),
+                live.drive.clone(),
+            ))
         })?;
-        let (up, n, to) = match ask {
-            Ask::Go(up, n, to) => (up, n, to),
+        let (up, n, to, drive) = match ask {
+            Ask::Go(up, n, to, drive) => (up, n, to, drive),
             Ask::Wrong(n, want) => {
                 let words = format!(
                     "it changed on the computer since the Plan: {} now, {} in the Plan",
@@ -530,7 +606,7 @@ impl Engine {
             }
         };
         let work = up.work[n].clone();
-        match self.upload_place(conn, id, &to, &up, n, &work) {
+        match self.upload_place(conn, id, &to, &up, n, &work, &drive) {
             Ok(rec) => Ok(rec),
             Err(e) => {
                 // Refused before a byte: the file is left out, in words, and the job may end.
@@ -540,13 +616,16 @@ impl Engine {
                 };
                 let _ = self.copy_note(id, json!({"left": {"n": n, "why": why}}));
                 self.uploads.settle(id, n);
-                let _ = self.upload_maybe_end(conn, id);
+                if !self.upload_drive_gone(conn, id) {
+                    let _ = self.upload_maybe_end(conn, id);
+                }
                 Err(e)
             }
         }
     }
 
     /// The folders of the file, then its part-file, written down.
+    #[allow(clippy::too_many_arguments)]
     fn upload_place(
         &self,
         conn: &Connection,
@@ -555,18 +634,17 @@ impl Engine {
         up: &UploadPlan,
         n: usize,
         work: &Work,
+        drive: &Option<(String, i64)>,
     ) -> Result<Receiving> {
-        let root = self.root()?;
-        if root.is_read_only().unwrap_or(true) {
-            return Err(refused(format!(
-                "{} is mounted read-only, so nothing more can be uploaded.",
-                self.config.root.name
-            )));
-        }
+        // The Archive's top, or the drive's under its lock with its identity checked (T8); the
+        // lock is let go once the part-file is written down (the bytes go into its open handle).
+        let (_lock, top, keep) = self.upload_top(drive)?;
         // Asked for before each change on the disk (03 section 8); a scan that runs now may
         // or may not see the file; the one asked for follows.
-        reindex::want_scan(conn)?;
-        let mut dirs = super::copy::Dirs::of(root.open_self().map_err(|e| anyhow!("{e}"))?);
+        if drive.is_none() {
+            reindex::want_scan(conn)?;
+        }
+        let mut dirs = super::copy::Dirs::of(top);
         let into = {
             let _one = self
                 .uploads
@@ -617,8 +695,17 @@ impl Engine {
             }
         };
         let dir = dirs.at(&into)?.open_self().map_err(|e| anyhow!("{e}"))?;
+        let place = match drive {
+            Some((key, _)) => {
+                let place = crate::places::Place::Drive(key.clone());
+                // The folder written into loses its scan word (brief 18 m).
+                crate::drives::note_changed(conn, &place, &into)?;
+                place
+            }
+            None => crate::places::Place::Archive,
+        };
         let free = crate::drives::free_space(&dir)?;
-        if free < work.size.saturating_add(crate::drives::KEEP_FREE) {
+        if free < work.size.saturating_add(keep) {
             return Err(refused(format!(
                 "the disk is nearly full ({} free)",
                 size_words(free)
@@ -640,8 +727,10 @@ impl Engine {
         let part = Part::made(part_name, &file.made());
         // Written down before a byte goes in (ruling M2): a restart takes it away by name,
         // device and inode.
-        let mut line = super::recover::making(&crate::places::Place::Archive, &into, &part);
+        let mut line = super::recover::making(&place, &into, &part);
         line["making"]["n"] = json!(n);
+        // The planned size: a part-file left on a drive is removed only up to it (BT.1 3).
+        line["making"]["size"] = json!(work.size);
         line["making"]["as"] = json!(work.name);
         if let Err(e) = self.copy_note(id, line) {
             let _ = part.remove(&dir);
@@ -660,6 +749,7 @@ impl Engine {
             data_dir: self.config.data_dir.clone(),
             at: self.now(),
             over: false,
+            drive: drive.clone(),
         })
     }
 
@@ -703,7 +793,8 @@ impl Engine {
                     "it could not be put on the disk: {}",
                     super::instant::plain(e)
                 );
-                self.upload_cut(conn, rec, &words);
+                let io = matches!(e, rustix::io::Errno::IO | rustix::io::Errno::ROFS);
+                self.upload_cut_io(conn, rec, &words, io);
                 return Err(refused(format!("The file {words}.")));
             }
         };
@@ -770,6 +861,23 @@ impl Engine {
         let mut to_name = name.clone();
         let mut named = false;
         crate::safe::failpoint::slow("upload_naming");
+        // On a drive: its lock, and the same drive, open for changes, on the Plan's device.
+        let _lock = match &rec.drive {
+            Some((key, dev)) => Some(
+                crate::drives::change::begin(
+                    &self.config,
+                    key,
+                    crate::drives::change::FRESH_JOB,
+                    Some(*dev),
+                )
+                .map_err(|e| match e.downcast_ref::<Refusal>() {
+                    Some(r) => r.text.trim_end_matches('.').to_lowercase(),
+                    None => format!("{e:#}"),
+                })?
+                .0,
+            ),
+            None => None,
+        };
         for _ in 0..5 {
             let names = rec.dir.names().map_err(|e| e.to_string())?;
             to_name = super::instant::first_free_name(&names, &name, false)
@@ -786,6 +894,9 @@ impl Engine {
                 .name_as(&rec.dir, &rec.dir, &to_name, "files_upload_name")
             {
                 Ok(()) => {
+                    // Test builds: a stop dead right after the name was given, before it is
+                    // written down (group 3 safety SHOULD 2).
+                    crate::safe::failpoint::hit("upload_named_file");
                     named = true;
                     break;
                 }
@@ -829,7 +940,15 @@ impl Engine {
 
     /// A file that did not arrive whole (a short body, a client gone, a write error, a stop):
     /// its part-file goes, by name, device and inode; it is left out in words.
-    pub fn upload_cut(&self, conn: &Connection, mut rec: Receiving, why: &str) {
+    pub fn upload_cut(&self, conn: &Connection, rec: Receiving, why: &str) {
+        self.upload_cut_io(conn, rec, why, false)
+    }
+
+    /// `upload_cut` of a file whose disk gave a read or write error (`io`): on a drive that is
+    /// still listed, ruling B (planning T8 part 4 B; code review round 1 SHOULD 3): the drive
+    /// is probed again once; when it passes the upload goes on with its next file; when it
+    /// fails, or the error comes again, the upload ends stopped with the ruled words.
+    pub fn upload_cut_io(&self, conn: &Connection, mut rec: Receiving, why: &str, io: bool) {
         rec.over = true;
         drop(rec.file.take());
         let removed = rec.part.remove(&rec.dir).unwrap_or(false);
@@ -841,6 +960,12 @@ impl Engine {
         let _ = self.copy_note(id, json!({"left": {"n": rec.n, "why": why}}));
         let _ = conn.execute("UPDATE file_jobs SET skipped=skipped+1 WHERE id=?1", [id]);
         self.uploads.settle(id, rec.n);
+        if self.upload_drive_gone(conn, id) {
+            return;
+        }
+        if io && self.upload_io_stop(conn, id) {
+            return;
+        }
         if let Err(e) = self.upload_maybe_end(conn, id) {
             tracing::warn!(problem = %format!("{e:#}"), job = id, "the upload could not be ended");
         }
@@ -908,6 +1033,12 @@ impl Engine {
         if job.state != State::Receiving {
             self.uploads.with(|m| m.remove(&id));
             return Ok(());
+        }
+        // A file named just before a stop of the program (or a kill) and not yet written down
+        // as made is its own when its name holds the very part-file (device and inode): it is
+        // written down now, so History and Undo have it (group 3 safety SHOULD 2, BR).
+        if let Err(e) = self.settle_named_copies(&job) {
+            tracing::warn!(problem = %format!("{e:#}"), job = id, "the files named before the end could not be settled");
         }
         if let Err(e) = self.copy_index(conn, &job) {
             tracing::warn!(problem = %format!("{e:#}"), job = id, "the index did not learn of the upload");
@@ -1042,7 +1173,11 @@ impl Engine {
         } else {
             "no file".to_string()
         };
-        let mut text = format!("{who} uploaded {what} to {}.", said(&to));
+        let on = match crate::places::Place::parse(&job.place_to) {
+            Some(crate::places::Place::Drive(key)) => format!(" on {}", self.drive_name(&key)),
+            _ => String::new(),
+        };
+        let mut text = format!("{who} uploaded {what} to {}{on}.", said(&to));
         let left = r.left.len() as i64;
         if left > 0 {
             text.push_str(&format!(
@@ -1066,7 +1201,11 @@ impl Engine {
         let mut detail = super::kinds::Detail {
             action: super::Action::Upload,
             job: Some(job.id),
-            place: "archive",
+            place: if job.place_to.is_empty() {
+                "archive"
+            } else {
+                &job.place_to
+            },
             from: &[],
             to: Some(to.as_slice()),
             files: made,
@@ -1094,6 +1233,89 @@ impl Engine {
             detail,
         )?;
         Ok((line.seq, text))
+    }
+}
+
+impl Engine {
+    /// Where an upload writes (T8): the Archive's top, or a drive's, held under its lock with
+    /// its identity checked (the same UUID mounted for changes, the Plan's device, the probe
+    /// passed); and the bytes always kept free there.
+    fn upload_top(
+        &self,
+        drive: &Option<(String, i64)>,
+    ) -> Result<(Option<crate::drives::change::DriveLock>, disk::Folder, i64)> {
+        match drive {
+            None => {
+                let root = self.root()?;
+                if root.is_read_only().unwrap_or(true) {
+                    return Err(refused(format!(
+                        "{} is mounted read-only, so nothing more can be uploaded.",
+                        self.config.root.name
+                    )));
+                }
+                let top = root.open_self().map_err(|e| anyhow!("{e}"))?;
+                Ok((None, top, crate::drives::KEEP_FREE))
+            }
+            Some((key, dev)) => {
+                let (lock, top) = crate::drives::change::begin(
+                    &self.config,
+                    key,
+                    crate::drives::change::FRESH_JOB,
+                    Some(*dev),
+                )?;
+                let top = top.top.open_self().map_err(|e| anyhow!("{e}"))?;
+                let keep = super::copy_sides::drive_keep(&top);
+                Ok((Some(lock), top, keep))
+            }
+        }
+    }
+
+    /// An upload to a drive whose drive went away ends at once, stopped, with "The drive is
+    /// gone" (planning BT.1 5): whole, checked files stay and are in History and Undo; a
+    /// part-file goes at the drive's next writable mount (BT.1 3). Gives whether it ended.
+    /// Ruling B for an upload to a drive (`upload_cut_io`): true when the upload was ended.
+    fn upload_io_stop(&self, conn: &Connection, id: i64) -> bool {
+        let key = self.uploads.with(|m| {
+            m.get(&id)
+                .and_then(|l| l.drive.as_ref().map(|d| d.0.clone()))
+        });
+        let Some(key) = key else {
+            return false;
+        };
+        let journal = crate::safe::journal::Journal::jobs(&self.config.data_dir);
+        let before = journal
+            .lines(id)
+            .iter()
+            .any(|l| l.get("upload_io").is_some());
+        let _ = journal.add(id, json!({"upload_io": {"key": key}}), self.now());
+        tracing::warn!(
+            job = id,
+            "a drive gave a read or write error under an upload"
+        );
+        if !before && crate::drives::change::probe_again(&self.config, &key) {
+            return false;
+        }
+        if let Err(e) = self.upload_end(conn, id, State::Stopped, super::drive_job::IO_WORDS) {
+            tracing::warn!(problem = %format!("{e:#}"), job = id, "the upload could not be ended");
+        }
+        true
+    }
+
+    fn upload_drive_gone(&self, conn: &Connection, id: i64) -> bool {
+        let key = self.uploads.with(|m| {
+            m.get(&id)
+                .and_then(|l| l.drive.as_ref().map(|d| d.0.clone()))
+        });
+        let Some(key) = key else {
+            return false;
+        };
+        if !crate::drives::change::away_now(&self.config, &key) {
+            return false;
+        }
+        if let Err(e) = self.upload_end(conn, id, State::Stopped, DRIVE_GONE) {
+            tracing::warn!(problem = %format!("{e:#}"), job = id, "the upload whose drive went away could not be ended");
+        }
+        true
     }
 }
 

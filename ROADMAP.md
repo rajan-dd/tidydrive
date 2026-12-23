@@ -120,6 +120,14 @@ the Backup role: TidyDrive reports across them and never removes anything inside
 be checked first. An off-site or second-machine copy of the imported library is also planned: one copy on one
 server does not survive fire or theft.
 
+## Immich's "To delete" album (built, track T15)
+
+The owner marks photos in Immich by putting them in an album named "To delete". TidyDrive reads that album with a
+read-only Immich key (album.read and asset.read only; a key with more is refused), finds each item in the Archive,
+and offers the ready ones to the usual Delete, with its Plan, Safe Bin and Undo. TidyDrive never changes anything in
+Immich. Later: HTTPS to Immich (this version speaks plain http on the home network, and the page says so); a choice
+of album; the motion video of a live photo.
+
 ## Phase 6: maybe
 
 A small Windows program that hashes first, asks the server what it already has, and sends only the rest. Only after

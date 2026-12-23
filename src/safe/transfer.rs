@@ -94,6 +94,28 @@ pub enum Filled {
     },
 }
 
+/// Which side of a copy a disk error came from (planning, T8 part 4, question B: a read or
+/// write error on a drive ends a drive job in its own words, never one of the Archive).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IoAt {
+    /// Reading the original.
+    Source,
+    /// Writing the copy.
+    Target,
+    /// Putting the copy on the disk (its sync), on the copy's side.
+    Finish,
+}
+
+impl std::fmt::Display for IoAt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            IoAt::Source => "cannot read the source",
+            IoAt::Target => "cannot write the copy",
+            IoAt::Finish => "cannot finish the copy",
+        })
+    }
+}
+
 /// The source's size and modified time as the file system says them now.
 fn size_and_time(fd: &OwnedFd) -> Result<(i64, i64), Errno> {
     let st = rustix::fs::fstat(fd)?;
@@ -120,6 +142,7 @@ pub fn copy_across(
     from: &Stat,
     dir: &Folder,
     part_name: Vec<u8>,
+    set_mode: bool,
     noted: impl FnOnce(&Part) -> Result<()>,
 ) -> Result<Filled> {
     let mut out = disk::new_file(dir, &part_name)
@@ -151,16 +174,29 @@ pub fn copy_across(
     let mut buf = vec![0u8; 1024 * 1024];
     let mut at: u64 = 0;
     loop {
-        let got = match rustix::io::pread(src, &mut buf, at) {
+        // A test build can play a read error of the disk (planning, T8 part 4, question B).
+        let read = if super::failpoint::fails("files_read_eio") {
+            Err(Errno::IO)
+        } else {
+            rustix::io::pread(src, &mut buf, at)
+        };
+        let got = match read {
             Ok(n) => n,
             Err(Errno::INTR) => continue,
-            Err(e) => return Err(fail(&part, anyhow!("cannot read the source: {e}"))),
+            // The disk's own error is kept, with which side gave it (question B).
+            Err(e) => return Err(fail(&part, anyhow::Error::new(e).context(IoAt::Source))),
         };
         if got == 0 {
             break;
         }
-        if let Err(e) = out.write(&buf[..got]) {
-            return Err(fail(&part, anyhow!("cannot write the copy: {e}")));
+        let wrote = if super::failpoint::fails("files_write_eio") {
+            Err(Errno::IO)
+        } else {
+            out.write(&buf[..got])
+        };
+        if let Err(e) = wrote {
+            // The disk's own error is kept, so a full drive is told apart (brief 18 k).
+            return Err(fail(&part, anyhow::Error::new(e).context(IoAt::Target)));
         }
         at += got as u64;
     }
@@ -172,9 +208,11 @@ pub fn copy_across(
         drop(out);
         return bad(part, "it changed while it was copied");
     }
-    let hash = match out.finish(from.mode, Some(from.mtime_ns)) {
+    let hash = match out.finish_with(set_mode.then_some(from.mode), Some(from.mtime_ns)) {
         Ok(h) => h,
-        Err(e) => return Err(fail(&part, anyhow!("cannot finish the copy: {e}"))),
+        Err(e) => {
+            return Err(fail(&part, anyhow::Error::new(e).context(IoAt::Finish)));
+        }
     };
     // Read back what is on the disk now: this very file, the same fingerprint.
     let back = part.open(dir).and_then(|fd| disk::hash_open(&fd));

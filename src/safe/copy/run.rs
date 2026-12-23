@@ -144,6 +144,18 @@ impl Engine {
         if !matches!(state.as_str(), "waiting" | "running" | "parked") {
             return Ok(Flow::Ended);
         }
+        // Its end line was written before a stop of the program (planning P5-2): the job ended
+        // then; the row follows its line, and nothing runs or is written again.
+        if let Some((ended, text)) = self.end_line(conn, id)? {
+            conn.execute(
+                "UPDATE copy_jobs SET state=?3, finished=coalesce(finished,?2), message=?4 WHERE id=?1",
+                params![id, self.now(), ended, text],
+            )?;
+            if ended == "done" {
+                self.journal(id, json!({"done": true}))?;
+            }
+            return Ok(Flow::Ended);
+        }
         let saved: WhoSaved = serde_json::from_str(&by)?;
         let plan: CopyPlan = serde_json::from_str(&plan)?;
         let step: String =
@@ -239,12 +251,10 @@ impl Engine {
                     )
                 };
                 self.journal(id, json!({"failed": why})).ok();
-                conn.execute(
-                    "UPDATE copy_jobs SET state='failed', finished=?2, message=?3 WHERE id=?1",
-                    params![id, self.now(), text],
-                )?;
-                self.log(
-                    Some(conn),
+                self.end_job(
+                    conn,
+                    id,
+                    "failed",
                     &saved.name,
                     "copy",
                     "",
@@ -575,12 +585,10 @@ impl Engine {
         };
         self.journal(id, json!({"stopped": true, "refused": why}))
             .ok();
-        conn.execute(
-            "UPDATE copy_jobs SET state='stopped', finished=?2, message=?3 WHERE id=?1",
-            params![id, self.now(), text],
-        )?;
-        self.log(
-            Some(conn),
+        self.end_job(
+            conn,
+            id,
+            "stopped",
             name,
             "copy",
             "",
@@ -930,10 +938,6 @@ impl Engine {
                 shown(&plan.dest_bytes()),
             )
         };
-        conn.execute(
-            "UPDATE copy_jobs SET state='done', finished=?2, message=?3 WHERE id=?1",
-            params![id, self.now(), text],
-        )?;
         let kind = if plan.kind == "merge" {
             "merged"
         } else {
@@ -944,9 +948,66 @@ impl Engine {
             .and_then(|b| b.as_str())
             .unwrap_or("")
             .to_string();
-        self.log(Some(conn), name, kind, &batch, &text, json!({"job": id}))?;
+        self.end_job(
+            conn,
+            id,
+            "done",
+            name,
+            kind,
+            &batch,
+            &text,
+            json!({"job": id}),
+        )?;
         self.journal(id, json!({"done": true}))?;
         Ok(())
+    }
+
+    /// The end line this job wrote before a stop of the program, if any: (how it ended, words).
+    pub(super) fn end_line(&self, conn: &Connection, id: i64) -> Result<Option<(String, String)>> {
+        Ok(conn
+            .query_row(
+                "SELECT json_extract(detail,'$.end'),text FROM history
+                  WHERE kind IN ('copied','merged','copy') AND json_extract(detail,'$.job')=?1
+                    AND json_extract(detail,'$.end') IS NOT NULL
+                  ORDER BY seq LIMIT 1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// Ends a job in two steps, its one History line first, then its row (planning P5-2, T8
+    /// part 6). The line is keyed by the job's id and how it ended (`detail.end`): a line
+    /// already written for the job before a stop of the program is used again, never written
+    /// twice, and a stop between the two steps leaves a job that `run_copy_job` ends as its
+    /// line says. Gives the words the row and the line both hold.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn end_job(
+        &self,
+        conn: &Connection,
+        id: i64,
+        state: &str,
+        who: &str,
+        kind: &str,
+        batch: &str,
+        text: &str,
+        mut detail: Value,
+    ) -> Result<String> {
+        let text = match self.end_line(conn, id)? {
+            Some((_, written)) => written,
+            None => {
+                crate::safe::failpoint::hit("copy_end_first");
+                detail["end"] = json!(state);
+                self.log(Some(conn), who, kind, batch, text, detail)?;
+                text.to_string()
+            }
+        };
+        crate::safe::failpoint::hit("copy_end_between");
+        conn.execute(
+            "UPDATE copy_jobs SET state=?3, finished=?2, message=?4 WHERE id=?1",
+            params![id, self.now(), state, text],
+        )?;
+        Ok(text)
     }
 }
 

@@ -1,5 +1,5 @@
-//! A spot: one place that has a Safe Bin of its own, at the top of its root folder. For now the
-//! Archive is the only spot; drives become spots later, each with its own bin on the drive.
+//! A spot: one place that has a Safe Bin of its own, at the top of its root folder: the Archive,
+//! and each drive that may be changed (T8), with its own bin on the drive.
 //! Where a spot is and its kind of file system are the places' own types (`places/`), so the
 //! program has one `Place`.
 
@@ -40,7 +40,20 @@ impl Engine {
                     key: None,
                 })
             }
-            // No other place has a Safe Bin of its own in this version.
+            // A drive (T8): only while its lock is held and its top is the drive the helper
+            // names now, on a mount whose probe passed (`drives::change::held_top`).
+            Place::Drive(key) => {
+                let top = crate::drives::change::held_top(&self.config, key)?;
+                Ok(Spot {
+                    place: place.clone(),
+                    dev: top.mount.dev,
+                    fs_kind: top.part.fs_kind,
+                    root: top.top,
+                    snapshots: false,
+                    key: Some(key.clone()),
+                })
+            }
+            // No other place has a Safe Bin of its own.
             other => Err(anyhow!("{} has no Safe Bin of its own", other.word())),
         }
     }

@@ -17,7 +17,7 @@ use super::refs::{self, CHANGED, Found, ToChange, said};
 use crate::db;
 use crate::paths::join;
 use crate::paths::last_name;
-use crate::places::{self, Ctx, FsKind, Open};
+use crate::places::{self, Ctx, FsKind, Open, Place};
 use crate::safe::disk::{self, Folder, Kind, Stat};
 use crate::safe::{Engine, Refusal, count, lossy, reindex};
 use crate::shield::{Shield, parent};
@@ -131,19 +131,34 @@ pub(super) struct Rec<'a> {
     engine: &'a Engine,
     id: i64,
     pub(super) done: Vec<Done>,
+    /// An action on a drive writes its steps as `doing_at` / `did_at` (T8, route plan section
+    /// 3 row 3): an older program, which reads only `doing` / `did` as Archive paths, finds
+    /// nothing done in it and never lets an Archive record follow a drive's path.
+    on_drive: bool,
+}
+
+/// The journal keys of an instant action's steps: (before, after).
+pub(super) fn step_keys(on_drive: bool) -> (&'static str, &'static str) {
+    if on_drive {
+        ("doing_at", "did_at")
+    } else {
+        ("doing", "did")
+    }
 }
 
 impl Rec<'_> {
     pub(super) fn doing(&self, step: Value) -> Result<()> {
-        self.engine
-            .files_journal()
-            .add(self.id, json!({"doing": step}), self.engine.now())
+        self.engine.files_journal().add(
+            self.id,
+            json!({step_keys(self.on_drive).0: step}),
+            self.engine.now(),
+        )
     }
 
     /// Written down as done; it counts as done also when the journal cannot be written. The
     /// caller makes the records follow before it hands on a failure to write (`follows`).
     pub(super) fn did(&mut self, d: Done) -> Result<()> {
-        let line = json!({"did": d.json()});
+        let line = json!({step_keys(self.on_drive).1: d.json()});
         self.done.push(d);
         crate::safe::failpoint::hit("files_did");
         if crate::safe::failpoint::fails("files_did_write") {
@@ -167,10 +182,13 @@ impl Engine {
     ) -> Result<Ran> {
         for open in found.things.iter().chain(found.to.iter()) {
             if !open.writable {
-                return Err(refused(format!(
-                    "{} is mounted read-only, so nothing can be changed.",
-                    self.config.root.name
-                )));
+                return Err(refused(match &open.place {
+                    Place::Drive(_) => crate::drives::change::ALLOW_FIRST.to_string(),
+                    _ => format!(
+                        "{} is mounted read-only, so nothing can be changed.",
+                        self.config.root.name
+                    ),
+                }));
             }
         }
         let shield = Shield::load(conn, &self.config.root)?;
@@ -179,6 +197,11 @@ impl Engine {
             engine: self,
             id,
             done: Vec::new(),
+            on_drive: found
+                .things
+                .iter()
+                .chain(found.to.iter())
+                .any(|o| o.place != Place::Archive),
         };
         let out = match plan.action {
             Action::NewFolder | Action::NewFile => {
@@ -282,22 +305,28 @@ impl Engine {
             .as_ref()
             .ok_or_else(|| refused(refs::PICK_FOLDER))?;
         let name = plan_name(plan)?;
-        places::check_name(&name, FsKind::Archive)?;
+        places::check_name(&name, fs_of(to))?;
         let target = refs::open_to_change(self, to)?;
         let dir = target.folder()?;
-        writes_into(shield, &to.path)?;
+        let archive = to.place == Place::Archive;
+        if archive {
+            writes_into(shield, &to.path)?;
+        }
         places::taken_name(&names_in(&dir)?, &name, None)?;
         let up = dir.stat_self().map_err(|_| refused(CHANGED))?;
         let folder = plan.action == Action::NewFolder;
         let path = join(&to.path, &name);
-        reindex::want_scan(conn)?;
+        if archive {
+            reindex::want_scan(conn)?;
+        }
         rec.doing(
             json!({"to": hex::encode(&path), "kind": if folder { "folder" } else { "file" }}),
         )?;
-        let made = if folder {
-            disk::make_new_folder(&dir, &name, (up.mode & 0o777) | 0o700)
-        } else {
-            disk::make_empty_file(&dir, &name, (up.mode & 0o666) | 0o600)
+        // On a Windows format the mount gives every owner and mode: none is set (brief 18 k).
+        let made = match (folder, to.fs_kind.windows() && !archive) {
+            (true, _) => disk::make_new_folder(&dir, &name, (up.mode & 0o777) | 0o700),
+            (false, false) => disk::make_empty_file(&dir, &name, (up.mode & 0o666) | 0o600),
+            (false, true) => disk::make_empty_file_as_is(&dir, &name),
         };
         made.map_err(|e| match e {
             rustix::io::Errno::EXIST => refused(format!("{} is there already.", quoted(&name))),
@@ -315,7 +344,9 @@ impl Engine {
             to: path.clone(),
             stat: st,
         })?;
-        if folder {
+        if !archive {
+            crate::drives::note_changed(conn, &to.place, &to.path)?;
+        } else if folder {
             reindex::added_folder(conn, &self.config, &to.path, &name, &st)?;
         } else if st.size == 0 {
             reindex::added_empty_file(conn, &self.config, &to.path, &name, &st)?;
@@ -350,7 +381,7 @@ impl Engine {
         };
         let new = plan_name(plan)?;
         if plan.undo_of.is_none() {
-            places::check_name(&new, FsKind::Archive)?;
+            places::check_name(&new, fs_of(thing))?;
         }
         let tc = refs::open_to_change(self, thing)?;
         if new == tc.name {
@@ -360,7 +391,9 @@ impl Engine {
         places::taken_name(&names_in(&tc.parent)?, &new, Some(&tc.name))?;
         let above = parent(&thing.path).to_vec();
         let to = join(&above, &new);
-        reindex::want_scan(conn)?;
+        if thing.place == Place::Archive {
+            reindex::want_scan(conn)?;
+        }
         rec.doing(step_of(&thing.path, &to, &tc.stat))?;
         disk::rename_new_known(
             &tc.parent,
@@ -385,7 +418,7 @@ impl Engine {
             to: to.clone(),
             stat: st,
         });
-        self.follows(conn, &thing.path, &to, ctime)?;
+        self.follows_in(conn, &thing.place, &thing.path, &to, ctime)?;
         written?;
         Ok(match plan.undo_of {
             None => (
@@ -429,7 +462,9 @@ impl Engine {
             .ok_or_else(|| refused(refs::PICK_FOLDER))?;
         let target_tc = refs::open_to_change(self, to)?;
         let target = target_tc.folder()?;
-        writes_into(shield, &to.path)?;
+        if to.place == Place::Archive {
+            writes_into(shield, &to.path)?;
+        }
         let mut checked: Vec<(&Open, ToChange)> = Vec::new();
         for thing in &found.things {
             same_place_move_allowed(&thing.path, &to.path)?;
@@ -483,7 +518,9 @@ impl Engine {
             names.push(name.clone());
             chosen.push(name);
         }
-        reindex::want_scan(conn)?;
+        if to.place == Place::Archive {
+            reindex::want_scan(conn)?;
+        }
         let mut numbered: Vec<String> = Vec::new();
         let mut stopped: Option<String> = None;
         for (i, (thing, tc)) in checked.iter().enumerate() {
@@ -513,7 +550,7 @@ impl Engine {
                 to: at.clone(),
                 stat: st,
             });
-            self.follows(conn, &thing.path, &at, ctime)?;
+            self.follows_in(conn, &thing.place, &thing.path, &at, ctime)?;
             written?;
             if name != tc.name {
                 numbered.push(format!("{} arrived as {}", quoted(&tc.name), quoted(&name)));
@@ -533,7 +570,10 @@ impl Engine {
         };
         let from_folder = parent(&checked[0].0.path).to_vec();
         let into = if to.path.is_empty() {
-            self.config.root.name.clone()
+            match &to.place {
+                Place::Drive(_) => "the top of the drive".to_string(),
+                _ => self.config.root.name.clone(),
+            }
         } else {
             lossy(last_name(&to.path))
         };
@@ -577,6 +617,25 @@ impl Engine {
         })
     }
 
+    /// `follows` for a thing of any place: on a drive nothing of the Archive follows; the drive
+    /// notes that both folders changed, so no stale word is shown for them (brief 18 m).
+    pub(super) fn follows_in(
+        &self,
+        conn: &Connection,
+        place: &Place,
+        from: &[u8],
+        to: &[u8],
+        ctime_ns: Option<i64>,
+    ) -> Result<()> {
+        match place {
+            Place::Archive => self.follows(conn, from, to, ctime_ns),
+            _ => {
+                crate::drives::note_changed(conn, place, parent(from))?;
+                crate::drives::note_changed(conn, place, parent(to))
+            }
+        }
+    }
+
     /// Whether this thing may be renamed or moved (03 section 4 rules 7 and 9, 04 E): not
     /// protected or left alone, nor inside a left-alone folder; for family not a folder a
     /// setting names; a file not open for writing in another program.
@@ -588,6 +647,11 @@ impl Engine {
         thing: &Open,
         tc: &ToChange,
     ) -> Result<()> {
+        // On a drive no Archive setting names a thing (protect marks, folders left alone and
+        // Main folders are the Archive's): only "open in another program" is asked.
+        if thing.place != Place::Archive {
+            return not_in_use(&thing.path, &tc.parent, &tc.name, &tc.stat);
+        }
         self.may_take_at(
             conn,
             cx,
@@ -636,13 +700,26 @@ impl Engine {
         if !cx.seen.who.is_owner() && named_by_a_setting(conn, path)? {
             return Err(Refusal::not_allowed(SETTING_NAMES).into());
         }
-        if stat.kind == Kind::File {
-            let fd = parent.open_file(name).map_err(|_| refused(CHANGED))?;
-            if disk::open_for_writing(&fd) == Some(true) {
-                return Err(refused(format!("{}: {IN_USE}", said(path))));
-            }
+        not_in_use(path, parent, name, stat)
+    }
+}
+
+/// A file open for writing in another program is not taken (03 section 4 rule 9).
+fn not_in_use(path: &[u8], parent: &Folder, name: &[u8], stat: &Stat) -> Result<()> {
+    if stat.kind == Kind::File {
+        let fd = parent.open_file(name).map_err(|_| refused(CHANGED))?;
+        if disk::open_for_writing(&fd) == Some(true) {
+            return Err(refused(format!("{}: {IN_USE}", said(path))));
         }
-        Ok(())
+    }
+    Ok(())
+}
+
+/// The rules a typed name follows where it goes: the Archive's (ruling N2), or the drive's.
+pub(super) fn fs_of(open: &Open) -> FsKind {
+    match open.place {
+        Place::Archive => FsKind::Archive,
+        _ => open.fs_kind,
     }
 }
 

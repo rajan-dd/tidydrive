@@ -150,7 +150,12 @@ impl Engine {
         plan: &mut Plan,
     ) -> Result<()> {
         let mut known = true;
+        // Only the Archive has an index: a drive's folders are counted by the count step.
         for t in plan.things.iter().filter(|t| t.folder) {
+            if t.place != "archive" {
+                known = false;
+                continue;
+            }
             let row = match crate::db::dir_at(conn, root_id, &t.path_bytes())? {
                 Some(dir) => conn
                     .query_row(
@@ -177,10 +182,27 @@ impl Engine {
                 if known { "them" } else { "the ones it knows" }
             ));
         }
-        if let Some(to) = &plan.to {
+        if let Some(to) = plan.to.as_ref().filter(|t| t.place == "archive") {
             let names: Vec<Vec<u8>> = crate::drives::split_all(&to.path_bytes());
             let dir = self.root()?.open_names(&names).map_err(|_| changed())?;
             plan.free = Some(crate::drives::free_space(&dir)?);
+        } else if let Some(key) = plan
+            .to
+            .as_ref()
+            .and_then(|t| t.place.strip_prefix("drive:"))
+        {
+            // A drive's real free space, less what is always kept free on it (BT.1 6), read
+            // now for the Plan's words; the count step asks again under the drive's checks (UI
+            // review round 1 MUST 2). Left out when it cannot be read.
+            if let Ok(part) =
+                crate::drives::change::part_now(&self.config, key, crate::drives::change::FRESH)
+                && let Ok(top) = crate::drives::open_drive(&self.config, &part.path)
+                && let Ok(free) = crate::drives::free_space(&top)
+            {
+                let keep = super::copy_sides::drive_keep(&top);
+                plan.free = Some((free - keep).max(0));
+                plan.free_on_drive = true;
+            }
         }
         Ok(())
     }

@@ -179,6 +179,8 @@ fn serve(config: Config) -> Result<()> {
         }
         tracing::info!("stopping");
         gate.stop();
+        // Nobody waits for a read on a Windows share any more (ruling BT.2.9).
+        tidydrive::shares::io::program_stops();
         let _ = stop.send(true);
         // Open connections get a moment; the worker stops within a chunk.
         let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {

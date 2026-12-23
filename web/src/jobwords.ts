@@ -92,6 +92,8 @@ export function progressWords(j: FileJob): string {
 export function sentenceOf(j: FileJob): string {
   const unit = j.action === "copy" ? "file" : "thing";
   if (isLive(j) && j.state === "stopping") return `Stopping after this ${unit}…`;
+  // A job waiting for its drive says what it waits for and how to end it (T8, BT.1 2).
+  if (isLive(j) && j.state === "waiting" && j.message) return j.message;
   // The bar says "Counting what there is…" and "Waiting…" already: said once (SHOULD 8).
   if (isLive(j) && (j.step === "count" || j.state === "waiting")) return "";
   // A move job's step "copy" is its renames, one thing at a time (T1b-2).

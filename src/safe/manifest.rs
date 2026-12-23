@@ -123,6 +123,12 @@ pub enum Line {
         /// the ones it follows, in exact order (older batches: by time, whole seconds).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         renames_at: Option<u64>,
+        /// A drive's batch (T8, 04 C): the drive's format and its place word. An Archive batch
+        /// has neither; older programs ignore both.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fs_kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        place: Option<String>,
     },
     Item(Item),
     Moving {
@@ -467,6 +473,8 @@ mod tests {
                 plan: "p".into(),
                 root_dev: 1,
                 renames_at: None,
+                fs_kind: None,
+                place: None,
             },
             Line::Item(item(0)),
             Line::Moving { n: 0, at: 5 },

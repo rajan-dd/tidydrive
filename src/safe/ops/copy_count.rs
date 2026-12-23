@@ -22,26 +22,32 @@ use super::copy::{MOST_FILES, names_of, ours, refused};
 impl Engine {
     /// The count step: the work list, from the disk as it is now.
     pub(super) fn copy_count(&self, conn: &Connection, job: &FileJob, plan: &Plan) -> Result<()> {
-        let root = self.root()?;
-        if root.is_read_only().unwrap_or(true) {
-            return Err(refused(format!(
-                "{} is mounted read-only, so nothing can be copied.",
-                self.config.root.name
-            )));
+        // The Archive, or a drive held for this step with its identity checked (T8).
+        let sides = self.copy_sides(job)?;
+        let root = &sides.src;
+        if sides.dst.is_read_only().unwrap_or(true) {
+            return Err(refused(if sides.to_archive() {
+                format!(
+                    "{} is mounted read-only, so nothing can be copied.",
+                    self.config.root.name
+                )
+            } else {
+                crate::drives::change::ALLOW_FIRST.to_string()
+            }));
         }
         let to = plan
             .to
             .as_ref()
             .ok_or_else(|| refused(super::refs::PICK_FOLDER))?;
         let to_path = to.path_bytes();
-        let target = root.open_names(&names_of(&to_path)).map_err(|_| {
+        let target = sides.dst.open_names(&names_of(&to_path)).map_err(|_| {
             refused(format!(
                 "{} is not there any more. Nothing was copied.",
                 said(&to_path)
             ))
         })?;
         let tst = target.stat_self().map_err(|e| anyhow!("{e}"))?;
-        if (tst.dev, tst.ino) != (to.dev, to.ino) {
+        if sides.inode_trusted(!sides.to_archive()) && (tst.dev, tst.ino) != (to.dev, to.ino) {
             return Err(refused(format!(
                 "{} changed since the Plan was made. Nothing was copied; make a new Plan.",
                 said(&to_path)
@@ -51,7 +57,12 @@ impl Engine {
         // anything is written the rules are asked again, as `checked_again` does for an instant
         // action: nothing goes into a folder left alone, and the hidden-folder answer must still
         // be what the Plan said.
-        let shield = crate::shield::Shield::load(conn, &self.config.root)?;
+        // A drive has no folders left alone: its paths are never the Archive's.
+        let shield = if sides.to_archive() {
+            crate::shield::Shield::load(conn, &self.config.root)?
+        } else {
+            crate::shield::Shield::default()
+        };
         super::instant::writes_into(&shield, &to_path)?;
         // With a layout, the folders below the target too (planning AS MUST 1).
         for f in super::overlap::arrival_folders(plan) {
@@ -76,13 +87,14 @@ impl Engine {
         let mut shells: std::collections::HashMap<Vec<u8>, usize> = Default::default();
         for (i, t) in plan.things.iter().enumerate() {
             let path = t.path_bytes();
-            let found = crate::safe::verify::find(&root, &path).map_err(|_| {
+            let found = crate::safe::verify::find(root, &path).map_err(|_| {
                 refused(format!(
                     "{} is not there any more. Nothing was copied.",
                     said(&path)
                 ))
             })?;
-            if (found.stat.dev, found.stat.ino) != (t.dev, t.ino)
+            if (sides.inode_trusted(sides.reads_a_drive())
+                && (found.stat.dev, found.stat.ino) != (t.dev, t.ino))
                 || found.stat.kind != if t.folder { Kind::Folder } else { Kind::File }
             {
                 return Err(refused(format!(
@@ -97,7 +109,7 @@ impl Engine {
                 .and_then(|h| hex::decode(h).ok())
                 .unwrap_or_default();
             if !rel.is_empty() {
-                let up = self.shell_works(&root, &path, &rel, &mut shells, &mut c)?;
+                let up = self.shell_works(root, &path, &rel, &mut shells, &mut c)?;
                 self.walk(
                     &found.parent,
                     &own,
@@ -109,6 +121,7 @@ impl Engine {
                     &mut c,
                     &join(&join(&to_path, &rel), &own),
                     &shield,
+                    sides.to_fs,
                 )?;
                 if c.files > MOST_FILES {
                     return Err(refused(format!(
@@ -148,6 +161,7 @@ impl Engine {
                 &mut c,
                 &join(&to_path, &name),
                 &shield,
+                sides.to_fs,
             )?;
             if c.files > MOST_FILES {
                 return Err(refused(format!(
@@ -156,7 +170,18 @@ impl Engine {
             }
         }
         let free = crate::drives::free_space(&target)?;
-        if !super::plan::enough(free, c.bytes) {
+        if !sides.to_archive() {
+            // A drive keeps the smaller of 256 MiB and 5 percent of its size free (BT.1 6).
+            let keep = sides.keep_free();
+            if free < c.bytes.saturating_add(keep) {
+                return Err(refused(format!(
+                    "There is not enough free space on the drive: {} is needed, and {} is always kept free; {} is free. Nothing was copied.",
+                    size_words(c.bytes),
+                    size_words(keep),
+                    size_words(free)
+                )));
+            }
+        } else if !super::plan::enough(free, c.bytes) {
             return Err(refused(format!(
                 "There is not enough free space: {} is needed, and 1 GiB is always kept free; {} is free. Nothing was copied.",
                 size_words(c.bytes),
@@ -270,6 +295,7 @@ impl Engine {
         c: &mut Counted,
         at: &[u8],
         shield: &crate::shield::Shield,
+        to_fs: crate::places::FsKind,
     ) -> Result<()> {
         let st = parent_dir
             .stat(own)
@@ -288,6 +314,27 @@ impl Engine {
             ino: st.ino,
             mode: st.mode,
         };
+        // A drive of a Windows format (brief 18 k): a name it cannot hold, and on FAT32 a file
+        // of 4 GiB or more, is left out and listed, before anything is written.
+        if to_fs.windows() && matches!(st.kind, Kind::File | Kind::Folder) {
+            let why = if crate::places::check_name(name, to_fs).is_err() {
+                Some("its name cannot be used on this drive's format".to_string())
+            } else if st.kind == Kind::File
+                && st.size > super::copy_sides::FAT_MOST
+                && to_fs == crate::places::FsKind::Windows(crate::places::WinFs::Vfat)
+            {
+                Some(super::copy_sides::TOO_LARGE.to_string())
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                c.left.push(LeftOut {
+                    from: hex::encode(from),
+                    why,
+                });
+                return Ok(());
+            }
+        }
         match st.kind {
             Kind::File => {
                 c.files += 1;
@@ -345,6 +392,7 @@ impl Engine {
                         c,
                         &join(at, &child_name),
                         shield,
+                        to_fs,
                     )?;
                 }
                 Ok(())

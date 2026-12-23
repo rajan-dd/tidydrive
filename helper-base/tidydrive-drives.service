@@ -1,0 +1,22 @@
+[Unit]
+Description=TidyDrive USB drive helper (detect, open read-only, eject)
+After=local-fs.target systemd-udevd.service pve-cluster.service
+Before=pve-guests.service
+
+[Service]
+Type=simple
+# The shared folder must exist and be a shared mount before CT 100 starts,
+# so drives opened later appear inside the container.
+ExecStartPre=/bin/mkdir -p /mnt/tidydrive-drives /var/lib/tidydrive-drives/ctl
+ExecStartPre=/bin/sh -c 'mountpoint -q /mnt/tidydrive-drives || mount --bind /mnt/tidydrive-drives /mnt/tidydrive-drives'
+ExecStartPre=/bin/mount --make-rshared /mnt/tidydrive-drives
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/tidydrive-drives
+Restart=on-failure
+# Keep FUSE (Mac APFS) mount processes alive when the helper restarts.
+KillMode=process
+RestartSec=3
+# NOTE: no PrivateTmp/ProtectSystem/ProtectHome etc. They give the service its own
+# mount namespace, and then the drives it opens would be invisible to the host and CT 100.
+
+[Install]
+WantedBy=multi-user.target

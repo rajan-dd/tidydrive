@@ -30,7 +30,7 @@
   let driveBelow = $state<Record<string, PlaceTree["children"]>>({});
   let driveOpen = $state<Record<string, boolean>>({});
   let archiveOpen = $state(true);
-  const drives = $derived(withPlaces ? places.list.filter((p) => p.kind === "drive" && p.open) : []);
+  const drives = $derived(withPlaces ? places.list.filter((p) => (p.kind === "drive" || p.kind === "share") && p.open) : []);
   $effect(() => (withPlaces ? places.use() : undefined));
 
   async function loadDrive(place: string, rel: string) {
@@ -167,8 +167,8 @@
             {#if driveOpen[`${d.id}|`]}{@render driveLevel(d.id, "")}{/if}
           </details>
           <span class="line">
-            <button class="node bare top" onclick={() => goPlace?.(d.id, "")} {@attach dropOn(() => (drop ? { place: d.id, rel: "" } : null), (dd, a, to) => drop?.(dd, a, to))}><Icon name="drive" /><span class="name" title={d.name}>{d.name}</span></button>
-            {#if !d.writable}<span class="dot" title="Read-only: TidyDrive only reads this drive"><Icon name="lock" /><span class="offscreen">Read-only</span></span>{/if}
+            <button class="node bare top" onclick={() => goPlace?.(d.id, "")} {@attach dropOn(() => (drop ? { place: d.id, rel: "" } : null), (dd, a, to) => drop?.(dd, a, to))}><Icon name={d.kind === "share" ? "share" : "drive"} /><span class="name" title={d.name}>{d.name}</span></button>
+            {#if !d.writable}<span class="dot" title={d.kind === "share" ? "Read-only: TidyDrive only reads this share" : "Read-only: TidyDrive only reads this drive"}><Icon name="lock" /><span class="offscreen">Read-only</span></span>{/if}
           </span>
         </li>
       {/each}

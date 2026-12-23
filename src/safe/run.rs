@@ -44,6 +44,13 @@ pub struct RunOutcome {
 /// starts it: confirmed at the press, in its hour; only that job may run it.
 pub const PRESSED: &str = "pressed";
 
+/// A listed file (T15) that is not as the list showed it at its own Safe Bin move (planning's
+/// words for safety S1, round 2).
+pub const LEFT_CHANGED: &str = "changed since it was listed, left in place";
+
+/// At most this many files changed since the list are named one by one in the end words.
+const MOST_NAMED: usize = 20;
+
 /// What a delete job's run looks at between things: the person's Stop, and the counts the Jobs
 /// view shows (at most twice a second).
 struct Watch {
@@ -406,6 +413,8 @@ impl Engine {
                 plan: plan_id.into(),
                 root_dev,
                 renames_at,
+                fs_kind: None,
+                place: None,
             })?;
             let mut n: u32 = 0;
             let mut numbered = Vec::new();
@@ -443,7 +452,7 @@ impl Engine {
 
         let shield = Shield::load(conn, &self.config.root)?;
         let away = Away::new(&self.config.root);
-        let in_bin = mirror::in_bin_paths(conn)?;
+        let in_bin = mirror::in_bin_paths(conn, &self.config.root.path)?;
         let mut out = RunOutcome {
             batch: Some(id.clone()),
             restore_point,
@@ -476,6 +485,14 @@ impl Engine {
             .collect();
         // A delete's record of names by device and inode (F6), read at each move.
         let names_by_inode = super::ops::names::by_inode(&body.names);
+        // T15, a delete from a list (safety S1, round 2): each listed file by its path, looked
+        // at again at its own Safe Bin move; one changed since the list stays, by name.
+        let listed_by_path: HashMap<Vec<u8>, &super::ops::things::Listed> = body
+            .listed
+            .iter()
+            .map(|l| (hex::decode(&l.path).unwrap_or_default(), l))
+            .collect();
+        let mut changed_since_listed: Vec<String> = Vec::new();
         let mut whole: HashMap<(i64, i64), Option<String>> = HashMap::new();
         let mut moved_inodes: std::collections::HashSet<(i64, i64)> = Default::default();
         'groups: for (gi, g) in body.groups.iter().enumerate() {
@@ -699,6 +716,23 @@ impl Engine {
                         continue;
                     }
                 };
+                // A listed file as the list showed it, at its own move: size, modified time and
+                // inode, and the content where the scan had its hash. A sync app may have written
+                // it since the run began; then it is left where it is, not moved.
+                if let Some(l) = listed_by_path.get(&path) {
+                    let st = &found.stat;
+                    let changed = st.size != l.size
+                        || st.mtime_ns != l.mtime_ns
+                        || st.ino != l.ino
+                        || l.hash
+                            .as_ref()
+                            .is_some_and(|h| *h != hex::encode(&content.hash));
+                    if changed {
+                        changed_since_listed.push(shown.clone());
+                        skip(&mut bd, &mut out, format!("it {LEFT_CHANGED}"))?;
+                        continue;
+                    }
+                }
                 if let Some(k) = &keeper {
                     // The copy that stays, looked at again just before this move: the same
                     // file, not changed or gone while the copies before were moved.
@@ -854,6 +888,19 @@ impl Engine {
                 count(out.skipped.len() as i64, "thing", "things")
             ));
         }
+        // Each listed file that changed is named, in the end words and so in History.
+        for shown in changed_since_listed.iter().take(MOST_NAMED) {
+            text.push_str(&format!(" {shown} {LEFT_CHANGED}."));
+        }
+        // Ruling CE: the rest are counted in one sentence that reads well.
+        let more = changed_since_listed.len().saturating_sub(MOST_NAMED);
+        if more == 1 {
+            text.push_str(" 1 more file changed since it was listed and was left in place.");
+        } else if more > 1 {
+            text.push_str(&format!(
+                " {more} more files changed since they were listed and were left in place."
+            ));
+        }
         if let Some(why) = &out.stopped {
             if out.not_moved > 0 {
                 text.push_str(&format!(
@@ -868,7 +915,16 @@ impl Engine {
             }
         }
         if body.only_copy {
-            text.push_str(" It was the only copy, so it stays until it is deleted by hand.");
+            // Only of what moved: nothing is said when nothing did (group 4 panel, safety S3).
+            match out.moved_items {
+                0 => {}
+                1 => {
+                    text.push_str(" It was the only copy, so it stays until it is deleted by hand.")
+                }
+                _ => text.push_str(
+                    " They were the only copies, so they stay until they are deleted by hand.",
+                ),
+            }
         } else if out.moved_items > 0
             && body.retention_days != manifest::NEVER
             && let Some(words) = only_copies_words(&body)

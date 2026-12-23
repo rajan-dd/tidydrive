@@ -1137,3 +1137,43 @@ fn an_upload_whose_end_failed_once_still_ends_as_idle() {
         1
     );
 }
+
+/// Group 3 safety SHOULD 2 (BR), fixed in T8 where it touches upload's end: the program is
+/// stopped dead right after a file got its name in the Archive and before that was written
+/// down. At the next start the file is whole, in the upload's History line, and its Undo takes
+/// it to the Safe Bin.
+#[test]
+fn a_file_named_just_before_a_kill_is_in_history_and_undo() {
+    let mut w = world(&[("TIDYDRIVE_FAILPOINT", "upload_named_file:1".into())]);
+    let a = noise(10, 3000);
+    let job = w.start(json!([file("fresh.jpg", a.len(), None)]), "Photos");
+    let _ = send_as(&w, &w.owner, job, 0, a.len(), a.len(), &a, false);
+    let end = Instant::now() + Duration::from_secs(20);
+    while w.server.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end, "the failpoint was not reached");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    w.env.retain(|(k, _)| *k != "TIDYDRIVE_FAILPOINT");
+    w.restart();
+    let j = w.wait_state(job, "stopped");
+    assert_eq!(
+        std::fs::read(w.place.root().join("Photos/fresh.jpg")).unwrap(),
+        a
+    );
+    let line = w.server.get("/api/history", &w.owner).json()["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["kind"] == "uploaded")
+        .cloned()
+        .expect("an upload line");
+    assert_eq!(line["detail"]["files"], 1, "{line} {j}");
+    assert_eq!(line["undo"]["can"], true, "{line}");
+    let r = w.server.post(
+        "/api/files/undo",
+        &w.owner,
+        &json!({"seq": line["seq"]}).to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert!(!w.place.root().join("Photos/fresh.jpg").exists());
+}

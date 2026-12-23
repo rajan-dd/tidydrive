@@ -79,7 +79,7 @@ impl Engine {
             return refuse("There are too many folders called From … already.");
         }
         let files = files_below(conn, &mut paths, dir, done)?;
-        let in_bin = crate::safe::mirror::in_bin_paths(conn)?;
+        let in_bin = crate::safe::mirror::in_bin_paths(conn, &self.config.root.path)?;
         let now_ns = self.now().saturating_mul(1_000_000_000);
         let mut plan = CopyPlan {
             kind: "gather".into(),
@@ -338,7 +338,7 @@ impl Engine {
             }
         }
         let done = done_generation(conn, root_id)?;
-        let in_bin = crate::safe::mirror::in_bin_paths(conn)?;
+        let in_bin = crate::safe::mirror::in_bin_paths(conn, &self.config.root.path)?;
         let keep_files = files_below(conn, &mut paths, keep_dir, done)?;
         let other_files = files_below(conn, &mut paths, other_dir, done)?;
         let mut plan = CopyPlan {

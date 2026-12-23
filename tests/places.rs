@@ -571,8 +571,10 @@ fn resolve_for_a_change_keeps_every_rule() {
             .not_allowed
     );
 
-    // A drive: changes are the owner's, only with changes allowed, and only after the write
-    // probe, which this version does not have; so nothing on a drive can be changed.
+    // A drive: changes are the owner's, only with changes allowed. T8 (brief 18 a) opens a
+    // drive with changes allowed for the owner; the write probe is made by the run under the
+    // drive's lock, so `resolve` no longer refuses it as "not checked". Here the drive's folder
+    // is no mount of its own, which is refused when it is opened.
     let d = rel("drive:7e57d71e", b"a.jpg");
     assert!(try_as(&family, &d, Need::Change).unwrap_err().not_allowed);
     assert!(try_as(&viewer, &d, Need::Change).unwrap_err().not_allowed);
@@ -580,11 +582,11 @@ fn resolve_for_a_change_keeps_every_rule() {
     let no = try_as(&owner, &d, Need::Change).unwrap_err();
     assert_eq!(
         no.text,
-        "Allow changes on this drive first (More > Drives)."
+        "Allow changes on this drive first (More > Drives and shares)."
     );
     helper.set("state", json!("mounted-rw"));
     let no = try_as(&owner, &d, Need::Change).unwrap_err();
-    assert!(no.text.contains("has not checked"), "{}", no.text);
+    assert_eq!(no.text, tidydrive::drives::NOTHING_MOUNTED);
     helper.set("state", json!("mounted-ro"));
     helper.set("can_allow_changes", json!(false));
     let no = try_as(&owner, &d, Need::Change).unwrap_err();

@@ -49,6 +49,21 @@ impl HowDecided {
 /// The quick fingerprint of an open file, made just as the index makes it (fsread.rs): xxh3 of
 /// the first and last 64 KB, and the middle 64 KB of a file over 64 MB. None for a small file.
 pub fn quick_print(fd: &OwnedFd, size: i64) -> Result<Option<Vec<u8>>> {
+    quick_print_with(size, &mut |buf, at| loop {
+        match rustix::io::pread(fd, &mut *buf, at) {
+            Err(rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(anyhow!("cannot read: {e}")),
+            Ok(n) => return Ok(n),
+        }
+    })
+}
+
+/// `quick_print`, reading through `read` (a block at an offset): a share's file is read within
+/// the share's time limits.
+pub fn quick_print_with(
+    size: i64,
+    read: &mut dyn FnMut(&mut [u8], u64) -> Result<usize>,
+) -> Result<Option<Vec<u8>>> {
     if size <= SMALL {
         return Ok(None);
     }
@@ -62,11 +77,9 @@ pub fn quick_print(fd: &OwnedFd, size: i64) -> Result<Option<Vec<u8>>> {
     for at in spots {
         let mut done = 0;
         while done < PART {
-            match rustix::io::pread(fd, &mut buf[done..], at + done as u64) {
-                Ok(0) => return Err(anyhow!("the file got shorter while it was read")),
-                Ok(n) => done += n,
-                Err(rustix::io::Errno::INTR) => {}
-                Err(e) => return Err(anyhow!("cannot read: {e}")),
+            match read(&mut buf[done..], at + done as u64)? {
+                0 => return Err(anyhow!("the file got shorter while it was read")),
+                n => done += n,
             }
         }
         hasher.update(&buf);

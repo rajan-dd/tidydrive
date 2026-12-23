@@ -30,7 +30,12 @@ pub(super) fn line_of(plan: &Plan, done: &[Done], whole: bool) -> (&'static str,
                 .as_ref()
                 .map(|t| t.path_bytes())
                 .or_else(|| done.first().map(|d| d.to.clone()));
-            let mut out = detail(plan.action, &from, to.as_deref(), done);
+            let place = plan
+                .things
+                .first()
+                .or(plan.to.as_ref())
+                .map_or("archive", |t| t.place.as_str());
+            let mut out = detail(plan.action, place, &from, to.as_deref(), done);
             if !whole {
                 out["partly"] = json!(true);
             }
@@ -162,7 +167,13 @@ fn capital(text: &str) -> String {
 
 /// The detail of an instant action's History line (03 section 9) with what Undo needs: each
 /// thing's old and new path, and what it was when the action left it.
-fn detail(action: Action, from: &[Vec<u8>], to: Option<&[u8]>, done: &[Done]) -> Value {
+fn detail(
+    action: Action,
+    place: &str,
+    from: &[Vec<u8>],
+    to: Option<&[u8]>,
+    done: &[Done],
+) -> Value {
     let files = done.iter().filter(|d| d.stat.kind == Kind::File).count() as i64;
     let bytes = done
         .iter()
@@ -172,7 +183,7 @@ fn detail(action: Action, from: &[Vec<u8>], to: Option<&[u8]>, done: &[Done]) ->
     let mut out = Detail {
         action,
         job: None,
-        place: "archive",
+        place,
         from,
         to,
         files,

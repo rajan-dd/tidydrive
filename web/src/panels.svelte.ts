@@ -65,6 +65,12 @@ function binOf(v: unknown): BinItem | null {
   return b && typeof b.batch === "string" && Number.isInteger(b.n) ? { batch: b.batch, n: b.n } : null;
 }
 
+/** Why the two sides cannot be merged ("" when they can). A side on a drive, a share or the Safe
+ *  Bin keeps its last Archive folder in `dir`, which is not on the screen: never merged. */
+export function mergeWhy(one: string, two: string): string {
+  return one === "archive" && two === "archive" ? "" : "Merge joins two folders of the Archive: show one on each side first.";
+}
+
 export class Panels {
   sides = $state<[Side, Side]>([side(0, "list"), side(0, "list")]);
   active = $state<0 | 1>(0);

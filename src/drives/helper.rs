@@ -15,6 +15,12 @@ impl std::error::Error for Away {}
 
 /// One question to the helper and its answer: one JSON line each way.
 pub fn call(socket: &Path, request: &Value, wait: Duration) -> Result<Value> {
+    // Never with a drive's lock held (brief 18 g): a test build says so in its log, which the
+    // tests read.
+    #[cfg(feature = "testing")]
+    if super::change::held_here() {
+        tracing::error!(op = %request["op"], "a drive helper call was made with a drive's lock held");
+    }
     let mut stream = UnixStream::connect(socket).map_err(|_| Away)?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     stream.set_read_timeout(Some(wait))?;
@@ -53,13 +59,17 @@ fn list_and(conn: &Connection, config: &Config, forget: bool) -> Result<Value> {
     if answer.get("ok") != Some(&Value::Bool(true)) {
         return Ok(answer);
     }
+    // Shares: key, display name, state and device only, whatever the helper sent (MUST j).
+    crate::shares::clean_list(&mut answer);
     let mut here = Vec::new();
     if let Some(drives) = answer.get_mut("drives").and_then(Value::as_array_mut) {
         for drive in drives {
             let mut busy = Vec::new();
+            let mut waits = Vec::new();
             if let Some(parts) = drive.get_mut("parts").and_then(Value::as_array_mut) {
                 for part in parts {
                     let key = part_key(part);
+                    super::change::remember_name(&key, &super::shown_name(part));
                     here.push(key.clone());
                     let path = part.get("path").and_then(Value::as_str).unwrap_or("");
                     let inside = !path.is_empty() && under(&config.drives.root, path);
@@ -77,17 +87,26 @@ fn list_and(conn: &Connection, config: &Config, forget: bool) -> Result<Value> {
                             busy.push(job["what"].clone());
                         }
                     }
+                    // File jobs on the drive (copy, move, upload, delete): running ones hold
+                    // Eject; ones waiting for the drive are said (UI review round 1 MUST 6).
+                    let (jobs, waiting) = crate::safe::ops::file_jobs_on_drive(conn, &key)?;
+                    busy.extend(jobs.into_iter().map(Value::from));
+                    waits.extend(waiting);
                     // Only facts of the drive go into the list that every person's answer
                     // is made from; a copy is a person's, and `drive_copy::for_person` adds
                     // the one each person may see (design review 2b R3, NIT A).
                     if let Some(o) = part.as_object_mut() {
                         o.insert("key".into(), json!(key));
                         o.insert("scan".into(), scan.unwrap_or(Value::Null));
+                        // The write probe of this run of the program (T8): "ok", "unsafe" or
+                        // "unchecked".
+                        o.insert("changes".into(), json!(super::change::probe_word(&key)));
                     }
                 }
             }
             if let Some(o) = drive.as_object_mut() {
                 o.insert("busy".into(), json!(busy));
+                o.insert("waits".into(), json!(waits));
             }
         }
     }
@@ -321,11 +340,15 @@ pub(super) fn copy_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "listsKept": r.get::<_, bool>(19)? || r.get::<_, bool>(20)?,
         // Second names (file 15 D): asked for, and how many were made.
         "names": r.get::<_, bool>(21)?, "linked": r.get::<_, i64>(22)?,
+        // Folders or files of a share that could not be read: the copy is not whole.
+        "unread": r.get::<_, i64>(23)?,
+        // A list of files not copied was written: the page offers it (UI review round 3, R3-1).
+        "notCopied": r.get::<_, bool>(24)?,
     }))
 }
 
 pub(super) const COPY_COLS: &str = "id,state,created,finished,target,files,bytes,done_files,done_bytes,copied,skipped,failed,message,scan,step,copied_bytes,by_size,by_quick,by_full,picked,lists_kept,names,
-  (SELECT count(*) FROM drive_copy_links l WHERE l.copy=drive_copies.id AND l.state='linked')";
+  (SELECT count(*) FROM drive_copy_links l WHERE l.copy=drive_copies.id AND l.state='linked'),unread,not_copied";
 
 pub fn last_copy(conn: &Connection, key: &str) -> Result<Option<Value>> {
     Ok(conn
@@ -425,6 +448,16 @@ pub(super) fn forget_old(conn: &Connection, config: &Config, here: &[String]) ->
 
 /// What TidyDrive is doing on a drive now, in words: "Stop the scan first", or None.
 pub fn busy_on(conn: &Connection, keys: &[String]) -> Result<Option<String>> {
+    busy_words(conn, keys, true)
+}
+
+/// `busy_on` for Allow changes: a file job that waits for this drive to come back does not
+/// count, as it reads and writes nothing now (planning BT.1 MUST 1).
+pub fn busy_on_now(conn: &Connection, keys: &[String]) -> Result<Option<String>> {
+    busy_words(conn, keys, false)
+}
+
+fn busy_words(conn: &Connection, keys: &[String], away_too: bool) -> Result<Option<String>> {
     for key in keys {
         let scan: Option<String> = conn
             .query_row(
@@ -446,8 +479,8 @@ pub fn busy_on(conn: &Connection, keys: &[String]) -> Result<Option<String>> {
         if copy.is_some() {
             return Ok(Some("Stop Copy to Archive first.".into()));
         }
-        if crate::safe::ops::busy_on_drive(conn, key)? {
-            return Ok(Some("Stop the copy on this drive first.".into()));
+        if let Some(words) = crate::safe::ops::busy_on_drive_words(conn, key, away_too)? {
+            return Ok(Some(words));
         }
     }
     Ok(None)

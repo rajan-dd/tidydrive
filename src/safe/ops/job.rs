@@ -53,6 +53,10 @@ impl Engine {
         let Some(job) = load(conn, id)? else {
             return Ok(());
         };
+        // A job waiting for its drive runs only once `away_due` saw the drive back.
+        if job.state == State::Waiting && job.result.get("away").is_some_and(|a| !a.is_null()) {
+            return Ok(());
+        }
         match job.state {
             State::Waiting | State::Running => {}
             State::Stopping => return self.finish_files_job(conn, &job, State::Stopped, STOPPED),
@@ -73,6 +77,10 @@ impl Engine {
             // Asked to stop between the look above and now.
             return self.run_files_job(conn, gate, id);
         }
+        super::recover::live_here(id, self.files_journal().lines(id).len());
+        // Each drive's name, kept in the journal at the job's start, for the words of a job
+        // that waits for it (code review round 1 MUST 3).
+        self.name_drives(&job)?;
         let from = Step::parse(&job.step).unwrap_or(Step::Count);
         for step in Step::ALL.into_iter().skip_while(|s| *s != from) {
             if !applies(&job, step) {
@@ -100,7 +108,34 @@ impl Engine {
                     self.files_note(id, json!({"stopped": step.word()}))?;
                     return self.finish_files_job(conn, &job, State::Stopped, STOPPED);
                 }
+                // A drive that filled up stops the job (brief 18 k).
+                Err(e) if e.is::<super::copy_sides::Full>() => {
+                    self.files_note(id, json!({"stopped": step.word(), "full": true}))?;
+                    return self.finish_files_job(
+                        conn,
+                        &job,
+                        State::Stopped,
+                        super::copy_sides::FULL,
+                    );
+                }
                 Err(e) => {
+                    // A read or write error of a drive still there (planning, T8 part 4, B):
+                    // one probe again; the step goes on once, else the job ends stopped in
+                    // words.
+                    if !job.drive_from.is_empty() || !job.drive_to.is_empty() {
+                        match self.io_error_on_drive(conn, &job, step, &e)? {
+                            super::drive_job::IoNext::Again => {
+                                return self.run_files_job(conn, gate, id);
+                            }
+                            super::drive_job::IoNext::Ended => return Ok(()),
+                            super::drive_job::IoNext::NotIo => {}
+                        }
+                    }
+                    // A drive that went away: the job waits for it (brief 18 i), never undone
+                    // blind; whatever the error was, it is the drive's absence that is said.
+                    if self.went_away(conn, &job, step, &e)? {
+                        return Ok(());
+                    }
                     let words = match e.downcast_ref::<Refusal>() {
                         Some(r) => r.text.clone(),
                         None => format!("It could not go on: {e:#}"),
@@ -124,8 +159,13 @@ impl Engine {
         state: State,
         message: &str,
     ) -> Result<()> {
+        if job.action == Action::Delete && (!job.drive_from.is_empty() || !job.drive_to.is_empty())
+        {
+            return self.finish_drive_job(conn, job, state, message);
+        }
         // (A row whose body is not a Plan is not a copy any page asked for: nothing to say.)
-        if job.action == Action::Copy
+        let across = super::move_across::is_across(job);
+        if (job.action == Action::Copy || across)
             && serde_json::from_value::<super::plan::Plan>(job.body.clone()).is_ok()
         {
             // A copy that ends early: a copy named and not yet written as made (its `made`
@@ -141,7 +181,11 @@ impl Engine {
                     tracing::warn!(problem = %format!("{e:#}"), job = job.id, "the index did not learn of a copy cut short");
                 }
             }
-            let (seq, text) = self.copy_history(conn, job, state, message)?;
+            let (seq, text) = if across {
+                self.across_history(conn, job, state, message)?
+            } else {
+                self.copy_history(conn, job, state, message)?
+            };
             conn.execute(
                 "UPDATE file_jobs SET seq=?2 WHERE id=?1 AND seq IS NULL",
                 params![job.id, seq],
@@ -207,6 +251,11 @@ impl Engine {
         match (job.action, step) {
             (_, Step::End) => Ok(()),
             _ if things == 0 && job.files == 0 => Ok(()),
+            // A job on a drive runs only through the steps made for drives (T8); every other
+            // step would read the Archive's paths.
+            _ if !job.drive_from.is_empty() || !job.drive_to.is_empty() => {
+                self.drive_job_step(conn, gate, who, job, step)
+            }
             // Copy inside the Archive (track T1a).
             (Action::Copy, _) => self.copy_job_step(conn, gate, who, job, step),
             // Delete (T1b-1): the clean-up run of its Plan is the Safe Bin step; it makes its
@@ -221,8 +270,19 @@ impl Engine {
         }
     }
 
+    /// `finish_files_job` for the other parts of the file jobs.
+    pub(super) fn finish_files_job_pub(
+        &self,
+        conn: &Connection,
+        job: &FileJob,
+        state: State,
+        message: &str,
+    ) -> Result<()> {
+        self.finish_files_job(conn, job, state, message)
+    }
+
     /// Ends a job in `state` with `message`, once.
-    fn end_files_job(
+    pub(super) fn end_files_job(
         &self,
         conn: &Connection,
         job: &FileJob,

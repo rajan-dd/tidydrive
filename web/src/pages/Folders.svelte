@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { copyFromShare, onShare, shareChoice, shareHint } from "../sharecopy";
+  import ShareCopyButton from "./ShareCopyButton.svelte";
   import { aria, key, match, tip, keyWords } from "../keytable";
   import { get, placeQuery, problemText, send, type PlaceList, type PlaceRow, type PlaceTree, type CopyJob, type CopyPlanAnswer, type MainPreview, type MainSet, type MarkWord, type Me, type MoveOutcome, type PersonNote, type Proof, type Roll, type TreeAnswer, type TreeFile, type TreeNode, type TreeRow, type TreeRows } from "../api";
   import { light, lightNames } from "../live";
@@ -16,16 +18,17 @@
   import { changeWords, keptWords, mainChoice, otherChanges } from "../decide";
   import { archiveKey, hexKey, selection, type TickRef } from "../selection.svelte";
   import { leftWords, places, stateWords } from "../places.svelte";
-  import { archiveRef, fromTicks, namedTicks, ops, thingsOf, type Chosen } from "../ops.svelte";
+  import { archiveRef, driveTicks, fromTicks, namedTicks, ops, thingsOf, type Chosen } from "../ops.svelte";
   import FileTools from "./FileTools.svelte";
-  import { ON_A_DRIVE, whyNotDelete } from "../delete";
-  import { archiveTarget, dragOf, dropped, menuSpec, type PageCtx, type RowTarget } from "../fileacts";
+  import { DRIVE_TICK_FIRST, ON_A_DRIVE, placeAsked, whyNotDelete } from "../delete";
+  import { archiveTarget, dragOf, dropped, menuSpec, sessionOrNull, type PageCtx, type RowTarget } from "../fileacts";
   import type { Dragging } from "../dnd";
   import { dragFrom, dropOn, menuOn } from "../rowacts";
   import { clip, pasteInto } from "../clipboard.svelte";
   import { isCut, NOTHING_TO_CLIP, NOTHING_TO_PASTE } from "../clipboard";
   import { EDIT_EVENT } from "../keys";
-  import { NOT_ARCHIVE } from "../rowmenu";
+  import { folderRef, handToArchive, lockedWhy, routeOf } from "../drivewire";
+  import { FROM_A_SHARE, ON_A_SHARE } from "../rowmenu";
   import { bringsFiles, fromDrop, uploads, type Picked } from "../upload.svelte";
   import { CLEARED, clearsTicks, hiddenWords, hidesNode, hideWhy, noteKey, readHide, splitRows, writeHide } from "../hidebin";
   import { useBar } from "../barctl.svelte";
@@ -214,8 +217,30 @@
   }
 
   // ---- The file actions (Stage 3a): on the ticks, else the file shown, else the folder shown ----
-  const mayChange = $derived(me.owner && placeId === null && !!current);
+  // A drive is a place of changes too (T8): with Allow changes off, every change is greyed with
+  // the words of 03 section 5 (`locked`); the engine asks again at run time.
+  // A Windows share (T9) is never a place of changes: its words are ON_A_SHARE, and it gets no
+  // change tools (only its Copy to Archive button).
+  const locked = $derived(placeId ? (onShare(placeId) ? ON_A_SHARE : lockedWhy(placeId, places.find(placeId))) : "");
+  const mayChange = $derived(me.owner && ((placeId === null && !!current) || (placeId !== null && !onShare(placeId))));
+  /** The share shown has its own Copy to Archive button in the bar. */
+  const shareTools = $derived(me.role !== "viewer" && onShare(placeId));
+  /** The folder shown, as the file actions take it. */
+  const shownRef = $derived(placeId ? folderRef(placeId, 0, rel) : current ? archiveRef("folder", current.folder.id) : null);
+  const shownWords = $derived.by(() => (placeId ? (driveList?.crumbs ?? []).map((c) => c.name).join(" > ") || places.name(placeId) : current ? (current.top ? places.name("archive") : current.crumbs.map((c) => c.name).join(" > ")) : ""));
   const chosen = $derived.by((): Chosen | null => {
+    if (placeId) {
+      // On a share nothing is chosen for the file actions: its copy is Copy to Archive (T9).
+      if (onShare(placeId)) return null;
+      // On a drive: its whole ticks, else the file shown, else the folder shown.
+      const onDrive = driveTicks();
+      if (onDrive) return "why" in onDrive ? null : { things: onDrive.things, n: onDrive.things.length, words: onDrive.words, name: onDrive.things.length === 1 ? onDrive.words.slice(1, -1) : "" };
+      if (driveFile && driveFile.kind === "file") return { things: [{ place: placeId, rel: driveFile.rel }], n: 1, words: `'${driveFile.name}'`, name: driveFile.name };
+      const crumbs = driveList?.crumbs ?? [];
+      const last = crumbs[crumbs.length - 1];
+      if (rel && last) return { things: [{ place: placeId, rel }], n: 1, words: `'${last.name}'`, name: last.name };
+      return null;
+    }
     const ticks = fromTicks();
     if (ticks === "elsewhere") return null;
     if (ticks) return ticks;
@@ -228,20 +253,36 @@
     file = null;
     void again().then(() => lightNames(names));
   }
+  /** Copy and Move from a drive go by one route (drivewire): Copy into the Archive is Copy to
+   *  Archive's dialog with what is chosen (BT.1 4); a Move is the file actions' own dialog. */
+  function routed(action: "copy" | "move"): boolean {
+    if (!chosen || !placeId) return false;
+    const r = routeOf(action, placeId, { things: chosen.things }, null);
+    if (r.kind === "refused") ops.last = { text: r.words, seq: null };
+    else if (r.kind === "to-archive") location.hash = handToArchive(sessionOrNull(), r);
+    else return false;
+    return true;
+  }
   function moveIt() {
-    if (!chosen || !current) return;
-    ops.ask({ action: "move", ...thingsOf(chosen), words: chosen.words, start: current.folder.id, after: (names) => { selection.clear(); changed(names); } });
+    if (!chosen || (!current && !placeId) || routed("move")) return;
+    ops.ask({ action: "move", ...thingsOf(chosen), words: chosen.words, start: current?.folder.id ?? 0, after: (names) => { selection.clear(); changed(names); } });
+  }
+  /** Copy from a share (UI round 1, MUST 1): Copy to Archive with the ticks, the file shown or
+   *  the folder shown. */
+  function shareCopy() {
+    if (!onShare(placeId) || me.role === "viewer") return;
+    copyFromShare({ place: placeId!, pick: shareChoice(placeId!, selection, driveFile?.rel ?? (rel || null)) });
   }
   function copyIt() {
-    if (!chosen || !current) return;
-    ops.ask({ action: "copy", ...thingsOf(chosen), words: chosen.words, start: current.folder.id, flip: true, after: (names) => { selection.clear(); changed(names); } });
+    if (!chosen || (!current && !placeId) || routed("copy")) return;
+    ops.ask({ action: "copy", ...thingsOf(chosen), words: chosen.words, start: current?.folder.id ?? 0, flip: true, after: (names) => { selection.clear(); changed(names); } });
   }
   function manyIt() {
     const items = namedTicks();
     if (items && items.length > 1) ops.askMany({ items, after: (names) => { selection.clear(); changed(names); } });
   }
   function renameIt() {
-    if (!chosen || chosen.n !== 1) return;
+    if (!chosen || chosen.n !== 1 || locked) return;
     ops.ask({ action: "rename", ...thingsOf(chosen), words: chosen.words, name: chosen.name, after: (names) => { selection.clear(); changed(names); } });
   }
   /** Why a folder inside a Main folder, or holding one, cannot be one: the server's preview
@@ -278,15 +319,40 @@
   /** Delete: always the dialog, with the Plan or the reason there is none (ruling W(e)). */
   function deleteIt() {
     if (!me.owner) return;
+    // A drive whose changes are not allowed says so first, before asking for ticks (03 section 5).
+    if (placeId && locked) {
+      ops.del({ why: locked, words: "" });
+      return;
+    }
+    // On a drive (T8): what is ticked goes to the drive's own Safe Bin, by its own Plan.
+    const onDrive = driveTicks();
+    if (onDrive) {
+      ops.del({ things: "why" in onDrive ? undefined : onDrive.things, why: "why" in onDrive ? onDrive.why : "", words: "why" in onDrive ? "" : onDrive.words, after: () => { selection.clear(); changed(); } });
+      return;
+    }
     const nothing = "Tick something, or open a folder or a file.";
-    const why = whyNotDelete(fromTicks(), selection.place, placeId === null ? chosen : null, placeId === null ? nothing : ON_A_DRIVE);
+    const why = whyNotDelete(fromTicks(), placeAsked(selection, placeId), placeId === null ? chosen : null, placeId === null ? nothing : ON_A_DRIVE);
     ops.del({ things: why ? undefined : chosen?.things, pick: why ? undefined : chosen?.pick, why, words: chosen?.words ?? selection.words(places.name(selection.place)), after: () => { selection.clear(); changed(); } });
   }
+  /** The bar's words when nothing is ticked. On a drive Delete takes ticks only, and a locked
+   *  drive renames and moves nothing (Copy still takes what is shown). */
+  const hint = $derived.by(() => {
+    if (onShare(placeId)) return shareHint;
+    if (!placeId) return chosen ? `Nothing ticked: Rename, Move and Delete work on ${chosen.words}.` : "Nothing ticked: open a folder or a file to rename, move or delete it.";
+    if (locked) return chosen ? `Nothing ticked: Copy works on ${chosen.words}; tick what to delete.` : "Nothing ticked: open a folder or a file to copy it; tick what to delete.";
+    return chosen ? `Nothing ticked: Rename and Move work on ${chosen.words}; tick what to delete.` : "Nothing ticked: open a folder or a file to rename or move it; tick what to delete.";
+  });
+  /** Delete's tooltip on a drive: the drive's words when it is locked, else that it takes ticks. */
+  const delWhy = $derived(placeId ? locked || (driveTicks() ? "" : DRIVE_TICK_FIRST) : "");
   /** Upload (group 3 T5): into the folder shown, the owner's only; files dropped on the page
    *  from outside the browser open the dialog with them. */
   function uploadIt(files?: Picked[]) {
-    if (!current || !mayChange) return;
-    uploads.ask({ to: archiveRef("folder", current.folder.id), toWords: current.top ? places.name("archive") : current.crumbs.map((c) => c.name).join(" > "), files, after: changed });
+    if (!shownRef || !mayChange) return;
+    if (locked) {
+      ops.last = { text: locked, seq: null };
+      return;
+    }
+    uploads.ask({ to: shownRef, toWords: shownWords, files, after: changed });
   }
   async function droppedFiles(e: DragEvent) {
     if (!bringsFiles(e) || !e.dataTransfer || !mayChange) return;
@@ -294,8 +360,8 @@
     uploadIt(await fromDrop(e.dataTransfer));
   }
   function makeNew(action: "new_folder" | "new_file") {
-    if (!current) return;
-    ops.ask({ action, to: archiveRef("folder", current.folder.id), words: "", toWords: current.top ? places.name("archive") : current.crumbs.map((c) => c.name).join(" > "), after: changed });
+    if (!shownRef || locked) return;
+    ops.ask({ action, to: shownRef, words: "", toWords: shownWords, after: changed });
   }
 
   // ---- The row menu (05 section 7): the same actions as the bar, on the row clicked ----
@@ -306,8 +372,8 @@
     get me() {
       return me;
     },
-    placeWhy: () => (placeId === null ? "" : NOT_ARCHIVE),
-    shown: () => (current ? { ref: archiveRef("folder", current.folder.id), words: current.top ? places.name("archive") : current.crumbs.map((c) => c.name).join(" > ") } : null),
+    placeWhy: () => (placeId === null ? "" : locked),
+    shown: () => (shownRef ? { ref: shownRef, words: shownWords } : null),
     after: (names) => {
       selection.clear();
       changed(names);
@@ -336,24 +402,40 @@
   }
 
   // ---- Drag and drop (05 section 2.5): a drop opens the Copy dialog (Move with Shift), always ----
-  const dragFor = (t: RowTarget) => (me.owner && placeId === null ? dragOf(t) : null);
+  // From a drive too (T8, BT.1 4): a drive row dropped on an Archive folder of the tree opens
+  // Copy to Archive with that folder and what is dragged (`dropped` routes it).
+  const dragFor = (t: RowTarget) => (me.owner ? dragOf(t) : null);
   const dropTo = (d: Dragging, action: "copy" | "move", to: import("../api").FileRef) => {
-    if (me.owner && placeId === null) dropped(ctx, d, action, to);
+    if (me.owner) dropped(ctx, d, action, to);
   };
-  const dropRef = (id: number) => (me.owner && placeId === null ? archiveRef("folder", id) : null);
+  const dropRef = (id: number) => (me.owner ? archiveRef("folder", id) : null);
+  /** A drive row, dragged: the drive's whole ticks when it is one of them, else the row. */
+  /** A row of a share dragged onto an Archive folder: Copy to Archive (UI round 1, MUST 1). */
+  const dragShare = (r: { rel: string; name: string }): Dragging | null =>
+    me.owner && onShare(placeId) ? { things: [{ place: placeId!, rel: r.rel }], n: 1, words: `'${r.name}'` } : null;
+  function driveDrag(r: PlaceRow): Dragging | null {
+    if (!me.owner || !placeId || (r.kind !== "file" && r.kind !== "folder")) return null;
+    // A share's row (T9): that row; the drop hands every tick (sharecopy's dropChoice).
+    if (onShare(placeId)) return dragShare(r);
+    const ticks = driveTicks();
+    if (ticks && !("why" in ticks) && ticks.things.some((x) => x.rel === r.rel)) return { things: ticks.things, n: ticks.things.length, words: ticks.words };
+    return { things: [{ place: placeId, rel: r.rel }], n: 1, words: `'${r.name}'` };
+  }
 
   // ---- Ctrl+C, Ctrl+X, Ctrl+V (05 section 2.4): the clipboard only remembers; Paste opens the dialog ----
   function pasteIt() {
     const where = ctx.shown();
     if (!me.owner) return;
     if (!clip.value) ops.last = { text: NOTHING_TO_PASTE, seq: null };
-    else if (placeId !== null || !where) ops.last = { text: NOT_ARCHIVE, seq: null };
+    else if (onShare(placeId)) ops.last = { text: ON_A_SHARE, seq: null };
+    else if (!where || locked) ops.last = { text: locked || "Open a folder first, then paste into it.", seq: null };
     else pasteInto(where, ctx);
   }
   function edit(id: string) {
-    if (!me.owner || placeId !== null) return;
+    if (!me.owner) return;
     if (id === "edit-copy" || id === "edit-cut") {
       if (chosen) clip.set(id === "edit-cut" ? "cut" : "copy", chosen);
+      else if (onShare(placeId)) ops.last = { text: FROM_A_SHARE, seq: null };
       else ops.last = { text: NOTHING_TO_CLIP, seq: null };
     } else if (id === "edit-paste") pasteIt();
   }
@@ -616,7 +698,7 @@
   // ---- Drives: read live, one folder at a time ----
 
   $effect(() => places.use());
-  const drives = $derived(places.list.filter((x) => x.kind === "drive"));
+  const drives = $derived(places.list.filter((x) => x.kind === "drive" || x.kind === "share"));
   const onDrive = $derived(placeId !== null);
   const drive = $derived(placeId ? places.find(placeId) : undefined);
   let driveList = $state<PlaceList | null>(null);
@@ -993,13 +1075,14 @@
   Nothing moves without a Plan.
 </p>
 
-{#snippet fileTools()}
-  <FileTools {chosen} nothing="Tick something, or open a folder or a file." moveWords={`Move ${chosen?.words ?? ""} into a folder you pick`} move={moveIt} copy={copyIt} many={manyIt} rename={renameIt} make={makeNew} del={deleteIt} upload={() => uploadIt()} />
+{#snippet shareTool()}
+  <ShareCopyButton copy={shareCopy} />
 {/snippet}
 
-{#snippet deleteTool()}
-  <FileTools chosen={null} nothing="" moveWords="" move={() => {}} rename={() => {}} make={() => {}} del={deleteIt} onlyDelete />
+{#snippet fileTools()}
+  <FileTools {chosen} {locked} nothing="Tick something, or open a folder or a file." moveWords={`Move ${chosen?.words ?? ""} into a folder you pick`} move={moveIt} copy={copyIt} many={manyIt} rename={renameIt} make={makeNew} del={deleteIt} upload={() => uploadIt()} {delWhy} />
 {/snippet}
+
 
 {#snippet tickAllButton()}
   <button class="small quiet tick-all" data-key={key("tick-all")} aria-label="Tick all" title={tip("tick-all", "Tick everything in this folder")} onclick={tickAll}><Icon name="checks" /><span class="tick-word">Tick all</span></button>
@@ -1098,10 +1181,10 @@
           <button class="cv" tabindex="-1" aria-label={driveOpen[k] ? "Close" : "Open"} disabled={!d.open} onclick={(e) => toggleDrive(d.id, "", e)}>
             {#if d.open}<svg viewBox="0 0 24 24" aria-hidden="true"><path d={driveOpen[k] ? "M6 9l6 6 6-6" : "M9 6l6 6-6 6"} /></svg>{/if}
           </button>
-          <span class="mk"><Icon name="drive" /></span>
+          <span class="mk"><Icon name={d.kind === "share" ? "share" : "drive"} /></span>
           <span class="nm">{d.name}</span>
           <span class="w">{d.open ? "" : !me.owner && me.role === "viewer" ? "for the owner and family" : stateWords(d)}</span>
-          {#if d.open && !d.writable}<span class="pip" title="Read-only: TidyDrive only reads this drive"><Icon name="lock" /><span class="offscreen">Read-only</span></span>{/if}
+          {#if d.open && !d.writable}<span class="pip" title={d.kind === "share" ? "Read-only: TidyDrive only reads this share" : "Read-only: TidyDrive only reads this drive"}><Icon name="lock" /><span class="offscreen">Read-only</span></span>{/if}
         </div>
         {#if d.open}
           {#each driveLines(d.id) as l (l.rel)}
@@ -1141,9 +1224,9 @@
         {#snippet sep()}<svg class="sep" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6" /></svg>{/snippet}
         {#snippet crumb(c, i, last)}
           {#if driveList && !last}
-            <a class="c" href={`#/folders/${placeId}${c.rel ? `/${c.rel}` : ""}`} title={c.name}>{#if i === 0}<Icon name="drive" />{/if}<span class="t">{c.name}</span></a>
+            <a class="c" href={`#/folders/${placeId}${c.rel ? `/${c.rel}` : ""}`} title={c.name}>{#if i === 0}<Icon name={onShare(placeId) ? "share" : "drive"} />{/if}<span class="t">{c.name}</span></a>
           {:else}
-            <span class="c last">{#if i === 0}<Icon name="drive" />{/if}<span class="t">{c.name}</span></span>
+            <span class="c last">{#if i === 0}<Icon name={onShare(placeId) ? "share" : "drive"} />{/if}<span class="t">{c.name}</span></span>
           {/if}
         {/snippet}
         {#snippet tail()}
@@ -1155,7 +1238,7 @@
         {#each driveRows as r (r.rel)}
           {#if r.kind === "folder"}
             {@const t = tickBox(placeId ?? "", hexKey(r.rel), { kind: "folder", rel: r.rel, name: r.name })}
-            <a class={["row", t.st !== "none" && "ticked"]} href={`#/folders/${placeId}/${r.rel}`} data-row onkeydown={(e) => rowKey(e, null, t.go)}>
+            <a class={["row", t.st !== "none" && "ticked"]} href={`#/folders/${placeId}/${r.rel}`} data-row onkeydown={(e) => rowKey(e, null, t.go)} {@attach dragFrom(() => driveDrag(r))}>
               <input class="tick" type="checkbox" {@attach tri(t.now)} aria-label={`Tick ${r.name}`} onclick={(e) => { e.stopPropagation(); t.go(); }} />
               <span class="fi"><Icon name="folder" /></span>
               <span class="n">{r.name}</span>
@@ -1165,7 +1248,7 @@
             </a>
           {:else}
             {@const t = r.kind === "file" ? tickBox(placeId ?? "", hexKey(r.rel), { kind: "file", rel: r.rel, name: r.name }) : null}
-            <div class={["row q", driveFile?.rel === r.rel && "sel", r.kind !== "file" && "gone", t && t.st !== "none" && "ticked"]} role="button" data-row tabindex="0" onclick={() => (driveFile = r)} onkeydown={(e) => rowKey(e, () => (driveFile = r), t?.go)}>
+            <div class={["row q", driveFile?.rel === r.rel && "sel", r.kind !== "file" && "gone", t && t.st !== "none" && "ticked"]} role="button" data-row tabindex="0" onclick={() => (driveFile = r)} onkeydown={(e) => rowKey(e, () => (driveFile = r), t?.go)} {@attach dragFrom(() => driveDrag(r))}>
               {#if t}<input class="tick" type="checkbox" {@attach tri(t.now)} aria-label={`Tick ${r.name}`} onclick={(e) => { e.stopPropagation(); t.go(); }} />{:else}<span class="tick"></span>{/if}
               <span class="fi"><Icon name={r.kind === "link" ? "link" : r.kind === "other" ? "warn" : "file"} /></span>
               <span class="n">{r.name}</span>
@@ -1184,7 +1267,7 @@
         {#if driveProblem}
           <p class="notice" role="alert">{driveProblem}</p>
         {:else if !driveList}
-          <p class="muted pad">Reading the drive…</p>
+          <p class="muted pad">{onShare(placeId) ? "Reading the share…" : "Reading the drive…"}</p>
         {/if}
       </div>
     {:else if current}
@@ -1357,9 +1440,9 @@
           <dl class="facts">
             {#if drive?.fstype}<dt>Format</dt><dd>{String(drive.fstype).toUpperCase()}</dd>{/if}
             {#if drive?.size}<dt>Size</dt><dd>{size(drive.size)}{drive.free != null ? ` · ${size(drive.free)} free` : ""}</dd>{/if}
-            <dt>Changes</dt><dd>{drive?.writable ? "Allowed by the owner." : "None: TidyDrive only reads this drive."}</dd>
+            <dt>Changes</dt><dd>{onShare(placeId) ? "None: TidyDrive only reads a Windows share, always." : drive?.writable ? "Allowed by the owner." : "None: TidyDrive only reads this drive."}</dd>
           </dl>
-          <p class="muted fine">Press a file to see it here. To bring what the Archive lacks into it, use Copy to Archive on the <a href="#/drives">Drives</a> page.</p>
+          <p class="muted fine">Press a file to see it here. To bring what the Archive lacks into it, use Copy to Archive on the <a href="#/drives">Drives and shares</a> page.</p>
         </div>
       </div>
     {:else if pair && cur}
@@ -1521,7 +1604,7 @@
   {/if}
 </div>
 
-<ActionBar {me} paste={pasteIt} acted={() => void again()} tools={mayChange ? fileTools : me.owner && placeId !== null ? deleteTool : undefined} hint={chosen ? `Nothing ticked: Rename, Move and Delete work on ${chosen.words}.` : "Nothing ticked: open a folder or a file to rename, move or delete it."} />
+<ActionBar {me} paste={pasteIt} acted={() => void again()} tools={mayChange ? fileTools : shareTools ? shareTool : undefined} copies={shareTools ? (placeId ?? "") : ""} hint={hint} />
 
 <div class={["st", idle && "idle"]}>
   {#if summary?.next && !viewer && !onDrive}
@@ -1581,7 +1664,7 @@
 {/if}
 
 {#if palette}
-  <Palette commands={[...(me.owner && mayChange ? [{ name: "Copy what is ticked, or what is shown, into a folder", key: keyWords("file-copy"), run: copyIt }] : []), { name: "Tick all", key: keyWords("tick-all"), run: tickAll }, { name: "Unselect all", key: keyWords("clear-marks"), run: () => selection.clear() }, ...(hideWhyHere ? [] : [{ name: hideBin ? "Show Safe Bin folders" : "Hide Safe Bin folders", run: () => setHide(!hideBin) }]), ...(wide ? [{ name: paneOn ? "Hide the panel on the right" : "Show the panel on the right", run: () => setPane(!paneOn) }] : []), ...(me.owner ? [{ name: "Delete what is ticked, or what is shown", key: keyWords("file-delete"), run: deleteIt }] : []), ...mainCommands]} found={(f) => { palette = false; go(f.kind === "folder" ? f.id : f.dir); }} close={() => (palette = false)} />
+  <Palette commands={[...(me.owner && mayChange ? [{ name: "Copy what is ticked, or what is shown, into a folder", key: keyWords("file-copy"), run: copyIt }] : []), ...(onShare(placeId) && me.role !== "viewer" ? [{ name: "Copy what is ticked, or what is shown, to the Archive", key: keyWords("file-copy"), run: shareCopy }] : []), { name: "Tick all", key: keyWords("tick-all"), run: tickAll }, { name: "Unselect all", key: keyWords("clear-marks"), run: () => selection.clear() }, ...(hideWhyHere ? [] : [{ name: hideBin ? "Show Safe Bin folders" : "Hide Safe Bin folders", run: () => setHide(!hideBin) }]), ...(wide ? [{ name: paneOn ? "Hide the panel on the right" : "Show the panel on the right", run: () => setPane(!paneOn) }] : []), ...(me.owner ? [{ name: "Delete what is ticked, or what is shown", key: keyWords("file-delete"), run: deleteIt }] : []), ...mainCommands]} found={(f) => { palette = false; go(f.kind === "folder" ? f.id : f.dir); }} close={() => (palette = false)} />
 {/if}
 
 <style>

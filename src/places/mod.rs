@@ -1,4 +1,4 @@
-//! Places: the Archive, each plugged-in drive and the Safe Bin, and how the browser names a
+//! Places: the Archive, each plugged-in drive, each Windows share and the Safe Bin, and how the browser names a
 //! thing in one of them. The browser sends a place and an index id, or a place and the hex of a
 //! path below the place's top; only this module turns that into an open folder or file, one
 //! name at a time from the place's own top, never through a symlink and never out of the place.
@@ -56,6 +56,9 @@ pub enum Place {
     Bin,
     /// A drive's own Safe Bin.
     DriveBin(String),
+    /// A Windows share of another computer, by its key (`shares::key_of`): a place to look at
+    /// and copy from, never to change (file 18 section 3).
+    Share(String),
 }
 
 fn key_ok(key: &str) -> bool {
@@ -67,7 +70,7 @@ fn key_ok(key: &str) -> bool {
 }
 
 impl Place {
-    /// "archive", "bin", "drive:<key>" or "bin:<key>".
+    /// "archive", "bin", "drive:<key>", "bin:<key>" or "share:<key>".
     pub fn parse(word: &str) -> Option<Place> {
         match word {
             "archive" => Some(Place::Archive),
@@ -77,6 +80,8 @@ impl Place {
                     key_ok(key).then(|| Place::Drive(key.to_string()))
                 } else if let Some(key) = word.strip_prefix("bin:") {
                     key_ok(key).then(|| Place::DriveBin(key.to_string()))
+                } else if let Some(key) = word.strip_prefix("share:") {
+                    crate::shares::key_ok(key).then(|| Place::Share(key.to_string()))
                 } else {
                     None
                 }
@@ -90,6 +95,7 @@ impl Place {
             Place::Bin => "bin".into(),
             Place::Drive(key) => format!("drive:{key}"),
             Place::DriveBin(key) => format!("bin:{key}"),
+            Place::Share(key) => format!("share:{key}"),
         }
     }
 
@@ -98,9 +104,22 @@ impl Place {
         matches!(self, Place::Drive(_) | Place::DriveBin(_))
     }
 
+    /// A drive's key (its file system's UUID). Never a share's: a share key is never taken
+    /// for a drive key anywhere (ruling BT.2.11).
     pub fn key(&self) -> Option<&str> {
         match self {
             Place::Drive(key) | Place::DriveBin(key) => Some(key),
+            _ => None,
+        }
+    }
+
+    /// The key a stream of this place is counted and cut by: a drive's key, or "share:<key>"
+    /// for a share (so Disconnect and a time-out reach every stream of that share, and a share
+    /// can never stand for a drive in the stream table).
+    pub fn stream_key(&self) -> Option<String> {
+        match self {
+            Place::Drive(key) | Place::DriveBin(key) => Some(key.clone()),
+            Place::Share(_) => Some(self.word()),
             _ => None,
         }
     }
@@ -250,6 +269,13 @@ pub struct Ctx<'a> {
     pub seen: &'a Seen,
 }
 
+/// The words of a refusal, or the error as text.
+pub fn refusal_text(e: &anyhow::Error) -> String {
+    e.downcast_ref::<Refusal>()
+        .map(|r| r.text.clone())
+        .unwrap_or_else(|| e.to_string())
+}
+
 pub(crate) fn refused(text: &str) -> anyhow::Error {
     Refusal::new(text).into()
 }
@@ -273,7 +299,13 @@ mod tests {
 
     #[test]
     fn places_have_words_both_ways() {
-        for word in ["archive", "bin", "drive:7e57d71e", "bin:7e57d71e"] {
+        for word in [
+            "archive",
+            "bin",
+            "drive:7e57d71e",
+            "bin:7e57d71e",
+            "share:0123456789abcdef",
+        ] {
             assert_eq!(Place::parse(word).unwrap().word(), word);
         }
         for bad in [
@@ -284,10 +316,38 @@ mod tests {
             "drive:a/b",
             "bin:a b",
             "usb:1",
+            "share:",
+            "share:7e57d71e",
+            "share:0123456789ABCDEF",
+            "share:../0123456789abc",
         ] {
             assert_eq!(Place::parse(bad), None, "{bad}");
         }
         assert_eq!(Place::parse(&format!("drive:{}", "a".repeat(65))), None);
+    }
+
+    /// Planning BT.2 ruling 11 (after the merge on T8): a share's key is never a drive's. Its
+    /// word never parses as a drive or a drive's Safe Bin, `key()` (what every drive arm of T8
+    /// takes) is None for it, and its stream key carries "share:", so no drive key can equal it.
+    #[test]
+    fn a_share_key_is_never_a_drive_key() {
+        let share = Place::parse("share:0123456789abcdef").unwrap();
+        assert_eq!(share, Place::Share("0123456789abcdef".into()));
+        assert_eq!(share.key(), None);
+        assert!(!share.on_drive());
+        assert_eq!(
+            share.stream_key().as_deref(),
+            Some("share:0123456789abcdef")
+        );
+        for word in ["drive:share:0123456789abcdef", "bin:share:0123456789abcdef"] {
+            assert_eq!(Place::parse(word), None, "{word}");
+        }
+        // The same 16 hex as a drive's key is a drive (looked up among the helper's drives,
+        // never among its shares), and its keys carry no "share:".
+        let drive = Place::parse("drive:0123456789abcdef").unwrap();
+        assert_eq!(drive.key(), Some("0123456789abcdef"));
+        assert_eq!(drive.stream_key().as_deref(), Some("0123456789abcdef"));
+        assert_ne!(drive.stream_key(), share.stream_key());
     }
 
     #[test]

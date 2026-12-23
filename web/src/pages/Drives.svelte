@@ -1,11 +1,14 @@
 <script lang="ts">
-  import { match } from "../keytable";
+  import { key, match } from "../keytable";
   import { get, problemText, send, type Me } from "../api";
   import { tick } from "svelte";
   import { count, plural, size, when } from "../words";
   import { copyingInto } from "../copywords";
+  import { shareCopyTone, takeShareHanded } from "../sharecopy";
+  import { shareTone as toneOf, shareWhy as whyOf, showsServerWords, type ShareState } from "../sharestate";
   import Crumbs from "./Crumbs.svelte";
   import CopyToArchive, { type CopyPlanAnswer } from "./CopyToArchive.svelte";
+  import { busyWords, ejectWhy, takeHanded } from "../drivewire";
   import Icon from "./Icon.svelte";
   import { ops } from "../ops.svelte";
 
@@ -55,6 +58,8 @@
     message: string;
     step: "" | "list" | "copy";
     by: Decided;
+    /** Folders or files of a share that could not be read: the copy is not whole. */
+    unread?: number;
     /** Into a folder the person picked: the lists are kept by TidyDrive. */
     picked?: boolean;
     /** Second names it made (file 15 D). */
@@ -86,11 +91,34 @@
     health: { state: "good" | "warn" | "bad" | "unknown"; text: string; hours?: number } | null;
     can_eject: boolean;
     parts: Part[];
+    /** What runs on the drive now: a scan, Copy to Archive, and file jobs ("A copy to this
+     *  drive is running"). Eject is off while there is one. */
     busy: string[];
+    /** File jobs that wait for the drive ("A copy to this drive waits for it: …"): Eject stays
+     *  on, and the server asks first (planning BT.1 1). */
+    waits?: string[];
+  }
+  /** A Windows share of another computer (group 4 T9): a place to look at and copy from. Family
+   *  and viewers read its display name and state only (MUST j); the owner its details too. */
+  interface ShareRow {
+    key: string;
+    /** "share:<key>". */
+    id: string;
+    name: string;
+    state: ShareState;
+    words: string;
+    details?: { host?: string; share?: string; user?: string; message?: string; free?: number | null; used?: number | null };
+    copy: CopyJob | null;
+    copyTo?: { path: string | null; pick: boolean };
   }
   interface DriveList {
     ok: boolean;
     drives: Drive[];
+    shares?: ShareRow[];
+    /** False: the helper on the server has no share support yet (MUST n). */
+    sharesReady?: boolean;
+    /** Reads on shares left behind after their time limit (owner only). */
+    sharesStuck?: number;
     away?: boolean;
     message?: string;
     /** Free space in the Archive, and what it always keeps free. */
@@ -108,6 +136,7 @@
   let chosen = $state<string>("");
   let said = $state("");
   let saidBad = $state(false);
+  let saidWarn = $state(false);
   let plan = $state<CopyPlanAnswer | null>(null);
   let copier = $state<CopyToArchive>();
   let looking = $state(false);
@@ -127,6 +156,114 @@
 
   const owner = $derived(me.role === "owner");
   const viewer = $derived(me.role === "viewer");
+
+  // ---- Windows shares (group 4 T9): look-only places ----
+  /** The share shown, by its id; "" while a drive is shown. */
+  let chosenShare = $state("");
+  const shares = $derived(list?.shares ?? []);
+  const share = $derived(chosenShare ? (shares.find((s) => s.id === chosenShare) ?? null) : null);
+  const shareCopy = $derived(share?.copy ?? null);
+  const shareCopying = $derived(!!shareCopy && ["waiting", "running", "stopping"].includes(shareCopy.state));
+  let shareCopier = $state<CopyToArchive>();
+  let sharePlan = $state<CopyPlanAnswer | null>(null);
+  /** The owner's form to add a share. The password is sent once and then forgotten here. */
+  let adding = $state(false);
+  let addForm = $state({ name: "", host: "", share: "", user: "", password: "" });
+  let forgetting = $state(false);
+
+  const shareTone = (s: ShareRow) => toneOf(s.state);
+  const shareWhy = (s: ShareRow) => whyOf(s, owner);
+
+  function chooseShare(id: string) {
+    adding = false;
+    forgetting = false;
+    sharePlan = null;
+    chosenShare = id;
+    showDetail();
+  }
+
+  /** On a phone the detail is below the list: brought into view, so a tap shows itself (UI
+   *  round 1, SHOULD 4); on Add the first field takes the focus. */
+  let detailPane = $state<HTMLElement>();
+  function showDetail(focusFirst = false) {
+    void tick().then(() => {
+      if (window.matchMedia("(max-width: 940px)").matches) detailPane?.scrollIntoView({ block: "start", behavior: "smooth" });
+      if (focusFirst) detailPane?.querySelector<HTMLInputElement>("input")?.focus();
+    });
+  }
+  let forgetYes = $state<HTMLButtonElement>();
+  let forgetAsk = $state<HTMLButtonElement>();
+  function askForget(on: boolean) {
+    forgetting = on;
+    void tick().then(() => (on ? forgetYes : forgetAsk)?.focus());
+  }
+
+  async function addShare(e: SubmitEvent) {
+    e.preventDefault();
+    if (pending) return;
+    pending = "plan";
+    const form = { ...addForm };
+    try {
+      const r = await send<{ ok: boolean; text: string; id: string }>("/api/shares/add", form, true);
+      addForm = { name: "", host: "", share: "", user: "", password: "" };
+      adding = false;
+      say(r.text);
+      await load();
+      chooseShare(r.id);
+    } catch (err) {
+      // The password stays only in the form, for one more try.
+      say(problemText(err), true);
+    } finally {
+      pending = "";
+    }
+  }
+
+  async function shareAsk(op: "connect" | "disconnect" | "forget") {
+    if (!share || pending) return;
+    pending = "plan";
+    try {
+      const r = await send<{ ok: boolean; text: string }>(`/api/shares/${op}`, { share: share.id }, true);
+      say(r.text);
+      if (op === "forget") chosenShare = "";
+      forgetting = false;
+      await load();
+    } catch (err) {
+      say(problemText(err), true);
+      await load();
+    } finally {
+      pending = "";
+    }
+  }
+
+  async function stopShareCopy() {
+    if (!share) return;
+    try {
+      await send("/api/drives/stop", { part: share.id });
+      say("Stopping after the file it is on.");
+      await load();
+    } catch (err) {
+      say(problemText(err), true);
+    }
+  }
+
+  // A share copy that ends: the page says so once.
+  let lastShareCopy = "";
+  let shareCopyPressed: number | null = null;
+  $effect(() => {
+    const c = shareCopy ? `${shareCopy.id}:${shareCopy.state}` : "";
+    if (shareCopyPressed !== null && shareCopy?.id !== shareCopyPressed) return;
+    if (lastShareCopy && c !== lastShareCopy && shareCopy && ["done", "failed", "stopped"].includes(shareCopy.state)) {
+      const tone = shareCopyTone(shareCopy);
+      say(shareCopy.message, tone === "bad", tone === "warn");
+      window.dispatchEvent(new CustomEvent("td:changed"));
+    }
+    shareCopyPressed = null;
+    lastShareCopy = c;
+  });
+  function sharePressed(id: number) {
+    lastShareCopy = "pressed";
+    shareCopyPressed = id;
+  }
 
   /** One row for each part that holds a file system; a drive without one still gets a row. */
   const rows = $derived.by(() => {
@@ -210,9 +347,10 @@
   // The last copy's result, in the panel only while the status line is not saying it already.
   const lastCopy = $derived(copy && ["done", "failed", "stopped"].includes(copy.state) && said !== copy.message ? copy : null);
 
-  function say(text: string, bad = false) {
+  function say(text: string, bad = false, warn = false) {
     said = text;
     saidBad = bad;
+    saidWarn = warn && !bad;
   }
 
   function kind(fstype: string): string {
@@ -357,20 +495,29 @@
   // that choice, for that drive.
   $effect(() => {
     if (!list || viewer) return;
-    let wanted: { place: string; pick: { include: string[]; exclude: string[] } } | null = null;
+    // (T8, BT.1 4: a Copy or a drag from a drive into an Archive folder hands that folder too.)
+    let store: Storage | null = null;
     try {
-      wanted = JSON.parse(sessionStorage.getItem("tidydrive.choose") ?? "null");
-      sessionStorage.removeItem("tidydrive.choose");
+      store = sessionStorage;
     } catch {
-      wanted = null;
+      store = null;
     }
-    if (!wanted?.place?.startsWith("drive:")) return;
+    // Copy from a share (ruling BT.2.1): the Plan opens with the choice (none: the whole share)
+    // and the folder. Taken first; any other hand-off is left for takeHanded.
+    const fromShare = takeShareHanded(store);
+    if (fromShare) {
+      chooseShare(fromShare.place);
+      void tick().then(() => void shareCopier?.makePlan(fromShare.pick ?? undefined, fromShare.into));
+      return;
+    }
+    const wanted = takeHanded(store);
+    if (!wanted) return;
     const handed = wanted.pick;
     chosen = wanted.place.slice("drive:".length);
     void tick().then(() => {
       looking = false;
       notice = false;
-      void copier?.makePlan(handed);
+      void copier?.makePlan(handed, wanted.into);
     });
   });
 
@@ -392,18 +539,47 @@
     }
   }
 
+  /** The server's question when a job waits for this drive (T8, BT.1 1), in a dialog of the
+   *  app's own: a plain question, never a dead end. */
+  let ejectAsk = $state<{ id: string; name: string; text: string } | null>(null);
+  let ejectBox = $state<HTMLDialogElement>();
+  $effect(() => {
+    if (ejectAsk) ejectBox?.showModal();
+  });
+
   async function eject() {
     if (!drive) return;
     const n = name(drive, part);
+    const id = drive.id;
     try {
-      const r = await send<{ ok: boolean; text: string; name: string }>("/api/drives/eject", { disk: drive.id });
-      gone = [...gone, { id: drive.id, name: n, at: Date.now() }];
-      say(r.text);
-      chosen = "";
-      await load();
+      const r = await send<{ ok: boolean; text: string; name: string; ask?: string }>("/api/drives/eject", { disk: id });
+      if (r.ask) {
+        ejectAsk = { id, name: n, text: r.ask };
+        return;
+      }
+      await ejected(id, n, r.text);
     } catch (e) {
       say(problemText(e), true);
     }
+  }
+
+  async function ejectAnyway() {
+    const a = ejectAsk;
+    ejectBox?.close();
+    if (!a) return;
+    try {
+      const r = await send<{ ok: boolean; text: string; name: string }>("/api/drives/eject", { disk: a.id, anyway: true });
+      await ejected(a.id, a.name, r.text);
+    } catch (e) {
+      say(problemText(e), true);
+    }
+  }
+
+  async function ejected(id: string, n: string, text: string) {
+    gone = [...gone, { id, name: n, at: Date.now() }];
+    say(text);
+    chosen = "";
+    await load();
   }
 
   async function look(at: string) {
@@ -426,12 +602,13 @@
   const status = $derived.by(() => {
     if (said) return said;
     if (!list) return "";
+    if (share) return `${share.name}: ${share.words.toLowerCase()} · ${shareCopying ? "copying to the Archive" : busyWords([], [])}`;
     if (list.away) return "Drive support is not running on the server.";
-    if (!drive) return "No USB drive is connected.";
-    const busy = drive.busy.length ? `TidyDrive is busy: ${drive.busy.join(", ")}` : "no jobs running";
+    if (!drive) return shares.length ? "Choose a drive or a share to see it." : "No USB drive is connected.";
+    const busy = busyWords(drive.busy, drive.waits ?? []);
     return `${name(drive, part)} is ${part?.state === "mounted-rw" ? "open with changes allowed" : open ? "open read-only" : "not open"} · ${busy}`;
   });
-  const ejectBlock = $derived(drive?.busy.length ? `Stop ${drive.busy[0]} first.` : drive && !drive.can_eject ? "This disk belongs to the server." : "");
+  const ejectBlock = $derived(drive ? ejectWhy(drive.busy, drive.can_eject) : "");
 </script>
 
 {#snippet decided(by: Decided | undefined)}
@@ -450,10 +627,10 @@
   {/if}
 {/snippet}
 
-<h1 class="offscreen">Drives</h1>
+<h1 class="offscreen">Drives and shares</h1>
 <p class="lead offscreen" data-help>
-  USB drives plugged into the server. Each opens read-only: TidyDrive can look and copy from it, but can't change it. Copy to
-  Archive reads each file once, keeps what is new and skips what the Archive has already. Scan only looks, and changes nothing.
+  USB drives plugged into the server, and Windows shares of other computers at home. Each opens read-only: TidyDrive only reads this drive. Turn on Allow changes to rename, move, delete or copy to it. Deleted things go to a Safe Bin on the drive. Copy to
+  Archive reads each file once, keeps what is new and skips what the Archive has already. Scan only looks at a drive, and changes nothing. A Windows share is never changed by TidyDrive: it is only looked at and copied from.
 </p>
 
 <div class="drv fill">
@@ -467,16 +644,22 @@
         {@const b = badge(r.part)}
         {@const f = facts(r.drive, r.part)}
         {@const h = health(r.drive)}
-        {@const on = r === row}
+        {@const on = r === row && !share && !adding}
         <li
           class={["drow", on && "on"]}
           role="option"
           aria-selected={on}
           tabindex="0"
-          onclick={() => (chosen = r.part?.key ?? r.drive.id)}
+          onclick={() => {
+            chosenShare = "";
+            adding = false;
+            chosen = r.part?.key ?? r.drive.id;
+          }}
           onkeydown={(e) => {
             if (match(e, "drives") === "drive-choose") {
               e.preventDefault();
+              chosenShare = "";
+              adding = false;
               chosen = r.part?.key ?? r.drive.id;
             }
           }}
@@ -511,12 +694,133 @@
       </div>
     {/if}
     {#if problem}<p class="lp bad" role="alert">{problem}</p>{/if}
+    <div class="ph shares-head">
+      <b>Windows shares</b>
+      <span class="muted">{list?.sharesReady ? plural(shares.length, "share", "shares") : ""}</span>
+    </div>
+    {#if list && list.sharesReady === false}
+      <p class="lp muted">{list.away ? "Windows shares can't be reached now: the drive helper is not running." : "Windows shares are not set up on the server yet."}</p>
+    {:else if list}
+      <ul class="drives" role="listbox" aria-label="Windows shares">
+        {#each shares as s (s.id)}
+          {@const on = chosenShare === s.id && !adding}
+          <li
+            class={["drow", "srow", on && "on", viewer && "shut"]}
+            role="option"
+            aria-selected={on}
+            tabindex="0"
+            title={viewer ? "Only the owner and family can open shares. You can see their names." : undefined}
+            onclick={() => chooseShare(s.id)}
+            onkeydown={(e) => {
+              if (match(e, "drives") === "drive-choose") {
+                e.preventDefault();
+                chooseShare(s.id);
+              }
+            }}
+          >
+            <span class={["dicon", shareTone(s)]}><Icon name="share" /></span>
+            <span class="dname">
+              <b>{s.name}</b>
+              <span class="dfacts">Windows share · read-only</span>
+            </span>
+            <span class={["dbadge", shareTone(s)]}>{s.words}</span>
+          </li>
+        {/each}
+      </ul>
+      {#if shares.length === 0}<p class="lp muted">No Windows share is added yet.</p>{/if}
+      {#if owner}
+        <div class="lp"><button class="small add-share" onclick={() => { adding = true; chosenShare = ""; showDetail(true); }}><Icon name="plus" />Add a Windows share…</button></div>
+      {/if}
+      {#if owner && list.sharesStuck}<p class="lp muted small">{plural(list.sharesStuck, "read on a share is", "reads on shares are")} stuck after the computer stopped answering. They hold nothing, and end when it answers or TidyDrive restarts.</p>{/if}
+    {/if}
     <div class="sp"></div>
     <p class="hint">Plug in any USB drive. It appears here in a few seconds, opened read-only.</p>
   </section>
 
-  <section class="pane detail" aria-label="The drive">
-    {#if drive}
+  <section class="pane detail" aria-label={adding || share ? "The share" : "The drive"} bind:this={detailPane}>
+    {#if adding && owner}
+      <div class="dh"><div class="title"><h2>Add a Windows share</h2><p class="muted">A shared folder of another computer at home, to look at and copy from.</p></div></div>
+      <form class="box share-form" onsubmit={addShare}>
+        <label>Name shown in TidyDrive<input bind:value={addForm.name} required maxlength="40" autocomplete="off" placeholder="Old PC dump" /></label>
+        <label>Computer (its name or address)<input bind:value={addForm.host} required maxlength="253" autocomplete="off" spellcheck="false" /></label>
+        <label>Share name<input bind:value={addForm.share} required maxlength="80" autocomplete="off" spellcheck="false" /></label>
+        <label>User name on that computer<input name="share-user" bind:value={addForm.user} required maxlength="104" autocomplete="off" spellcheck="false" /></label>
+        <label>Password on that computer<input name="share-password" type="password" bind:value={addForm.password} required maxlength="256" autocomplete="new-password" /></label>
+        <p class="small muted">If the computer's name is not found, type its address (like 192.0.2.20). The share is opened read-only: TidyDrive can look and copy from it, but never changes it. The password is kept in a locked file on the server, never in TidyDrive's lists or History.</p>
+        <div class="btns">
+          <button type="button" class="ib" onclick={() => (adding = false)}>Cancel</button>
+          <button class="ib pri" disabled={!!pending} aria-busy={!!pending}>{#if pending}<span class="spin light"></span>Connecting…{:else}<Icon name="plus" />Add and connect{/if}</button>
+        </div>
+      </form>
+    {:else if share}
+      <div class="dh">
+        <div class="title">
+          <h2>{share.name}</h2>
+          <p class="muted">Windows share{owner && share.details?.host ? ` · ${share.details.share} on ${share.details.host} · user ${share.details.user}` : ""}</p>
+        </div>
+        <span class={["hchip", shareTone(share) === "ok" ? "good" : shareTone(share) === "bad" ? "bad" : "warn"]}>{share.words}</span>
+      </div>
+      <div class={["state-box", shareTone(share) !== "ok" && "warn"]} role="status">
+        <Icon name={share.state === "connected" ? "shield" : "warn"} />
+        <div>
+          <b>{share.state === "connected" ? "Read-only" : share.words}</b>
+          <p>{shareWhy(share)}</p>
+          {#if owner && share.details?.message && showsServerWords(share.state)}<p class="small muted">What the server said, for whoever set it up: {share.details.message}</p>{/if}
+        </div>
+      </div>
+      {#if viewer}
+        <p class="small muted">Only the owner and family can open shares. You can see their names.</p>
+      {:else if share.state === "connected"}
+        <div class="acts">
+          {#if shareCopying}
+            <button class="act pri" onclick={stopShareCopy} disabled={shareCopy?.state === "stopping"}>
+              <b><span class="spin light"></span>{shareCopy?.state === "stopping" ? "Stopping…" : "Stop copying"}</b>
+              <span>The files copied so far stay in the Archive.</span>
+            </button>
+          {:else}
+            <button class="act pri" onclick={() => void shareCopier?.makePlan()} disabled={!!pending} aria-busy={pending === "plan"}>
+              <b>{#if pending === "plan"}<span class="spin light"></span>Making the Plan…{:else}<Icon name="gather" />Copy to Archive{/if}</b>
+              <span>Reads each file once. Keeps only what the Archive doesn't have.</span>
+            </button>
+          {/if}
+          <a class="act look-in" href={`#/folders/${share.id}`}>
+            <b><Icon name="look" />Look inside</b>
+            <span>Its folders in Folders: preview, download, tick and copy.</span>
+          </a>
+        </div>
+        <CopyToArchive bind:this={shareCopier} bind:plan={sharePlan} bind:pending {me} part={{ key: share.id }} label={share.name} copy={shareCopy} {say} reload={load} pressed={sharePressed} mustPick={!!share.copyTo?.pick} />
+      {/if}
+      {#if shareCopying && shareCopy && !sharePlan}
+        <div class="box">
+          <h3>{shareCopy.state === "waiting" ? "Waiting for the other work to finish…" : shareCopy.step === "copy" ? copyingInto(share.name, shareCopy.target) : "Listing the files on the share"}</h3>
+          {#if shareCopy.step === "copy"}
+            <div class="meter-row">
+              <div class="bar"><i style:width={`${pct(shareCopy.doneBytes, shareCopy.bytes)}%`}></i></div>
+              <span class="num">{pct(shareCopy.doneBytes, shareCopy.bytes)}%</span>
+            </div>
+            <p class="small muted">{count(shareCopy.doneFiles)} of {plural(shareCopy.files, "file", "files")} · {count(shareCopy.copied)} copied · {count(shareCopy.skipped)} already in the Archive</p>
+          {/if}
+        </div>
+      {:else if shareCopy && !sharePlan && ["done", "failed", "stopped"].includes(shareCopy.state) && said !== shareCopy.message}
+        <div class="box quiet-box"><p class={["small", { ok: "muted", warn: "warnt", bad: "bad" }[shareCopyTone(shareCopy)]]}>Last copy: {shareCopy.message}</p></div>
+      {/if}
+      {#if owner}
+        <div class="acts share-acts">
+          {#if share.state === "connected" || share.state === "not-reachable"}
+            <button class="act" onclick={() => shareAsk("disconnect")} disabled={!!pending || shareCopying} title={shareCopying ? "Stop the copy from this share first." : undefined}><b><Icon name="eject" />Disconnect</b><span>Closes it on the server. The password is kept.</span></button>
+          {:else if share.state !== "connecting"}
+            <button class="act" onclick={() => shareAsk("connect")} disabled={!!pending}><b><Icon name="undo" />Connect</b><span>Opens it again, read-only.</span></button>
+          {/if}
+          {#if forgetting}
+            <button class="act danger" bind:this={forgetYes} onclick={() => shareAsk("forget")} disabled={!!pending || shareCopying}><b><Icon name="bin" />Yes, forget it</b><span>Closes it and deletes its password on the server. Nothing on it changes.</span></button>
+            <button class="act" onclick={() => askForget(false)}><b><Icon name="back" />Keep it</b><span>Nothing changes.</span></button>
+          {:else}
+            <button class="act" bind:this={forgetAsk} onclick={() => askForget(true)} disabled={!!pending || shareCopying} title={shareCopying ? "Stop the copy from this share first." : undefined}><b><Icon name="close" />Forget…</b><span>Takes it out of TidyDrive. Nothing on it changes.</span></button>
+          {/if}
+        </div>
+      {/if}
+      <div class="sp"></div>
+    {:else if drive}
       {@const h = health(drive)}
       <div class="dh">
         <div class="title">
@@ -552,7 +856,7 @@
               {:else if isMac(part)}
                 Mac drives always open read-only. TidyDrive can look and copy from it.
               {:else}
-                TidyDrive can look and copy from it, but can't change it.
+                TidyDrive only reads this drive. Turn on Allow changes to rename, move, delete or copy to it. Deleted things go to a Safe Bin on the drive.
               {/if}
             </p>
           </div>
@@ -763,22 +1067,33 @@
     {:else if list}
       <div class="empty">
         <span class="big-icon"><Icon name="drive" /></span>
-        <b>{list.away ? "Drive support is not running" : "Nothing to show yet"}</b>
-        <p class="muted">{list.away ? "Ask whoever set up the server to start the drive helper." : "When you plug a USB drive into the server, it shows here: its health, its space, and what the Archive lacks."}</p>
+        <b>{list.away ? "Drive support is not running" : shares.length ? "Choose a drive or a share to see it" : "Nothing to show yet"}</b>
+        <p class="muted">{list.away ? "Ask whoever set up the server to start the drive helper." : shares.length ? "Its facts and buttons show here." : "When you plug a USB drive into the server, it shows here: its health, its space, and what the Archive lacks."}</p>
       </div>
     {/if}
   </section>
 </div>
 
 <div class="st" data-since={since}>
-  <span class={["sdot", saidBad && "bad"]}></span>
-  <p class={["msg", saidBad && "bad"]} role="status" aria-live="polite">{status}</p>
-  {#if drive && !viewer}
+  <span class={["sdot", saidBad && "bad", saidWarn && "warn"]}></span>
+  <p class={["msg", saidBad && "bad", saidWarn && "warn"]} role="status" aria-live="polite">{status}</p>
+  {#if drive && !viewer && !share && !adding}
     <button class="ib" onclick={eject} disabled={!!ejectBlock} title={ejectBlock || `Safely remove ${name(drive, part)}`} data-tip={ejectBlock || undefined}>
       <Icon name="eject" />Eject {name(drive, part)}
     </button>
   {/if}
 </div>
+
+{#if ejectAsk}
+  <dialog bind:this={ejectBox} onclose={() => (ejectAsk = null)} closedby="any" aria-labelledby="eject-title">
+    <h1 id="eject-title"><Icon name="eject" />Eject {ejectAsk.name}?</h1>
+    <p>{ejectAsk.text}</p>
+    <div class="buttons end">
+      <button type="button" class="quiet" data-key={key("dialog-close")} onclick={() => ejectBox?.close()}>Keep it plugged in</button>
+      <button type="button" data-key={key("dialog-go")} onclick={ejectAnyway}><Icon name="eject" />Eject anyway</button>
+    </div>
+  </dialog>
+{/if}
 
 <style>
   .drv { display: grid; grid-template-columns: minmax(22rem, 33rem) minmax(0, 1fr); gap: 0.5rem; min-height: 0; }
@@ -786,10 +1101,25 @@
   .ph { display: flex; align-items: center; gap: 0.5rem; padding: 0.55rem 0.8rem; border-bottom: 1px solid var(--line); min-height: 2.9rem; }
   .sp { flex: 1; }
   .drives { list-style: none; margin: 0; padding: 0; overflow: auto; }
+  .shares-head { border-top: 1px solid var(--line); }
+  .share-form { display: grid; gap: 0.55rem; }
+  .share-form label { display: grid; gap: 0.2rem; font-weight: 600; }
+  .share-form input { font: inherit; padding: 0.4rem 0.5rem; }
+  .share-acts { margin-top: 0.5rem; }
+  .look-in { text-decoration: none; }
+  .add-share { min-height: 44px; }
+  /* On a phone a long state goes under the name: the name is never cut short (UI round 1, S3). */
+  @media (max-width: 520px) {
+    .srow { flex-wrap: wrap; }
+    .srow .dname { flex: 1 1 60%; }
+    .srow .dbadge { margin-left: auto; }
+  }
   .drow { display: flex; align-items: center; gap: 0.7rem; min-height: 3.6rem; padding: 0.3rem 0.8rem !important; border-bottom: 1px solid var(--line) !important; cursor: pointer; outline-offset: -3px; transition: background var(--quick); }
   .drow:hover { background: var(--sunk); }
   .drow.on { background: var(--accent-soft); box-shadow: inset 4px 0 0 var(--accent); }
   .drow.ghost { cursor: default; opacity: 0.85; animation: popin 260ms ease-out; }
+  /* A share a viewer sees by name only: greyed, as the Folders tree greys it (UI round 2 NIT). */
+  .drow.shut { cursor: default; opacity: 0.6; }
   .dicon { display: inline-flex; color: var(--muted); }
   .dicon :global(.icon) { width: 1.4rem; height: 1.4rem; }
   .dicon.ok { color: var(--accent); }
@@ -913,6 +1243,9 @@
   .st .msg.bad { color: var(--danger); font-weight: 600; }
   .sdot { width: 0.5rem; height: 0.5rem; border-radius: 50%; background: var(--accent); flex: none; }
   .sdot.bad { background: var(--danger); }
+  .sdot.warn { background: var(--extra-solid); }
+  .st .msg.warn { color: var(--extra-solid); font-weight: 600; }
+  .warnt { color: var(--extra-solid); }
 
   @media (max-width: 940px) {
     .drv { display: flex; flex-direction: column; }

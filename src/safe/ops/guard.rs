@@ -177,6 +177,25 @@ impl Rules {
 
     /// The rules for where a thing arrives (`to`), from `from` (none for a new thing). A thing
     /// that is hidden, or holds a hidden prefix, and arrives where it is not, leaves hidden.
+    /// An Archive thing at `from` that arrives on a drive, where family sees everything (T8;
+    /// security review round 1 MUST 1). A hidden thing, or a folder that holds a hidden one,
+    /// leaves hiding: said, through the dialog, the owner's only. A Move takes the original to
+    /// the Archive's Safe Bin afterwards, so what may not go there is refused now, before
+    /// anything is copied (`bin`).
+    pub fn onto_drive(&self, cx: &Ctx, from: &[u8], moves: bool) -> Result<Crossing> {
+        if moves {
+            self.bin(cx, from)?;
+        }
+        let was = self.hidden(from) || self.holds_hidden(from);
+        if was && !cx.seen.who.is_owner() {
+            return Err(refused(KEPT_FOR_OWNER));
+        }
+        Ok(Crossing {
+            leaves_hidden: was,
+            enters_hidden: false,
+        })
+    }
+
     pub fn arrive(&self, cx: &Ctx, from: Option<&[u8]>, to: &[u8]) -> Result<Crossing> {
         self.arrival(cx, from, to, false)
     }

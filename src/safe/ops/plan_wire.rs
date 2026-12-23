@@ -173,7 +173,7 @@ pub struct Clash {
 }
 
 /// Said when a copy names something outside the Archive (drives and Safe Bins come later).
-pub const COPY_ARCHIVE_ONLY: &str = "Copy works inside the Archive in this version. Copying from or to a drive, or out of a Safe Bin, comes later.";
+pub const COPY_ARCHIVE_ONLY: &str = "Copy works in the Archive, from the Archive to a drive and inside a drive; never out of a Safe Bin. Nothing was changed.";
 /// 03 section 4 rule 10, for a copy.
 pub const COPY_INTO_ITSELF: &str =
     "A folder cannot be copied into itself or into a folder inside it.";
@@ -300,6 +300,10 @@ pub struct Plan {
     pub clashes: Vec<Clash>,
     #[serde(default)]
     pub free: Option<i64>,
+    /// The free space is a drive's, with its keep-free amount already taken off (UI review
+    /// round 1 MUST 2): enough when it holds the bytes.
+    #[serde(default)]
+    pub free_on_drive: bool,
     /// "Copy the rest": the job it finishes, and the folders that job made.
     #[serde(default)]
     pub rest_of: Option<i64>,
@@ -329,9 +333,15 @@ impl Plan {
             out["clashes"] = json!(self.clashes);
         }
         if self.action == Action::Copy {
-            let free = self.free.unwrap_or(0);
-            out["free"] = json!(free);
-            out["enough"] = json!(enough(free, self.bytes));
+            // Free space only when it was measured (UI review round 1 MUST 2: never "0 bytes").
+            if let Some(free) = self.free {
+                out["free"] = json!(free);
+                out["enough"] = json!(if self.free_on_drive {
+                    free >= self.bytes
+                } else {
+                    enough(free, self.bytes)
+                });
+            }
             out["taken"] = json!(self.taken);
             out["clashes"] = json!(self.clashes);
         }

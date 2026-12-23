@@ -3,12 +3,16 @@
  *  the row is (`RowTarget`) and what it knows (`PageCtx`); the engine still makes every Plan. */
 import type { FileRef, Me } from "./api";
 import { clip, pasteInto } from "./clipboard.svelte";
-import { ON_A_DRIVE } from "./delete";
-import { archiveRef, fromTicks, namedTicks, ops, thingsOf, type Chosen } from "./ops.svelte";
+import { archiveRef, driveTicks, fromTicks, namedTicks, ops, thingsOf, type Chosen } from "./ops.svelte";
+import { copyFromShare, dropChoice, intoOf, onShare, shareChoice } from "./sharecopy";
 import { selection } from "./selection.svelte";
-import { buildMenu, type MenuId } from "./rowmenu";
+import { buildMenu, NOT_ARCHIVE, ON_A_SHARE, type MenuId } from "./rowmenu";
 import type { MenuSpec } from "./rowacts";
 import type { Dragging } from "./dnd";
+import { handToArchive, routeOf, sessionOrNull } from "./drivewire";
+import { IN_THE_BIN } from "./delete";
+
+export { sessionOrNull };
 
 /** A row, or a tree node, as the menu sees it. */
 export interface RowTarget {
@@ -44,6 +48,12 @@ export function alone(t: RowTarget): Chosen {
 /** What an action works on for this row: the ticks when the row is one of them, else the row
  *  alone (05 section 2.3: ticked rows, else the row under the cursor). */
 export function chosenFor(t: RowTarget): Chosen {
+  // A ticked drive row: every whole tick of the drive (T8), as Folders' drag and the bar take them.
+  const onDrive = t.ref.place.startsWith("drive:") ? driveTicks() : null;
+  if (onDrive && !("why" in onDrive) && onDrive.things.some((x) => x.place === t.ref.place && x.rel === t.ref.rel)) {
+    const n = onDrive.things.length;
+    return { things: onDrive.things, n, words: onDrive.words, name: n === 1 ? t.name : "" };
+  }
   const ticks = fromTicks();
   if (ticks && ticks !== "elsewhere" && selection.list().some((x) => x.on && x.ref.id !== undefined && archiveRef(x.ref.kind, x.ref.id).id === t.ref.id)) return ticks;
   return alone(t);
@@ -57,11 +67,14 @@ export function folderOf(ctx: PageCtx, t: RowTarget): { ref: FileRef; words: str
 export function menuSpec(ctx: PageCtx, t: RowTarget): MenuSpec {
   const chosen = chosenFor(t);
   const folder = folderOf(ctx, t);
+  const placeWhy = ctx.placeWhy();
   const items = buildMenu({
     me: ctx.me,
     n: chosen.n,
     words: chosen.words,
-    placeWhy: ctx.placeWhy(),
+    placeWhy,
+    // Copying FROM a drive needs no Allow changes; the Safe Bin side only puts things back.
+    copyWhy: placeWhy === NOT_ARCHIVE ? NOT_ARCHIVE : "",
     folderWords: t.kind === "folder" ? `'${t.name}'` : "",
     clip: clip.value ? { mode: clip.value.mode, n: clip.value.n } : null,
     main: ctx.main?.(t) ?? null,
@@ -73,9 +86,27 @@ function run(ctx: PageCtx, t: RowTarget, chosen: Chosen, folder: { ref: FileRef;
   const other = ctx.other?.() ?? null;
   switch (id) {
     case "copy-to":
-    case "move-to":
+    case "move-to": {
+      // From a share: Copy to Archive, with the ticks or this row, into the folder opposite
+      // (ruling BT.2.1; UI round 1, MUST 1).
+      if (id === "copy-to" && ctx.placeWhy() === ON_A_SHARE && t.ref.place) {
+        copyFromShare({ place: t.ref.place, pick: shareChoice(t.ref.place, selection, t.ref.rel ?? null), into: intoOf(other?.ref) });
+        break;
+      }
+      // From a drive (T8, BT.1 4): a copy into the Archive is Copy to Archive with the folder
+      // opposite (or, with none, the folder picked there); between two drives, refused in words.
+      const action = id === "copy-to" ? "copy" : "move";
+      const r = routeOf(action, chosen.things?.[0]?.place ?? "archive", { things: chosen.things }, other?.ref ?? null);
+      if (r.kind === "refused") {
+        ops.last = { text: r.words, seq: null };
+        break;
+      }
+      if (r.kind === "to-archive") {
+        location.hash = handToArchive(sessionOrNull(), r, other?.words ?? "");
+        break;
+      }
       ops.ask({
-        action: id === "copy-to" ? "copy" : "move",
+        action,
         ...thingsOf(chosen),
         to: other?.ref,
         toWords: other?.words,
@@ -85,6 +116,7 @@ function run(ctx: PageCtx, t: RowTarget, chosen: Chosen, folder: { ref: FileRef;
         after: ctx.after,
       });
       break;
+    }
     case "clip-cut":
       clip.set("cut", chosen);
       break;
@@ -107,7 +139,9 @@ function run(ctx: PageCtx, t: RowTarget, chosen: Chosen, folder: { ref: FileRef;
       if (folder) ops.ask({ action: id === "new-folder" ? "new_folder" : "new_file", to: folder.ref, toWords: folder.words || undefined, words: "", after: ctx.after });
       break;
     case "delete": {
-      const why = chosen.pick ? "Tick whole folders and try again: a delete takes whole files and folders. Nothing was changed." : ctx.placeWhy() ? ON_A_DRIVE : "";
+      // A locked drive says its own words first (03 section 5); the Safe Bin says where its Delete is.
+      const placeWhy = ctx.placeWhy();
+      const why = chosen.pick ? "Tick whole folders and try again: a delete takes whole files and folders. Nothing was changed." : placeWhy === NOT_ARCHIVE ? IN_THE_BIN : placeWhy;
       ops.del({ things: why ? undefined : chosen.things, why, words: chosen.words, after: () => ctx.after([]) });
       break;
     }
@@ -126,6 +160,29 @@ export function dragOf(t: RowTarget): Dragging {
 
 /** A drop: always the dialog (Copy, or Move when Shift was held), never an action by itself. */
 export function dropped(ctx: Pick<PageCtx, "after" | "start">, d: Dragging, action: "copy" | "move", to: FileRef): void {
+  const from = d.things?.[0]?.place ?? "archive";
+  // Onto a share: never changed, so no dialog opens; its words, as Paste says them.
+  if (onShare(to.place)) {
+    ops.last = { text: ON_A_SHARE, seq: null };
+    return;
+  }
+  // From a share into the Archive: Copy to Archive with that folder (ruling BT.2.1); a share
+  // is never changed, so Move is the same copy.
+  if (onShare(from) && intoOf(to)) {
+    copyFromShare({ place: from, pick: dropChoice(from, selection, (d.things ?? []).map((t) => t.rel ?? "")), into: intoOf(to) });
+    return;
+  }
+  // From a drive (T8, BT.1 4): into an Archive folder, Copy to Archive's dialog with that folder
+  // and the dragged things; onto another drive, refused in words.
+  const r = routeOf(action, from, { things: d.things }, to);
+  if (r.kind === "refused") {
+    ops.last = { text: r.words, seq: null };
+    return;
+  }
+  if (r.kind === "to-archive") {
+    location.hash = handToArchive(sessionOrNull(), r);
+    return;
+  }
   ops.ask({
     action,
     ...(d.pick ? { pick: d.pick } : { things: d.things }),

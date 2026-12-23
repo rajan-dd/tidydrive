@@ -135,7 +135,7 @@ class Selection {
   private names(key: string): string[] {
     if (!key) return [];
     const parts = key.split("/");
-    if (!this.place.startsWith("drive:")) return parts;
+    if (!this.place.startsWith("drive:") && !this.place.startsWith("share:")) return parts;
     const dec = new TextDecoder();
     return parts.map((h) => dec.decode(new Uint8Array((h.match(/../g) ?? []).map((b) => parseInt(b, 16)))));
   }

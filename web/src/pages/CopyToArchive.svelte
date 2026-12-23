@@ -19,6 +19,8 @@
     enough: boolean;
     lines: string[];
     problem: string | null;
+    /** A count on a share that met a whole-walk cap: the Plan is partial, and why. */
+    partial?: string | null;
     /** Files the Archive has already: shown as second names in the new folder (file 15 D). */
     names?: boolean;
     namesDefault?: boolean;
@@ -37,6 +39,10 @@
     listsKept?: boolean;
     /** Second names this copy made (file 15 D). */
     linked?: number;
+    /** Folders or files of a share that could not be read: the copy is not whole. */
+    unread?: number;
+    /** TidyDrive has a list of files not copied for this copy (UI review round 3, R3-1). */
+    notCopied?: boolean;
   }
   export type Choice = { include: string[]; exclude: string[] };
 </script>
@@ -44,13 +50,15 @@
 <script lang="ts">
   import { copyingFiles, copyingInto } from "../copywords";
   import { key, tip } from "../keytable";
-  import { problemText, send, type Me } from "../api";
+  import { get, problemText, send, type Me } from "../api";
+  import { afterRefusedPlan, copyEndLook, countingWords } from "../sharecopy";
   import { tick } from "svelte";
   import { plural, size } from "../words";
   import ChooseTicks from "./ChooseTicks.svelte";
   import FolderPick from "./FolderPick.svelte";
   import Icon from "./Icon.svelte";
   import { ops } from "../ops.svelte";
+  import { targetWords } from "../drivewire";
 
   // Copy to Archive's Plan for one drive (04 F, 10 B): where it goes (To:) and what it takes
   // (What:), the figures for what is chosen, the press, and when a copy into a picked folder
@@ -93,6 +101,37 @@
   /** Files the Archive has already: second names (true) or left out; null follows the default. */
   let names = $state<boolean | null>(null);
   let box = $state<HTMLDivElement>();
+  /** While a Plan counts what is chosen on a share: how far it got (planning, question 1). */
+  let counted = $state<{ folders: number; files: number } | null>(null);
+  /** Stop counting was pressed for the Plan being made (UI review round 3, R3-2). */
+  let stopped = false;
+
+  /** Polls how far the count of a Plan on a share got, every second, until it ends. */
+  function watchCount(): () => void {
+    if (!part.key.startsWith("share:")) return () => {};
+    const timer = setInterval(async () => {
+      try {
+        const l = await get<{ counting?: { part: string; folders: number; files: number }[] }>("/api/drives", true);
+        counted = l.counting?.find((c) => c.part === part.key) ?? counted;
+      } catch {
+        // The next poll tries again; the Plan's own answer ends this.
+      }
+    }, 1000);
+    return () => {
+      clearInterval(timer);
+      counted = null;
+    };
+  }
+
+  /** Stop pressed while the Plan counts on a share: the count ends within a few seconds. */
+  async function stopCount() {
+    stopped = true;
+    try {
+      await send("/api/drives/stop", { part: part.key });
+    } catch (e) {
+      say(problemText(e), true);
+    }
+  }
 
   // A choice and a folder belong to one drive: they go when the drive shown changes, never
   // because a Plan was refused (UI review 2b round 2, R2-1: a family member who must pick a
@@ -106,14 +145,17 @@
     }
   });
 
-  /** Makes the Plan. `handed`: a choice from ticks in Two panels or Folders, for this drive. */
-  export async function makePlan(handed?: Choice) {
+  /** Makes the Plan. `handed`: a choice from ticks in Two panels or Folders, for this drive or
+   *  share; `handedInto`: the Archive folder it was dropped on or copied to. */
+  export async function makePlan(handed?: Choice, handedInto?: { dir: number; shown: string } | null) {
     if (pending) return;
-    if (handed) {
-      pick = handed;
-      into = null;
-    }
+    if (handed) pick = handed;
+    // A Copy or a drag into an Archive folder brings that folder as the target (BT.1 4); from a
+    // share also with the whole share chosen (ruling BT.2.1).
+    if (handed || handedInto) into = handedInto ? { dir: handedInto.dir, shown: handedInto.shown, new: [], newHex: [] } : null;
     pending = "plan";
+    stopped = false;
+    const unwatch = pick ? watchCount() : () => {};
     try {
       const ask: Record<string, unknown> = { part: part.key };
       if (into) ask.into = { dir: into.dir, new: into.newHex };
@@ -138,10 +180,13 @@
     } catch (e) {
       // A refused Plan leaves no earlier Plan up beside it (safety review 2b round 4 NIT).
       plan = null;
-      say(problemText(e), true);
-      // Ruling N1: a family member with several folders of their own picks one first.
-      if (!into && me.role === "family") picking = true;
+      // A count the person stopped is not bad, and opens no folder picker (R3-2); ruling N1:
+      // after any other refusal a family member with several folders of their own picks one.
+      const then = afterRefusedPlan({ stopped, into: !!into, family: me.role === "family" });
+      say(problemText(e), then.bad);
+      if (then.pick) picking = true;
     } finally {
+      unwatch();
       pending = "";
     }
   }
@@ -172,8 +217,15 @@
   }
 
   const ended = $derived(!plan && !!(copy?.picked || copy?.listsKept) && ["done", "stopped", "failed"].includes(copy.state) ? copy : null);
+  const look = $derived(ended ? copyEndLook(ended) : null);
 </script>
 
+{#if pending === "plan" && counted}
+  <div class="box counting" role="status">
+    <p class="small">{countingWords(counted)}</p>
+    <div class="btns"><button class="ib" onclick={stopCount}><Icon name="close" />Stop counting</button></div>
+  </div>
+{/if}
 {#if plan && planFor === part.key}
   <div class="box plan" role="dialog" aria-label="Copy to Archive" bind:this={box}>
     <h3>Copy to Archive · the Plan</h3>
@@ -196,6 +248,7 @@
       {#if plan.namesAllowed}
         <fieldset class="names">
           <legend>Files the Archive already has</legend>
+          <p class="small">{plan.names ? "Files the Archive already holds are not copied again. They show here as second names, so this folder is whole as on the drive." : "Files the Archive already holds are not copied again, and are left out of this folder."}</p>
           <label><input type="radio" name="names" checked={plan.names} onchange={() => { names = true; void makePlan(); }} disabled={!!pending} />Show them in this folder too, as second names (no extra space)</label>
           <label><input type="radio" name="names" checked={!plan.names} onchange={() => { names = false; void makePlan(); }} disabled={!!pending} />Leave them out (they are listed)</label>
           <p class="small muted">A second name is not a second copy: a file changed in place under one name is changed under the other too. Deleting one name keeps the file under the other; space is freed only when the last name goes.</p>
@@ -206,7 +259,7 @@
       <div class="figs">
         <div><strong class="acc">{plural(plan.files, "file", "files")}</strong><span>new · {size(plan.bytes)} · will be copied</span></div>
         <div><strong>{plural(plan.have, "file", "files")}</strong><span>already in the Archive · {plan.names ? "shown here as second names" : "skipped"}</span></div>
-        <div><strong class="path">Archive/{plan.target.split("/")[0]}/</strong><span>{plan.target.split("/").slice(1).join("/")}</span></div>
+        <div><strong class="path">{targetWords(plan.target).head}</strong><span>{targetWords(plan.target).rest}</span></div>
       </div>
     {:else}
       <div class="figs">
@@ -216,7 +269,7 @@
           <div><strong class="acc" data-figure="drive">{plan.used != null ? size(plan.used) : "Not known"}</strong><span>on the drive · each file read once</span></div>
         {/if}
         <div><strong>{size(plan.free)}</strong><span>free in the Archive</span></div>
-        <div><strong class="path">Archive/{plan.target.split("/")[0]}/</strong><span>{plan.target.split("/").slice(1).join("/")}</span></div>
+        <div><strong class="path">{targetWords(plan.target).head}</strong><span>{targetWords(plan.target).rest}</span></div>
       </div>
     {/if}
     {#if plan.empty || plan.unread}
@@ -230,6 +283,7 @@
       Each new copy is read back and compared before it gets its name. Nothing on the drive changes.
       {#if plan.picked}TidyDrive keeps the lists of copied and skipped files, with where every skipped file's copy is, and offers them here when the copy ends; nothing else is added to your folder.{:else}You get copied.csv and skipped.csv in the new folder, with where every skipped file's copy is.{/if}
     </p>
+    {#if plan.partial}<p class="warnline"><Icon name="warn" />{plan.partial}</p>{/if}
     {#if plan.problem}<p class="warnline"><Icon name="warn" />{plan.problem}</p>{/if}
     <div class="btns">
       <button class="ib" onclick={() => (plan = null)} disabled={pending === "copy"}><Icon name="close" />Not now</button>
@@ -240,15 +294,16 @@
   </div>
 {:else if ended}
   <!-- UI 8: a copy into a picked folder ends in a result of its own, with its lists. -->
-  <div class={["box", "ended", ended.state === "failed" && "failed"]} role="status">
-    <h3><Icon name={ended.state === "done" ? "check" : "warn"} />{ended.state === "done" ? "Copy to Archive finished" : ended.state === "stopped" ? "Copy to Archive stopped" : "Copy to Archive did not finish"}</h3>
+  <!-- UI review round 3, R3-1: a copy that is not whole is never the plain finished look. -->
+  <div class={["box", "ended", ended.state === "failed" && "failed", look?.tone === "warn" && "warn"]} role="status">
+    <h3><Icon name={look?.icon ?? "warn"} />{look?.heading}</h3>
     <p class="small">{ended.message}</p>
     <p class="small lists">
       <a href={`/api/drives/copy/${ended.id}/list/copied`} download><Icon name="save" />List of copied files</a>
       <a href={`/api/drives/copy/${ended.id}/list/skipped`} download><Icon name="save" />List of files the Archive had already</a>
       {#if ended.linked}<a href={`/api/drives/copy/${ended.id}/list/linked`} download><Icon name="save" />List of second names made</a>{/if}
       {#if ended.linked && me.role === "owner"}<button class="ib sm" type="button" title="An ordinary delete of the second names this copy made that are still that file. The files keep their other names; nothing else is touched." onclick={() => takeNamesOut(ended!.id)}><Icon name="bin" />Take the second names out again</button>{/if}
-      {#if ended.failed}<a href={`/api/drives/copy/${ended.id}/list/not-copied`} download><Icon name="save" />List of files not copied</a>{/if}
+      {#if look?.notCopied}<a href={`/api/drives/copy/${ended.id}/list/not-copied`} download><Icon name="save" />List of files not copied</a>{/if}
     </p>
   </div>
 {/if}
@@ -269,6 +324,8 @@
   .ended h3 { display: flex; align-items: center; gap: 0.45rem; color: var(--accent); }
   .ended.failed { background: var(--danger-soft); }
   .ended.failed h3 { color: var(--danger); }
+  .ended.warn { background: var(--extra-soft); }
+  .ended.warn h3 { color: var(--extra); }
   .figs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.75rem; }
   .figs > div { display: grid; gap: 0.1rem; min-width: 0; }
   .figs strong { font-size: 1.3rem; font-weight: 800; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }

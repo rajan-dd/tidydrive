@@ -155,7 +155,7 @@ pub fn index_changes(conn: &Connection) -> Result<(i64, Vec<u8>)> {
 }
 
 /// Columns that indexes made by an earlier version do not have yet.
-const ADDED: [(&str, &str, &str); 37] = [
+const ADDED: [(&str, &str, &str); 41] = [
     ("sessions", "who", "INTEGER NOT NULL DEFAULT 0"),
     ("groups", "rule", "TEXT NOT NULL DEFAULT ''"),
     ("groups", "confidence", "TEXT NOT NULL DEFAULT ''"),
@@ -191,6 +191,17 @@ const ADDED: [(&str, &str, &str); 37] = [
     ("drive_copies", "lists_kept", "INTEGER NOT NULL DEFAULT 0"),
     ("drive_copies", "names", "INTEGER NOT NULL DEFAULT 0"),
     ("drive_copies", "names_of", "INTEGER"),
+    // A copy from a Windows share: the device number of the share's mount when the Plan was
+    // made. The copy reads only while the share is still that mount (group 4 T9, MUST i).
+    ("drive_copies", "source_dev", "INTEGER"),
+    // And the kernel's id of that mount, which is never given to another mount (round 1).
+    ("drive_copies", "source_mnt", "INTEGER"),
+    // How many folders or files of a share could not be read by the copy: such a copy is not
+    // whole, and its card never looks like one (planning, 20 Dec 12:32, ruling 1).
+    ("drive_copies", "unread", "INTEGER NOT NULL DEFAULT 0"),
+    // TidyDrive wrote a list of files not copied for the copy: the page offers it (UI review
+    // round 3, R3-1).
+    ("drive_copies", "not_copied", "INTEGER NOT NULL DEFAULT 0"),
     // The device of a Safe Bin item, from its manifest: names are counted by device and inode
     // (planning AG SHOULD 7). Written again from the manifests at every start.
     ("bin_items", "dev", "INTEGER"),
@@ -271,6 +282,33 @@ pub fn dir_at(conn: &Connection, root_id: i64, path: &[u8]) -> Result<Option<i64
             .optional()?;
     }
     Ok(at)
+}
+
+/// The id of the file at a path below the root, by the same row rule as a file named by its id
+/// (`places::resolve`): seen by the last finished scan, or later, and not gone. None for a
+/// folder, the top, or a file the index does not know (T15, the Immich list).
+pub fn file_at(conn: &Connection, root_id: i64, path: &[u8]) -> Result<Option<i64>> {
+    let Some(cut) = path.iter().rposition(|b| *b == b'/') else {
+        return file_in(conn, root_id, b"", path);
+    };
+    file_in(conn, root_id, &path[..cut], &path[cut + 1..])
+}
+
+fn file_in(conn: &Connection, root_id: i64, folder: &[u8], name: &[u8]) -> Result<Option<i64>> {
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let Some(dir) = dir_at(conn, root_id, folder)? else {
+        return Ok(None);
+    };
+    Ok(conn
+        .prepare_cached(
+            "SELECT f.id FROM files f WHERE f.dir_id=?1 AND f.name=?2 AND f.status<>'gone'
+               AND f.generation>=(SELECT coalesce(max(generation),0) FROM runs
+                                   WHERE state='done' AND root_id=?3)",
+        )?
+        .query_row(params![dir, name, root_id], |r| r.get(0))
+        .optional()?)
 }
 
 /// The folders that directly hold the file or folder a path means. The path is in small

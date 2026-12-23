@@ -215,7 +215,7 @@
     {me}
     start={want.start ?? 0}
     title={`${mode === "copy" ? "Copy" : "Move"} ${want.words} into which folder?`}
-    note="Nothing happens until you press the button of the Plan."
+    note="Nothing happens until you press the button of the Plan. A copy or a move inside a drive, or to a drive, is done on Two panels."
     fresh={false}
     word={mode === "copy" ? "Copy into" : "Move into"}
     done={(p) => {

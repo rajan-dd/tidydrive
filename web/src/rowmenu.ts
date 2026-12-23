@@ -46,6 +46,11 @@ export interface MenuInput {
   words: string;
   /** Why the place shown cannot be changed ("" in the Archive, for the owner). */
   placeWhy: string;
+  /** Why things cannot be copied FROM the place shown: "" in the Archive and on any drive (a
+   *  read-only drive is copied from as it is), NOT_ARCHIVE on the Safe Bin side. Used for Copy
+   *  to… and Copy only; every other entry changes the place and keeps `placeWhy` (UI review
+   *  round 2 MUST R2-1). Left out: NOT_ARCHIVE when `placeWhy` is, else "". */
+  copyWhy?: string;
   /** The row is a folder, or the menu is on the folder shown: New folder goes inside it. */
   folderWords: string;
   /** What Cut or Copy left on the clipboard, null when it is empty. */
@@ -61,18 +66,26 @@ export function whyNoChange(me: Pick<Me, "owner" | "role" | "ownerName">): strin
   return `Only ${me.ownerName || "the owner"} can change files.`;
 }
 
-/** Why a drive or the Safe Bin cannot be changed from a menu, in this version. */
-export const NOT_ARCHIVE = "Changes work in the Archive in this version, not on a drive or in the Safe Bin.";
+/** Why the Safe Bin's rows cannot be changed from a menu (05 section 2.3); a drive says its own
+ *  words (drivewire's lockedWhy). */
+export const NOT_ARCHIVE = "The Safe Bin only puts things back.";
+/** Said for a change on a Windows share: never, for anyone (group 4 T9, MUST a). */
+export const ON_A_SHARE = "Nothing on a Windows share can be changed in TidyDrive. Nothing was changed.";
+/** Said for the clipboard on a share: its copy is Copy to Archive. */
+export const FROM_A_SHARE = "A copy from a Windows share goes through Copy to Archive: press Copy to Archive… (F5). Nothing was changed.";
 export const NOTHING_ON_CLIP = "Nothing is cut or copied yet. Tick rows, then press Cut or Copy.";
 export const ONE_TO_RENAME = "Tick one thing to rename it; Rename many does several.";
 
 export function buildMenu(i: MenuInput): MenuItem[] {
   const no = whyNoChange(i.me) || i.placeWhy;
+  const noCopy = whyNoChange(i.me) || (i.copyWhy ?? (i.placeWhy === NOT_ARCHIVE ? NOT_ARCHIVE : ""));
   const out: MenuItem[] = [];
-  out.push({ id: "copy-to", label: "Copy to…", icon: "copies", key: "file-copy", why: no });
+  // From a share, Copy to… is Copy to Archive: for the owner and family (UI round 1, MUST 1).
+  const share = i.placeWhy === ON_A_SHARE;
+  out.push({ id: "copy-to", label: share ? "Copy to Archive…" : "Copy to…", icon: "copies", key: "file-copy", why: share ? (i.me.role === "viewer" ? whyNoChange(i.me) : "") : noCopy });
   out.push({ id: "move-to", label: "Move to…", icon: "next", key: "file-move", why: no });
   out.push({ id: "clip-cut", label: "Cut", icon: "out", key: "edit-cut", why: no, apart: true });
-  out.push({ id: "clip-copy", label: "Copy", icon: "copies", key: "edit-copy", why: no });
+  out.push({ id: "clip-copy", label: "Copy", icon: "copies", key: "edit-copy", why: share ? FROM_A_SHARE : noCopy });
   out.push({ id: "clip-paste", label: i.clip ? `Paste ${plural(i.clip.n, "item", "items")} (${i.clip.mode === "cut" ? "move" : "copy"})` : "Paste", icon: "back", key: "edit-paste", why: no || (i.clip ? "" : NOTHING_ON_CLIP) });
   out.push({ id: "rename", label: "Rename…", icon: "pencil", key: "file-rename", why: no || (i.n !== 1 ? ONE_TO_RENAME : ""), apart: true });
   if (i.n > 1) out.push({ id: "rename-many", label: "Rename many…", icon: "pencil", key: "file-rename-many", why: no });

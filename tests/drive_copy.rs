@@ -961,3 +961,41 @@ fn a_file_put_at_a_noted_part_name_during_a_cut_is_never_removed() {
         );
     }
 }
+
+/// Planning (T8 part 3): a folder of the drive that cannot be read is never only counted: it is
+/// named in not-copied.csv ("could not be read; not copied"), said in the job's words, and the
+/// copy does not end with words that hide it.
+#[test]
+fn a_folder_of_the_drive_that_cannot_be_read_is_named_and_said() {
+    use std::os::unix::fs::PermissionsExt;
+    let b = bench(
+        &[("Photos/a.jpg", noise(1, 4000))],
+        &[
+            ("Notes/normal.txt", noise(2, 6000)),
+            ("Locked/inside.txt", noise(3, 5000)),
+        ],
+        100_000,
+        &[],
+    );
+    let locked = b.drive.join("Locked");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = std::fs::read_dir(&locked).is_ok();
+    let (job, into) = b.copy();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if readable {
+        // Run as root, a mode 000 folder is still read: the test cannot run, which fails.
+        panic!("NOT RUN: a folder of mode 000 can be read here (root?)");
+    }
+    assert_eq!(job["copied"], 1, "{job}");
+    assert_eq!(job["failed"], 1, "{job}");
+    let said = job["message"].as_str().unwrap_or_default().to_string();
+    assert!(
+        said.contains("1 folder or name on the drive could not be read; not copied."),
+        "{job}"
+    );
+    let not = std::fs::read_to_string(into.join("not-copied.csv")).unwrap();
+    assert!(
+        not.contains("Locked,could not be read; not copied"),
+        "{not}"
+    );
+}

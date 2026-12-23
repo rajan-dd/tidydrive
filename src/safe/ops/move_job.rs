@@ -56,7 +56,7 @@ fn refused(text: impl Into<String>) -> anyhow::Error {
 /// Whether a file job is a move inside one place (the Archive), which this job does. A move
 /// between places is not a job of this version.
 pub fn is_inside_one_place(job: &FileJob) -> bool {
-    job.place_from == job.place_to
+    job.place_from == job.place_to && job.place_from == "archive"
 }
 
 /// What the journal says so far: the things moved (by their number in the Plan), with the

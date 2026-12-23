@@ -38,16 +38,22 @@ pub fn role_allows(access: Access, place: &Place, act: Act) -> bool {
     if act == Act::Places {
         return true;
     }
+    // Nothing on a Windows share is ever changed, by anyone, the owner too (MUST a): refused
+    // here by rule, before the owner's arm, whatever the helper or the mount says.
+    if let Place::Share(_) = place {
+        return act != Act::Change && !matches!(access, Access::Viewer { .. });
+    }
     match access {
         Access::Owner => true,
         Access::Family => match place {
             Place::Archive => true,
             Place::Drive(_) | Place::Bin | Place::DriveBin(_) => act != Act::Change,
+            Place::Share(_) => false,
         },
         Access::Viewer { .. } => match place {
             Place::Archive => act != Act::Change,
             Place::Bin => act != Act::Change,
-            Place::Drive(_) | Place::DriveBin(_) => false,
+            Place::Drive(_) | Place::DriveBin(_) | Place::Share(_) => false,
         },
     }
 }
@@ -120,10 +126,19 @@ mod tests {
         let some = Access::Viewer { everything: false };
         let drive = Place::Drive("7e57d71e".into());
         let drive_bin = Place::DriveBin("7e57d71e".into());
+        let share = Place::Share("0123456789abcdef".into());
         for p in [&Place::Archive, &drive, &Place::Bin, &drive_bin] {
             for a in [Act::Places, Act::Look, Act::View, Act::Change] {
                 assert!(role_allows(owner, p, a));
             }
+        }
+        // A share: look, view and copy from, for the owner and family; never a change, the
+        // owner's included (MUST a); viewers its name only (ruling BT.2.2).
+        for (a, look) in [(owner, true), (family, true), (all, false), (some, false)] {
+            assert!(role_allows(a, &share, Act::Places));
+            assert_eq!(role_allows(a, &share, Act::Look), look);
+            assert_eq!(role_allows(a, &share, Act::View), look);
+            assert!(!role_allows(a, &share, Act::Change));
         }
         for (p, look, view, change) in [
             (&Place::Archive, true, true, true),
@@ -161,6 +176,7 @@ mod tests {
             Place::Bin,
             Place::Drive("7e57d71e".into()),
             Place::DriveBin("7e57d71e".into()),
+            Place::Share("0123456789abcdef".into()),
         ];
         for a in [
             Access::Owner,
@@ -230,6 +246,21 @@ mod tests {
         ));
         assert!(!allows(viewer, "/api/view", q("place=archive&%zz=1")));
         assert!(allows(viewer, "/api/view", q("pl%61ce=archive&id=f1")));
+        assert!(!allows(
+            viewer,
+            "/api/place/list",
+            q("place=share%3A0123456789abcdef")
+        ));
+        assert!(!allows(
+            viewer,
+            "/api/view",
+            q("place=share:0123456789abcdef&rel=61")
+        ));
+        assert!(allows(
+            Access::Family,
+            "/api/view",
+            q("place=share:0123456789abcdef&rel=61")
+        ));
         assert!(allows(viewer, "/api/places", None));
         assert!(allows(viewer, "/api/tree/0", None));
     }

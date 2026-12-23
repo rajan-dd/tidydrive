@@ -21,6 +21,9 @@ impl Engine {
     /// The check step: every copy made is there, the very file, as it was made.
     pub(super) fn copy_check(&self, job: &FileJob) -> Result<()> {
         let r = Replay::of(&self.files_journal().lines(job.id));
+        if job.place_to != "archive" {
+            return self.drive_copy_check(job, &r);
+        }
         let root = self.root()?;
         for m in &r.made {
             let good = crate::safe::verify::find(&root, &m.to).is_ok_and(|f| {
@@ -38,9 +41,36 @@ impl Engine {
         Ok(())
     }
 
+    /// The check step on a drive (brief 18 d, j): every copy is there with the size and time it
+    /// was made with, and its fingerprint read again from the drive is the one it was written
+    /// with. Never by inode: a drive that came back may give other numbers.
+    fn drive_copy_check(&self, job: &FileJob, r: &Replay) -> Result<()> {
+        let sides = self.copy_sides(job)?;
+        for m in &r.made {
+            let good = crate::safe::verify::find(&sides.dst, &m.to).is_ok_and(|f| {
+                f.stat.kind == Kind::File
+                    && (f.stat.size, f.stat.mtime_ns) == (m.size, m.mtime)
+                    && f.parent.open_file(&f.name).is_ok_and(|fd| {
+                        crate::safe::disk::hash_open(&fd)
+                            .is_ok_and(|(h, _)| hex::encode(h) == m.hash)
+                    })
+            });
+            if !good {
+                return Err(refused(format!(
+                    "The copy {} is missing, or changed after it was made. What was copied stays",
+                    said(&m.to)
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// The index step: every folder and file made gets its row at once, in one transaction.
-    /// A row the index cannot take is left to the settling scan.
+    /// A row the index cannot take is left to the settling scan. Only the Archive has an index.
     pub(super) fn copy_index(&self, conn: &Connection, job: &FileJob) -> Result<()> {
+        if job.place_to != "archive" {
+            return Ok(());
+        }
         let r = Replay::of(&self.files_journal().lines(job.id));
         let root = self.root()?;
         let tx = conn.unchecked_transaction()?;
@@ -120,7 +150,16 @@ impl Engine {
         } else {
             "no file".to_string()
         };
-        let mut text = format!("{who} copied {what} from {from_words} to {}.", said(&to));
+        let on = |place: &str| match crate::places::Place::parse(place) {
+            Some(crate::places::Place::Drive(key)) => format!(" on {}", self.drive_name(&key)),
+            _ => String::new(),
+        };
+        let mut text = format!(
+            "{who} copied {what} from {from_words}{} to {}{}.",
+            on(&job.place_from),
+            said(&to),
+            on(&job.place_to)
+        );
         let total = r.counted.as_ref().map_or(0, |c| c.files);
         let there = r.there.len() as i64;
         let left = (r.left.len() + r.counted.as_ref().map_or(0, |c| c.left.len())) as i64;
@@ -141,6 +180,19 @@ impl Engine {
         let handled = made + there + r.left.len() as i64;
         match ended {
             super::State::Done => {}
+            super::State::Stopped if why == super::copy_sides::FULL => text.push_str(&format!(
+                " The drive filled up after {handled} of {total} files, so it stopped{}.",
+                if made > 0 {
+                    "; what was copied stays and can be undone"
+                } else {
+                    ""
+                }
+            )),
+            // Read or write errors of a drive still there (planning, T8 part 4, B).
+            super::State::Stopped if why == super::drive_job::IO_WORDS => text.push_str(&format!(
+                " It stopped after {handled} of {total} files. {}",
+                super::drive_job::IO_WORDS
+            )),
             super::State::Stopped => text.push_str(&format!(
                 " It was stopped after {handled} of {total} files{}.",
                 if made > 0 {
@@ -163,7 +215,7 @@ impl Engine {
         let mut detail = super::kinds::Detail {
             action: super::Action::Copy,
             job: Some(job.id),
-            place: "archive",
+            place: &job.place_to,
             from: &from,
             to: Some(to.as_slice()),
             files: made,

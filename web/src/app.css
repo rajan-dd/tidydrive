@@ -403,6 +403,7 @@ form .tree, section.card .tree { max-height: 22rem; overflow: auto; border: 1px 
 button.rail { position: relative; width: 2.75rem; height: 2.75rem; min-height: 0; padding: 0; border-radius: 12px; background: var(--card); color: var(--ink); border: 1px solid var(--line); justify-content: center; }
 button.rail .icon { width: 1.5rem; height: 1.5rem; stroke-width: 2; }
 button.rail:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); filter: none; }
+button.rail[aria-disabled="true"], button.rail[aria-disabled="true"]:hover { border-color: var(--line); color: var(--muted); background: var(--card); cursor: default; }
 button.rail.help { margin-top: 0.75rem; border-color: transparent; background: transparent; color: var(--muted); cursor: help; }
 /* What a rail button does, said beside it when it is pointed at or in focus. */
 button.rail::after { content: attr(data-tip); position: absolute; top: calc(100% + 0.35rem); left: 50%; transform: translateX(-50%); z-index: 6; display: none; width: max-content; max-width: 17rem; padding: 0.4rem 0.6rem; border: 0; border-radius: 8px; background: var(--ink); color: var(--card); font: 600 0.8rem/1.35 system-ui, sans-serif; text-align: left; white-space: normal; opacity: 1; pointer-events: none; }

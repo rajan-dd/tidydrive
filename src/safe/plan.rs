@@ -118,6 +118,10 @@ pub struct PlanBody {
     pub undo_of: Option<i64>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub undo_what: String,
+    /// A delete from a list (T15): each listed file as the list showed it, checked again at the
+    /// run, its content too where the scan had a hash (planning MUST 7).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listed: Vec<crate::safe::ops::things::Listed>,
 }
 
 /// What a person asks the engine to plan.
@@ -147,6 +151,10 @@ pub enum Ask {
         /// `Engine::delete_pick`).
         #[serde(default)]
         pick: Option<crate::safe::ops::plan::PickWire>,
+        /// What a list showed of some of these files (T15, the Immich list; planning MUST 7):
+        /// the Plan is refused when one is not as listed, and the run checks them again.
+        #[serde(default)]
+        listed: Vec<crate::safe::ops::things::Listed>,
     },
 }
 
@@ -314,7 +322,12 @@ impl Engine {
             );
         }
         let family = !who.is_owner();
-        if let Ask::Things { things, pick } = ask {
+        if let Ask::Things {
+            things,
+            pick,
+            listed,
+        } = ask
+        {
             // Owner only, said before anything else about the ask (security NIT 3).
             if family {
                 return Err(Refusal::not_allowed(format!(
@@ -332,7 +345,13 @@ impl Engine {
                     &picked
                 }
             };
-            let body = self.things_body(conn, who, things, retention_days)?;
+            let mut body = self.things_body(conn, who, things, retention_days)?;
+            if !listed.is_empty() {
+                if pick.is_some() {
+                    return refuse("A list of files cannot be ticked in part. Read it again.");
+                }
+                self.things_listed(&mut body, things, listed)?;
+            }
             return self.store_plan(conn, body);
         }
         if let Ask::Folder { dir } = ask {
@@ -361,7 +380,7 @@ impl Engine {
         let mut paths = Paths::default();
         let shield = Shield::load(conn, &self.config.root)?;
         let away = Away::new(&self.config.root);
-        let in_bin = mirror::in_bin_paths(conn)?;
+        let in_bin = mirror::in_bin_paths(conn, &self.config.root.path)?;
         let _ = root_id;
 
         // Which copies were asked for, by finding.
@@ -713,6 +732,7 @@ impl Engine {
             names: Vec::new(),
             undo_of: None,
             undo_what: String::new(),
+            listed: Vec::new(),
         }
     }
 
@@ -799,7 +819,7 @@ impl Engine {
         if !ok {
             return refuse(format!("{shown} was not found at the last scan."));
         }
-        if mirror::in_bin_paths(conn)?.contains(&path) {
+        if mirror::in_bin_paths(conn, &self.config.root.path)?.contains(&path) {
             return refuse(format!("{shown} is in the Safe Bin already."));
         }
         if Away::new(&self.config.root).uncounted_place(&path, item_kind == "folder")

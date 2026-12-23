@@ -47,6 +47,67 @@ fn refused(text: impl Into<String>) -> anyhow::Error {
     Refusal::new(text).into()
 }
 
+/// What a list showed of one file (T15, the Immich list; planning MUST 7). On the wire the
+/// file is named by its index id (`id`, "f12"); in the Plan by its path (`path`, hex).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Listed {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path: String,
+    pub size: i64,
+    /// Nanoseconds and inode numbers are past what a page's numbers hold exactly (2^53), so
+    /// they go to the page and back as text; a number is taken too.
+    #[serde(deserialize_with = "i64_or_text")]
+    pub mtime_ns: i64,
+    #[serde(deserialize_with = "i64_or_text")]
+    pub ino: i64,
+    /// The scan's content hash (hex), when the scan had one.
+    #[serde(default)]
+    pub hash: Option<String>,
+}
+
+fn i64_or_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Either {
+        Number(i64),
+        Text(String),
+    }
+    match <Either as serde::Deserialize>::deserialize(d)? {
+        Either::Number(n) => Ok(n),
+        Either::Text(t) => t.parse().map_err(serde::de::Error::custom),
+    }
+}
+
+/// A listed file that is not as the list showed it: named, and nothing moved.
+fn changed_since_listed(path: &[u8]) -> anyhow::Error {
+    refused(format!(
+        "{} changed since it was listed. Nothing was moved. Read the album again.",
+        super::refs::said(path)
+    ))
+}
+
+/// Drives and Safe Bins are refused first, in their own words (planning ruling W(c)).
+fn thing_place(r: &Ref) -> Result<()> {
+    match r.place() {
+        Place::Archive => Ok(()),
+        Place::Bin => Err(refused(IN_THE_BIN)),
+        Place::Drive(_) | Place::DriveBin(_) => Err(refused(ON_A_DRIVE)),
+        // Nothing on a share is ever changed (MUST a), before anything is read there.
+        Place::Share(_) => Err(refused(crate::shares::NO_CHANGE)),
+    }
+}
+
+/// The generation of the last finished scan of the root.
+fn last_done(conn: &Connection, root_id: i64) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT coalesce(max(generation),0) FROM runs WHERE state='done' AND root_id=?1",
+        [root_id],
+        |r| r.get(0),
+    )?)
+}
+
 /// Why MOVE must be typed for a delete, in one sentence; empty when it need not be. The rule of
 /// every Safe Bin Plan (`folder::typed_why`), and an only copy that holds more than one file.
 pub fn things_typed_why(first: bool, many: bool, shared: bool, only_many: bool) -> String {
@@ -90,6 +151,19 @@ impl Engine {
         wires: &[RefWire],
         retention_days: i64,
     ) -> Result<PlanBody> {
+        self.things_body_for(conn, who, wires, retention_days, None)
+    }
+
+    /// As `things_body`; `except`: a job whose own hold on these things does not count (the
+    /// bin step of a move between a drive and the Archive runs this Plan inside its job).
+    pub(crate) fn things_body_for(
+        &self,
+        conn: &Connection,
+        who: &Who,
+        wires: &[RefWire],
+        retention_days: i64,
+        except: Option<i64>,
+    ) -> Result<PlanBody> {
         if !who.is_owner() {
             return Err(self.owner_only());
         }
@@ -108,59 +182,27 @@ impl Engine {
         let refs: Vec<Ref> = wires.iter().map(RefWire::parse).collect::<Result<_, _>>()?;
         // Drives and Safe Bins first, in their own words (planning ruling W(c)).
         for r in &refs {
-            match r.place() {
-                Place::Archive => {}
-                Place::Bin => return Err(refused(IN_THE_BIN)),
-                Place::Drive(_) | Place::DriveBin(_) => return Err(refused(ON_A_DRIVE)),
-            }
+            thing_place(r)?;
         }
         // Too many or none, the top of a place, the same thing twice, one inside another.
         let found = resolve_for(&cx, Action::Delete, &refs, None)?;
         for open in &found.things {
-            if open.place != Place::Archive {
-                return Err(refused(NOT_THIS_VERSION));
-            }
-            if !open.writable {
-                return Err(refused(format!(
-                    "{} is mounted read-only, so nothing can be changed.",
-                    self.config.root.name
-                )));
-            }
+            self.thing_writable(open)?;
         }
         let chosen: Vec<Vec<u8>> = found.things.iter().map(|o| o.path.clone()).collect();
-        self.things_rules(conn, &cx, &chosen, None)?;
+        self.things_rules(conn, &cx, &chosen, except)?;
         // F6: every file with more than one name at or below what is chosen, on the disk.
         let root = self.root()?;
-        let in_bin = mirror::in_bin_paths(conn)?;
+        let in_bin = mirror::in_bin_paths(conn, &self.config.root.path)?;
         let names = super::names::names_at_plan(conn, &root, &chosen, &in_bin)?;
         let by_inode: HashMap<(i64, i64), &super::names::NamesFact> =
             names.iter().map(|f| ((f.dev, f.ino), f)).collect();
         let fact_of = |dev: i64, ino: i64| by_inode.get(&(dev, ino)).copied();
         let shield = Shield::load(conn, &self.config.root)?;
         let away = Away::new(&self.config.root);
-        let done: i64 = conn.query_row(
-            "SELECT coalesce(max(generation),0) FROM runs WHERE state='done' AND root_id=?1",
-            [root_id],
-            |r| r.get(0),
-        )?;
+        let done = last_done(conn, root_id)?;
         for open in &found.things {
-            let tc = open_to_change(self, open)?;
-            // Protected or left alone, a setting's folder for family, open for writing.
-            self.may_take(conn, &cx, &shield, open, &tc)?;
-            match &open.thing {
-                places::Thing::Folder(_) => {
-                    self.nothing_held_inside(conn, root_id, done, &shield, &open.path)?;
-                }
-                places::Thing::File(_) => {}
-            }
-            if away.uncounted_place(&open.path, matches!(open.thing, places::Thing::Folder(_)))
-                && !self.config.safety.removable_allow_changes
-            {
-                return Err(refused(format!(
-                    "{} is on a removable drive that may not be changed.",
-                    lossy(&open.path)
-                )));
-            }
+            self.thing_open(conn, &cx, &shield, &away, done, open)?;
         }
 
         let chosen_set: std::collections::HashSet<Vec<u8>> = chosen.iter().cloned().collect();
@@ -418,6 +460,7 @@ impl Engine {
         let ask = Ask::Things {
             things: wires.to_vec(),
             pick: None,
+            listed: Vec::new(),
         };
         let mut body = self.finish_body(who, &ask, retention_days, all_only, groups, Vec::new());
         let earlier = self.earlier_moves(conn, who)?;
@@ -469,6 +512,172 @@ impl Engine {
         body.lines = lines;
         body.names = names;
         Ok(body)
+    }
+
+    /// A thing of a delete must be in the Archive, and the Archive writable. One rule for the
+    /// Plan (`things_body`) and for one thing at a time (`things_each`).
+    fn thing_writable(&self, open: &places::Open) -> Result<()> {
+        if open.place != Place::Archive {
+            return Err(refused(NOT_THIS_VERSION));
+        }
+        if !open.writable {
+            return Err(refused(format!(
+                "{} is mounted read-only, so nothing can be changed.",
+                self.config.root.name
+            )));
+        }
+        Ok(())
+    }
+
+    /// The checks of one found thing on the disk and against the settings: opened again to
+    /// change, protected or left alone (also inside a folder), a setting's folder, open for
+    /// writing, a protected thing inside a chosen folder, on a removable drive. One rule for the
+    /// Plan (`things_body`) and for one thing at a time (`things_each`).
+    fn thing_open(
+        &self,
+        conn: &Connection,
+        cx: &Ctx,
+        shield: &Shield,
+        away: &Away,
+        done: i64,
+        open: &places::Open,
+    ) -> Result<()> {
+        let tc = open_to_change(self, open)?;
+        // Protected or left alone, a setting's folder for family, open for writing.
+        self.may_take(conn, cx, shield, open, &tc)?;
+        match &open.thing {
+            places::Thing::Folder(_) => {
+                self.nothing_held_inside(conn, cx.root_id, done, shield, &open.path)?;
+            }
+            places::Thing::File(_) => {}
+        }
+        if away.uncounted_place(&open.path, matches!(open.thing, places::Thing::Folder(_)))
+            && !self.config.safety.removable_allow_changes
+        {
+            return Err(refused(format!(
+                "{} is on a removable drive that may not be changed.",
+                lossy(&open.path)
+            )));
+        }
+        Ok(())
+    }
+
+    /// The per-thing checks of a delete's Plan, for one thing at a time (T15, the Immich list,
+    /// ROUTE-PLAN-IMMICH section 4 row 14): for each Ref, as the owner, exactly what
+    /// `things_body` asks of a thing, from the same functions and in the same order (the place,
+    /// `resolve_for`, `thing_writable`, `things_rules`, the F6 names, `thing_open`); the
+    /// answer of each is its own. What depends on the whole set (the same thing twice, one inside
+    /// another, the Main folder rules, F6's counting, typed MOVE) stays with the Plan, which the
+    /// page makes of the things that passed. Nothing is kept and no History line is written.
+    pub fn things_each(
+        &self,
+        conn: &Connection,
+        wires: &[RefWire],
+    ) -> Result<Vec<Result<(), Refusal>>> {
+        let (seen, root_id) = self.owner_seen(conn)?;
+        let cx = Ctx {
+            conn,
+            config: &self.config,
+            root_id,
+            seen: &seen,
+        };
+        let root = self.root()?;
+        let in_bin = mirror::in_bin_paths(conn, &self.config.root.path)?;
+        let shield = Shield::load(conn, &self.config.root)?;
+        let away = Away::new(&self.config.root);
+        let done = last_done(conn, root_id)?;
+        wires
+            .iter()
+            .map(|wire| {
+                let one = || -> Result<()> {
+                    let r = wire.parse()?;
+                    thing_place(&r)?;
+                    let found = resolve_for(&cx, Action::Delete, std::slice::from_ref(&r), None)?;
+                    let open = &found.things[0];
+                    self.thing_writable(open)?;
+                    let chosen = std::slice::from_ref(&open.path);
+                    self.things_rules(conn, &cx, chosen, None)?;
+                    super::names::names_at_plan(conn, &root, chosen, &in_bin)?;
+                    self.thing_open(conn, &cx, &shield, &away, done, open)
+                };
+                match one() {
+                    Ok(()) => Ok(Ok(())),
+                    Err(e) => e.downcast::<Refusal>().map(Err),
+                }
+            })
+            .collect()
+    }
+
+    /// A delete from a list (T15; planning MUST 7): each listed file must be the chosen thing
+    /// as the list showed it (size, modified time, inode), or the Plan is refused naming it;
+    /// the listed facts go into the Plan, by path, for the run (`things_again`).
+    pub(crate) fn things_listed(
+        &self,
+        body: &mut PlanBody,
+        wires: &[RefWire],
+        listed: &[Listed],
+    ) -> Result<()> {
+        if body.facts.len() != wires.len() {
+            return Err(refused(CHANGED_SINCE));
+        }
+        let mut out = Vec::with_capacity(listed.len());
+        for l in listed {
+            let Some(i) = wires
+                .iter()
+                .position(|w| w.id.as_deref() == Some(l.id.as_str()))
+            else {
+                return Err(refused(
+                    "The list and the delete do not match. Read the album again.",
+                ));
+            };
+            let fact = &body.facts[i];
+            let path = hex::decode(&fact.path).unwrap_or_default();
+            if fact.folder
+                || fact.size != Some(l.size)
+                || fact.mtime_ns != Some(l.mtime_ns)
+                || fact.ino != l.ino
+            {
+                return Err(changed_since_listed(&path));
+            }
+            out.push(Listed {
+                id: String::new(),
+                path: fact.path.clone(),
+                ..l.clone()
+            });
+        }
+        body.listed = out;
+        Ok(())
+    }
+
+    /// The listed files again, under the lock just before the moves: still as listed, and the
+    /// content read again where the scan had a hash.
+    fn listed_again(&self, root: &crate::safe::disk::Folder, listed: &[Listed]) -> Result<()> {
+        for l in listed {
+            let path = hex::decode(&l.path).unwrap_or_default();
+            let Ok(found) = crate::safe::verify::find(root, &path) else {
+                return Err(changed_since_listed(&path));
+            };
+            let st = &found.stat;
+            if st.kind != crate::safe::disk::Kind::File
+                || st.size != l.size
+                || st.mtime_ns != l.mtime_ns
+                || st.ino != l.ino
+            {
+                return Err(changed_since_listed(&path));
+            }
+            if let Some(want) = &l.hash {
+                let same = found
+                    .parent
+                    .open_file(&found.name)
+                    .ok()
+                    .and_then(|fd| crate::safe::disk::hash_open(&fd).ok())
+                    .is_some_and(|(hash, now)| hex::encode(hash) == *want && now.same_thing(st));
+                if !same {
+                    return Err(changed_since_listed(&path));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The rules of a delete that settings and busy jobs make, for each chosen thing: rulings S
@@ -551,6 +760,8 @@ impl Engine {
                 return Err(refused(CHANGED_SINCE));
             }
         }
+        // T15: a delete from a list, its files as the list showed them (planning MUST 7).
+        self.listed_again(&root, &body.listed)?;
         let now = lines_now(&root, &body.facts);
         let was = body.lines;
         if (now.many && !was.many) || (now.only_many && !was.only_many) || (now.big && !was.big) {

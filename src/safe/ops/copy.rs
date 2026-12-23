@@ -70,9 +70,21 @@ enum Decided {
 /// names in the open folder by their key in any capitals (`db::name_key`), read once per
 /// folder, so a big folder is not listed again for each file (planning AE MUST 3).
 pub(super) struct Dirs {
+    /// The root of the place the copies go into.
     root: Folder,
     open: Option<(Vec<u8>, Folder)>,
     keys: Option<HashMap<String, Vec<u8>>>,
+    /// The root the sources are read from, when it is not `root` (a copy between places, T8).
+    src: Option<Folder>,
+    /// Whether a source's device and inode may be compared with the count's (not on a drive
+    /// that came back after it was away: brief 18 rule 1).
+    src_inode: bool,
+    /// Bytes always kept free where the copies go.
+    keep: i64,
+    /// Whether a copy gets its source's mode (never on a Windows format).
+    set_mode: bool,
+    /// The place the copies go into.
+    to: crate::places::Place,
 }
 
 impl Dirs {
@@ -82,7 +94,16 @@ impl Dirs {
             root,
             open: None,
             keys: None,
+            src: None,
+            src_inode: true,
+            keep: crate::drives::KEEP_FREE,
+            set_mode: true,
+            to: crate::places::Place::Archive,
         }
+    }
+
+    fn src(&self) -> &Folder {
+        self.src.as_ref().unwrap_or(&self.root)
     }
 
     pub(super) fn at(&mut self, path: &[u8]) -> Result<&Folder> {
@@ -139,7 +160,25 @@ impl Engine {
     pub(super) fn settle_named_copies(&self, job: &FileJob) -> Result<()> {
         let lines = self.files_journal().lines(job.id);
         let r = Replay::of(&lines);
-        let root = self.root()?;
+        // On a drive: only while it is there, the same one (T8); else nothing is settled.
+        let sides;
+        let root = if job.place_to == "archive" {
+            self.root()?.open_self().map_err(|e| anyhow!("{e}"))?
+        } else {
+            match self.copy_sides(job) {
+                Ok(s) => {
+                    sides = s;
+                    sides.dst.open_self().map_err(|e| anyhow!("{e}"))?
+                }
+                Err(_) => return Ok(()),
+            }
+        };
+        // A name taken at the last moment was given another (`renaming`): the latest counts.
+        let renamed: HashMap<u64, String> = lines
+            .iter()
+            .filter_map(|l| l.get("renaming"))
+            .filter_map(|m| Some((m.get("n")?.as_u64()?, m.get("as")?.as_str()?.to_string())))
+            .collect();
         for line in &lines {
             let Some(m) = line.get("making") else {
                 continue;
@@ -151,9 +190,13 @@ impl Engine {
                 continue;
             }
             let text = |k: &str| m.get(k).and_then(Value::as_str).unwrap_or_default();
+            let as_name = renamed
+                .get(&(n as u64))
+                .cloned()
+                .unwrap_or_else(|| text("as").to_string());
             let (Ok(dir), Ok(name), Ok(part)) = (
                 hex::decode(text("dir")),
-                hex::decode(text("as")),
+                hex::decode(&as_name),
                 hex::decode(text("part")),
             ) else {
                 continue;
@@ -236,20 +279,28 @@ impl Engine {
             .clone()
             .ok_or_else(|| anyhow!("the journal of job {id} has no work list"))?;
         let to_path = plan.to.as_ref().map(|t| t.path_bytes()).unwrap_or_default();
-        let root = self.root()?;
-        if root.is_read_only().unwrap_or(true) {
+        // The Archive, or a drive held for this step with its identity checked (T8).
+        let sides = self.copy_sides(job)?;
+        if sides.dst.is_read_only().unwrap_or(true) {
             return Err(refused(format!(
-                "{} is mounted read-only, so nothing more can be copied. What was copied stays.",
-                self.config.root.name
+                "{} What was copied stays.",
+                sides.read_only_words(&self.config.root.name)
             )));
         }
         // Asked for before the first change on the disk (03 section 8).
-        reindex::want_scan(conn)?;
+        if sides.to_archive() {
+            reindex::want_scan(conn)?;
+        }
         let (mut done_files, mut done_bytes, mut skipped) = r.done_counts();
         let mut dirs = Dirs {
-            root: root.open_self().map_err(|e| anyhow!("{e}"))?,
+            root: sides.dst.open_self().map_err(|e| anyhow!("{e}"))?,
             open: None,
             keys: None,
+            src: Some(sides.src.open_self().map_err(|e| anyhow!("{e}"))?),
+            src_inode: sides.inode_trusted(sides.reads_a_drive()),
+            keep: sides.keep_free(),
+            set_mode: sides.set_mode(),
+            to: sides.to.clone(),
         };
         let mut tick = std::time::Instant::now();
         let save = |f: i64, b: i64, s: i64| -> Result<()> {
@@ -264,8 +315,16 @@ impl Engine {
         // (whether it is left alone), by the marks as they are then (read again when their
         // version changes), also after a restart. A folder refused there stays out, and so does
         // everything inside it.
+        // A drive has no folders left alone: its paths are never the Archive's.
+        let load_shield = || -> Result<crate::shield::Shield> {
+            if sides.to_archive() {
+                crate::shield::Shield::load(conn, &self.config.root)
+            } else {
+                Ok(crate::shield::Shield::default())
+            }
+        };
         let mut shield_at = crate::marks::version(conn)?;
-        let mut shield = crate::shield::Shield::load(conn, &self.config.root)?;
+        let mut shield = load_shield()?;
         let left_n: std::collections::HashSet<usize> = r.left.iter().map(|(n, _)| *n).collect();
         let mut out_folders: std::collections::HashSet<usize> = counted
             .work
@@ -311,7 +370,7 @@ impl Engine {
             };
             let now = crate::marks::version(conn)?;
             if now != shield_at {
-                shield = crate::shield::Shield::load(conn, &self.config.root)?;
+                shield = load_shield()?;
                 shield_at = now;
             }
             let name = hex::decode(&w.name)?;
@@ -339,6 +398,12 @@ impl Engine {
                 r.done.insert(w.n);
                 continue;
             }
+            // On a drive: its lock and its identity again, for this one thing (brief 18 b, g);
+            // and the folder written into loses its scan word (brief 18 m).
+            let _held = sides.hold(&self.config)?;
+            if !sides.to_archive() {
+                crate::drives::note_changed(conn, &sides.to, &into)?;
+            }
             if w.folder {
                 let f = self.place_folder(id, &mut dirs, &r, w, &into, plan.taken)?;
                 r.folders.insert(w.n, f);
@@ -359,7 +424,7 @@ impl Engine {
             }
         }
         save(done_files, done_bytes, skipped)?;
-        self.folder_times(&root, &counted, &r);
+        self.folder_times(&sides.dst, &counted, &r);
         Ok(())
     }
 
@@ -586,22 +651,27 @@ impl Engine {
             self.copy_note(id, json!({"left": {"n": w.n, "why": why}}))?;
             Ok(Some(Decided::Left(why)))
         };
-        let found = match crate::safe::verify::find(&dirs.root, &from) {
+        // A read error of the disk is never "not there" nor one file left out: the job hears
+        // it (planning, T8 part 4, question B).
+        let disk_error = |e: rustix::io::Errno| {
+            anyhow::Error::new(e).context(crate::safe::transfer::IoAt::Source)
+        };
+        let found = match crate::safe::verify::find(dirs.src(), &from) {
             Ok(f) => f,
+            Err(e @ (rustix::io::Errno::IO | rustix::io::Errno::ROFS)) => {
+                return Err(disk_error(e));
+            }
             Err(_) => return left("it is not there any more".into()),
         };
         if found.stat.kind != Kind::File
-            || (
-                found.stat.size,
-                found.stat.mtime_ns,
-                found.stat.dev,
-                found.stat.ino,
-            ) != (w.size, w.mtime, w.dev, w.ino)
+            || (found.stat.size, found.stat.mtime_ns) != (w.size, w.mtime)
+            || (dirs.src_inode && (found.stat.dev, found.stat.ino) != (w.dev, w.ino))
         {
             return left("it changed after it was counted".into());
         }
         let src = match found.parent.open_file(&found.name) {
             Ok(fd) => fd,
+            Err(e @ rustix::io::Errno::IO) => return Err(disk_error(e)),
             Err(e) => return left(format!("it cannot be read: {}", super::instant::plain(e))),
         };
         if disk::open_for_writing(&src) == Some(true) {
@@ -609,6 +679,7 @@ impl Engine {
         }
         let name = hex::decode(&w.name)?;
         let there_as = dirs.taken_as(into, &name)?;
+        let (keep, set_mode, to_place) = (dirs.keep, dirs.set_mode, dirs.to.clone());
         let dir = dirs.at(into)?;
         let made_line = |to_name: &[u8], st: &Stat, hash: &[u8], part: &[u8]| -> Result<()> {
             self.copy_note(
@@ -646,7 +717,11 @@ impl Engine {
             Decided::Left(why) => return left(why),
         };
         let free = crate::drives::free_space(dir)?;
-        if free < w.size.saturating_add(crate::drives::KEEP_FREE) {
+        if free < w.size.saturating_add(keep) {
+            // A drive that fills up stops the job; what was copied stays (brief 18 k).
+            if to_place != crate::places::Place::Archive {
+                return Err(super::copy_sides::Full.into());
+            }
             return Err(refused(format!(
                 "the disk is nearly full ({} free)",
                 size_words(free)
@@ -655,14 +730,28 @@ impl Engine {
         let base = [transfer::prefix("files", id), w.n.to_string().into_bytes()].concat();
         let part_name =
             transfer::free_name(dir, &base, "-", "no free name for a part-file of the copy")?;
-        let filled = transfer::copy_across(&src, &found.stat, dir, part_name, |p: &Part| {
-            let mut line = super::recover::making(&crate::places::Place::Archive, into, p);
-            line["making"]["n"] = json!(w.n);
-            line["making"]["as"] = json!(hex::encode(&to_name));
-            self.copy_note(id, line)?;
-            crate::safe::failpoint::hit("files_making");
-            Ok(())
-        })?;
+        let filled =
+            transfer::copy_across(&src, &found.stat, dir, part_name, set_mode, |p: &Part| {
+                let mut line = super::recover::making(&to_place, into, p);
+                line["making"]["n"] = json!(w.n);
+                // The planned size: a part-file left on a drive is removed only up to it (BT.1 3).
+                line["making"]["size"] = json!(w.size);
+                line["making"]["as"] = json!(hex::encode(&to_name));
+                self.copy_note(id, line)?;
+                crate::safe::failpoint::hit("files_making");
+                Ok(())
+            })
+            .map_err(|e| {
+                // The drive filled up: the part-file was taken away; the job stops (brief 18 k).
+                let full = e.chain().any(|c| {
+                    c.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOSPC)
+                });
+                if full && to_place != crate::places::Place::Archive {
+                    super::copy_sides::Full.into()
+                } else {
+                    e
+                }
+            })?;
         let (part, hash) = match filled {
             Filled::Whole { part, hash } => (part, hash),
             Filled::Bad { part, removed, why } => {

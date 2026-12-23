@@ -14,14 +14,17 @@ pub mod pick;
 mod plan;
 mod run;
 mod seen_by;
+mod source;
 
 pub use file::clean_left_parts;
 pub use lists::list_path;
 pub use old::{names_still, start_old_names};
 pub use pick::Pick;
-pub use plan::{CopyAsk, Into, MOST_NEW, plan_copy, start_copy};
+pub use plan::{CopyAsk, Into, MOST_NEW, counting_now, plan_copy, start_copy, stop_counting};
 pub use run::run_copy;
 pub use seen_by::{for_person, shown_copy};
+use source::{CopyFail, Source, SrcFile};
+pub use source::{ShareStopped, StopAsked};
 
 use crate::access::Seen;
 use crate::db;
@@ -60,6 +63,37 @@ impl Parts<'_> {
         mode: u32,
         mtime_ns: i64,
     ) -> Result<(Part, Vec<u8>)> {
+        self.make_with(dir, what, &mut |name, made| {
+            disk::copy_new_noted(src, dir, name, mode, mtime_ns, made).map_err(CopyFail::Disk)
+        })
+    }
+
+    /// As `make`, from a file of the copy's source (a drive's or a share's).
+    #[allow(clippy::too_many_arguments)]
+    fn make_from(
+        &self,
+        src: &SrcFile,
+        dir: &Folder,
+        what: &str,
+        mode: u32,
+        mtime_ns: i64,
+        beat: &dyn Fn() -> Result<bool>,
+    ) -> Result<(Part, Vec<u8>)> {
+        self.make_with(dir, what, &mut |name, made| {
+            src.copy_into(dir, name, mode, mtime_ns, made, beat)
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn make_with(
+        &self,
+        dir: &Folder,
+        what: &str,
+        copy: &mut dyn FnMut(
+            &[u8],
+            &mut dyn FnMut(&disk::Stat) -> Result<(), rustix::io::Errno>,
+        ) -> Result<Vec<u8>, CopyFail>,
+    ) -> Result<(Part, Vec<u8>)> {
         let base = [
             transfer::prefix("drive", self.job),
             what.as_bytes().to_vec(),
@@ -69,7 +103,7 @@ impl Parts<'_> {
         let name = transfer::free_name(dir, &base, ".", "no free name for a part-file")?;
         let mut made: Option<(i64, i64)> = None;
         let mut noted: Result<()> = Ok(());
-        let hash = disk::copy_new_noted(src, dir, &name, mode, mtime_ns, &mut |st| {
+        let hash = copy(&name, &mut |st| {
             made = Some((st.dev, st.ino));
             noted = self
                 .conn
@@ -82,7 +116,11 @@ impl Parts<'_> {
             noted.as_ref().map_err(|_| rustix::io::Errno::IO).copied()
         });
         noted?;
-        let hash = hash?;
+        let hash = match hash {
+            Ok(h) => h,
+            Err(CopyFail::Disk(e)) => return Err(e.into()),
+            Err(CopyFail::Share(e)) => return Err(e),
+        };
         let (dev, ino) = made.ok_or_else(|| anyhow!("the part-file was not made"))?;
         Ok((Part { name, dev, ino }, hash))
     }
@@ -120,6 +158,35 @@ fn csv_field(text: &str) -> String {
         format!("\"{}\"", text.replace('"', "\"\""))
     } else {
         text.to_string()
+    }
+}
+
+/// Where a copy's time goes (part-3 ruling 2): a step of one file that took a second or more
+/// is logged at debug level with the file's number and the step's name. Never a path.
+pub(crate) struct Laps {
+    at: std::time::Instant,
+    n: i64,
+}
+
+impl Laps {
+    pub(crate) fn new(n: i64) -> Laps {
+        Laps {
+            at: std::time::Instant::now(),
+            n,
+        }
+    }
+
+    pub(crate) fn lap(&mut self, step: &'static str) {
+        let took = self.at.elapsed();
+        if took >= std::time::Duration::from_secs(1) {
+            tracing::debug!(
+                n = self.n,
+                step,
+                took_ms = took.as_millis() as u64,
+                "copy step"
+            );
+        }
+        self.at = std::time::Instant::now();
     }
 }
 

@@ -362,20 +362,31 @@ impl<'a> View<'a> {
     fn in_bin(&self, path: &[u8]) -> Option<Value> {
         let mut under = path.to_vec();
         under.push(b'/');
-        self.conn
-            .query_row(
-                "SELECT batch,n,purge_after,only_copy FROM bin_items
+        // A path counts as binned only while nothing stands at it on the disk (planning BU):
+        // the nearest bin row whose path is still empty on the disk.
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT batch,n,purge_after,only_copy,path FROM bin_items
                   WHERE state='in_bin' AND (path=?1 OR substr(?2,1,length(path)+1)=CAST(path||'/' AS BLOB))
-                  ORDER BY length(path) LIMIT 1",
-                params![path, under],
-                |r| {
-                    Ok(json!({
+                  ORDER BY length(path)",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map(params![path, under], |r| {
+                Ok((
+                    json!({
                         "batch": r.get::<_, String>(0)?, "n": r.get::<_, i64>(1)?,
                         "purgeAfter": r.get::<_, Option<i64>>(2)?, "onlyCopy": r.get::<_, i64>(3)? != 0,
-                    }))
-                },
-            )
-            .ok()
+                    }),
+                    r.get::<_, Vec<u8>>(4)?,
+                ))
+            })
+            .ok()?;
+        let root = std::path::Path::new(&self.root_path);
+        rows.flatten()
+            .find(|(_, at)| crate::safe::mirror::still_binned(root, at))
+            .map(|(v, _)| v)
     }
 
     fn member_json(&self, m: &Member, with_hash: bool) -> Value {

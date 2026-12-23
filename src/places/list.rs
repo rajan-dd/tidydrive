@@ -78,6 +78,8 @@ struct Row {
     kind: Kind,
     size: i64,
     modified: i64,
+    /// The modified time in nanoseconds, where it was read (a drive's words compare it).
+    mtime_ns: Option<i64>,
 }
 
 fn kind_word(kind: Kind) -> &'static str {
@@ -124,20 +126,61 @@ fn live_names(dir: &fsread::Folder) -> Result<Vec<(Vec<u8>, Option<Kind>)>> {
     Ok(names.into_iter().filter(|(n, _)| !ours(n)).collect())
 }
 
-fn stat_row(dir: &fsread::Folder, name: Vec<u8>) -> Option<Row> {
-    let f = dir.stat(&name).ok()?;
-    Some(Row {
-        name,
-        kind: f.kind,
-        size: if f.kind == Kind::File { f.size } else { 0 },
-        modified: f.mtime_ns.div_euclid(1_000_000_000),
-    })
+/// The rows of these names, each looked at once (on a share: in one read, within the time
+/// limit of a listing); a name that cannot be looked at is left out.
+fn stat_rows(dir: &fsread::Folder, names: Vec<Vec<u8>>) -> Result<Vec<Row>> {
+    Ok(dir
+        .stat_many(names)
+        .map_err(read_refusal)?
+        .into_iter()
+        .filter_map(|(name, f)| {
+            let f = f.ok()?;
+            Some(Row {
+                name,
+                kind: f.kind,
+                size: if f.kind == Kind::File { f.size } else { 0 },
+                modified: f.mtime_ns.div_euclid(1_000_000_000),
+                mtime_ns: Some(f.mtime_ns),
+            })
+        })
+        .collect())
+}
+
+/// The kinds the folder did not tell, looked at (on a share: in one read).
+fn with_kinds(
+    dir: &fsread::Folder,
+    names: Vec<(Vec<u8>, Option<Kind>)>,
+) -> Result<Vec<(Vec<u8>, Kind)>> {
+    let (known, unknown): (Vec<_>, Vec<_>) = names.into_iter().partition(|(_, k)| k.is_some());
+    let mut out: Vec<(Vec<u8>, Kind)> = known
+        .into_iter()
+        .filter_map(|(n, k)| Some((n, k?)))
+        .collect();
+    if !unknown.is_empty() {
+        let looked = dir
+            .stat_many(unknown.into_iter().map(|(n, _)| n).collect())
+            .map_err(read_refusal)?;
+        out.extend(
+            looked
+                .into_iter()
+                .filter_map(|(n, f)| Some((n, f.ok()?.kind))),
+        );
+    }
+    Ok(out)
 }
 
 /// A folder of a drive, or inside a binned folder, read live: one slice of its rows, folders
 /// first. Drive files also say what a scan of the drive found out about them: "in the Archive"
 /// or "new", and where in the Archive, when the person may see that folder.
 pub fn list(cx: &Ctx, r: &Ref, ask: &ListAsk) -> Result<Value> {
+    if let Place::Share(key) = r.place() {
+        let name = crate::shares::find(cx.conn, cx.config, key)?.name;
+        return list_live(cx, r, ask).map_err(|e| share_words(&name, e));
+    }
+    list_live(cx, r, ask)
+}
+
+fn list_live(cx: &Ctx, r: &Ref, ask: &ListAsk) -> Result<Value> {
     if matches!(r, Ref::Binned { .. }) {
         return list_binned(cx, r, ask);
     }
@@ -173,33 +216,31 @@ pub fn list(cx: &Ctx, r: &Ref, ask: &ListAsk) -> Result<Value> {
     // need every name looked at.
     let by_name = ask.order.is_none_or(|o| o.by == By::Name);
     let mut rows: Vec<Row> = if by_name {
-        let mut light: Vec<Row> = all
+        let mut light: Vec<Row> = with_kinds(dir, all)?
             .into_iter()
-            .filter_map(|(name, kind)| {
-                let kind = match kind {
-                    Some(k) => k,
-                    None => dir.stat(&name).ok()?.kind,
-                };
-                Some(Row {
-                    name,
-                    kind,
-                    size: 0,
-                    modified: 0,
-                })
+            .map(|(name, kind)| Row {
+                name,
+                kind,
+                size: 0,
+                modified: 0,
+                mtime_ns: None,
             })
             .collect();
         sort_rows(&mut light, ask.order);
-        light
+        let page: Vec<Vec<u8>> = light
             .into_iter()
             .skip(ask.offset)
             .take(limit)
-            .filter_map(|r| stat_row(dir, r.name))
-            .collect()
-    } else {
-        let mut full: Vec<Row> = all
-            .into_iter()
-            .filter_map(|(name, _)| stat_row(dir, name))
+            .map(|r| r.name)
             .collect();
+        // Looked at in the order of the page.
+        let mut looked: std::collections::HashMap<Vec<u8>, Row> = stat_rows(dir, page.clone())?
+            .into_iter()
+            .map(|r| (r.name.clone(), r))
+            .collect();
+        page.into_iter().filter_map(|n| looked.remove(&n)).collect()
+    } else {
+        let mut full: Vec<Row> = stat_rows(dir, all.into_iter().map(|(n, _)| n).collect())?;
         sort_rows(&mut full, ask.order);
         full.into_iter().skip(ask.offset).take(limit).collect()
     };
@@ -219,7 +260,15 @@ pub fn list(cx: &Ctx, r: &Ref, ask: &ListAsk) -> Result<Value> {
                 "rel": hex_path(&open.names, &row.name),
                 "size": row.size, "modified": row.modified,
             });
-            if let Some((note, at)) = notes.get(&row.name) {
+            // A word only while the file has the size and modified time the scan wrote (brief
+            // 18 m, rule 1): a file changed since, by TidyDrive or anything else, gets none.
+            if let Some((note, at, size, mtime)) = notes.get(&row.name)
+                && row.kind == Kind::File
+                && row.size == *size
+                && row
+                    .mtime_ns
+                    .is_some_and(|m| crate::drives::bin::same_time(fs, m, *mtime))
+            {
                 v["note"] = json!(note);
                 if let Some(at) = at {
                     v["where"] = json!(db::lossy(at));
@@ -256,8 +305,13 @@ fn place_name(cx: &Ctx, place: &Place) -> Result<(String, Option<Part>)> {
             let part = find_part(cx.conn, cx.config, key)?;
             (drives::shown_name(&part.info), Some(part))
         }
+        Place::Share(key) => (crate::shares::find(cx.conn, cx.config, key)?.name, None),
     })
 }
+
+/// What a drive's last scan says of one file: its word, the Archive path of a copy, and the
+/// size and modified time the scan saw.
+type DriveNote = (&'static str, Option<Vec<u8>>, i64, i64);
 
 /// For the drive files in one folder: what the drive's last finished scan says ("in the
 /// Archive" or "new") and the Archive path of a copy, when this person may see that folder.
@@ -265,17 +319,40 @@ fn drive_notes(
     cx: &Ctx,
     key: &str,
     names: &[Vec<u8>],
-) -> Result<std::collections::HashMap<Vec<u8>, (&'static str, Option<Vec<u8>>)>> {
+) -> Result<std::collections::HashMap<Vec<u8>, DriveNote>> {
     let mut out = std::collections::HashMap::new();
-    let scan: Option<i64> = cx
+    let scan: Option<(i64, i64)> = cx
         .conn
         .query_row(
-            "SELECT id FROM drive_scans WHERE drive=?1 AND state='done' ORDER BY id DESC LIMIT 1",
+            "SELECT id,created FROM drive_scans WHERE drive=?1 AND state='done' ORDER BY id DESC LIMIT 1",
             [key],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some(scan) = scan else { return Ok(out) };
+    let Some((scan, started)) = scan else {
+        return Ok(out);
+    };
+    // Brief 18 m, rule 2: a folder TidyDrive changed (or one above it) since that scan began
+    // gets no words at all until a scan that starts after the change has finished.
+    let mut at: Vec<u8> = Vec::new();
+    let mut ways: Vec<Vec<u8>> = vec![Vec::new()];
+    for (i, n) in names.iter().enumerate() {
+        if i > 0 {
+            at.push(b'/');
+        }
+        at.extend_from_slice(n);
+        ways.push(at.clone());
+    }
+    for dir in &ways {
+        let changed: bool = cx.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM drive_changed WHERE drive=?1 AND dir=?2 AND at>=?3)",
+            params![key, dir, started],
+            |r| r.get(0),
+        )?;
+        if changed {
+            return Ok(out);
+        }
+    }
     let shows = ArchivePaths::of(cx.conn, &cx.seen.who)?;
     let prefix: Vec<u8> = if names.is_empty() {
         Vec::new()
@@ -285,7 +362,7 @@ fn drive_notes(
         p
     };
     let mut stmt = cx.conn.prepare(
-        "SELECT rel,state,archive FROM drive_files WHERE scan=?1 AND substr(rel,1,?2)=?3",
+        "SELECT rel,state,archive,size,mtime_ns FROM drive_files WHERE scan=?1 AND substr(rel,1,?2)=?3",
     )?;
     let mut rows = stmt.query(params![scan, prefix.len() as i64, prefix])?;
     while let Some(r) = rows.next()? {
@@ -302,7 +379,7 @@ fn drive_notes(
         };
         let archive: Option<Vec<u8>> = r.get(2)?;
         let at = archive.filter(|a| note == "in the Archive" && shows.shows(a));
-        out.insert(rest.to_vec(), (note, at));
+        out.insert(rest.to_vec(), (note, at, r.get(3)?, r.get(4)?));
     }
     Ok(out)
 }
@@ -372,6 +449,7 @@ fn bin_items_seen(cx: &Ctx) -> Result<Vec<(Row, Value)>> {
                 kind: if folder { Kind::Folder } else { Kind::File },
                 size,
                 modified,
+                mtime_ns: None,
             },
             json!({
                 "batch": r.get::<_, String>(0)?, "n": r.get::<_, i64>(1)?,
@@ -411,10 +489,7 @@ fn list_binned(cx: &Ctx, r: &Ref, ask: &ListAsk) -> Result<Value> {
         });
     }
     let total = all.len();
-    let mut rows: Vec<Row> = all
-        .into_iter()
-        .filter_map(|(name, _)| stat_row(dir, name))
-        .collect();
+    let mut rows: Vec<Row> = stat_rows(dir, all.into_iter().map(|(n, _)| n).collect())?;
     sort_rows(&mut rows, ask.order);
     let limit = ask.limit.clamp(1, MOST_ROWS);
     let out_rows: Vec<Value> = rows
@@ -446,6 +521,14 @@ fn list_binned(cx: &Ctx, r: &Ref, ask: &ListAsk) -> Result<Value> {
 /// The folders in one folder of a drive or a binned folder, for a tree: each with whether it
 /// holds folders itself.
 pub fn tree(cx: &Ctx, r: &Ref) -> Result<Value> {
+    if let Place::Share(key) = r.place() {
+        let name = crate::shares::find(cx.conn, cx.config, key)?.name;
+        return tree_live(cx, r).map_err(|e| share_words(&name, e));
+    }
+    tree_live(cx, r)
+}
+
+fn tree_live(cx: &Ctx, r: &Ref) -> Result<Value> {
     if matches!(r.place(), Place::Archive | Place::Bin) && !matches!(r, Ref::Binned { .. }) {
         return Err(refused("The Archive's tree comes from its index."));
     }
@@ -453,26 +536,26 @@ pub fn tree(cx: &Ctx, r: &Ref) -> Result<Value> {
     let Thing::Folder(dir) = &open.thing else {
         return Err(refused("That is a file, not a folder."));
     };
-    let mut folders: Vec<Vec<u8>> = live_names(dir)?
+    let mut folders: Vec<Vec<u8>> = with_kinds(dir, live_names(dir)?)?
         .into_iter()
-        .filter_map(|(name, kind)| {
-            let kind = match kind {
-                Some(k) => k,
-                None => dir.stat(&name).ok()?.kind,
-            };
-            (kind == Kind::Folder).then_some(name)
-        })
+        .filter_map(|(name, kind)| (kind == Kind::Folder).then_some(name))
         .collect();
     folders.sort_by(|a, b| name_order(a, b));
     if open.place == Place::Bin {
         // Inside a binned folder: what is below a hidden prefix stays the owner's.
         folders.retain(|name| cx.seen.sees_binned(&crate::paths::join(&open.path, name)));
     }
+    // Each look is an open and a read; on a share over the network, so fewer.
+    let probed = if matches!(open.place, Place::Share(_)) {
+        crate::shares::TREE_PROBES
+    } else {
+        MOST_PROBED
+    };
     let children: Vec<Value> = folders
         .iter()
         .enumerate()
         .map(|(i, name)| {
-            let more = i >= MOST_PROBED
+            let more = i >= probed
                 || dir
                     .open_folder(name)
                     .and_then(|f| f.holds_folder(PROBE_NAMES, ours))
@@ -524,6 +607,16 @@ pub fn all(cx: &Ctx) -> Result<Value> {
                 "canAllowChanges": part["can_allow_changes"],
             }));
         }
+    }
+    // Windows shares, from the same list: their names and states only, no read on a share.
+    for share in crate::shares::listed(&list).unwrap_or_default() {
+        let may = role_allows(seen.access, &Place::Share(share.key.clone()), Act::Look);
+        let (state, words) = share.shown_state();
+        places.push(json!({
+            "id": format!("share:{}", share.key), "name": share.name, "kind": "share",
+            "state": state, "message": if may { words } else { crate::shares::VIEWERS },
+            "open": share.open() && may, "writable": false,
+        }));
     }
     let (items, bytes) = bin_totals(cx)?;
     places.push(json!({

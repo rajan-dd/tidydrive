@@ -1,10 +1,13 @@
 //! The index's copy of the manifests, for the pages. The manifests are the truth: the copy is
 //! made again from them, and where the two disagree the manifest wins and the item is held.
 
+use super::disk::Folder;
 use super::manifest::{Batch, ItemState, State};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
+use rustix::io::Errno;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Mutex;
 
 fn rank(state: &str) -> i32 {
@@ -134,7 +137,8 @@ fn insert(conn: &Connection, batch: &str, by: &str, s: &ItemState) -> Result<()>
 /// Looking each binned path up in the index takes long for a big Safe Bin, and the Overview
 /// and the Plan ask on every load (Stage 0 panel, design 5). So the answer is kept, and worked
 /// out again as soon as anything it comes from may have changed: the binned paths themselves
-/// (read every time, so any change of the Safe Bin counts), and the change count of `dirs` and
+/// (read every time, with the disk looked at for each, so any change of the Safe Bin and any new
+/// thing at a binned path counts), and the change count of `dirs` and
 /// `files` that SQLite keeps by triggers (`db::index_changes`), so a rename, a delete or a new
 /// row by any connection counts. The paths, the count and the rows are read in one read
 /// transaction: an old snapshot reads its own count and never keeps or gets the answer of
@@ -147,7 +151,10 @@ pub fn in_bin_ids(conn: &Connection, root_id: i64) -> Result<(HashSet<i64>, Hash
     } else {
         None
     };
-    let paths = in_bin_paths(conn)?;
+    let root: String = conn.query_row("SELECT path FROM roots WHERE id=?1", [root_id], |r| {
+        r.get(0)
+    })?;
+    let paths = in_bin_paths(conn, Path::new(&root))?;
     // An index in memory has no name to tell it from another one: nothing is kept for it.
     let db = match conn.path() {
         Some(p) if !p.is_empty() => p.to_string(),
@@ -234,14 +241,73 @@ fn look_up_ids(
     Ok((dirs, files))
 }
 
-/// Paths now in the Safe Bin, so a new Plan leaves them out.
-pub fn in_bin_paths(conn: &Connection) -> Result<HashSet<Vec<u8>>> {
+/// Paths now in the Safe Bin, so a new Plan leaves them out. THE rule for every page and Plan
+/// (hotfix-ui item 1, planning BU): a path counts as in the Safe Bin only while nothing stands at
+/// that path on the disk. A new file or folder made where a binned one was is a new thing, never
+/// the binned one. `root` is the Archive's top folder.
+pub fn in_bin_paths(conn: &Connection, root: &Path) -> Result<HashSet<Vec<u8>>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT path FROM bin_items WHERE state IN ('{}','{}','{}')",
         State::Moved.word(),
         State::Moving.word(),
         State::PuttingBack.word()
     ))?;
-    let rows = stmt.query_map([], |r| r.get(0))?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+    let listed: Vec<Vec<u8>> = rows.collect::<Result<_, _>>()?;
+    let mut disk = Standing::new(root);
+    Ok(listed.into_iter().filter(|p| !disk.stands(p)).collect())
+}
+
+/// One binned path by the same rule: true while the index's bin row for `path` names a thing in
+/// the Safe Bin and nothing stands at `path` under `root`.
+pub fn still_binned(root: &Path, path: &[u8]) -> bool {
+    !Standing::new(root).stands(path)
+}
+
+/// Looks at the Archive's disk, one name at a time and never through a link, for whether
+/// anything stands at a path. When the disk cannot answer (the top cannot be opened, or a
+/// folder on the way gives an error other than "not there") the answer is "nothing new stands
+/// there", so the bin row keeps its old meaning and Plans keep leaving the path out.
+struct Standing {
+    top: Option<Folder>,
+    /// Folders already opened, by their path; None when the folder is not there.
+    folders: HashMap<Vec<u8>, Option<Folder>>,
+}
+
+impl Standing {
+    fn new(root: &Path) -> Standing {
+        Standing {
+            top: Folder::open_path(root).ok(),
+            folders: HashMap::new(),
+        }
+    }
+
+    fn stands(&mut self, path: &[u8]) -> bool {
+        let Some(top) = &self.top else { return false };
+        if path.is_empty() {
+            return false;
+        }
+        let (above, name) = match path.iter().rposition(|b| *b == b'/') {
+            Some(cut) => (&path[..cut], &path[cut + 1..]),
+            None => (&b""[..], path),
+        };
+        if !self.folders.contains_key(above) {
+            let names: Vec<Vec<u8>> = if above.is_empty() {
+                Vec::new()
+            } else {
+                above.split(|b| *b == b'/').map(<[u8]>::to_vec).collect()
+            };
+            let opened = match top.open_names(&names) {
+                Ok(f) => Some(f),
+                // Nothing there on the way: nothing stands at the path.
+                Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => None,
+                Err(_) => return false,
+            };
+            self.folders.insert(above.to_vec(), opened);
+        }
+        match self.folders.get(above) {
+            Some(Some(folder)) => matches!(folder.stat_maybe(name), Ok(Some(_))),
+            _ => false,
+        }
+    }
 }

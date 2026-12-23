@@ -6,9 +6,10 @@ use crate::config::Config;
 use crate::db;
 use crate::drive_match::{Archive, Decided, HowDecided, quick_print};
 use crate::gate::{Gate, Stopped};
-use crate::safe::disk::{self, Folder, Kind};
+use crate::safe::disk::{self, Folder, Kind, Stat};
 use crate::safe::verify::split;
 use crate::safe::{Refusal, Who, lossy, refuse};
+use crate::scan::walk::SAFE_BIN;
 use anyhow::{Result, anyhow};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -19,19 +20,21 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
+pub mod bin;
 mod browse;
+pub mod change;
 mod helper;
-mod scan;
+pub(crate) mod scan;
 
 pub(crate) use browse::ArchivePaths;
 pub use browse::browse;
 pub(crate) use helper::folder_name;
 pub use helper::{
-    Away, ask, busy_on, call, copy_by_id, find_part, forget_list, fresh_list, fresh_list_to_look,
-    last_copy, last_copy_by, list, listed_part, part_key, shown_name,
+    Away, ask, busy_on, busy_on_now, call, copy_by_id, find_part, forget_list, fresh_list,
+    fresh_list_to_look, last_copy, last_copy_by, list, listed_part, part_key, shown_name,
 };
-pub(crate) use scan::list_into;
-pub use scan::{new_scan, run_scan, stop, unfinished};
+pub(crate) use scan::{list_into, list_share_into};
+pub use scan::{new_scan, run_scan, stop, unfinished, unfinished_and_shares};
 
 /// Space the Archive keeps free, as for any other copy.
 pub(crate) const KEEP_FREE: i64 = 1 << 30;
@@ -54,6 +57,15 @@ pub(crate) const PART: &[u8] = crate::scan::walk::PART_FILE;
 /// Whether a walk of a drive passes this name by: the system folders at the drive's top. One
 /// rule for the list a scan or copy makes and the count of a choice (design review 2b #4).
 pub(crate) fn passed_by(rel: &[u8], name: &[u8]) -> bool {
+    // The drive's own Safe Bin at its top too (T8, brief 18 c): what waits there is not on the
+    // drive for a scan, a copy or a count.
+    share_passed_by(rel, name) || (rel.is_empty() && name == SAFE_BIN)
+}
+
+/// `passed_by` for a Windows share: the system folders only. A Safe Bin at a share's top is not
+/// TidyDrive's to pass by there: its files are listed as kept names and named in the list of
+/// what was not copied, never left out in silence (group 4 panel, safety S1).
+pub(crate) fn share_passed_by(rel: &[u8], name: &[u8]) -> bool {
     rel.is_empty() && SYSTEM.contains(&name)
 }
 
@@ -106,6 +118,9 @@ CREATE TABLE IF NOT EXISTS drive_copy_links(
   copy INTEGER NOT NULL, n INTEGER NOT NULL, path BLOB NOT NULL, named BLOB, dev INTEGER, ino INTEGER,
   state TEXT NOT NULL, why TEXT, at INTEGER NOT NULL, job INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(copy, n)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS drive_changed(
+  drive TEXT NOT NULL, dir BLOB NOT NULL, at INTEGER NOT NULL,
+  PRIMARY KEY(drive, dir)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS drive_copy_made(
   copy INTEGER NOT NULL, n INTEGER NOT NULL, path BLOB NOT NULL, dev INTEGER NOT NULL,
   ino INTEGER NOT NULL, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, ctime_ns INTEGER NOT NULL,
@@ -221,11 +236,12 @@ pub(crate) fn open_drive(config: &Config, path: &str) -> Result<Folder> {
     Ok(at)
 }
 
-/// A test build may be told that one folder is a mount of its own (TIDYDRIVE_FAKE_MOUNT), as
-/// the test drives are plain folders on the same disk as the place for drives.
+/// A test build may be told that folders are mounts of their own (TIDYDRIVE_FAKE_MOUNT, several
+/// separated by "|"), as the test drives and shares are plain folders on the same disk as the
+/// place for drives.
 pub(crate) fn fake_mount(path: &str) -> bool {
     #[cfg(feature = "testing")]
-    if std::env::var("TIDYDRIVE_FAKE_MOUNT").is_ok_and(|p| p == path) {
+    if std::env::var("TIDYDRIVE_FAKE_MOUNT").is_ok_and(|p| p.split('|').any(|p| p == path)) {
         return true;
     }
     let _ = path;
@@ -278,4 +294,19 @@ pub(crate) fn free_space(dir: &Folder) -> Result<i64> {
         return Ok(n);
     }
     disk::free_bytes(dir).map_err(|e| anyhow!("cannot see the free space: {e}"))
+}
+
+/// A TidyDrive change on a drive wrote into or took from the folder `dir` (brief 18 m): the
+/// words "in the Archive" and "new" of the drive's last scan are no longer given at or below it
+/// until a scan of the drive that starts after now has finished (`places::list`).
+pub fn note_changed(conn: &Connection, place: &crate::places::Place, dir: &[u8]) -> Result<()> {
+    let Some(key) = place.key() else {
+        return Ok(());
+    };
+    conn.execute(
+        "INSERT INTO drive_changed(drive,dir,at) VALUES(?1,?2,?3)
+         ON CONFLICT(drive,dir) DO UPDATE SET at=max(at,?3)",
+        params![key, dir, db::now()],
+    )?;
+    Ok(())
 }

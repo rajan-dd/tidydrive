@@ -463,6 +463,7 @@ fn names_steps(
         kept: list_path(&engine.config, old),
         copy: old,
         names: true,
+        left: Default::default(),
     };
     if let Err(e) = write_linked(conn, &lists, own) {
         tracing::warn!(copy = old, "linked.csv was not written: {e}");

@@ -88,6 +88,16 @@ pub fn run(config: &Config, config_path: &Path) -> Result<u32> {
             },
         );
         leftover_parts(config, &conn, &mut r);
+        // Reads on Windows shares left behind after their time limit (file 12 P 3): the
+        // running program writes the count; they hold nothing, and end when the computer
+        // answers again or TidyDrive restarts.
+        match db::setting(&conn, "shares_stuck") {
+            Ok(Some(v)) if v != "0" => r.note(&format!(
+                "reads on Windows shares stuck after their time limit: {v} (at most {}; they end when the computer answers or TidyDrive restarts)",
+                crate::shares::io::MOST_RUNNING
+            )),
+            _ => r.note("no read on a Windows share is stuck"),
+        }
         // The places hidden folders were renamed or moved to (planning AY: doctor shows it).
         match db::hidden_taken(&conn) {
             Ok(t) if t.is_empty() => r.note("no hidden folder was renamed or moved"),
@@ -103,6 +113,11 @@ pub fn run(config: &Config, config_path: &Path) -> Result<u32> {
             ),
             Err(e) => r.line(false, &e.to_string()),
         }
+    }
+    // T15: the Immich settings file, by its mode and owner only (no address, no key).
+    match crate::immich::key::doctor_line(config) {
+        None => r.note("Immich is not set up"),
+        Some((ok, text)) => r.line(ok, &text),
     }
     if config.marks_path().exists() {
         let path = config.marks_path();

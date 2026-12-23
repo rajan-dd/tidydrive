@@ -109,8 +109,8 @@ test("turning the switch on clears ticks in the Archive, and says so", () => {
 
 test("the switch says why where it cannot hide anything", () => {
   assert.equal(hideWhy("archive", false), "");
-  assert.equal(hideWhy("drive:7E57D71E", false), "Only the Archive has a Safe Bin to hide.");
-  assert.equal(hideWhy("bin", false), "Only the Archive has a Safe Bin to hide.");
+  assert.equal(hideWhy("drive:7E57D71E", false), "This switch works in the Archive's lists only.");
+  assert.equal(hideWhy("bin", false), "This switch works in the Archive's lists only.");
   assert.equal(hideWhy("archive", true), "The tree shows every folder. Switch to the list to hide what waits in the Safe Bin.");
 });
 
@@ -127,10 +127,10 @@ test("Two panels: the switch works while any panel on screen is an Archive list 
   // Desktop: both panels are on screen; the active one does not decide alone.
   assert.equal(panelsHideWhy([drive, archiveList], 0, false), "", "the other panel still hides rows: the switch stays usable");
   assert.equal(panelsHideWhy([archiveList, tree], 1, false), "");
-  assert.equal(panelsHideWhy([drive, bin], 0, false), "Only the Archive has a Safe Bin to hide.");
+  assert.equal(panelsHideWhy([drive, bin], 0, false), "This switch works in the Archive's lists only.");
   assert.equal(panelsHideWhy([tree, drive], 1, false), "The tree shows every folder. Switch to the list to hide what waits in the Safe Bin.");
   // A phone shows one panel at a time: only the one shown counts.
-  assert.equal(panelsHideWhy([drive, archiveList], 0, true), "Only the Archive has a Safe Bin to hide.");
+  assert.equal(panelsHideWhy([drive, archiveList], 0, true), "This switch works in the Archive's lists only.");
   assert.equal(panelsHideWhy([drive, archiveList], 1, true), "");
 });
 

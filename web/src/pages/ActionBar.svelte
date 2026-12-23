@@ -27,7 +27,7 @@
   // (for the owner) Delete for good, by the Safe Bin page's own rules (ruling J).
   // Two panels hands in its file actions (`tools`): the bar is then always drawn (05 section
   // 2.3). The last file action's words stay here with their Undo until the next one.
-  let { me = null, acted, tools, paste, hint = "Nothing ticked: an action works on the row you are on." }: { me?: Me | null; acted?: (text: string) => void; tools?: Snippet; hint?: string; /** Paste into the folder shown (Ctrl+V): the Copy or Move dialog opens. */ paste?: () => void } = $props();
+  let { me = null, acted, tools, copies = "", paste, hint = "Nothing ticked: an action works on the row you are on." }: { me?: Me | null; acted?: (text: string) => void; tools?: Snippet; /** The place whose Copy to Archive button `tools` holds already. */ copies?: string; hint?: string; /** Paste into the folder shown (Ctrl+V): the Copy or Move dialog opens. */ paste?: () => void } = $props();
 
   let said = $state<Selected | null>(null);
   let problem = $state("");
@@ -117,7 +117,8 @@
 
   /** Download as zip (group 3 T5): what is ticked, whole, as one zip; for anyone who may see
    *  it. The server counts first and answers in words; the download then starts by itself. */
-  const mayZip = $derived(ticked && where !== "bin" && !(where.startsWith("drive:") && me?.role === "viewer"));
+  const outside = $derived(where.startsWith("drive:") || where.startsWith("share:"));
+  const mayZip = $derived(ticked && where !== "bin" && !(outside && me?.role === "viewer"));
   async function zipTicked() {
     if (busy) return;
     const ask = zipRefs(where, selection.list());
@@ -309,7 +310,7 @@
         {#if me?.owner}
           <button class="small quiet danger" disabled={!!deleteWhy} title={deleteWhy || "Delete for good. It asks you to type a confirmation."} onclick={() => (deleting = { batch: mayAct[0]!.ref.batch!, n: mayAct[0]!.ref.n!, path: mayAct[0]!.ref.name })}><Icon name="bin" />Delete for good…</button>
         {/if}
-      {:else if where.startsWith("drive:") && me?.role !== "viewer"}
+      {:else if outside && where !== copies && me?.role !== "viewer"}
         <button class="small" title="Copy what is ticked to the Archive: only what the Archive does not have yet" onclick={copyChosen}><Icon name="copies" />Copy to Archive…</button>
       {/if}
       {#if mayZip}<button class="small quiet" disabled={busy} title="Download what is ticked as one zip file" onclick={zipTicked}><Icon name="save" />Download zip</button>{/if}

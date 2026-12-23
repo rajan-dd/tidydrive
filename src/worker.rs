@@ -56,7 +56,32 @@ impl Worker {
         if let Err(e) = crate::drive_copy::clean_left_parts(&conn, &engine) {
             tracing::warn!("the part-files of copies were not looked at: {e}");
         }
-        let (scans, copies) = crate::drives::unfinished(&conn)?;
+        let ((scans, copies), ended) = crate::drives::unfinished_and_shares(&conn)?;
+        // A share copy cut by the restart is never resumed: its History line ends here, and
+        // no share read is stuck in a new program (code round 1, SHOULD 5).
+        for (id, who) in ended {
+            // The line names its share, as the program-stop line does (code round 2, NIT R2-1).
+            let detail = match conn
+                .query_row("SELECT drive FROM drive_copies WHERE id=?1", [id], |r| {
+                    r.get::<_, String>(0)
+                })
+                .ok()
+                .as_deref()
+                .and_then(|d| d.strip_prefix("share:"))
+            {
+                Some(key) => serde_json::json!({"copy": id, "share": key}),
+                None => serde_json::json!({"copy": id}),
+            };
+            let _ = engine.log(
+                Some(&conn),
+                &who,
+                "drive",
+                "",
+                "Copy to Archive stopped: TidyDrive restarted. The files copied and checked so far stay in the Archive.",
+                detail,
+            );
+        }
+        db::set_setting(&conn, "shares_stuck", "0")?;
         for id in scans {
             sender.send(Job::DriveScan(id))?;
         }
@@ -103,6 +128,59 @@ fn work(config: &Config, gate: &Gate, engine: &Engine, jobs: &Receiver<Job>) {
                         db::open(&config.db_path()).and_then(|conn| engine.upload_idle(&conn))
                 {
                     tracing::warn!(problem = %e, "an idle upload could not be ended");
+                }
+                // Jobs waiting for a drive (brief 18 i): a stop asked of one, or its drive back.
+                // Never holds other work: each runs only here, between other jobs (BT.1 2).
+                let away = if crate::safe::ops::drive_job::any_away() {
+                    db::open(&config.db_path()).and_then(|conn| {
+                    let due = engine.away_due(&conn)?;
+                    let ran = !due.is_empty();
+                    for id in due {
+                        if let Err(e) = engine.run_files_job(&conn, gate, id) {
+                            if e.is::<Stopped>() {
+                                return Err(e);
+                            }
+                            tracing::error!(problem = %e, job = id, "a job waiting for its drive");
+                        }
+                    }
+                    // The settling scan a job that went on asked for, as after any file job
+                    // (code review round 1 SHOULD 4).
+                    if ran {
+                        settle(&conn, config, gate)?;
+                    }
+                    Ok(())
+                })
+                } else {
+                    Ok(())
+                };
+                match away {
+                    Err(e) if e.is::<Stopped>() => return,
+                    Err(e) => {
+                        tracing::warn!(problem = %e, "jobs waiting for a drive were not looked at")
+                    }
+                    Ok(()) => {}
+                }
+                // History lines of shares that stopped answering, written even when no page
+                // asks (code round 1, SHOULD 5).
+                let events = crate::shares::io::take_events();
+                if !events.is_empty()
+                    && let Ok(conn) = db::open(&config.db_path())
+                {
+                    for text in events {
+                        let _ = engine.log(
+                            Some(&conn),
+                            &config.safety.owner_name,
+                            "share",
+                            "",
+                            &text,
+                            serde_json::json!({}),
+                        );
+                    }
+                    let _ = db::set_setting(
+                        &conn,
+                        "shares_stuck",
+                        &crate::shares::io::stuck().to_string(),
+                    );
                 }
                 // The settling scan, 60 seconds after the last instant change of the Archive.
                 if engine.settle_due()

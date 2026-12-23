@@ -1,0 +1,1915 @@
+//! T8 (brief 18 i, j, k; planning BT.1 1, 2, 3, 4, 6, 10): file jobs on a drive. A copy from
+//! the Archive to a drive and inside one drive; a drive pulled mid-job waits as "The drive is
+//! gone" and goes on when it is back and changes are allowed again; Stop of such a job; Eject
+//! asks, never a dead end; a file of 4 GiB to FAT32 is left out; part-files left on a drive go
+//! at its next writable mount by the rule; the two ways of knowing a probed mount are picked at
+//! run time and shown. The drive is a plain folder the test build calls a mount of its own; the
+//! formats' loop images are in scripts/test-drive-changes.sh. Made-up names only (file 13).
+
+mod common;
+#[path = "common/drives.rs"]
+mod drive_kit;
+#[path = "common/server.rs"]
+mod running;
+#[path = "common/safe.rs"]
+mod safe_kit;
+
+use common::*;
+use drive_kit::*;
+use running::*;
+use safe_kit::*;
+use serde_json::{Value, json};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const KEY: &str = "7e57d71e";
+
+struct Bench {
+    place: Place,
+    drive: PathBuf,
+    helper: FakeDrives,
+    server: Server,
+    owner: String,
+    path: PathBuf,
+    port: u16,
+    env: Vec<(&'static str, String)>,
+}
+
+fn up(port: u16) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(Instant::now() < end, "the server did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn bench_as(fstype: &str, first: &[(&'static str, String)], fill: impl Fn(&Path)) -> Bench {
+    bench_root(fstype, "", first, fill)
+}
+
+/// A bench whose config has more lines in its `[root]` table (hidden folders, for one).
+fn bench_root(
+    fstype: &str,
+    root_lines: &str,
+    first: &[(&'static str, String)],
+    fill: impl Fn(&Path),
+) -> Bench {
+    let place = Place::new();
+    place.put("Photos/a.jpg", &noise(1, 1000));
+    for i in 0..8 {
+        place.put(&format!("Trip/{i}.jpg"), &noise(10 + i, 3000));
+    }
+    let drives = place.dir.path().join("drives");
+    let drive = drives.join("Test Drive (7E57D71E)");
+    std::fs::create_dir_all(drive.join("Cam")).unwrap();
+    fill(&drive);
+    let socket = place.dir.path().join("drives.sock");
+    let helper = fake_drives(&socket, vec![test_part(&drive, "mounted-rw", fstype)]);
+    let port = free_port();
+    let (path, _config) = config_file(
+        &place,
+        "data",
+        port,
+        "",
+        &format!(
+            "{}[drives]\nsocket='{}'\nroot='{}'\n",
+            safety_extra(""),
+            socket.display(),
+            drives.display()
+        ),
+    );
+    if !root_lines.is_empty() {
+        let text = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("[root]\n", &format!("[root]\n{root_lines}\n"));
+        std::fs::write(&path, text).unwrap();
+    }
+    let mut env = vec![("TIDYDRIVE_FAKE_MOUNT", drive.display().to_string())];
+    env.extend(first.iter().cloned());
+    let server = launch(&path, port, &env);
+    up(port);
+    let owner = server.login();
+    server.scan(&owner);
+    Bench {
+        place,
+        drive,
+        helper,
+        server,
+        owner,
+        path,
+        port,
+        env,
+    }
+}
+
+fn bench(first: &[(&'static str, String)], fill: impl Fn(&Path)) -> Bench {
+    bench_as("exfat", first, fill)
+}
+
+fn on_drive(rel: &str) -> Value {
+    json!({"place": format!("drive:{KEY}"), "rel": hex_of(rel.as_bytes())})
+}
+
+fn in_archive(rel: &str) -> Value {
+    json!({"place": "archive", "rel": hex_of(rel.as_bytes())})
+}
+
+fn text(r: &Reply) -> String {
+    String::from_utf8_lossy(&r.body).into_owned()
+}
+
+impl Bench {
+    fn plan(&self, req: Value) -> Reply {
+        self.server
+            .post("/api/files/plan", &self.owner, &req.to_string())
+    }
+
+    /// Plan and press; the job's id.
+    fn start(&self, req: Value) -> i64 {
+        let plan = self.plan(req);
+        assert_eq!(plan.code, 200, "{}", text(&plan));
+        let plan = plan.json();
+        assert!(plan["problem"].as_str().unwrap_or("").is_empty(), "{plan}");
+        let r = self.server.post(
+            "/api/files/run",
+            &self.owner,
+            &json!({"id": plan["id"], "confirm": plan["button"]}).to_string(),
+        );
+        assert_eq!(r.code, 200, "{}", text(&r));
+        r.json()["job"].as_i64().expect("a copy is a job")
+    }
+
+    fn job(&self, id: i64) -> Value {
+        self.server
+            .get(&format!("/api/files/jobs/{id}"), &self.owner)
+            .json()
+    }
+
+    fn wait_job(&self, id: i64, done: impl Fn(&Value) -> bool) -> Value {
+        for _ in 0..800 {
+            let j = self.job(id);
+            if done(&j) {
+                return j;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("the job did not get there: {}", self.job(id));
+    }
+
+    fn wait_end(&self, id: i64) -> Value {
+        self.wait_job(id, |j| {
+            matches!(j["state"].as_str(), Some("done" | "failed" | "stopped"))
+        })
+    }
+
+    fn history(&self) -> Vec<Value> {
+        self.server.get("/api/history", &self.owner).json()["lines"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    fn restart_after_crash(&mut self) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while self.server.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < end, "the failpoint was not reached");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.server.child.wait();
+        self.server = launch(&self.path, self.port, &self.env);
+        up(self.port);
+        self.owner = self.server.login();
+    }
+
+    fn allow_changes(&self) -> Reply {
+        self.helper.set("state", json!("mounted-rw"));
+        self.server.post(
+            "/api/drives/allow-changes",
+            &self.owner,
+            &json!({"part": "sdb1"}).to_string(),
+        )
+    }
+
+    fn disk(&self) -> String {
+        self.server.get("/api/drives", &self.owner).json()["drives"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+}
+
+/// (BT.1 4) Copy from the Archive to a drive, and inside one drive, through the file jobs: the
+/// very bytes arrive, the job ends done, and History names the drive and its place.
+#[test]
+fn a_copy_from_the_archive_to_a_drive_and_inside_it() {
+    let b = bench(&[], |d| put_on(d, "Cam/x.jpg", b"xxxx"));
+    let id = b.start(
+        json!({"action": "copy", "things": [in_archive("Photos/a.jpg")], "to": on_drive("Cam")}),
+    );
+    let job = b.wait_end(id);
+    assert_eq!(job["state"], "done", "{job}");
+    assert_eq!(
+        std::fs::read(b.drive.join("Cam/a.jpg")).unwrap(),
+        noise(1, 1000)
+    );
+    let id = b.start(json!({"action": "copy", "things": [on_drive("Cam")], "to": on_drive("")}));
+    let job = b.wait_end(id);
+    assert_eq!(job["state"], "done", "{job}");
+    assert_eq!(
+        std::fs::read(b.drive.join("Cam (2)/x.jpg")).unwrap(),
+        b"xxxx"
+    );
+    let lines = b.history();
+    let copies: Vec<&Value> = lines.iter().filter(|l| l["kind"] == "copied_to").collect();
+    assert_eq!(copies.len(), 2, "{lines:?}");
+    for l in copies {
+        assert_eq!(l["detail"]["place"], format!("drive:{KEY}"), "{l}");
+        assert!(l["text"].as_str().unwrap().contains("on Test Drive"), "{l}");
+    }
+    // Nothing of the Archive was touched by the copy's index step.
+    assert!(b.place.root().join("Photos/a.jpg").exists());
+}
+
+/// (BT.1 4) Between two drives, and from a drive into the Archive by the file jobs, a copy is
+/// refused in words (Copy to Archive does the second); nothing is changed.
+#[test]
+fn a_copy_from_a_drive_into_the_archive_points_to_copy_to_archive() {
+    let b = bench(&[], |d| put_on(d, "Cam/x.jpg", b"xxxx"));
+    let r = b.plan(
+        json!({"action": "copy", "things": [on_drive("Cam/x.jpg")], "to": in_archive("Photos")}),
+    );
+    assert_eq!(r.code, 409, "{}", text(&r));
+    assert!(text(&r).contains("Copy to Archive"), "{}", text(&r));
+    assert!(text(&r).contains("Nothing was changed"), "{}", text(&r));
+    assert!(!b.place.root().join("Photos/x.jpg").exists());
+}
+
+/// (k; BT.1 6) A file of 4 GiB or more is left out of a copy to FAT32 with the words, and the
+/// job says so: never a plain "done". The big file is sparse: it takes no room.
+#[test]
+fn a_file_of_4_gib_is_left_out_of_a_copy_to_fat32() {
+    let b = bench_as("vfat", &[], |_| {});
+    let big = b.place.root().join("Trip/big.mov");
+    let f = std::fs::File::create(&big).unwrap();
+    f.set_len(1u64 << 32).unwrap();
+    drop(f);
+    let plan =
+        b.plan(json!({"action": "copy", "things": [in_archive("Trip")], "to": on_drive("Cam")}));
+    assert!(text(&plan).contains("4 GiB"), "{}", text(&plan));
+    let id =
+        b.start(json!({"action": "copy", "things": [in_archive("Trip")], "to": on_drive("Cam")}));
+    let job = b.wait_end(id);
+    assert_eq!(job["state"], "done", "{job}");
+    let said = job["message"].as_str().unwrap();
+    assert!(said.contains("1 thing was left out"), "{job}");
+    assert!(!b.drive.join("Cam/Trip/big.mov").exists());
+    assert!(b.drive.join("Cam/Trip/7.jpg").exists());
+    let line = b
+        .history()
+        .into_iter()
+        .find(|l| l["kind"] == "copied_to")
+        .unwrap();
+    assert_eq!(line["detail"]["left"], 1, "{line}");
+}
+
+/// (i; BT.1 1, 2) The drive goes away in the middle of a copy: the job waits as "The drive is
+/// gone" with the Jobs page words, never holds other work (an Archive copy runs and ends),
+/// Allow changes is not refused because of it, Eject asks a plain question; plugged in and
+/// allowed again, the job goes on and ends done with every file there.
+#[test]
+fn a_drive_pulled_mid_copy_waits_and_goes_on_when_it_is_back() {
+    let b = bench(&[("TIDYDRIVE_SLOW", "drive_locked:400".into())], |_| {});
+    let id =
+        b.start(json!({"action": "copy", "things": [in_archive("Trip")], "to": on_drive("Cam")}));
+    b.wait_job(id, |j| {
+        j["done_files"].as_i64().unwrap_or(0) >= 1 || j["doneFiles"].as_i64().unwrap_or(0) >= 1
+    });
+    b.helper.set("state", json!("mounted-ro"));
+    let job = b.wait_job(id, |j| j["state"] == "waiting");
+    let said = job["message"].as_str().unwrap();
+    assert!(
+        said.contains("Waiting for Test Drive. Plug it in and allow changes, or press Stop."),
+        "{job}"
+    );
+    // Other work goes on: a copy inside the Archive runs to its end meanwhile.
+    let other = b.start(
+        json!({"action": "copy", "things": [in_archive("Photos/a.jpg")], "to": in_archive("")}),
+    );
+    assert_eq!(b.wait_end(other)["state"], "done");
+    assert_eq!(b.job(id)["state"], "waiting");
+    // Eject asks; it is never a dead end.
+    let r = b.server.post(
+        "/api/drives/eject",
+        &b.owner,
+        &json!({"disk": b.disk()}).to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", text(&r));
+    assert_eq!(
+        r.json()["ask"],
+        "A copy to this drive is waiting. Eject anyway? The job keeps waiting."
+    );
+    // Plugged in again (read-only, as the helper mounts it), then Allow changes: not refused.
+    let r = b.allow_changes();
+    assert_eq!(r.code, 200, "{}", text(&r));
+    let job = b.wait_end(id);
+    assert_eq!(job["state"], "done", "{job}");
+    for i in 0..8 {
+        assert_eq!(
+            std::fs::read(b.drive.join(format!("Cam/Trip/{i}.jpg"))).unwrap(),
+            noise(10 + i, 3000)
+        );
+    }
+    let left: Vec<String> = std::fs::read_dir(b.drive.join("Cam/Trip"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".tidydrive-part"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// (i) Stop ends a job that waits for its drive: what it copied stays and is said and in
+/// History, with its Undo; it is never undone blind.
+#[test]
+fn stop_ends_a_job_waiting_for_its_drive() {
+    let b = bench(&[("TIDYDRIVE_SLOW", "drive_locked:400".into())], |_| {});
+    let id =
+        b.start(json!({"action": "copy", "things": [in_archive("Trip")], "to": on_drive("Cam")}));
+    b.wait_job(id, |j| {
+        j["done_files"].as_i64().unwrap_or(0) >= 1 || j["doneFiles"].as_i64().unwrap_or(0) >= 1
+    });
+    b.helper.set("state", json!("mounted-ro"));
+    b.wait_job(id, |j| j["state"] == "waiting");
+    let r = b.server.post(
+        "/api/files/jobs/stop",
+        &b.owner,
+        &json!({"id": id}).to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", text(&r));
+    let job = b.wait_end(id);
+    assert_eq!(job["state"], "stopped", "{job}");
+    let line = b
+        .history()
+        .into_iter()
+        .find(|l| l["kind"] == "copied_to")
+        .expect("a History line for what was copied");
+    assert_eq!(line["detail"]["partly"], true, "{line}");
+    let copied = std::fs::read_dir(b.drive.join("Cam/Trip"))
+        .map(|d| d.count())
+        .unwrap_or(0);
+    assert!(copied >= 1, "what was copied stays");
+}
+
+/// (BT.1 3) A part-file a copy left on the drive (the program stopped dead while writing it)
+/// goes at the next writable mount, by the rule: its exact name, its folder, no bigger than
+/// planned. A file at a final name is never removed.
+#[test]
+fn a_part_file_left_on_a_drive_goes_at_the_next_mount() {
+    let mut b = bench(&[("TIDYDRIVE_FAILPOINT", "files_making:3".into())], |_| {});
+    let plan = b
+        .plan(json!({"action": "copy", "things": [in_archive("Trip")], "to": on_drive("Cam")}))
+        .json();
+    let _ = b.server.post(
+        "/api/files/run",
+        &b.owner,
+        &json!({"id": plan["id"], "confirm": plan["button"]}).to_string(),
+    );
+    b.env.retain(|(k, _)| *k != "TIDYDRIVE_FAILPOINT");
+    // The drive is gone at the restart (the stick was pulled with the program).
+    b.helper.set("state", json!("mounted-ro"));
+    b.restart_after_crash();
+    let parts = |b: &Bench| -> Vec<String> {
+        std::fs::read_dir(b.drive.join("Cam/Trip"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".tidydrive-part"))
+            .collect()
+    };
+    assert_eq!(parts(&b).len(), 1, "the part-file waits for the drive");
+    assert!(b.drive.join("Cam/Trip/0.jpg").exists());
+    let r = b.allow_changes();
+    assert_eq!(r.code, 200, "{}", text(&r));
+    let jobs = b.server.get("/api/files/jobs", &b.owner).json();
+    let id = jobs["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["action"] == "copy")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let job = b.wait_end(id);
+    assert_eq!(job["state"], "done", "{job}");
+    assert!(parts(&b).is_empty(), "{:?}", parts(&b));
+    for i in 0..8 {
+        assert_eq!(
+            std::fs::read(b.drive.join(format!("Cam/Trip/{i}.jpg"))).unwrap(),
+            noise(10 + i, 3000)
+        );
+    }
+}
+
+/// Planning (T8 part 1, question 3): the way a probed mount is known is picked at run time:
+/// "mount id" where the kernel gives a unique one, "each hold" where it does not (forced here
+/// by the test switch); GET /api/drives says which, and a copy works on both.
+#[test]
+fn the_mount_check_is_picked_at_run_time_and_shown() {
+    for (env, word) in [
+        (vec![], "mount id"),
+        (
+            vec![("TIDYDRIVE_NO_MOUNT_ID", "1".to_string())],
+            "each hold",
+        ),
+    ] {
+        let b = bench(&env, |_| {});
+        let id = b.start(
+            json!({"action": "copy", "things": [in_archive("Trip")], "to": on_drive("Cam")}),
+        );
+        assert_eq!(b.wait_end(id)["state"], "done");
+        let list = b.server.get("/api/drives", &b.owner).json();
+        assert_eq!(list["mountCheck"], word, "{list}");
+        assert!(b.drive.join("Cam/Trip/7.jpg").exists());
+    }
+}
+
+/// (l) Undo of a copy onto a drive sends what it made to the drive's own Safe Bin; the
+/// Archive's things of the same names are never touched.
+#[test]
+fn undo_of_a_copy_on_a_drive_never_touches_the_archive() {
+    let b = bench(&[], |_| {});
+    let id =
+        b.start(json!({"action": "copy", "things": [in_archive("Photos")], "to": on_drive("")}));
+    assert_eq!(b.wait_end(id)["state"], "done");
+    let seq = b
+        .history()
+        .into_iter()
+        .find(|l| l["kind"] == "copied_to")
+        .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    let r = b.server.post(
+        "/api/files/undo",
+        &b.owner,
+        &json!({"seq": seq}).to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", text(&r));
+    let r = r.json();
+    if let Some(job) = r["job"].as_i64() {
+        b.wait_end(job);
+    }
+    assert!(
+        b.place.root().join("Photos/a.jpg").exists(),
+        "the Archive's own stays"
+    );
+    assert!(!b.drive.join("Photos/a.jpg").exists(), "{r}");
+    assert!(b.drive.join(".tidydrive-safebin").exists());
+}
+
+fn moved_across(b: &Bench) -> Value {
+    b.history()
+        .into_iter()
+        .find(|l| l["kind"] == "moved_across")
+        .expect("a moved_across line")
+}
+
+fn undo(b: &Bench, seq: i64) -> Reply {
+    b.server.post(
+        "/api/files/undo",
+        &b.owner,
+        &json!({"seq": seq}).to_string(),
+    )
+}
+
+fn files_below(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(files_below(&p));
+            } else {
+                out.push(p.display().to_string());
+            }
+        }
+    }
+    out
+}
+
+/// (j; BT.1 11) A move from a drive into the Archive: the Plan says where the space goes, with
+/// the size; the copies arrive with the very bytes; the originals go to the drive's own Safe Bin
+/// (never a rename across devices); one moved_across line. Its Undo puts the originals back on
+/// the drive and sends the copies to the Archive's Safe Bin.
+#[test]
+fn a_move_from_a_drive_into_the_archive_and_its_undo() {
+    let b = bench(&[], |d| {
+        put_on(d, "Cam/x.jpg", &noise(70, 5000));
+        put_on(d, "Cam/Roll/1.jpg", &noise(71, 2000));
+        put_on(d, "Cam/Roll/2.jpg", &noise(72, 2000));
+    });
+    let req = json!({"action": "move", "things": [on_drive("Cam/x.jpg"), on_drive("Cam/Roll")],
+                     "to": in_archive("Photos")});
+    let plan = b.plan(req.clone());
+    assert_eq!(plan.code, 200, "{}", text(&plan));
+    let said = text(&plan);
+    // 9,000 bytes in all, the folder counted on the drive.
+    assert!(
+        said.contains("The originals (9.00 KB) go to Test Drive's own Safe Bin"),
+        "{said}"
+    );
+    let id = b.start(req);
+    let job = b.wait_end(id);
+    assert_eq!(job["state"], "done", "{job}");
+    let root = b.place.root();
+    assert_eq!(
+        std::fs::read(root.join("Photos/x.jpg")).unwrap(),
+        noise(70, 5000)
+    );
+    assert_eq!(
+        std::fs::read(root.join("Photos/Roll/2.jpg")).unwrap(),
+        noise(72, 2000)
+    );
+    assert!(!b.drive.join("Cam/x.jpg").exists());
+    assert!(!b.drive.join("Cam/Roll").exists());
+    let in_bin = files_below(&b.drive.join(".tidydrive-safebin"));
+    assert!(
+        in_bin.iter().filter(|p| p.contains("/items/")).count() >= 3,
+        "{in_bin:?}"
+    );
+    let line = moved_across(&b);
+    let t = line["text"].as_str().unwrap();
+    assert!(t.contains("moved 3 files"), "{t}");
+    assert!(t.contains("drive's own Safe Bin"), "{t}");
+    assert_eq!(line["detail"]["fromPlace"], format!("drive:{KEY}"));
+    assert_eq!(line["detail"]["toPlace"], "archive");
+    assert_eq!(line["undo"]["can"], true, "{line}");
+    // Undo: the originals back on the drive, the copies in the Archive's Safe Bin.
+    let r = undo(&b, line["seq"].as_i64().unwrap());
+    assert_eq!(r.code, 200, "{}", text(&r));
+    assert_eq!(
+        std::fs::read(b.drive.join("Cam/x.jpg")).unwrap(),
+        noise(70, 5000)
+    );
+    assert_eq!(
+        std::fs::read(b.drive.join("Cam/Roll/1.jpg")).unwrap(),
+        noise(71, 2000)
+    );
+    assert!(!root.join("Photos/x.jpg").exists());
+    assert!(!root.join("Photos/Roll").exists());
+    let line = moved_across(&b);
+    assert_eq!(line["undo"]["can"], false, "{line}");
+}
+
+/// (j; BT.1 11) A move from the Archive to a drive: the Plan's line says the originals stay in
+/// the Archive's Safe Bin, with the size; the originals go there by a Safe Bin Plan run inside
+/// the job; Undo puts them back and sends the copies to the drive's own Safe Bin as a job.
+#[test]
+fn a_move_from_the_archive_to_a_drive_and_its_undo() {
+    let b = bench(&[], |_| {});
+    let req = json!({"action": "move", "things": [in_archive("Trip")], "to": on_drive("Cam")});
+    let plan = b.plan(req.clone());
+    assert_eq!(plan.code, 200, "{}", text(&plan));
+    assert!(
+        text(&plan).contains("go to the Archive's Safe Bin once their copies are checked"),
+        "{}",
+        text(&plan)
+    );
+    let id = b.start(req);
+    let job = b.wait_end(id);
+    assert_eq!(job["state"], "done", "{job}");
+    let root = b.place.root();
+    assert!(!root.join("Trip").exists());
+    for i in 0..8 {
+        assert_eq!(
+            std::fs::read(b.drive.join(format!("Cam/Trip/{i}.jpg"))).unwrap(),
+            noise(10 + i, 3000)
+        );
+    }
+    let bin = b.server.get("/api/safebin", &b.owner).json();
+    assert!(bin.to_string().contains("Trip"), "{bin}");
+    let line = moved_across(&b);
+    assert!(
+        line["text"]
+            .as_str()
+            .unwrap()
+            .contains("Archive's Safe Bin"),
+        "{line}"
+    );
+    assert_eq!(line["undo"]["can"], true, "{line}");
+    let r = undo(&b, line["seq"].as_i64().unwrap());
+    assert_eq!(r.code, 200, "{}", text(&r));
+    if let Some(job) = r.json()["job"].as_i64() {
+        assert_eq!(b.wait_end(job)["state"], "done");
+    }
+    assert_eq!(
+        std::fs::read(root.join("Trip/3.jpg")).unwrap(),
+        noise(13, 3000)
+    );
+    assert!(!b.drive.join("Cam/Trip").exists());
+    let in_bin = files_below(&b.drive.join(".tidydrive-safebin"));
+    assert!(in_bin.iter().any(|p| p.contains("/items/")), "{in_bin:?}");
+}
+
+/// (j, l) Undo of a move across while its drive is away: refused in words, nothing changed.
+#[test]
+fn undo_of_a_move_across_is_refused_while_the_drive_is_away() {
+    let b = bench(&[], |d| put_on(d, "Cam/x.jpg", &noise(70, 5000)));
+    let id = b.start(
+        json!({"action": "move", "things": [on_drive("Cam/x.jpg")], "to": in_archive("Photos")}),
+    );
+    assert_eq!(b.wait_end(id)["state"], "done");
+    let seq = moved_across(&b)["seq"].as_i64().unwrap();
+    b.helper.set("state", json!("unmounted"));
+    let r = undo(&b, seq);
+    assert_eq!(r.code, 409, "{}", text(&r));
+    assert!(
+        text(&r).contains("Test Drive is away or not open for changes, so this move cannot be undone now. Nothing was changed."),
+        "{}",
+        text(&r)
+    );
+    assert!(b.place.root().join("Photos/x.jpg").exists());
+    assert_eq!(moved_across(&b)["undo"]["can"], false);
+}
+
+/// (j: M7) A source that changed after its copy was checked is never sent to the Safe Bin as
+/// moved: the program stops dead before the bin step, the file is changed, and at the restart
+/// the job reads it again, keeps it where it is and says why.
+#[test]
+fn a_source_changed_after_the_copy_stays_where_it_is() {
+    let mut b = bench(&[("TIDYDRIVE_FAILPOINT", "files_bin:1".into())], |d| {
+        put_on(d, "Cam/x.jpg", &noise(70, 5000));
+        put_on(d, "Cam/y.jpg", &noise(73, 5000));
+    });
+    let plan = b
+        .plan(
+            json!({"action": "move", "things": [on_drive("Cam/x.jpg"), on_drive("Cam/y.jpg")],
+                     "to": in_archive("Photos")}),
+        )
+        .json();
+    let _ = b.server.post(
+        "/api/files/run",
+        &b.owner,
+        &json!({"id": plan["id"], "confirm": plan["button"]}).to_string(),
+    );
+    b.env.retain(|(k, _)| *k != "TIDYDRIVE_FAILPOINT");
+    // The stick is out at the restart, so the job waits; meanwhile the source changes (same
+    // size, other bytes), then the stick is back.
+    b.helper.set("state", json!("mounted-ro"));
+    b.restart_after_crash();
+    std::fs::write(b.drive.join("Cam/x.jpg"), noise(99, 5000)).unwrap();
+    b.allow_changes();
+    let jobs = b.server.get("/api/files/jobs", &b.owner).json();
+    let id = jobs["jobs"][0]["id"].as_i64().unwrap();
+    let job = b.wait_end(id);
+    assert_eq!(job["state"], "done", "{job}");
+    assert_eq!(
+        std::fs::read(b.drive.join("Cam/x.jpg")).unwrap(),
+        noise(99, 5000)
+    );
+    assert!(!b.drive.join("Cam/y.jpg").exists());
+    let t = moved_across(&b)["text"].as_str().unwrap().to_string();
+    assert!(t.contains("x.jpg stayed where it was"), "{t}");
+    assert!(t.contains("changed after it was copied"), "{t}");
+}
+
+/// (i, j, o) The drive is pulled after the copy and before the originals move: the job waits
+/// as "The drive is gone"; nothing of the drive went to a bin; plugged in and allowed again, it
+/// goes on, checks again and ends done.
+#[test]
+fn a_drive_pulled_mid_move_waits_and_goes_on() {
+    // The pause outlasts the helper answer a job step may use (2 s).
+    let b = bench(&[("TIDYDRIVE_SLOW", "across_bin:3500".into())], |d| {
+        put_on(d, "Cam/x.jpg", &noise(70, 5000));
+    });
+    let id = b.start(
+        json!({"action": "move", "things": [on_drive("Cam/x.jpg")], "to": in_archive("Photos")}),
+    );
+    b.wait_job(id, |j| j["step"] == "bin");
+    b.helper.set("state", json!("mounted-ro"));
+    let job = b.wait_job(id, |j| j["state"] == "waiting");
+    assert!(
+        job["message"]
+            .as_str()
+            .unwrap()
+            .contains("The drive is gone. Waiting for Test Drive."),
+        "{job}"
+    );
+    assert!(b.drive.join("Cam/x.jpg").exists());
+    assert!(b.place.root().join("Photos/x.jpg").exists());
+    // Eject asks, naming the kind and the direction (planning, part 2 ruling 3).
+    let r = b.server.post(
+        "/api/drives/eject",
+        &b.owner,
+        &json!({"disk": b.disk()}).to_string(),
+    );
+    assert_eq!(
+        r.json()["ask"],
+        "A move from this drive is waiting. Eject anyway? The job keeps waiting."
+    );
+    // Plugged in and open for changes again (the fake helper answers so at once, so the
+    // worker's look may have let the job go on before the press: then Allow changes waits for
+    // it, rightly).
+    let r = b.allow_changes();
+    assert!(
+        r.code == 200
+            || (text(&r).contains("A move from this drive is") && b.job(id)["state"] != "waiting"),
+        "{} {}",
+        text(&r),
+        b.job(id)
+    );
+    let job = b.wait_end(id);
+    assert_eq!(job["state"], "done", "{job}");
+    assert!(!b.drive.join("Cam/x.jpg").exists());
+    assert_eq!(
+        moved_across(&b)["detail"]["binned"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// Planning, part 2 rulings 1 and 3: Read-only of a drive a job waits for is refused with
+/// words that name the job and say how to go on; Stop, then Read-only works. Never a dead end.
+#[test]
+fn read_only_while_a_job_waits_says_how_to_go_on_and_works_after_stop() {
+    let b = bench(&[("TIDYDRIVE_SLOW", "drive_locked:400".into())], |_| {});
+    let id =
+        b.start(json!({"action": "copy", "things": [in_archive("Trip")], "to": on_drive("Cam")}));
+    b.wait_job(id, |j| j["doneFiles"].as_i64().unwrap_or(0) >= 1);
+    b.helper.set("state", json!("mounted-ro"));
+    b.wait_job(id, |j| j["state"] == "waiting");
+    let read_only = || {
+        b.server.post(
+            "/api/drives/read-only",
+            &b.owner,
+            &json!({"part": "sdb1"}).to_string(),
+        )
+    };
+    let r = read_only();
+    assert_eq!(r.code, 409, "{}", text(&r));
+    assert_eq!(
+        r.json()["error"],
+        "A copy to this drive is waiting. Let it finish or press Stop on the Jobs page, then make it read-only."
+    );
+    let r = b.server.post(
+        "/api/files/jobs/stop",
+        &b.owner,
+        &json!({"id": id}).to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", text(&r));
+    assert_eq!(b.wait_end(id)["state"], "stopped");
+    let r = read_only();
+    assert_eq!(r.code, 200, "{}", text(&r));
+}
+
+fn upload_file(name: &str, size: usize) -> Value {
+    json!({"name": hex_of(name.as_bytes()), "size": size})
+}
+
+impl Bench {
+    /// An upload's Plan into `to` on the drive, pressed: the job's id.
+    fn start_upload(&self, files: Value, to: &str) -> i64 {
+        let r = self.plan(json!({"action": "upload", "to": on_drive(to), "files": files}));
+        assert_eq!(r.code, 200, "{}", text(&r));
+        let p = r.json();
+        assert_eq!(p["problem"], "", "{p}");
+        let run = self.server.post(
+            "/api/files/run",
+            &self.owner,
+            &json!({"id": p["id"], "confirm": p["button"], "shown": true}).to_string(),
+        );
+        assert_eq!(run.code, 200, "{}", text(&run));
+        p["id"].as_i64().unwrap()
+    }
+
+    /// One file of an upload; None when the program went away before it answered.
+    fn send(&self, job: i64, n: usize, body: &[u8]) -> Option<Reply> {
+        use std::io::{Read, Write};
+        let mut s = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        let host = self.server.host();
+        let head = format!(
+            "POST /api/files/upload?job={job}&n={n}&size={}&mtime=1700000000000 HTTP/1.1\r\n\
+             Connection: close\r\nHost: {host}\r\nOrigin: http://{host}\r\nX-TidyDrive: 1\r\n\
+             Cookie: {}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+            body.len(),
+            self.owner,
+            body.len()
+        );
+        s.write_all(head.as_bytes()).ok()?;
+        let _ = s.write_all(body);
+        let mut all = Vec::new();
+        let _ = s.read_to_end(&mut all);
+        let at = all.windows(4).position(|x| x == b"\r\n\r\n")?;
+        let head = String::from_utf8_lossy(&all[..at]).into_owned();
+        let code = head.split(' ').nth(1)?.parse().ok()?;
+        Some(Reply {
+            code,
+            head,
+            body: all[at + 4..].to_vec(),
+        })
+    }
+}
+
+/// (n) An upload into a folder of a drive (owner only, as every change on a drive): the bytes
+/// arrive on the drive, the job ends by its rule, History names the drive, and Undo sends what
+/// arrived to the drive's own Safe Bin; nothing of the Archive is touched.
+#[test]
+fn an_upload_to_a_drive_and_its_undo() {
+    let b = bench(&[], |_| {});
+    let (x, y) = (noise(80, 3000), noise(81, 4000));
+    let job = b.start_upload(
+        json!([upload_file("x.jpg", x.len()), upload_file("y.jpg", y.len())]),
+        "Cam",
+    );
+    for (n, data) in [(0usize, &x), (1, &y)] {
+        let r = b.send(job, n, data).expect("an answer");
+        assert_eq!(r.code, 200, "{}", text(&r));
+    }
+    let j = b.wait_end(job);
+    assert_eq!(j["state"], "done", "{j}");
+    assert_eq!(std::fs::read(b.drive.join("Cam/x.jpg")).unwrap(), x);
+    assert_eq!(std::fs::read(b.drive.join("Cam/y.jpg")).unwrap(), y);
+    assert!(!b.place.root().join("Cam").exists());
+    let line = b
+        .history()
+        .into_iter()
+        .find(|l| l["kind"] == "uploaded")
+        .unwrap();
+    assert!(
+        line["text"].as_str().unwrap().contains("on Test Drive"),
+        "{line}"
+    );
+    assert_eq!(line["detail"]["place"], format!("drive:{KEY}"));
+    let r = undo(&b, line["seq"].as_i64().unwrap());
+    assert_eq!(r.code, 200, "{}", text(&r));
+    if let Some(j) = r.json()["job"].as_i64() {
+        assert_eq!(b.wait_end(j)["state"], "done");
+    }
+    assert!(!b.drive.join("Cam/x.jpg").exists());
+    let in_bin = files_below(&b.drive.join(".tidydrive-safebin"));
+    assert!(
+        in_bin.iter().filter(|p| p.contains("/items/")).count() >= 2,
+        "{in_bin:?}"
+    );
+}
+
+/// (n; BT.1 5) The drive is pulled in the middle of an upload: the upload ends stopped with
+/// "The drive is gone"; the whole, checked file that arrived before stays and is in History
+/// with its Undo.
+#[test]
+fn an_upload_whose_drive_is_pulled_ends_stopped_with_the_drive_gone() {
+    let b = bench(&[], |_| {});
+    let (x, y) = (noise(80, 3000), noise(81, 4000));
+    let job = b.start_upload(
+        json!([upload_file("x.jpg", x.len()), upload_file("y.jpg", y.len())]),
+        "Cam",
+    );
+    let r = b.send(job, 0, &x).expect("an answer");
+    assert_eq!(r.code, 200, "{}", text(&r));
+    b.helper.set("state", json!("mounted-ro"));
+    // (The helper's answer may be up to 2 s old for a job's step.)
+    std::thread::sleep(Duration::from_millis(2100));
+    let r = b.send(job, 1, &y).expect("an answer");
+    assert_ne!(r.code, 200, "{}", text(&r));
+    let j = b.wait_end(job);
+    assert_eq!(j["state"], "stopped", "{j}");
+    let said = j["message"].as_str().unwrap();
+    assert!(said.contains("The drive is gone"), "{j}");
+    assert!(said.contains("uploaded 1 file"), "{j}");
+    assert_eq!(std::fs::read(b.drive.join("Cam/x.jpg")).unwrap(), x);
+    assert!(!b.drive.join("Cam/y.jpg").exists());
+    let line = b
+        .history()
+        .into_iter()
+        .find(|l| l["kind"] == "uploaded")
+        .unwrap();
+    assert_eq!(line["detail"]["files"], 1, "{line}");
+    assert_eq!(
+        line["detail"]["items"].as_array().unwrap().len(),
+        1,
+        "{line}"
+    );
+}
+
+/// Group 3 safety SHOULD 2 (BR), fixed where T8 touches upload's end: the program is stopped
+/// dead right after a file got its name and before that was written down. At the next start the
+/// file is whole, and it is in the upload's History line and its Undo. (Into a drive here; the
+/// same end serves the Archive.)
+#[test]
+fn a_file_named_just_before_a_kill_is_in_history_and_undo() {
+    let mut b = bench(
+        &[("TIDYDRIVE_FAILPOINT", "upload_named_file:1".into())],
+        |_| {},
+    );
+    let x = noise(80, 3000);
+    let job = b.start_upload(json!([upload_file("x.jpg", x.len())]), "Cam");
+    let _ = b.send(job, 0, &x);
+    b.env.retain(|(k, _)| *k != "TIDYDRIVE_FAILPOINT");
+    b.restart_after_crash();
+    b.allow_changes();
+    let j = b.wait_end(job);
+    assert_eq!(j["state"], "stopped", "{j}");
+    assert_eq!(std::fs::read(b.drive.join("Cam/x.jpg")).unwrap(), x);
+    let line = b
+        .history()
+        .into_iter()
+        .find(|l| l["kind"] == "uploaded")
+        .unwrap();
+    assert_eq!(line["detail"]["files"], 1, "{line}");
+    assert_eq!(line["undo"]["can"], true, "{line}");
+    let r = undo(&b, line["seq"].as_i64().unwrap());
+    assert_eq!(r.code, 200, "{}", text(&r));
+    if let Some(j) = r.json()["job"].as_i64() {
+        assert_eq!(b.wait_end(j)["state"], "done");
+    }
+    assert!(!b.drive.join("Cam/x.jpg").exists());
+}
+
+/// BT.1 3, for folders (the gap part 2 left): a part-folder a copy onto the drive was making when
+/// the program stopped dead stays while the drive is away (the job is stopped meanwhile, so it
+/// never takes it back itself) and is taken away at the next writable mount, empty and by its
+/// exact journaled name, on the drive's device; nothing at a final name is touched.
+#[test]
+fn a_part_folder_left_on_a_drive_goes_at_the_next_mount() {
+    let mut b = bench(&[("TIDYDRIVE_FAILPOINT", "copy_folder:1".into())], |_| {});
+    let plan = b
+        .plan(json!({"action": "copy", "things": [in_archive("Trip")], "to": on_drive("Cam")}))
+        .json();
+    let _ = b.server.post(
+        "/api/files/run",
+        &b.owner,
+        &json!({"id": plan["id"], "confirm": plan["button"]}).to_string(),
+    );
+    b.env.retain(|(k, _)| *k != "TIDYDRIVE_FAILPOINT");
+    b.helper.set("state", json!("mounted-ro"));
+    b.restart_after_crash();
+    let parts = |b: &Bench| -> Vec<String> {
+        std::fs::read_dir(b.drive.join("Cam"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".tidydrive-part"))
+            .collect()
+    };
+    assert_eq!(parts(&b).len(), 1, "the part-folder waits for the drive");
+    let jobs = b.server.get("/api/files/jobs", &b.owner).json();
+    let id = jobs["jobs"][0]["id"].as_i64().unwrap();
+    b.wait_job(id, |j| j["state"] == "waiting");
+    let r = b.server.post(
+        "/api/files/jobs/stop",
+        &b.owner,
+        &json!({"id": id}).to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", text(&r));
+    assert_eq!(b.wait_end(id)["state"], "stopped");
+    assert_eq!(
+        parts(&b).len(),
+        1,
+        "never taken away while the drive is not proven"
+    );
+    let r = b.allow_changes();
+    assert_eq!(r.code, 200, "{}", text(&r));
+    assert!(parts(&b).is_empty(), "{:?}", parts(&b));
+    assert!(b.drive.join("Cam").is_dir());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Planning, T8 part 4, question A: a job that waits for its drive is a `planned` row with
+// `result.away` and an expiry long past, so the older program (pkg-fbdd518) never runs it from
+// its worker or its start, and refuses to press it; this program reads it as waiting.
+
+fn db_of(b: &Bench) -> rusqlite::Connection {
+    rusqlite::Connection::open(b.place.dir.path().join("data/tidydrive.db")).unwrap()
+}
+
+fn raw_row(b: &Bench, id: i64) -> (String, i64, String) {
+    db_of(b)
+        .query_row(
+            "SELECT state,expires,result FROM file_jobs WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+}
+
+/// The checks of ruling A on a job waiting for its drive, then the drive back.
+fn waits_as_a_plan_past_its_hour(b: &Bench, id: i64) {
+    let job = b.wait_job(id, |j| j["state"] == "waiting");
+    assert!(
+        job["message"]
+            .as_str()
+            .unwrap()
+            .contains("The drive is gone. Waiting for Test Drive."),
+        "{job}"
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let (state, expires, result) = raw_row(b, id);
+    assert_eq!(state, "planned", "the row is a planned row");
+    assert!(expires < now - 3600, "its expiry is long past: {expires}");
+    assert!(result.contains("\"away\""), "{result}");
+    // The row names its drive (ruling A c; code review round 1 MUST 3): the busy check of a
+    // deploy or undo reads this name.
+    let away: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(away["away"]["name"], "Test Drive", "{result}");
+    // The older program clears Plans past their hour when it makes a Plan: this one stays.
+    let gone = db_of(b)
+        .execute(
+            "DELETE FROM file_jobs WHERE state='planned' AND expires<?1",
+            [now],
+        )
+        .unwrap();
+    assert_eq!(gone, 0, "the row was cleared");
+    assert_eq!(raw_row(b, id).0, "planned");
+    // A new Plan in this program does not clear it either.
+    let p = b.plan(
+        json!({"action": "copy", "things": [in_archive("Photos/a.jpg")], "to": in_archive("")}),
+    );
+    assert_eq!(p.code, 200, "{}", text(&p));
+    assert_eq!(raw_row(b, id).0, "planned");
+    // Pressing it as a Plan is refused, and changes nothing.
+    let before = raw_row(b, id);
+    let r = b.server.post(
+        "/api/files/run",
+        &b.owner,
+        &json!({"id": id, "confirm": job["button"]}).to_string(),
+    );
+    assert_ne!(r.code, 200, "{}", text(&r));
+    assert_eq!(raw_row(b, id), before);
+    let r = b.server.post(
+        "/api/cleanup/run",
+        &b.owner,
+        &json!({"plan": format!("drive-{id}"), "confirm": job["button"], "typed": "MOVE"})
+            .to_string(),
+    );
+    assert_ne!(r.code, 200, "{}", text(&r));
+    assert_eq!(raw_row(b, id), before);
+    // The Jobs list shows it, waiting.
+    let list = b.server.get("/api/files/jobs", &b.owner).json();
+    let row = list["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["id"] == id)
+        .cloned()
+        .expect("the waiting job is listed");
+    assert_eq!(row["state"], "waiting", "{row}");
+    // Eject asks, as for any job waiting for its drive.
+    let r = b.server.post(
+        "/api/drives/eject",
+        &b.owner,
+        &json!({"disk": b.disk()}).to_string(),
+    );
+    assert!(
+        r.json()["ask"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("is waiting. Eject anyway? The job keeps waiting."),
+        "{}",
+        text(&r)
+    );
+    // The drive back: the job goes on and ends done. (The fake helper answers "mounted for
+    // changes" at once, so the worker's look may let the job go on before the press: then
+    // Allow changes waits for it, rightly.)
+    let r = b.allow_changes();
+    assert!(
+        r.code == 200
+            || (text(&r).contains("from this drive is") || text(&r).contains("on this drive is"))
+                && b.job(id)["state"] != "waiting",
+        "{} {}",
+        text(&r),
+        b.job(id)
+    );
+    let job = b.wait_end(id);
+    assert_eq!(job["state"], "done", "{job}");
+}
+
+#[test]
+fn a_copy_waiting_for_its_drive_is_a_plan_past_its_hour() {
+    let b = bench(&[("TIDYDRIVE_SLOW", "drive_locked:400".into())], |_| {});
+    let id =
+        b.start(json!({"action": "copy", "things": [in_archive("Trip")], "to": on_drive("Cam")}));
+    b.wait_job(id, |j| j["doneFiles"].as_i64().unwrap_or(0) >= 1);
+    b.helper.set("state", json!("mounted-ro"));
+    waits_as_a_plan_past_its_hour(&b, id);
+    for i in 0..8 {
+        assert_eq!(
+            std::fs::read(b.drive.join(format!("Cam/Trip/{i}.jpg"))).unwrap(),
+            noise(10 + i, 3000)
+        );
+    }
+}
+
+#[test]
+fn a_move_waiting_for_its_drive_is_a_plan_past_its_hour() {
+    let b = bench(&[("TIDYDRIVE_SLOW", "across_bin:3500".into())], |d| {
+        put_on(d, "Cam/x.jpg", &noise(70, 5000));
+    });
+    let id = b.start(
+        json!({"action": "move", "things": [on_drive("Cam/x.jpg")], "to": in_archive("Photos")}),
+    );
+    b.wait_job(id, |j| j["step"] == "bin");
+    b.helper.set("state", json!("mounted-ro"));
+    waits_as_a_plan_past_its_hour(&b, id);
+    assert!(!b.drive.join("Cam/x.jpg").exists());
+    assert_eq!(
+        std::fs::read(b.place.root().join("Photos/x.jpg")).unwrap(),
+        noise(70, 5000)
+    );
+}
+
+#[test]
+fn a_delete_waiting_for_its_drive_is_a_plan_past_its_hour() {
+    let b = bench(&[("TIDYDRIVE_SLOW", "drive_bin_move:3000".into())], |d| {
+        put_on(d, "Cam/a.jpg", b"aaaa");
+        put_on(d, "Cam/b.jpg", b"bbbb");
+    });
+    let plan = b
+        .server
+        .post(
+            "/api/cleanup/plan",
+            &b.owner,
+            &json!({"ask": {"kind": "things", "things": [on_drive("Cam/a.jpg"), on_drive("Cam/b.jpg")]}, "days": 30})
+                .to_string(),
+        )
+        .json();
+    let r = b.server.post(
+        "/api/cleanup/run",
+        &b.owner,
+        &json!({"plan": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", text(&r));
+    let id = r.json()["job"].as_i64().unwrap();
+    b.wait_job(id, |j| j["step"] == "bin");
+    std::thread::sleep(Duration::from_millis(700));
+    b.helper.set("state", json!("mounted-ro"));
+    waits_as_a_plan_past_its_hour(&b, id);
+    assert!(!b.drive.join("Cam/a.jpg").exists());
+    assert!(!b.drive.join("Cam/b.jpg").exists());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Planning, T8 part 4, question B: a read or write error (EIO) on a drive that is still listed:
+// one probe again; when it passes the job goes on once; when the probe fails or the error comes
+// again the job ends stopped (never waiting), in words, and what was finished stays, in History
+// and its Undo. (The real error: scripts/test-drive-changes.sh, a device-mapper "error" table
+// switched in mid-read and mid-write over a loop image.)
+
+const IO_WORDS: &str =
+    "The drive gave read or write errors. Finished files are kept; check the drive.";
+
+fn part_files_below(dir: &Path) -> Vec<String> {
+    files_below(dir)
+        .into_iter()
+        .filter(|n| n.contains(".tidydrive-part"))
+        .collect()
+}
+
+#[test]
+fn one_write_error_on_a_drive_probes_it_again_and_the_copy_goes_on() {
+    let b = bench(
+        &[("TIDYDRIVE_FAILSTEP", "files_write_eio:3".into())],
+        |_| {},
+    );
+    let id =
+        b.start(json!({"action": "copy", "things": [in_archive("Trip")], "to": on_drive("Cam")}));
+    let job = b.wait_end(id);
+    assert_eq!(job["state"], "done", "{job}");
+    for i in 0..8 {
+        assert_eq!(
+            std::fs::read(b.drive.join(format!("Cam/Trip/{i}.jpg"))).unwrap(),
+            noise(10 + i, 3000)
+        );
+    }
+    assert!(part_files_below(&b.drive).is_empty());
+    // The error was heard (the job's journal), not missed.
+    let journal =
+        std::fs::read_to_string(b.place.dir.path().join(format!("data/jobs/{id}.log"))).unwrap();
+    assert!(journal.contains("\"io_error\""), "{journal}");
+}
+
+#[test]
+fn write_errors_that_come_again_stop_the_copy_in_words() {
+    let b = bench(
+        &[("TIDYDRIVE_FAILSTEP", "files_write_eio:3+".into())],
+        |_| {},
+    );
+    let id =
+        b.start(json!({"action": "copy", "things": [in_archive("Trip")], "to": on_drive("Cam")}));
+    let job = b.wait_end(id);
+    assert_eq!(job["state"], "stopped", "{job}");
+    assert!(job["message"].as_str().unwrap().contains(IO_WORDS), "{job}");
+    // The finished files stay, whole, in History with their Undo.
+    let made: Vec<String> = files_below(&b.drive.join("Cam/Trip"))
+        .into_iter()
+        .filter(|n| !n.contains(".tidydrive-part"))
+        .collect();
+    assert_eq!(made.len(), 2, "{made:?}");
+    for i in 0..2 {
+        assert_eq!(
+            std::fs::read(b.drive.join(format!("Cam/Trip/{i}.jpg"))).unwrap(),
+            noise(10 + i, 3000)
+        );
+    }
+    let line = b
+        .history()
+        .into_iter()
+        .find(|l| l["kind"] == "copied_to")
+        .expect("a History line for what was copied");
+    assert_eq!(line["detail"]["partly"], true, "{line}");
+    assert_eq!(job["canUndo"], true, "{job}");
+    assert!(part_files_below(&b.drive).is_empty());
+}
+
+#[test]
+fn a_drive_that_fails_its_probe_after_an_error_stops_the_job() {
+    // The hook fails only the probe made again after the error (not "the 2nd probe" by
+    // number), so this runs the same with and without a unique mount id (code review round 2
+    // SHOULD R2-1, made a MUST of round 2 by planning).
+    let b = bench(
+        &[(
+            "TIDYDRIVE_FAILSTEP",
+            "files_write_eio:3,drive_probe_again_fail:1+".into(),
+        )],
+        |_| {},
+    );
+    let id =
+        b.start(json!({"action": "copy", "things": [in_archive("Trip")], "to": on_drive("Cam")}));
+    let job = b.wait_end(id);
+    assert_eq!(job["state"], "stopped", "{job}");
+    assert!(job["message"].as_str().unwrap().contains(IO_WORDS), "{job}");
+    let changes = || {
+        let drives = b.server.get("/api/drives", &b.owner).json();
+        drives["drives"][0]["parts"][0]["changes"].clone()
+    };
+    assert_eq!(changes(), "unsafe");
+    // The drive stays unsafe until the owner allows changes again: a later change of the drive
+    // never runs on a passing probe alone (DEPLOY-t8-lines.md).
+    let r = b.server.post(
+        "/api/safebin/empty",
+        &b.owner,
+        &json!({"place": format!("bin:{KEY}"), "typed": "delete for good"}).to_string(),
+    );
+    assert_ne!(r.code, 200, "{}", text(&r));
+    assert!(
+        text(&r).contains("cannot be changed safely"),
+        "{}",
+        text(&r)
+    );
+    assert_eq!(changes(), "unsafe");
+    let r =
+        b.plan(json!({"action": "copy", "things": [in_archive("Photos")], "to": on_drive("Cam")}));
+    assert!(
+        text(&r).contains("cannot be changed safely"),
+        "{}",
+        text(&r)
+    );
+    assert!(!b.drive.join("Cam/Photos").exists());
+    assert_eq!(changes(), "unsafe");
+    // Allow changes again: a new probe, which passes, and the drive can be changed.
+    let r = b.allow_changes();
+    assert_eq!(r.code, 200, "{}", text(&r));
+    assert_eq!(changes(), "ok");
+    let id =
+        b.start(json!({"action": "copy", "things": [in_archive("Photos")], "to": on_drive("Cam")}));
+    assert_eq!(b.wait_end(id)["state"], "done");
+    assert!(b.drive.join("Cam/Photos/a.jpg").exists());
+}
+
+#[test]
+fn read_errors_on_a_drive_stop_a_move_from_it_and_leave_the_originals() {
+    let b = bench(&[("TIDYDRIVE_FAILSTEP", "files_read_eio:2+".into())], |d| {
+        for i in 0..4 {
+            put_on(d, &format!("Cam/r{i}.jpg"), &noise(80 + i, 4000));
+        }
+    });
+    let things: Vec<Value> = (0..4).map(|i| on_drive(&format!("Cam/r{i}.jpg"))).collect();
+    let id = b.start(json!({"action": "move", "things": things, "to": in_archive("Photos")}));
+    let job = b.wait_end(id);
+    assert_eq!(job["state"], "stopped", "{job}");
+    assert!(job["message"].as_str().unwrap().contains(IO_WORDS), "{job}");
+    // Nothing was taken from the drive by a move that did not get to its Safe Bin step.
+    for i in 0..4 {
+        assert_eq!(
+            std::fs::read(b.drive.join(format!("Cam/r{i}.jpg"))).unwrap(),
+            noise(80 + i, 4000)
+        );
+    }
+    assert!(part_files_below(&b.place.root()).is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Panel round 1 (group 4, T8).
+
+impl Bench {
+    /// Plan and press a delete of these drive paths; the job's id.
+    fn drive_delete(&self, paths: &[&str]) -> i64 {
+        let things: Vec<Value> = paths.iter().map(|p| on_drive(p)).collect();
+        let plan = self.server.post(
+            "/api/cleanup/plan",
+            &self.owner,
+            &json!({"ask": {"kind": "things", "things": things}, "days": 30}).to_string(),
+        );
+        assert_eq!(plan.code, 200, "{}", text(&plan));
+        let plan = plan.json();
+        let r = self.server.post(
+            "/api/cleanup/run",
+            &self.owner,
+            &json!({"plan": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
+        );
+        assert_eq!(r.code, 200, "{}", text(&r));
+        r.json()["job"].as_i64().unwrap()
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(&self.server.log).unwrap_or_default()
+    }
+
+    fn journal(&self, id: i64) -> String {
+        std::fs::read_to_string(self.place.dir.path().join(format!("data/jobs/{id}.log")))
+            .unwrap_or_default()
+    }
+
+    fn wait_journal(&self, id: i64, word: &str) {
+        let end = Instant::now() + Duration::from_secs(30);
+        while !self.journal(id).contains(word) {
+            assert!(Instant::now() < end, "no {word} in the journal of job {id}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn lines_of_job(&self, kind: &str, id: i64) -> Vec<Value> {
+        self.history()
+            .into_iter()
+            .filter(|l| l["kind"] == kind && l["detail"]["job"] == id)
+            .collect()
+    }
+}
+
+const LOCK_HELD_CALL: &str = "a drive helper call was made with a drive's lock held";
+
+/// Code review round 1 MUST 1 (brief 18 g): the drive helper is never asked while a drive's
+/// lock is held: not by the probe made again after a write error, not by a job's file, not by
+/// an instant change, a delete step or Empty. A test build says so in its log when it is.
+#[test]
+fn no_helper_call_is_made_with_a_drive_lock_held() {
+    let b = bench(&[("TIDYDRIVE_FAILSTEP", "files_write_eio:3".into())], |d| {
+        put_on(d, "Cam/a.jpg", b"aaaa");
+        put_on(d, "Cam/b.jpg", b"bbbb");
+    });
+    // A write error: the drive is probed again (`probe_again`), and the copy goes on.
+    let id =
+        b.start(json!({"action": "copy", "things": [in_archive("Trip")], "to": on_drive("Cam")}));
+    assert_eq!(b.wait_end(id)["state"], "done");
+    // Answers kept by the program go stale meanwhile: each change asks afresh.
+    std::thread::sleep(Duration::from_millis(2100));
+    let r = b.plan(json!({"action": "new_folder", "to": on_drive(""), "name": hex_of(b"New")}));
+    let p = r.json();
+    let r = b.server.post(
+        "/api/files/run",
+        &b.owner,
+        &json!({"id": p["id"], "confirm": p["button"]}).to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", text(&r));
+    std::thread::sleep(Duration::from_millis(2100));
+    let del = b.drive_delete(&["Cam/a.jpg", "Cam/b.jpg"]);
+    assert_eq!(b.wait_end(del)["state"], "done");
+    let r = b.server.post(
+        "/api/safebin/empty",
+        &b.owner,
+        &json!({"place": format!("bin:{KEY}"), "typed": "delete for good"}).to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", text(&r));
+    let log = b.log();
+    assert!(log.contains("drive probed again after an error"), "{log}");
+    assert!(!log.contains(LOCK_HELD_CALL), "{log}");
+}
+
+/// Code review round 1 MUST 2 = safety S4 (ruling B): a read or write error of a drive that is
+/// still listed, in a delete's Safe Bin step, keeps its errno: one probe again, then the job
+/// ends stopped in the ruled words, saying what went; never "The drive is gone".
+#[test]
+fn a_read_error_in_a_drive_bin_step_stops_the_delete_in_words() {
+    let b = bench(&[("TIDYDRIVE_FAILSTEP", "drive_bin_eio:2+".into())], |d| {
+        put_on(d, "Cam/a.jpg", b"aaaa");
+        put_on(d, "Cam/b.jpg", b"bbbb");
+    });
+    let id = b.drive_delete(&["Cam/a.jpg", "Cam/b.jpg"]);
+    let job = b.wait_end(id);
+    assert_eq!(job["state"], "stopped", "{job}");
+    let said = job["message"].as_str().unwrap();
+    assert!(said.contains(IO_WORDS), "{job}");
+    assert!(said.contains("1 of 2 things"), "{job}");
+    assert!(!said.contains("gone"), "{job}");
+    assert_eq!(b.lines_of_job("moved", id).len(), 1);
+    assert!(!b.drive.join("Cam/a.jpg").exists());
+    assert!(b.drive.join("Cam/b.jpg").exists());
+    assert!(b.journal(id).contains("\"io_error\""));
+}
+
+/// The same for a move from the drive, at its check step and at its Safe Bin step: stopped in
+/// the ruled words, every original still on the drive or in its Safe Bin, nothing lost.
+#[test]
+fn read_errors_at_the_check_or_bin_step_of_a_move_from_a_drive_stop_it_in_words() {
+    for hook in ["across_check_eio:1+", "drive_bin_eio:1+"] {
+        let b = bench(&[("TIDYDRIVE_FAILSTEP", hook.into())], |d| {
+            put_on(d, "Cam/x.jpg", &noise(70, 5000));
+            put_on(d, "Cam/y.jpg", &noise(71, 5000));
+        });
+        let id = b.start(json!({"action": "move",
+            "things": [on_drive("Cam/x.jpg"), on_drive("Cam/y.jpg")], "to": in_archive("Photos")}));
+        let job = b.wait_end(id);
+        assert_eq!(job["state"], "stopped", "{hook}: {job}");
+        assert!(
+            job["message"].as_str().unwrap().contains(IO_WORDS),
+            "{hook}: {job}"
+        );
+        assert!(b.drive.join("Cam/x.jpg").exists(), "{hook}");
+        assert!(b.drive.join("Cam/y.jpg").exists(), "{hook}");
+        assert_eq!(
+            std::fs::read(b.place.root().join("Photos/x.jpg")).unwrap(),
+            noise(70, 5000)
+        );
+    }
+}
+
+/// Code review round 1 MUST 4 (P5-2): the main History line of a whole delete on a drive is
+/// keyed by its job: a stop of the program between the line and its journal line leaves one
+/// line after the next start, not two.
+#[test]
+fn a_drive_delete_stopped_between_its_line_and_its_journal_has_one_line() {
+    let mut b = bench(
+        &[("TIDYDRIVE_FAILPOINT", "drive_line_between:1".into())],
+        |d| {
+            put_on(d, "Cam/a.jpg", b"aaaa");
+            put_on(d, "Cam/b.jpg", b"bbbb");
+        },
+    );
+    let id = b.drive_delete(&["Cam/a.jpg", "Cam/b.jpg"]);
+    b.restart_after_crash();
+    let job = b.wait_end(id);
+    assert_eq!(job["state"], "done", "{job}");
+    let lines = b.lines_of_job("moved", id);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0]["text"].as_str().unwrap().contains("moved 2 files"),
+        "{lines:?}"
+    );
+}
+
+/// Security review round 1 MUST 1 (ruling S(ii), AE MUST 2): a drive is in sight of family, so
+/// a hidden Archive thing copied or moved onto it leaves hiding: said, through the dialog. A
+/// Move of a folder that is (or holds) a hidden one is refused at the Plan, before any copy.
+/// A drive folder whose path is the same as an Archive hidden folder is never taken as hidden.
+#[test]
+fn a_hidden_folder_going_to_a_drive_is_said_or_refused() {
+    let b = bench_root("exfat", "hidden_prefixes=['Owner/Private']", &[], |d| {
+        put_on(d, "Owner/Private/d.txt", b"dddd")
+    });
+    b.place.put("Owner/Private/a.txt", b"aaaa");
+    b.place.put("Owner/Open/o.txt", b"oooo");
+    b.server.scan(&b.owner);
+    let leaves = "Family and viewers will see it there";
+    for (what, thing) in [
+        ("copy", "Owner/Private/a.txt"),
+        ("copy", "Owner"),
+        ("move", "Owner/Private/a.txt"),
+    ] {
+        let r =
+            b.plan(json!({"action": what, "things": [in_archive(thing)], "to": on_drive("Cam")}));
+        assert_eq!(r.code, 200, "{what} {thing}: {}", text(&r));
+        let p = r.json();
+        assert!(text(&r).contains(leaves), "{what} {thing}: {p}");
+        assert_eq!(p["needsDialog"], true, "{what} {thing}: {p}");
+    }
+    // A Move of the hidden folder itself, or of one that holds it: refused at the Plan.
+    for thing in ["Owner/Private", "Owner"] {
+        let r =
+            b.plan(json!({"action": "move", "things": [in_archive(thing)], "to": on_drive("Cam")}));
+        let said = text(&r);
+        assert!(
+            r.code != 200 || !r.json()["problem"].as_str().unwrap_or("").is_empty(),
+            "{thing}: {said}"
+        );
+        assert!(said.contains("hidden from family"), "{thing}: {said}");
+    }
+    assert!(!b.drive.join("Cam/Private").exists());
+    assert!(!b.drive.join("Cam/Owner").exists());
+    // A drive folder named like the hidden one, moved into the Archive: no such line.
+    let r = b.plan(json!({"action": "move", "things": [on_drive("Owner/Private")], "to": in_archive("Photos")}));
+    assert_eq!(r.code, 200, "{}", text(&r));
+    assert!(!text(&r).contains(leaves), "{}", text(&r));
+    assert!(
+        r.json()["problem"].as_str().unwrap_or("").is_empty(),
+        "{}",
+        text(&r)
+    );
+}
+
+/// Safety review round 1 MUST 1 (M7): a move from a drive never sends to its Safe Bin an
+/// original that changed while the drive was away: after the wait each original left is
+/// checked against its copy again; one that changed stays on the drive, and the words say so.
+#[test]
+fn an_original_changed_while_the_drive_was_away_stays_on_the_drive() {
+    let b = bench(&[("TIDYDRIVE_SLOW", "across_bin_item:3500".into())], |d| {
+        for i in 0..3 {
+            put_on(d, &format!("Cam/m{i}.jpg"), &noise(90 + i, 4000));
+        }
+    });
+    let things: Vec<Value> = (0..3).map(|i| on_drive(&format!("Cam/m{i}.jpg"))).collect();
+    let id = b.start(json!({"action": "move", "things": things, "to": in_archive("Photos")}));
+    b.wait_journal(id, "across_done");
+    b.helper.set("state", json!("mounted-ro"));
+    b.wait_job(id, |j| j["state"] == "waiting");
+    // Rewritten on another computer while it was away: other bytes, the same size.
+    std::fs::write(b.drive.join("Cam/m2.jpg"), noise(99, 4000)).unwrap();
+    let r = b.allow_changes();
+    assert!(r.code == 200 || r.code == 409, "{}", text(&r));
+    let job = b.wait_end(id);
+    assert_eq!(job["state"], "done", "{job}");
+    assert_eq!(
+        std::fs::read(b.drive.join("Cam/m2.jpg")).unwrap(),
+        noise(99, 4000),
+        "the changed original is still on the drive"
+    );
+    assert!(!b.drive.join("Cam/m0.jpg").exists());
+    let line = moved_across(&b);
+    let t = line["text"].as_str().unwrap();
+    assert!(t.contains("m2.jpg") && t.contains("stayed"), "{t}");
+    assert_eq!(
+        line["detail"]["binned"].as_array().unwrap().len(),
+        2,
+        "{line}"
+    );
+}
+
+/// Safety review round 1 SHOULD 3: a delete on a drive that waited for it leaves a file that is
+/// no longer as the Plan showed it (changed on another computer meanwhile), and says so.
+#[test]
+fn a_file_changed_while_a_delete_waited_stays_on_the_drive() {
+    let b = bench(&[("TIDYDRIVE_SLOW", "drive_bin_move:3000".into())], |d| {
+        put_on(d, "Cam/a.jpg", b"aaaa");
+        put_on(d, "Cam/b.jpg", b"bbbb");
+    });
+    let id = b.drive_delete(&["Cam/a.jpg", "Cam/b.jpg"]);
+    b.wait_job(id, |j| j["step"] == "bin");
+    std::thread::sleep(Duration::from_millis(700));
+    b.helper.set("state", json!("mounted-ro"));
+    b.wait_job(id, |j| j["state"] == "waiting");
+    std::fs::write(b.drive.join("Cam/b.jpg"), b"bbbbbbbb").unwrap();
+    let r = b.allow_changes();
+    assert!(r.code == 200 || r.code == 409, "{}", text(&r));
+    let job = b.wait_end(id);
+    assert_eq!(job["state"], "done", "{job}");
+    assert_eq!(
+        std::fs::read(b.drive.join("Cam/b.jpg")).unwrap(),
+        b"bbbbbbbb"
+    );
+    assert!(!b.drive.join("Cam/a.jpg").exists());
+    let t = b.lines_of_job("moved", id)[0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(t.contains("1 thing stayed"), "{t}");
+}
+
+/// Safety review round 1 MUST 2 (BT.1 3, 10): without a unique mount id a delete on a drive
+/// probes once, at its start, not once per thing.
+#[test]
+fn a_delete_on_a_drive_probes_once_without_a_mount_id() {
+    let b = bench(&[("TIDYDRIVE_NO_MOUNT_ID", "1".into())], |d| {
+        for i in 0..6 {
+            put_on(d, &format!("Cam/p{i}.jpg"), b"pppp");
+        }
+    });
+    let paths: Vec<String> = (0..6).map(|i| format!("Cam/p{i}.jpg")).collect();
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let probes = |log: String| {
+        log.lines()
+            .filter(|l| l.contains("\"message\":\"drive probe\""))
+            .count()
+    };
+    let before = probes(b.log());
+    let id = b.drive_delete(&refs);
+    assert_eq!(b.wait_end(id)["state"], "done");
+    assert_eq!(probes(b.log()) - before, 1, "{}", b.log());
+}
+
+/// Safety review round 1 MUST 2 (BT.1 3): a part-file of an upload still arriving is never
+/// swept, also where each hold of the drive's lock probes again: every file arrives.
+#[test]
+fn an_upload_to_a_drive_keeps_every_file_without_a_mount_id() {
+    let b = bench(&[("TIDYDRIVE_NO_MOUNT_ID", "1".into())], |_| {});
+    let job = b.start_upload(
+        json!([
+            upload_file("u0.jpg", 3000),
+            upload_file("u1.jpg", 3000),
+            upload_file("u2.jpg", 3000)
+        ]),
+        "Cam",
+    );
+    for i in 0..3 {
+        let r = b
+            .send(job, i, &noise(40 + i as u64, 3000))
+            .expect("an answer");
+        assert_eq!(r.code, 200, "{}", text(&r));
+    }
+    let end = b.wait_end(job);
+    assert_eq!(end["state"], "done", "{end}");
+    for i in 0..3 {
+        assert_eq!(
+            std::fs::read(b.drive.join(format!("Cam/u{i}.jpg"))).unwrap(),
+            noise(40 + i as u64, 3000)
+        );
+    }
+    assert!(
+        !b.log()
+            .contains("part-files left on the drive were removed"),
+        "{}",
+        b.log()
+    );
+}
+
+/// UI review round 1 MUST 2: a copy Plan to a drive says the drive's real free space, less what
+/// is always kept free on it, and "enough" by it; never "0 bytes".
+#[test]
+fn a_copy_plan_to_a_drive_says_the_drives_free_space() {
+    let b = bench(&[], |_| {});
+    let p = b
+        .plan(json!({"action": "copy", "things": [in_archive("Photos/a.jpg")], "to": on_drive("Cam")}))
+        .json();
+    let free = p["free"].as_i64().expect("the drive's free space");
+    assert!(free > 0, "{p}");
+    assert_eq!(p["enough"], true, "{p}");
+}
+
+/// Safety review round 1 SHOULD 5: Undo of a move from a drive that puts back some originals
+/// and meets a name taken meanwhile says it was undone in part, never "Nothing was changed".
+#[test]
+fn undo_of_a_move_from_a_drive_with_a_name_taken_is_undone_in_part() {
+    let b = bench(&[], |d| {
+        put_on(d, "Cam/x.jpg", &noise(70, 5000));
+        put_on(d, "Cam/y.jpg", &noise(71, 5000));
+    });
+    let id = b.start(json!({"action": "move",
+        "things": [on_drive("Cam/x.jpg"), on_drive("Cam/y.jpg")], "to": in_archive("Photos")}));
+    assert_eq!(b.wait_end(id)["state"], "done");
+    put_on(&b.drive, "Cam/y.jpg", b"someone else's");
+    let line = moved_across(&b);
+    let r = undo(&b, line["seq"].as_i64().unwrap());
+    assert_eq!(r.code, 200, "{}", text(&r));
+    let said = text(&r);
+    assert!(said.contains("Undone in part"), "{said}");
+    assert!(!said.contains("Nothing was changed"), "{said}");
+    assert_eq!(
+        std::fs::read(b.drive.join("Cam/x.jpg")).unwrap(),
+        noise(70, 5000)
+    );
+    assert_eq!(
+        std::fs::read(b.drive.join("Cam/y.jpg")).unwrap(),
+        b"someone else's"
+    );
+    assert!(b.place.root().join("Photos/x.jpg").exists());
+    assert!(b.place.root().join("Photos/y.jpg").exists());
+}
+
+/// Security review round 1 SHOULD 3 (BT.1 7): when the last item of a batch on a drive goes,
+/// only what TidyDrive made goes with it: a file someone put in the batch folder stays, and so
+/// does the folder.
+#[test]
+fn a_stray_file_in_a_drive_bin_batch_stays_when_its_items_go() {
+    let b = bench(&[], |d| put_on(d, "Cam/a.jpg", b"aaaa"));
+    assert_eq!(b.wait_end(b.drive_delete(&["Cam/a.jpg"]))["state"], "done");
+    let page = b.server.get("/api/safebin", &b.owner).json();
+    let row = page["drives"][0]["rows"][0].clone();
+    let batch = row["batch"].as_str().expect("a drive bin row").to_string();
+    let folder = b.drive.join(".tidydrive-safebin").join(&batch);
+    std::fs::write(folder.join("notes.txt"), b"mine").unwrap();
+    let r = b.server.post(
+        "/api/safebin/delete-now",
+        &b.owner,
+        &json!({"batch": batch, "n": row["n"], "place": format!("bin:{KEY}"),
+                "typed": "delete for good"})
+        .to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", text(&r));
+    assert_eq!(std::fs::read(folder.join("notes.txt")).unwrap(), b"mine");
+    assert!(!folder.join("items").exists());
+}
+
+/// Code review round 1 SHOULD 3 (ruling B): an upload to a drive that is still listed, whose
+/// writes fail: one probe again, then the upload ends stopped in the ruled words, not with
+/// every later file left out one by one.
+#[test]
+fn write_errors_under_an_upload_to_a_drive_stop_it_in_words() {
+    let b = bench(
+        &[("TIDYDRIVE_FAILSTEP", "upload_write_eio:1+".into())],
+        |_| {},
+    );
+    let job = b.start_upload(
+        json!([
+            upload_file("w0.jpg", 3000),
+            upload_file("w1.jpg", 3000),
+            upload_file("w2.jpg", 3000)
+        ]),
+        "Cam",
+    );
+    for i in 0..3 {
+        let _ = b.send(job, i, &noise(50 + i as u64, 3000));
+    }
+    let end = b.wait_end(job);
+    assert_eq!(end["state"], "stopped", "{end}");
+    assert!(
+        end["message"].as_str().unwrap().contains(
+            "The drive gave read or write errors. Finished files are kept; check the drive"
+        ),
+        "{end}"
+    );
+    assert!(b.log().contains("drive probed again after an error"));
+    assert!(part_files_below(&b.drive).is_empty());
+}
+
+/// Code review round 1 SHOULD 6 (list d): the older program's end-of-job sweep writes a
+/// `parts_swept` line into a drive job's journal (it looks under the Archive and removes
+/// nothing). That line never stops the drive's own sweep at its next writable mount.
+#[test]
+fn an_older_parts_swept_line_never_keeps_a_part_folder_on_a_drive() {
+    let mut b = bench(&[("TIDYDRIVE_FAILPOINT", "copy_folder:1".into())], |_| {});
+    let plan = b
+        .plan(json!({"action": "copy", "things": [in_archive("Trip")], "to": on_drive("Cam")}))
+        .json();
+    let _ = b.server.post(
+        "/api/files/run",
+        &b.owner,
+        &json!({"id": plan["id"], "confirm": plan["button"]}).to_string(),
+    );
+    b.env.retain(|(k, _)| *k != "TIDYDRIVE_FAILPOINT");
+    b.helper.set("state", json!("mounted-ro"));
+    b.restart_after_crash();
+    let parts = |b: &Bench| -> usize {
+        std::fs::read_dir(b.drive.join("Cam"))
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".tidydrive-part")
+            })
+            .count()
+    };
+    assert_eq!(parts(&b), 1);
+    let jobs = b.server.get("/api/files/jobs", &b.owner).json();
+    let id = jobs["jobs"][0]["id"].as_i64().unwrap();
+    b.wait_job(id, |j| j["state"] == "waiting");
+    let r = b.server.post(
+        "/api/files/jobs/stop",
+        &b.owner,
+        &json!({"id": id}).to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", text(&r));
+    assert_eq!(b.wait_end(id)["state"], "stopped");
+    // The line the older program writes at a job's end, as it writes it.
+    use std::io::Write as _;
+    let mut j = std::fs::OpenOptions::new()
+        .append(true)
+        .open(b.place.dir.path().join(format!("data/jobs/{id}.log")))
+        .unwrap();
+    writeln!(j, "{}", json!({"at": 1_797_000_000i64, "parts_swept": 0})).unwrap();
+    drop(j);
+    assert!(b.journal(id).contains("parts_swept"));
+    let r = b.allow_changes();
+    assert_eq!(r.code, 200, "{}", text(&r));
+    assert_eq!(parts(&b), 0);
+}
+
+/// UI review round 1 MUST 2: a copy to a drive with room on it is never refused by the
+/// Archive's own rule (1 GiB kept free); one that does not fit says so with the drive's
+/// numbers. (The drive here, by the test hooks: 500,000 bytes free of 1,000,000; 50,000 kept.)
+#[test]
+fn a_copy_to_a_drive_is_judged_by_the_drives_own_room() {
+    let b = bench(
+        &[
+            ("TIDYDRIVE_FAKE_FREE", "500000".into()),
+            ("TIDYDRIVE_FAKE_SIZE", "1000000".into()),
+        ],
+        |_| {},
+    );
+    let fits = b
+        .plan(json!({"action": "copy", "things": [in_archive("Photos/a.jpg")], "to": on_drive("Cam")}))
+        .json();
+    assert_eq!(fits["enough"], true, "{fits}");
+    assert_eq!(fits["problem"], "", "{fits}");
+    b.place.put("Big/big.bin", &noise(5, 600_000));
+    b.server.scan(&b.owner);
+    let big = b
+        .plan(
+            json!({"action": "copy", "things": [in_archive("Big/big.bin")], "to": on_drive("Cam")}),
+        )
+        .json();
+    assert_eq!(big["enough"], false, "{big}");
+    assert!(
+        big["problem"]
+            .as_str()
+            .unwrap()
+            .starts_with("There is not enough free space on the drive"),
+        "{big}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Panel round 2 (group 4, T8).
+
+/// Safety review round 2 MUST R2-1: a move from a drive that stops in the middle of its Safe
+/// Bin step (ruling B: a read error, the probe again, the error again) says what went: History
+/// names the original now in the drive's own Safe Bin and keeps its batch, and its Undo puts
+/// that original back before the copies go to the Archive's Safe Bin.
+#[test]
+fn a_move_from_a_drive_cut_in_its_bin_step_says_what_went_and_undo_puts_it_back_first() {
+    let b = bench(&[("TIDYDRIVE_FAILSTEP", "drive_bin_eio:2+".into())], |d| {
+        for i in 0..3 {
+            put_on(d, &format!("Cam/m{i}.jpg"), &noise(90 + i, 4000));
+        }
+    });
+    let things: Vec<Value> = (0..3).map(|i| on_drive(&format!("Cam/m{i}.jpg"))).collect();
+    let id = b.start(json!({"action": "move", "things": things, "to": in_archive("Photos")}));
+    let job = b.wait_end(id);
+    assert_eq!(job["state"], "stopped", "{job}");
+    let said = job["message"].as_str().unwrap();
+    assert!(said.contains(IO_WORDS), "{job}");
+    assert!(!said.contains("gone"), "{job}");
+    // The first original went into the drive's Safe Bin; the other two stayed.
+    assert!(!b.drive.join("Cam/m0.jpg").exists());
+    assert!(b.drive.join("Cam/m1.jpg").exists());
+    assert!(b.drive.join("Cam/m2.jpg").exists());
+    let line = moved_across(&b);
+    let words = line["text"].as_str().unwrap();
+    assert!(
+        words.contains("The originals of 1 thing are in the drive's own Safe Bin"),
+        "{words}"
+    );
+    assert!(words.contains("the rest stayed where they were"), "{words}");
+    assert!(
+        !words.contains("The originals stayed where they were"),
+        "{words}"
+    );
+    assert!(words.contains(IO_WORDS), "{words}");
+    assert_eq!(job["message"].as_str().unwrap(), words);
+    let batch = line["detail"]["batch"].as_str().unwrap_or("").to_string();
+    assert!(!batch.is_empty(), "{line}");
+    assert_eq!(line["detail"]["binPlace"], format!("bin:{KEY}"), "{line}");
+    assert_eq!(
+        line["detail"]["binned"],
+        json!([hex_of(b"Cam/m0.jpg")]),
+        "{line}"
+    );
+    // The drive's Safe Bin holds that one original, in that batch.
+    let page = b.server.get("/api/safebin", &b.owner).json();
+    assert_eq!(page["drives"][0]["items"], 1, "{page}");
+    assert_eq!(page["drives"][0]["rows"][0]["batch"], batch, "{page}");
+    // Undo: the original back first, then the copies to the Archive's Safe Bin.
+    let seq = line["seq"].as_i64().unwrap();
+    let before = b
+        .history()
+        .iter()
+        .filter_map(|l| l["seq"].as_i64())
+        .max()
+        .unwrap();
+    let r = undo(&b, seq);
+    assert_eq!(r.code, 200, "{}", text(&r));
+    assert!(text(&r).contains("The originals are back"), "{}", text(&r));
+    for i in 0..3 {
+        assert_eq!(
+            std::fs::read(b.drive.join(format!("Cam/m{i}.jpg"))).unwrap(),
+            noise(90 + i, 4000)
+        );
+        assert!(!b.place.root().join(format!("Photos/m{i}.jpg")).exists());
+    }
+    let page = b.server.get("/api/safebin", &b.owner).json();
+    assert!(
+        page["drives"]
+            .as_array()
+            .is_none_or(|d| d.iter().all(|s| s["items"] == 0)),
+        "{page}"
+    );
+    let after: Vec<Value> = b
+        .history()
+        .into_iter()
+        .filter(|l| l["seq"].as_i64().unwrap() > before)
+        .collect();
+    let put = after
+        .iter()
+        .find(|l| l["kind"] == "put_back")
+        .unwrap_or_else(|| panic!("a put_back line: {after:?}"));
+    let copies = after
+        .iter()
+        .find(|l| l["kind"] != "put_back")
+        .unwrap_or_else(|| panic!("the copies' line: {after:?}"));
+    assert!(
+        put["seq"].as_i64() < copies["seq"].as_i64(),
+        "the original goes back before the copies go: {after:?}"
+    );
+}

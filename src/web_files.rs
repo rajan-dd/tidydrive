@@ -40,6 +40,7 @@ async fn all(
             root_id: app.root_id,
             seen: &seen,
         };
+        crate::web_shares::write_events(conn, app);
         Ok(Json(places::all(&cx).map_err(answer)?))
     })
     .await
@@ -161,6 +162,20 @@ struct ViewQuery {
 }
 
 /// A file found, opened and checked, ready to be sent.
+/// A file let go without being streamed: a share's is closed on a plain thread of its own,
+/// never on one of the server's async workers, as its close waits on the share's computer
+/// (ruling BT.2.9; planning CD.1). The file's slot goes with it.
+fn let_go(on_share: bool, ready: Ready) {
+    if !on_share {
+        drop(ready);
+        return;
+    }
+    // If no thread can be had the file is let go here: as before, never worse.
+    let _ = std::thread::Builder::new()
+        .name("share-let-go".into())
+        .spawn(move || drop(ready));
+}
+
 struct Ready {
     /// Declared before `slot`, so it is closed first when both are let go.
     file: crate::fsread::View,
@@ -212,13 +227,18 @@ async fn view_answer(
     let r = q.named.to_ref()?;
     // The stream's slot is taken before anything is opened, so a file is never open without
     // being counted (an Eject waits for the count), and it goes back on every path by drop.
-    let drive = r.place().key().map(str::to_string);
+    let drive = r.place().stream_key();
+    let on_share = matches!(r.place(), places::Place::Share(_));
     if let Some(key) = drive.as_deref()
         && app.streams.closing(key)
     {
         return Err(problem(
             StatusCode::CONFLICT,
-            "This drive is being ejected or made read-only. Try again when it is back.",
+            if on_share {
+                "This share is being disconnected. Try again when it is connected."
+            } else {
+                "This drive is being ejected or made read-only. Try again when it is back."
+            },
         ));
     }
     let session = crate::web::cookie(&headers).unwrap_or_default();
@@ -266,8 +286,14 @@ async fn view_answer(
             .unwrap_or(b"")
             .to_vec();
         let mut head = vec![0u8; 8192];
-        let got = file.read_at(0, &mut head).map_err(|e| {
-            answer(anyhow::Error::new(e).context("cannot read the start of a file"))
+        let got = file.read_at(0, &mut head).map_err(|e| match &open.place {
+            places::Place::Share(key) => answer(places::share_words(
+                &crate::shares::find(conn, &app.config, key)
+                    .map(|s| s.name)
+                    .unwrap_or_else(|_| "The share".into()),
+                anyhow::Error::new(e),
+            )),
+            _ => answer(anyhow::Error::new(e).context("cannot read the start of a file")),
         })?;
         head.truncate(got);
         Ok((
@@ -285,14 +311,17 @@ async fn view_answer(
     let (ready, download, what) = ready;
     let size = ready.file.facts.size.max(0) as u64;
     if what {
-        return Ok(Json(json!({
+        let answer = Json(json!({
             "kind": ready.shown.map(|s| s.0.word()), "type": ready.shown.map(|s| s.1),
             "name": String::from_utf8_lossy(&ready.name), "size": size,
             "modified": ready.file.facts.mtime_ns.div_euclid(1_000_000_000),
         }))
-        .into_response());
+        .into_response();
+        let_go(on_share, ready);
+        return Ok(answer);
     }
     if !download && ready.shown.is_none() {
+        let_go(on_share, ready);
         return Err(problem(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "There is no preview for this kind of file. Download it to open it.",
@@ -312,6 +341,7 @@ async fn view_answer(
         Range::Whole => (StatusCode::OK, 0, size),
         Range::Part(a, b) => (StatusCode::PARTIAL_CONTENT, a, b - a + 1),
         Range::Unsatisfiable => {
+            let_go(on_share, ready);
             let mut r = problem(
                 StatusCode::RANGE_NOT_SATISFIABLE,
                 "That part of the file does not exist.",
@@ -325,7 +355,15 @@ async fn view_answer(
     };
     let (send, receive) = tokio::sync::mpsc::channel(2);
     let (file, slot) = (ready.file, ready.slot);
-    tokio::task::spawn_blocking(move || view::pump(file, from, len, slot, send));
+    if on_share {
+        // A share's blocks are read on threads of their own within their limit; the pump that
+        // waits for them is a plain thread too, never tokio's blocking pool (ruling BT.2.9).
+        let _ = std::thread::Builder::new()
+            .name("share-view".into())
+            .spawn(move || view::pump(file, from, len, slot, send));
+    } else {
+        tokio::task::spawn_blocking(move || view::pump(file, from, len, slot, send));
+    }
     let mut response = Response::new(Body::from_stream(Chunks(receive)));
     *response.status_mut() = status;
     let h = response.headers_mut();

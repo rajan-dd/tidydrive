@@ -99,6 +99,8 @@ pub fn resolve(cx: &Ctx, r: &Ref, need: Need) -> Result<Open> {
         return Err(not_allowed(match place {
             Place::Drive(_) | Place::DriveBin(_) if need == Need::See => VIEWERS,
             Place::Drive(_) | Place::DriveBin(_) => "Only the owner can change things on a drive.",
+            Place::Share(_) if need == Need::See => crate::shares::VIEWERS,
+            Place::Share(_) => crate::shares::NO_CHANGE,
             Place::Bin => "The Safe Bin only puts things back.",
             Place::Archive => "You can look, but not change anything.",
         }));
@@ -132,11 +134,13 @@ pub fn resolve(cx: &Ctx, r: &Ref, need: Need) -> Result<Open> {
             Place::Drive(key) => resolve_drive(cx, key, names, need),
             Place::Bin => Err(refused("Open an item of the Safe Bin to look inside it.")),
             Place::DriveBin(_) => Err(refused(NO_DRIVE_BIN)),
+            Place::Share(key) => resolve_share(cx, key, names, need),
         },
         Ref::Binned {
             batch, n, names, ..
         } => match place {
             Place::Bin => resolve_binned(cx, batch, *n, names, need),
+            Place::Share(_) => Err(refused("A Windows share has no Safe Bin in TidyDrive.")),
             _ => Err(refused(NO_DRIVE_BIN)),
         },
     }
@@ -260,14 +264,17 @@ fn resolve_drive(cx: &Ctx, key: &str, names: &[Vec<u8>], need: Need) -> Result<O
                 if part.info["can_allow_changes"] == Value::Bool(false) {
                     "This drive's format can only be read."
                 } else {
-                    "Allow changes on this drive first (More > Drives)."
+                    "Allow changes on this drive first (More > Drives and shares)."
                 },
             ));
         }
-        // The write probe (04 section C) is not part of this version, so no drive has passed it.
-        return Err(refused(
-            "TidyDrive has not checked that this drive can be changed safely.",
-        ));
+        // T8: the drive's number, state and format as a change needs them, in words; a drive
+        // whose write probe failed is never changed (brief 18 a). The probe itself and every
+        // other check of identity are made again by the run, under the drive's lock.
+        crate::drives::change::part_now(cx.config, key, crate::drives::change::FRESH)?;
+        if crate::drives::change::probe_failed(key) {
+            return Err(refused(crate::drives::change::UNSAFE));
+        }
     }
     let (top, dev) = open_drive_top(cx.config, &part)?;
     let writable = part.state == "mounted-rw" && !top.is_read_only().map_err(read_refusal)?;
@@ -285,6 +292,51 @@ fn resolve_drive(cx: &Ctx, key: &str, names: &[Vec<u8>], need: Need) -> Result<O
         thing,
         indexed: None,
     })
+}
+
+/// A thing on a Windows share, to look at only: a change is refused before the helper is asked
+/// or anything on the share is read (MUST a). The share's top is opened through
+/// `shares::open_top` (its own mount, on the device the helper says), then the walk goes one
+/// name at a time, never through a link, never onto another device, each step within the
+/// share's time limit.
+fn resolve_share(cx: &Ctx, key: &str, names: &[Vec<u8>], need: Need) -> Result<Open> {
+    if need != Need::See {
+        return Err(not_allowed(crate::shares::NO_CHANGE));
+    }
+    let share = crate::shares::find(cx.conn, cx.config, key)?;
+    let top = crate::shares::open_top(cx.config, &share)?;
+    let dev = top
+        .guard()
+        .map(|g| g.dev())
+        .ok_or_else(|| refused(NOT_HERE))?;
+    let thing = walk(top, names).map_err(|e| share_words(&share.name, e))?;
+    let path = names.join(&b'/');
+    Ok(Open {
+        place: Place::Share(key.to_string()),
+        shown: db::lossy(&path),
+        path,
+        names: names.to_vec(),
+        fs_kind: FsKind::Windows(WinFs::Ntfs),
+        writable: false,
+        dev,
+        key: None,
+        thing,
+        indexed: None,
+    })
+}
+
+/// A read on a share that did not work, in the share's words: a time-out, a broken connection
+/// or a device error says the share stopped answering (`shares::read_refusal`).
+pub(crate) fn share_words(name: &str, e: anyhow::Error) -> anyhow::Error {
+    if let Some(r) = e.downcast_ref::<ReadError>() {
+        return crate::shares::read_refusal(name, *r);
+    }
+    if e.downcast_ref::<Refusal>()
+        .is_some_and(|r| r.text == UNREADABLE)
+    {
+        return refused(&crate::shares::stopped_words(name));
+    }
+    e
 }
 
 /// An item in the Archive's Safe Bin, by batch and number, as the Safe Bin page lists it.

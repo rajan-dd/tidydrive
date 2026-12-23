@@ -178,6 +178,17 @@ impl Engine {
                 )?;
                 continue;
             }
+            // A delete on a drive asked to stop ends as a stop of it does while the program
+            // runs: what went is said and in History, its line written once (T8 part 6; before,
+            // it read "Nothing was moved." although things had gone to the drive's Safe Bin).
+            if state == State::Stopping.word()
+                && action == super::Action::Delete.word()
+                && let Some(job) = super::load(conn, id)?
+                && (!job.drive_from.is_empty() || !job.drive_to.is_empty())
+            {
+                self.finish_drive_job(conn, &job, State::Stopped, STOPPED)?;
+                continue;
+            }
             // A delete asked to stop: its batch was finished off already (`Engine::recover`).
             if state == State::Stopping.word()
                 && action == super::Action::Delete.word()
@@ -347,28 +358,44 @@ impl Engine {
                 continue;
             }
             let root = self.root()?;
+            // An action on a drive (T8): its steps are `doing_at` / `did_at`, its paths the
+            // drive's. Nothing of the Archive follows them; a step begun and not written as
+            // done is not looked for (the drive may be away), so it is not counted.
+            let drive = plan.things.iter().chain(plan.to.iter()).find_map(|t| {
+                match crate::places::Place::parse(&t.place) {
+                    Some(p @ crate::places::Place::Drive(_)) => Some(p),
+                    _ => None,
+                }
+            });
+            let (doing_key, did_key) = super::instant::step_keys(drive.is_some());
             let mut done = Vec::new();
             let mut doing: Option<Value> = None;
             for line in &lines {
-                if let Some(step) = line.get("doing") {
+                if let Some(step) = line.get(doing_key) {
                     doing = Some(step.clone());
                 }
-                if let Some(d) = line.get("did").and_then(done_of) {
+                if let Some(d) = line.get(did_key).and_then(done_of) {
                     done.push(d);
                     doing = None;
                 }
             }
-            if let Some(step) = doing
-                && let Some(d) = made_meanwhile(&root, &step)
+            if drive.is_none()
+                && let Some(step) = &doing
+                && let Some(d) = made_meanwhile(&root, step)
             {
                 done.push(d);
             }
             if done.is_empty() {
+                // On a drive a step begun may have been done: the words do not say it was not.
+                let words = if drive.is_some() && doing.is_some() {
+                    "The program stopped in the middle of a change on the drive. Look at the drive to see whether it was made."
+                } else {
+                    "The program stopped before anything was changed."
+                };
                 conn.execute(
-                    "UPDATE file_jobs SET state='failed', finished=?2,
-                       message='The program stopped before anything was changed.'
+                    "UPDATE file_jobs SET state='failed', finished=?2, message=?3
                       WHERE id=?1 AND state='running'",
-                    params![id, self.now()],
+                    params![id, self.now(), words],
                 )?;
                 continue;
             }
@@ -378,6 +405,12 @@ impl Engine {
             // whose records had followed already: nothing is kept at the old path any more.
             for d in &done {
                 let Some(from) = &d.from else { continue };
+                if let Some(place) = &drive {
+                    if let Err(e) = self.follows_in(conn, place, from, &d.to, None) {
+                        notes.push(format!("file action {id}: {e:#}"));
+                    }
+                    continue;
+                }
                 // The thing as it is now (its change time, for the index row), when it is still
                 // the very thing; else what the journal says.
                 let ctime = look(&root, &d.to)
@@ -484,6 +517,20 @@ impl Engine {
         if parts.is_empty() {
             return Vec::new();
         }
+        // A job onto a drive: its part-folders are the drive's, never read as Archive paths;
+        // they go at the drive's next writable mount (`sweep_drive_parts`).
+        let onto_drive = crate::db::open(&self.config.db_path())
+            .ok()
+            .and_then(|c| {
+                c.query_row("SELECT place_to FROM file_jobs WHERE id=?1", [id], |r| {
+                    r.get::<_, String>(0)
+                })
+                .ok()
+            })
+            .is_some_and(|p| p.starts_with("drive:"));
+        if onto_drive {
+            return Vec::new();
+        }
         let mut notes = Vec::new();
         let mut gone = 0i64;
         for (above, part, dev, ino) in parts {
@@ -551,4 +598,181 @@ fn part_folders(lines: &[Value]) -> Vec<(Vec<u8>, Vec<u8>, i64, i64)> {
         }
     }
     out
+}
+
+/// The file jobs this run of the program runs now (or takes in uploads for), each with the
+/// count of its journal's lines when it began running here: while such a job is busy, the
+/// part-files it named since then are its own, being written, and no sweep touches them (safety
+/// review round 1 MUST 2). A part-file named before (an earlier run of the program, or before
+/// the drive went away) goes by the rule below.
+static LIVE_HERE: std::sync::Mutex<Option<std::collections::HashMap<i64, usize>>> =
+    std::sync::Mutex::new(None);
+
+/// Marks a file job as running in this run of the program from its journal's line `from` on.
+pub fn live_here(id: i64, from: usize) {
+    LIVE_HERE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(id, from);
+}
+
+fn live_from(id: i64) -> Option<usize> {
+    LIVE_HERE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|s| s.get(&id).copied())
+}
+
+/// The part-files file jobs left on a drive (planning BT.1 3, narrowing M2 for vfat and exfat),
+/// removed at a writable mount of the same drive, from the probe that passed on it (the caller
+/// holds the drive's lock, so no part-file is being written). A part-file goes only when all
+/// hold: a job of this drive named it in a `making` line with the planned size, in the folder
+/// that line names, and no later line says it was finished (`made`) or taken away
+/// (`dropped`); at that name stands a plain file, not a link, on the drive's device, no larger
+/// than the planned size; on ext4 and ntfs3, on the mount it was made on, its inode is the one
+/// written down. Nothing at a final name is ever removed (a part-file's name is TidyDrive's
+/// own). Gives how many went.
+pub fn sweep_drive_parts(
+    config: &crate::config::Config,
+    key: &str,
+    top: &crate::safe::disk::Folder,
+    mount_dev: i64,
+    fs: crate::places::FsKind,
+) -> usize {
+    let Ok(conn) = crate::db::open(&config.db_path()) else {
+        return 0;
+    };
+    let ids: Vec<(i64, bool)> = match conn
+        .prepare(
+            "SELECT id, state IN ('receiving','running','stopping','waiting') FROM file_jobs
+              WHERE ?1<>'' AND (drive_from=?1 OR drive_to=?1)
+               AND action IN ('copy','move','upload') ORDER BY id",
+        )
+        .and_then(|mut s| {
+            s.query_map([key], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)))?
+                .collect::<Result<Vec<(i64, bool)>, _>>()
+        }) {
+        Ok(ids) => ids,
+        Err(_) => return 0,
+    };
+    let journal = crate::safe::journal::Journal::jobs(&config.data_dir);
+    let place = Place::Drive(key.to_string()).word();
+    let by_inode = !matches!(
+        fs,
+        crate::places::FsKind::Windows(crate::places::WinFs::Vfat | crate::places::WinFs::Exfat)
+    );
+    let mut gone = 0;
+    for (id, busy) in ids {
+        let lines = journal.lines(id);
+        // A busy job this run runs writes the part-files it named since it began here: those
+        // are never swept.
+        let live: std::collections::HashSet<String> = match live_from(id).filter(|_| busy) {
+            Some(from) => lines
+                .iter()
+                .skip(from)
+                .filter_map(|l| Some(l.get("making")?.get("part")?.as_str()?.to_string()))
+                .collect(),
+            None => Default::default(),
+        };
+        let sizes: std::collections::HashMap<String, i64> = lines
+            .iter()
+            .filter_map(|l| l.get("making"))
+            .filter_map(|m| {
+                Some((
+                    m.get("part")?.as_str()?.to_string(),
+                    m.get("size")?.as_i64()?,
+                ))
+            })
+            .collect();
+        for open in open_parts(&lines) {
+            if open.place != place || live.contains(&hex::encode(&open.part.name)) {
+                continue;
+            }
+            let Some(&most) = sizes.get(&hex::encode(&open.part.name)) else {
+                continue;
+            };
+            let names: Vec<Vec<u8>> = crate::drives::split_all(&open.dir);
+            let Ok(dir) = top.open_names(&names) else {
+                continue;
+            };
+            let Ok(Some(st)) = dir.stat_maybe(&open.part.name) else {
+                continue;
+            };
+            if st.kind != crate::safe::disk::Kind::File
+                || st.dev != mount_dev
+                || st.size > most
+                || (by_inode && st.dev == open.part.dev && st.ino != open.part.ino)
+            {
+                continue;
+            }
+            if let Ok(true) =
+                crate::safe::disk::remove_own_part(&dir, &open.part.name, st.dev, st.ino)
+            {
+                gone += 1;
+                let _ = journal.add(
+                    id,
+                    json!({"dropped": {"part": hex::encode(&open.part.name), "removed": true, "sweep": key}}),
+                    crate::db::now(),
+                );
+            }
+        }
+        // Part-folders a copy onto this drive was making (`making_folder` with no `folder` line
+        // after it): an empty one goes, by its exact name in its journaled folder, on the
+        // drive's device; on ext4 and ntfs3, on the same mount, its inode too. One with anything
+        // in it stays.
+        let onto: bool = conn
+            .query_row(
+                "SELECT drive_to=?2 FROM file_jobs WHERE id=?1",
+                rusqlite::params![id, key],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if !onto {
+            continue;
+        }
+        let made: std::collections::HashSet<u64> = lines
+            .iter()
+            .filter_map(|l| l.get("folder")?.get("n")?.as_u64())
+            .collect();
+        for m in lines.iter().filter_map(|l| l.get("making_folder")) {
+            let (Some(n), Some(part), Some(into)) = (
+                m.get("n").and_then(serde_json::Value::as_u64),
+                m.get("part")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|h| hex::decode(h).ok()),
+                m.get("in")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|h| hex::decode(h).ok()),
+            ) else {
+                continue;
+            };
+            if made.contains(&n) {
+                continue;
+            }
+            let Ok(dir) = top.open_names(&crate::drives::split_all(&into)) else {
+                continue;
+            };
+            let Ok(Some(st)) = dir.stat_maybe(&part) else {
+                continue;
+            };
+            let (dev, ino) = (
+                m.get("dev").and_then(serde_json::Value::as_i64),
+                m.get("ino").and_then(serde_json::Value::as_i64),
+            );
+            if st.dev != mount_dev || (by_inode && dev == Some(st.dev) && ino != Some(st.ino)) {
+                continue;
+            }
+            if let Ok(true) = crate::safe::disk::remove_empty_part_folder(&dir, &part, mount_dev) {
+                gone += 1;
+                let _ = journal.add(
+                    id,
+                    json!({"dropped_folder": {"part": hex::encode(&part), "n": n, "sweep": key}}),
+                    crate::db::now(),
+                );
+            }
+        }
+    }
+    gone
 }

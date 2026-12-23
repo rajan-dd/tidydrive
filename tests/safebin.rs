@@ -1706,6 +1706,9 @@ fn the_binned_ids_follow_a_folder_renamed_in_the_index() {
     place.put("A/x.jpg", b"one");
     place.put("B/x.jpg", b"two");
     let conn = place.scan(&config);
+    // Gone from its place on the disk, as a move to the Safe Bin leaves it: a path counts as
+    // binned only while nothing stands there (planning BU; before T8 the file stayed here).
+    std::fs::remove_file(place.root().join("A/x.jpg")).unwrap();
     let root = tidydrive::scan::root_id(&conn, &config).unwrap();
     let (a, b) = (dir_id(&conn, &config, "A"), dir_id(&conn, &config, "B"));
     let (ax, bx) = (

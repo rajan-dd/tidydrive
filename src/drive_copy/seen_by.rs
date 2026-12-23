@@ -15,6 +15,25 @@ pub fn for_person(conn: &Connection, engine: &Engine, seen: &Seen, list: &mut Va
     let me = seen.who.key();
     let day = plan::day(engine, engine.now());
     let dated_root = engine.config.drives.folder.clone();
+    // Windows shares: the person's last copy from each, and where a new one would go.
+    if let Some(shares) = list.get_mut("shares").and_then(Value::as_array_mut) {
+        for share in shares {
+            let label = share["name"].as_str().unwrap_or("").to_string();
+            let key = share["id"].as_str().unwrap_or("").to_string();
+            share["copy"] = if seen.is_owner() {
+                crate::drives::last_copy(conn, &key)?
+            } else {
+                crate::drives::last_copy_by(conn, &key, &me)?
+            }
+            .unwrap_or(Value::Null);
+            shown_copy(seen, &mut share["copy"]);
+            let dated = format!("{}/{}/{}", dated_root, folder_name(&label), day);
+            share["copyTo"] = match plan::default_target(seen, &dated, &label, &day) {
+                Ok(path) => json!({"path": lossy(&path), "pick": false}),
+                Err(_) => json!({"path": null, "pick": true}),
+            };
+        }
+    }
     let Some(drives) = list.get_mut("drives").and_then(Value::as_array_mut) else {
         return Ok(());
     };

@@ -183,12 +183,16 @@ fn changed_below(conn: &Connection, dir: i64, bytes: i64, files: i64) -> Result<
     Ok(())
 }
 
-/// Runs `edit` in a transaction of its own, unless the caller has one.
+/// Runs `edit` in a transaction of its own, unless the caller has one. The write lock is taken
+/// first (BEGIN IMMEDIATE): an edit reads the index and then writes, and a read begun before
+/// another connection wrote (the scan after a restart) can never become a write; SQLite says
+/// so at once ("database is locked", SQLITE_BUSY_SNAPSHOT) without waiting. Taken first, the
+/// lock is waited for (busy_timeout) and what is read is current.
 fn in_one<T>(conn: &Connection, edit: impl FnOnce() -> Result<T>) -> Result<T> {
     if !conn.is_autocommit() {
         return edit();
     }
-    let tx = conn.unchecked_transaction()?;
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let out = edit()?;
     tx.commit()?;
     Ok(out)
@@ -757,4 +761,48 @@ pub fn linked(
         Some(&full),
         partial.as_deref(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// The move_job_web flake ("database is locked", code 517, in `renamed` -> `move_row`; 1 to
+    /// 2 of 20 runs on fbdd518, d8887ff and c4b1bf0): a transaction of `in_one` read the index
+    /// first and wrote after; when another connection (the scan after a restart) wrote in
+    /// between, SQLite refused at once to let that old read become a write (SQLITE_BUSY_SNAPSHOT;
+    /// the busy wait never runs for it). An edit of the index takes the write lock first, so
+    /// the other writer waits for it instead.
+    #[test]
+    fn an_index_edit_never_fails_because_another_connection_wrote_in_between() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        let conn = db::create(&path).unwrap();
+        conn.execute_batch("CREATE TABLE t(n INTEGER); INSERT INTO t VALUES (0);")
+            .unwrap();
+        let (wrote_tx, wrote) = mpsc::channel::<()>();
+        let (go_tx, go) = mpsc::channel::<()>();
+        let other_path = path.clone();
+        let other = std::thread::spawn(move || {
+            let c = db::open(&other_path).unwrap();
+            go.recv().unwrap();
+            // Waits (busy_timeout) while the edit holds the write lock.
+            c.execute("UPDATE t SET n=n+10", []).unwrap();
+            let _ = wrote_tx.send(());
+        });
+        let got = in_one(&conn, || {
+            let n: i64 = conn.query_row("SELECT n FROM t", [], |r| r.get(0))?;
+            go_tx.send(()).unwrap();
+            // The other connection's write lands now when nothing holds the lock.
+            let _ = wrote.recv_timeout(Duration::from_millis(500));
+            conn.execute("UPDATE t SET n=?1", [n + 1])?;
+            Ok(n)
+        });
+        other.join().unwrap();
+        assert_eq!(got.map_err(|e| format!("{e:#}")), Ok(0));
+        let n: i64 = conn.query_row("SELECT n FROM t", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 11, "both edits are in, one after the other");
+    }
 }

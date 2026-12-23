@@ -157,7 +157,9 @@ pub fn fake_drives(socket: &Path, parts: Vec<Value>) -> FakeDrives {
             let answer = match req["op"].as_str() {
                 Some("list") => json!({"ok": true, "drives": list.lock().unwrap().clone()}),
                 Some("allow_changes" | "read_only" | "eject") => json!({"ok": true}),
-                _ => json!({"ok": false, "error": "unknown", "message": "No such thing."}),
+                // As the helper on the host answers a request it does not know (a share
+                // request, before the shares step there).
+                _ => json!({"ok": false, "error": "bad-op", "message": "Unknown request."}),
             };
             let mut text = answer.to_string();
             text.push('\n');

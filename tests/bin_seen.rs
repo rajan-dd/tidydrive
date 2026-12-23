@@ -414,9 +414,20 @@ fn nothing_changes_a_safe_bin_row_the_person_may_only_see() {
             "/api/safebin",
             "/api/safebin/delete-now",
             "/api/safebin/delete-words/{batch}/{n}",
+            "/api/safebin/empty",
             "/api/safebin/put-back",
         ]
     );
+    // T8: Empty of a drive's Safe Bin is the owner's; anyone else is refused before anything
+    // (also drive_roles::every_new_or_opened_drive_route_by_role).
+    for cookie in [&family, &viewer] {
+        let got = server.post(
+            "/api/safebin/empty",
+            cookie,
+            r#"{"place":"bin:7e57d71e","typed":"delete for good"}"#,
+        );
+        assert_eq!(got.code, 403, "{}", String::from_utf8_lossy(&got.body));
+    }
 }
 
 /// Every route under /api/safebin and /api/cleanup, as the server's source declares them.

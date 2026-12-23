@@ -47,9 +47,9 @@ test("Hide Safe Bin folders as a toggle: one name, pressed when on, greyed with 
   assert.equal(on.label, "Hide Safe Bin folders", "a toggle keeps its name; aria-pressed says the state");
   assert.equal(on.pressed, true);
   assert.equal(on.tip, "Hide Safe Bin folders: on. Press to show them again. Only this screen changes; nothing moves.");
-  const grey = hideButton(false, "Only the Archive has a Safe Bin to hide.");
+  const grey = hideButton(false, "This switch works in the Archive's lists only.");
   assert.equal(grey.disabled, true);
-  assert.equal(grey.tip, "Hide Safe Bin folders: Only the Archive has a Safe Bin to hide.");
+  assert.equal(grey.tip, "Hide Safe Bin folders: This switch works in the Archive's lists only.");
 });
 
 test("the panel on the right: a toggle, on unless switched off", () => {

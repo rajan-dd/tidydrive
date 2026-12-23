@@ -10,7 +10,7 @@ use common::*;
 use running::*;
 use serde_json::{Value, json};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn child<'v>(tree: &'v Value, name: &str) -> &'v Value {
     tree["children"]
@@ -42,6 +42,24 @@ fn wait_job(server: &Server, cookie: &str, id: i64) -> Value {
     panic!("the copy did not end");
 }
 
+/// Waits, at most 30 s, until no settling scan is wanted and no scan runs.
+fn settled(config: &tidydrive::config::Config) {
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        let conn = tidydrive::db::open(&config.db_path()).unwrap();
+        if !tidydrive::safe::reindex::scan_wanted(&conn).unwrap()
+            && tidydrive::scan::unfinished(&conn).unwrap().is_none()
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < end,
+            "the settling scan did not end in 30 s"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn history(server: &Server, cookie: &str) -> String {
     server.get("/api/history", cookie).json().to_string()
 }
@@ -65,7 +83,7 @@ fn files_not_in_a_main_folder_are_copied_in_and_the_folder_becomes_a_whole_copy(
         std::fs::Permissions::from_mode(0o640),
     )
     .unwrap();
-    let (server, _config) = serve(
+    let (server, config) = serve(
         &place,
         "data",
         "",
@@ -180,6 +198,10 @@ fn files_not_in_a_main_folder_are_copied_in_and_the_folder_becomes_a_whole_copy(
     assert!(root.join("Old PC/Letters/to bank.txt").exists());
 
     // The scan after it saw the copies: Old PC is a whole copy now, and goes in one step.
+    // Read once the settling scan the job asked for is over (as copy_job_web does): a count
+    // first made while a whole scan walks reads every file that scan has reached as not
+    // checked yet ("unchecked"); that was this test's rare failure (T8 part 5).
+    settled(&config);
     let top = server.get("/api/tree/0", &owner).json();
     assert_eq!(child(&top, "Old PC")["roll"]["mark"], "whole", "{top}");
     let bin = server.post(
@@ -1648,4 +1670,47 @@ fn a_scan_of_some_folders_is_never_taken_for_a_whole_scan_by_the_pages_or_the_li
     assert!(tidydrive::safe::reindex::scan_wanted(&conn).unwrap());
     conn.execute("UPDATE runs SET state='failed' WHERE id=?1", [going])
         .unwrap();
+}
+
+/// Planning P5-2 (T8 part 6): a copy job's end is two steps, its one History line and the row
+/// marked ended. The program stopped dead before the first or between the two, then started
+/// again: the job ends done with exactly one History line, and Undo merge works from it.
+#[test]
+fn a_merge_stopped_at_its_end_has_one_history_line_after_the_restart_and_can_be_undone() {
+    for point in ["copy_end_first:1", "copy_end_between:1"] {
+        let stopped = merge_stopped_at(point, false);
+        let root = stopped.place.root();
+        let (server, owner) = stopped.relaunch();
+        let job = wait_job(&server, &owner, stopped.job);
+        assert_eq!(job["state"], "done", "{point}: {job}");
+        let lines = server.get("/api/history", &owner).json()["lines"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let merged: Vec<&Value> = lines
+            .iter()
+            .filter(|l| l["kind"] == "merged" && l["detail"]["job"] == stopped.job)
+            .collect();
+        assert_eq!(merged.len(), 1, "{point}: one History line: {lines:?}");
+        assert_eq!(merged[0]["open"], true, "{point}: Undo merge is offered");
+        assert_eq!(
+            merged[0]["text"], job["message"],
+            "{point}: the row says what the line says"
+        );
+        let undo = server.post(
+            "/api/copy/undo",
+            &owner,
+            &json!({"id": stopped.job}).to_string(),
+        );
+        assert_eq!(
+            undo.code,
+            200,
+            "{point}: {}",
+            String::from_utf8_lossy(&undo.body)
+        );
+        assert!(root.join("Keep/x.txt").exists(), "{point}");
+        for i in 0..6u64 {
+            assert!(root.join(format!("Other/f{i}.bin")).exists(), "{point}");
+        }
+    }
 }

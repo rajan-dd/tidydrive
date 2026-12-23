@@ -47,7 +47,7 @@
     const asked =
       want.takeOut !== undefined
         ? send<MovePlan>(`/api/drives/copy/${want.takeOut}/names/out`, { days: chosenDays }, true)
-        : send<MovePlan>("/api/cleanup/plan", { ask: want.pick ? { kind: "things", pick: want.pick } : { kind: "things", things: want.things }, days: chosenDays }, true);
+        : send<MovePlan>("/api/cleanup/plan", { ask: want.pick ? { kind: "things", pick: want.pick } : { kind: "things", things: want.things, ...(want.listed?.length ? { listed: want.listed } : {}) }, days: chosenDays }, true);
     asked.then(
       (p) => {
         if (!late) {
@@ -105,7 +105,7 @@
       }
       if (["done", "stopped", "failed"].includes(job.state)) {
         ops.last = { text: job.message, seq: null, batch: null };
-        want.after?.();
+        want.after?.({ whole: job.state === "done" && !job.skipped && job.doneFiles >= job.files, text: job.message });
         return;
       }
       await new Promise((r) => setTimeout(r, 500));
@@ -137,7 +137,7 @@
         return;
       }
       ops.last = { text: o.text, seq: null, batch: o.moved_items > 0 ? o.batch : null };
-      want.after?.();
+      want.after?.({ whole: o.moved_items > 0 && !o.stopped && o.skipped.length === 0, text: o.text });
       dialog?.close();
     } catch (e) {
       problem = problemText(e);

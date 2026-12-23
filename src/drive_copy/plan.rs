@@ -150,78 +150,267 @@ fn shown_path(engine: &Engine, path: &[u8], new: &[String]) -> String {
 /// passed by, links and special files are not files, and a file with a name kept for TidyDrive
 /// counts as the copy counts it. A folder that cannot be read whole is not guessed at: the
 /// person is asked to scan first. One count per drive at a time (security review 2b #4).
+/// On a share, a count that meets a whole-walk cap (20,000 folders, 200,000 names) ends there
+/// and gives the Plan's words that it is partial (planning's ruling on round 1 question 1, (b)).
 fn chosen_live(
+    conn: &Connection,
     engine: &Engine,
     key: &str,
+    who: &str,
     path: &str,
     chosen: &pick::Chosen,
-) -> Result<(i64, i64)> {
-    use crate::fsread::Kind as K;
-    let _counting = Counting::start(key)?;
-    let whole = || {
-        refuse(
-            "A folder on the drive cannot be read whole, so what is chosen cannot be counted. Scan it first.",
-        )
+) -> Result<(i64, i64, Option<String>)> {
+    use crate::fsread::{Kind as K, ReadError};
+    let counting = Counting::start(key, who)?;
+    // A share: its top through the share's own opening, every read within its limits, and the
+    // caps of a walk on a share (file 12 P 6, 7). Nothing is guessed when a read fails.
+    let share = match key.strip_prefix("share:") {
+        Some(k) => Some(crate::shares::find(conn, &engine.config, k)?),
+        None => None,
     };
-    let (top, _) = crate::drives::open_top(&engine.config, path)?;
-    let mut todo = vec![(top, Vec::<u8>::new())];
-    let (mut files, mut bytes, mut seen) = (0i64, 0i64, 0usize);
-    while let Some((dir, at)) = todo.pop() {
-        let Ok(Some(names)) = dir.names_up_to(crate::places::MOST_NAMES) else {
-            return whole();
+    let whole = |e: Option<ReadError>| -> Result<(i64, i64, Option<String>)> {
+        match (&share, e) {
+            (Some(s), Some(e @ (ReadError::Stuck | ReadError::Busy | ReadError::Other(_)))) => {
+                Err(crate::shares::read_refusal(&s.name, e))
+            }
+            (Some(_), _) => refuse(
+                "A folder on the share cannot be read whole, so what is chosen cannot be counted.",
+            ),
+            (None, _) => refuse(
+                "A folder on the drive cannot be read whole, so what is chosen cannot be counted. Scan it first.",
+            ),
+        }
+    };
+    let top = match &share {
+        Some(s) => crate::shares::open_top(&engine.config, s)?,
+        None => crate::drives::open_top(&engine.config, path)?.0,
+    };
+    let mut todo = vec![(top, Vec::<u8>::new(), 0usize)];
+    let (mut files, mut bytes, mut seen, mut folders) = (0i64, 0i64, 0usize, 0usize);
+    // A whole-walk cap met on a share: the folder it was met at and every folder still to look
+    // at are not looked at; the Plan says so.
+    let partial = |at: Vec<u8>,
+                   cap: crate::shares::Cap,
+                   todo: Vec<(crate::fsread::Folder, Vec<u8>, usize)>| {
+        let mut unlooked: Vec<Vec<u8>> = std::iter::once(at.clone())
+            .chain(todo.into_iter().map(|(_, rel, _)| rel))
+            .collect();
+        unlooked.sort();
+        crate::shares::plan_partial_words(&at, cap, &unlooked)
+    };
+    // Folders passed by as too deep: named in the Plan, as the copy names them (planning, 20 Dec
+    // 12:32, ruling 2, in place of question 5's refusal).
+    let mut deep: Vec<Vec<u8>> = Vec::new();
+    let with_deep = |words: String, deep: &[Vec<u8>]| {
+        if deep.is_empty() {
+            words
+        } else {
+            format!("{words} {}", crate::shares::plan_deep_words(deep, false))
+        }
+    };
+    while let Some((dir, at, depth)) = todo.pop() {
+        // Stop pressed on the page: the count ends within one read (planning, question 1).
+        if counting.stop_asked() {
+            return refuse("The count was stopped. Nothing was planned or copied.");
+        }
+        // As the copy's walk counts (scan::list_share_into; planning CD.4): a folder passed by
+        // as too deep is not counted toward the folder cap, so the Plan and the copy meet the
+        // cap at the same folder.
+        if share.is_some() && depth > crate::shares::caps().depth {
+            deep.push(at);
+            continue;
+        }
+        folders += 1;
+        counting.folders(folders);
+        if share.is_some()
+            && let Some(cap) = crate::shares::caps().folder(depth, folders)
+        {
+            return Ok((files, bytes, Some(with_deep(partial(at, cap, todo), &deep))));
+        }
+        let names = match crate::shares::busy_retry(|| dir.names_up_to(crate::places::MOST_NAMES)) {
+            Ok(Some(names)) => names,
+            Ok(None) => return whole(None),
+            Err(e) => return whole(Some(e)),
         };
-        for (name, _) in names {
-            seen += 1;
+        // Every name of the folder looked at in one read (on a share: one thread, within the
+        // limit of a listing; code round 1, SHOULD 6).
+        // Every name counts toward the name cap, the ones passed by too, as in the copy's walk
+        // (planning CD.4).
+        seen += names.len();
+        let mut names: Vec<Vec<u8>> = names
+            .into_iter()
+            .map(|(n, _)| n)
+            .filter(|n| {
+                if share.is_some() {
+                    !crate::drives::share_passed_by(&at, n)
+                } else {
+                    !crate::drives::passed_by(&at, n)
+                }
+            })
+            .collect();
+        // On a share in name order, as the copy's walk goes.
+        if share.is_some() {
+            names.sort();
+        }
+        if share.is_some() && seen > crate::shares::caps().names {
+            return Ok((
+                files,
+                bytes,
+                Some(with_deep(
+                    partial(at, crate::shares::Cap::Names, todo),
+                    &deep,
+                )),
+            ));
+        }
+        let looked = match crate::shares::busy_retry(|| dir.stat_many(names.clone())) {
+            Ok(l) => l,
+            Err(e) => return whole(Some(e)),
+        };
+        let mut below = Vec::new();
+        for (name, f) in looked {
             if seen > 2_000_000 {
                 return refuse("The drive holds too much to count what is chosen. Scan it first.");
             }
-            if crate::drives::passed_by(&at, &name) {
-                continue;
-            }
             let rel = crate::paths::join(&at, &name);
-            let Ok(f) = dir.stat(&name) else {
-                return whole();
+            let f = match f {
+                Ok(f) => f,
+                Err(e) => return whole(Some(e)),
             };
             match f.kind {
                 K::File if chosen.holds(&rel) => {
                     files += 1;
                     bytes += f.size;
+                    counting.files(files);
                 }
-                K::Folder if chosen.may_hold_below(&rel) => match dir.open_folder(&name) {
-                    Ok(sub) => todo.push((sub, rel)),
-                    Err(_) => return whole(),
-                },
+                // Another disk mounted inside a share is not part of it (MUST i).
+                K::Folder
+                    if share
+                        .as_ref()
+                        .and_then(|s| s.dev_number())
+                        .is_some_and(|d| d != f.dev) => {}
+                K::Folder if chosen.may_hold_below(&rel) => {
+                    match crate::shares::busy_retry(|| dir.open_folder(&name)) {
+                        Ok(sub) => below.push((sub, rel, depth + 1)),
+                        Err(e) => return whole(Some(e)),
+                    }
+                }
                 _ => {}
             }
         }
+        // The first by name is looked at first.
+        below.reverse();
+        todo.extend(below);
     }
-    Ok((files, bytes))
+    if let Some(first) = deep.first() {
+        // Nothing at all could be planned: refused, nothing starts.
+        if files == 0 {
+            return refuse(crate::shares::plan_cap_words(
+                first,
+                crate::shares::Cap::Depth,
+            ));
+        }
+        deep.sort();
+        return Ok((
+            files,
+            bytes,
+            Some(crate::shares::plan_deep_words(&deep, true)),
+        ));
+    }
+    Ok((files, bytes, None))
 }
 
 /// The drives whose choice is being counted now: one count per drive at a time, so many Plans
-/// at once cannot tie up the server or read one drive many times over.
-static COUNTING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// at once cannot tie up the server or read one drive many times over. Each says how far it
+/// got, and a count on a share can be stopped from the page (planning, round 1 question 1).
+static COUNTING: std::sync::Mutex<Vec<std::sync::Arc<CountNow>>> =
+    std::sync::Mutex::new(Vec::new());
 
-struct Counting(String);
+struct CountNow {
+    key: String,
+    /// Who counts (`Who::key`): the owner sees and stops every count, others their own.
+    who: String,
+    folders: std::sync::atomic::AtomicI64,
+    files: std::sync::atomic::AtomicI64,
+    stop: std::sync::atomic::AtomicBool,
+}
+
+struct Counting(std::sync::Arc<CountNow>);
 
 impl Counting {
-    fn start(key: &str) -> Result<Counting> {
+    fn start(key: &str, who: &str) -> Result<Counting> {
         let mut now = COUNTING.lock().unwrap_or_else(|e| e.into_inner());
-        if now.iter().any(|k| k == key) {
+        if now.iter().any(|c| c.key == key) {
             return refuse(
                 "TidyDrive is counting what is chosen on this drive already. Try again in a moment.",
             );
         }
-        now.push(key.to_string());
-        Ok(Counting(key.to_string()))
+        let c = std::sync::Arc::new(CountNow {
+            key: key.to_string(),
+            who: who.to_string(),
+            folders: 0.into(),
+            files: 0.into(),
+            stop: false.into(),
+        });
+        now.push(c.clone());
+        Ok(Counting(c))
+    }
+
+    fn folders(&self, n: usize) {
+        self.0
+            .folders
+            .store(n as i64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn files(&self, n: i64) {
+        self.0.files.store(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn stop_asked(&self) -> bool {
+        self.0.stop.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
 impl Drop for Counting {
     fn drop(&mut self) {
         let mut now = COUNTING.lock().unwrap_or_else(|e| e.into_inner());
-        now.retain(|k| *k != self.0);
+        now.retain(|c| !std::sync::Arc::ptr_eq(c, &self.0));
     }
+}
+
+/// The counts of Plans on shares running now, as this person may see them: the owner every
+/// one, others their own. `[{"part", "folders", "files"}]`.
+pub fn counting_now(who: &Who) -> Value {
+    let now = COUNTING.lock().unwrap_or_else(|e| e.into_inner());
+    Value::Array(
+        now.iter()
+            .filter(|c| c.key.starts_with("share:") && (who.is_owner() || c.who == who.key()))
+            .map(|c| {
+                json!({
+                    "part": c.key,
+                    "folders": c.folders.load(std::sync::atomic::Ordering::Relaxed),
+                    "files": c.files.load(std::sync::atomic::Ordering::Relaxed),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Stop pressed while a Plan counts what is chosen on a share: the count ends at its next
+/// folder. True when one was asked to stop.
+pub fn stop_counting(key: &str, who: &Who) -> bool {
+    if !key.starts_with("share:") {
+        return false;
+    }
+    let now = COUNTING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut any = false;
+    for c in now
+        .iter()
+        .filter(|c| c.key == key && (who.is_owner() || c.who == who.key()))
+    {
+        c.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        any = true;
+    }
+    any
 }
 
 /// A Plan for Copy to Archive. Nothing is copied yet. With a finished scan it says how much is
@@ -237,8 +426,15 @@ pub fn plan_copy(
 ) -> Result<Value> {
     let key = part_key(part);
     let config = &engine.config;
+    // A Windows share: never "scanned" (nothing of a share is trusted from before, file 12
+    // P 9), counted live, and the device of its mount kept with the Plan (MUST i).
+    let share = key.starts_with("share:");
     if busy_on(conn, std::slice::from_ref(&key))?.is_some() {
-        return refuse("TidyDrive is busy with this drive already.");
+        return refuse(if share {
+            "TidyDrive is busy with this share already."
+        } else {
+            "TidyDrive is busy with this drive already."
+        });
     }
     let path = part["path"].as_str().unwrap_or("").to_string();
     if path.is_empty() {
@@ -246,8 +442,10 @@ pub fn plan_copy(
     }
     // The newest scan that finished counts; a copy of the whole drive that finished is as good
     // as one. The list a copy of a choice made is not one (design review 2b #2).
-    let scan: Option<(i64, i64, i64, i64, i64, i64, i64)> = conn
-        .query_row(
+    let scan: Option<(i64, i64, i64, i64, i64, i64, i64)> = if share {
+        None
+    } else {
+        conn.query_row(
             "SELECT id,new_files,new_bytes,have_files,have_bytes,empty_files,unread
                FROM drive_scans WHERE drive=?1 AND state='done' ORDER BY id DESC LIMIT 1",
             [&key],
@@ -263,12 +461,15 @@ pub fn plan_copy(
                 ))
             },
         )
-        .optional()?;
+        .optional()?
+    };
     let scanned = scan.is_some();
     let (scan_id, mut new_files, mut new_bytes, mut have_files, mut have_bytes, mut empty, unread) =
         scan.unwrap_or((0, 0, 0, 0, 0, 0, 0));
     let chosen = ask.pick.map(|p| p.read()).transpose()?;
     let mut chosen_files = None;
+    // A count on a share that met a whole-walk cap: the Plan says it is partial, and why.
+    let mut partial: Option<String> = None;
     if let Some(c) = &chosen {
         if scanned {
             // The scan's figures for the chosen part only.
@@ -299,7 +500,9 @@ pub fn plan_copy(
             }
             chosen_files = Some((n, b));
         } else {
-            chosen_files = Some(chosen_live(engine, &key, &path, c)?);
+            let (n, b, words) = chosen_live(conn, engine, &key, &who.key(), &path, c)?;
+            chosen_files = Some((n, b));
+            partial = words;
         }
         if chosen_files.is_some_and(|(n, _)| n == 0) {
             return refuse(
@@ -364,8 +567,8 @@ pub fn plan_copy(
     )?;
     conn.execute(
         "INSERT INTO drive_copies(scan,drive,part,label,path,who,who_key,state,target,created,files,bytes,picked,pick,
-                                  target_dir,target_new,names)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,'planned',?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                                  target_dir,target_new,names,source_dev,source_mnt)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,'planned',?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
         params![
             scan_id,
             key,
@@ -384,7 +587,9 @@ pub fn plan_copy(
             // also after a rename (3a must-fix b); the new folders below it by their names.
             ask.into.map(|i| i.dir),
             ask.into.map(|i| serde_json::to_string(&i.new)).transpose()?,
-            names
+            names,
+            part["devNumber"].as_i64().filter(|_| share),
+            part["mountId"].as_i64().filter(|_| share)
         ],
     )?;
     let id = conn.last_insert_rowid();
@@ -421,6 +626,15 @@ pub fn plan_copy(
             ));
         }
         lines
+    } else if share && chosen_files.is_none() {
+        vec![
+            "Each file is read once: new ones are copied, ones the Archive has are skipped".into(),
+            format!(
+                "The share is listed when the copy starts, and the room it needs is checked then; the Archive has {} free",
+                size_words(free)
+            ),
+            "Nothing on the share is changed".into(),
+        ]
     } else {
         vec![
             "Each file is read once: new ones are copied, ones the Archive has are skipped".into(),
@@ -471,7 +685,7 @@ pub fn plan_copy(
         "scanned": scanned, "files": new_files, "bytes": new_bytes,
         "have": have_files, "haveBytes": have_bytes, "empty": empty, "unread": unread,
         "used": used, "need": need, "free": free, "enough": enough, "lines": lines,
-        "problem": problem,
+        "problem": problem, "partial": partial,
         "names": names, "namesDefault": names_default && names_allowed, "namesAllowed": names_allowed,
         "namesLast": names_last,
     }))
@@ -595,7 +809,7 @@ pub(super) fn refind_target(conn: &Connection, engine: &Engine, id: i64) -> Resu
             Err(e) => return Err(e),
         },
     };
-    if crate::safe::mirror::in_bin_paths(conn)?.contains(&open.path) {
+    if crate::safe::mirror::in_bin_paths(conn, &engine.config.root.path)?.contains(&open.path) {
         return refuse(PICKED_GONE);
     }
     let mut path = open.path;

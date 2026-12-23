@@ -15,6 +15,12 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 csv = "1.4.0"
 futures-core = "0.3.34"
 hex = "0.4.3"
+# The Immich client (T15, ROUTE-PLAN-IMMICH section 6): hyper's own HTTP/1.1 client over a tokio
+# socket. The lock had hyper, hyper-util and http-body-util for the server already; the client
+# feature brings two small crates, want and try-lock (planning ruling 4).
+http-body-util = "0.1.5"
+hyper = { version = "1.13.0", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
 libc = "0.2.191"
 ipnet = { version = "2.12.3", features = ["serde"] }
 rand = "0.10.4"

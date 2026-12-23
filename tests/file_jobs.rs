@@ -171,9 +171,22 @@ fn a_busy_file_job_on_a_drive_holds_eject_and_read_only() {
             set_state(&conn, id, s.word(), "");
             let busy = tidydrive::drives::busy_on(&conn, std::slice::from_ref(&key)).unwrap();
             if s.busy() {
+                // Planning, part 2 ruling 3: the words name the kind and the direction.
+                let way = if side == "drive_to" { "to" } else { "from" };
+                let now = match s {
+                    State::Waiting => "is waiting its turn",
+                    State::Receiving => "is receiving files",
+                    State::Stopping => "is stopping",
+                    _ => "is running",
+                };
                 assert_eq!(
                     busy.as_deref(),
-                    Some("Stop the copy on this drive first."),
+                    Some(
+                        format!(
+                            "A copy {way} this drive {now}. Stop it on the Jobs page first; nothing was changed."
+                        )
+                        .as_str()
+                    ),
                     "{side} {s:?}"
                 );
             } else {

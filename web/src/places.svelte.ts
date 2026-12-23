@@ -26,7 +26,7 @@ class Places {
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     if (this.users === 0) return;
-    const drives = this.list.some((p) => p.kind === "drive");
+    const drives = this.list.some((p) => p.kind === "drive" || p.kind === "share");
     this.timer = setTimeout(() => void this.ask(), drives ? 2000 : 15000);
   }
 
@@ -58,7 +58,7 @@ class Places {
 
   /** A person's word for a place. */
   name(id: string): string {
-    return this.find(id)?.name ?? (id === "archive" ? "Archive" : id === "bin" ? "Safe Bin" : "The drive");
+    return this.find(id)?.name ?? (id === "archive" ? "Archive" : id === "bin" ? "Safe Bin" : id.startsWith("share:") ? "The share" : "The drive");
   }
 }
 
@@ -86,6 +86,8 @@ export function stateWords(p: PlaceInfo): string {
  *  reason when it gives one, else what its state says. A drive gone from the list, or in a
  *  passing state on its way out, was unplugged. */
 export function leftWords(p: PlaceInfo | undefined, name: string): string {
+  // A share: its state in plain words (MUST j), never the server's.
+  if (p?.kind === "share") return p.state === "stopped" ? `${name} stopped answering. Nothing was changed there.` : `${name} is not connected now.`;
   if (p?.message) return p.message;
   switch (p?.state) {
     case "mounted-ro":

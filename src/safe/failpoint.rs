@@ -45,22 +45,24 @@ pub fn fails(step: &str) -> bool {
     let Ok(want) = std::env::var("TIDYDRIVE_FAILSTEP") else {
         return false;
     };
-    let Some((name, n)) = want.split_once(':') else {
+    // Several steps, comma-separated; "<step>:<n>+" fails the n-th look and every later one.
+    let Some((n, from_on)) = want.split(',').find_map(|one| {
+        let (name, n) = one.split_once(':')?;
+        let (n, from_on) = match n.strip_suffix('+') {
+            Some(n) => (n, true),
+            None => (n, false),
+        };
+        (name == step).then(|| n.parse::<u64>().ok().map(|n| (n, from_on)))?
+    }) else {
         return false;
     };
-    let Ok(n) = n.parse::<u64>() else {
-        return false;
-    };
-    if name != step {
-        return false;
-    }
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let count = seen
         .get_or_insert_with(HashMap::new)
         .entry(step.into())
         .or_insert(0);
     *count += 1;
-    *count == n
+    if from_on { *count >= n } else { *count == n }
 }
 
 #[cfg(not(feature = "testing"))]
@@ -77,13 +79,16 @@ pub fn slow(step: &str) {
     let Ok(want) = std::env::var("TIDYDRIVE_SLOW") else {
         return;
     };
-    let Some((name, ms)) = want.split_once(':') else {
-        return;
-    };
-    if name == step
-        && let Ok(ms) = ms.parse::<u64>()
-    {
-        std::thread::sleep(std::time::Duration::from_millis(ms.min(10_000)));
+    // Several steps, comma-separated.
+    for one in want.split(',') {
+        let Some((name, ms)) = one.split_once(':') else {
+            continue;
+        };
+        if name == step
+            && let Ok(ms) = ms.parse::<u64>()
+        {
+            std::thread::sleep(std::time::Duration::from_millis(ms.min(10_000)));
+        }
     }
 }
 

@@ -15,6 +15,7 @@
   import Icon, { type IconName } from "./pages/Icon.svelte";
   import LeaveAlone from "./pages/LeaveAlone.svelte";
   import More from "./pages/More.svelte";
+  import Immich from "./pages/Immich.svelte";
   import Notice from "./pages/Notice.svelte";
   import One from "./pages/One.svelte";
   import Plan from "./pages/Plan.svelte";
@@ -75,7 +76,8 @@
     "spot-check": "Spot-check",
     "by-folder": "By folder",
     people: "People",
-    drives: "Drives",
+    immich: "Immich",
+    drives: "Drives and shares",
     jobs: "Jobs",
     advanced: "Advanced",
   };
@@ -287,6 +289,8 @@
         <One id={Number(parts[1])} {me} />
       {:else if parts[0] === "drives" && me}
         <Drives {me} />
+      {:else if parts[0] === "immich" && me?.owner}
+        <Immich />
       {:else if parts[0] === "people" && me?.owner}
         <People ownerName={me.ownerName} />
       {:else if parts[0] === "by-folder"}
@@ -322,7 +326,7 @@
       {:else if parts[0] === "overview"}
         <Home {progress} changed={refresh} />
       {:else if me}
-        <Folders dir={parts[0] === "folders" && parts[1] ? Number(parts[1]) || null : null} placeId={parts[0] === "folders" && parts[1]?.startsWith("drive:") ? parts[1] : null} rel={parts[0] === "folders" && parts[1]?.startsWith("drive:") && /^([0-9a-f]{2})*$/.test(parts[2] ?? "") ? (parts[2] ?? "") : ""} {me} />
+        <Folders dir={parts[0] === "folders" && parts[1] ? Number(parts[1]) || null : null} placeId={parts[0] === "folders" && (parts[1]?.startsWith("drive:") || parts[1]?.startsWith("share:")) ? parts[1] : null} rel={parts[0] === "folders" && (parts[1]?.startsWith("drive:") || parts[1]?.startsWith("share:")) && /^([0-9a-f]{2})*$/.test(parts[2] ?? "") ? (parts[2] ?? "") : ""} {me} />
       {/if}
     </div>
   {/key}

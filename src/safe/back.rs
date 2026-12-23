@@ -485,7 +485,7 @@ impl Engine {
         let Spot { root, .. } = self.spot(&Place::Archive)?;
         let mut line = SafetyLine::default();
         let Some(bin) = self.bin(&root, false)? else {
-            line.text = "Nothing is in the Safe Bin.".into();
+            line.text = "Nothing is in the Archive's Safe Bin.".into();
             return Ok(line);
         };
         for bd in all_batches(&bin)? {

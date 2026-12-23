@@ -60,14 +60,14 @@ test("a Hide Safe Bin folders note newer than the message shows (review round 1:
   // only while it is the newest thing said.
   const s = statusSays({ ...quiet, note: "Ticks were cleared, so nothing hidden stays ticked.", noteAt: 2, message: "Done.", messageAt: 1 });
   assert.deepEqual(s, { kind: "note", text: "Ticks were cleared, so nothing hidden stays ticked." });
-  const why = statusSays({ ...quiet, note: "Only the Archive has a Safe Bin to hide.", noteAt: 1, drive: { name: "Holiday Stick", writable: false, fileShown: false } });
-  assert.deepEqual(why, { kind: "note", text: "Only the Archive has a Safe Bin to hide." });
+  const why = statusSays({ ...quiet, note: "This switch works in the Archive's lists only.", noteAt: 1, drive: { name: "Holiday Stick", writable: false, fileShown: false } });
+  assert.deepEqual(why, { kind: "note", text: "This switch works in the Archive's lists only." });
 });
 
 test("a message said after the note shows", () => {
   const s = statusSays({ ...quiet, note: "Ticks were cleared, so nothing hidden stays ticked.", noteAt: 1, message: "Photos is now a Main folder. Nothing has moved.", messageAt: 2 });
   assert.deepEqual(s, { kind: "message", text: "Photos is now a Main folder. Nothing has moved.", bad: false });
-  const err = statusSays({ ...quiet, note: "Only the Archive has a Safe Bin to hide.", noteAt: 3, message: "The server could not be reached.", bad: true, messageAt: 4, drive: { name: "Holiday Stick", writable: false, fileShown: false } });
+  const err = statusSays({ ...quiet, note: "This switch works in the Archive's lists only.", noteAt: 3, message: "The server could not be reached.", bad: true, messageAt: 4, drive: { name: "Holiday Stick", writable: false, fileShown: false } });
   assert.deepEqual(err, { kind: "message", text: "The server could not be reached.", bad: true }, "an error after the note shows, red");
 });
 
@@ -80,7 +80,7 @@ test("merge picking started after the note shows its instruction", () => {
 test("Two panels: the note comes before the panels' sentence, never instead of it", () => {
   assert.equal(panelsLine("Ticks were cleared, so nothing hidden stays ticked.", "Everything in Archive > Photos is already in Archive > Old · 2 of 2"), "Ticks were cleared, so nothing hidden stays ticked. · Everything in Archive > Photos is already in Archive > Old · 2 of 2");
   assert.equal(panelsLine("", "Both sides show Archive."), "Both sides show Archive.");
-  assert.equal(panelsLine("Only the Archive has a Safe Bin to hide.", ""), "Only the Archive has a Safe Bin to hide.");
+  assert.equal(panelsLine("This switch works in the Archive's lists only.", ""), "This switch works in the Archive's lists only.");
 });
 
 test("each button alone keeps the line: Next, copy or merge progress, Undo, Put back, Move to the Safe Bin", () => {

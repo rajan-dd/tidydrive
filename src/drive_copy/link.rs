@@ -110,7 +110,7 @@ impl<'a> Linker<'a> {
             seen,
             shield: Shield::load(conn, &engine.config.root)?,
             mains: crate::rollup::main_paths(conn)?,
-            in_bin: crate::safe::mirror::in_bin_paths(conn)?,
+            in_bin: crate::safe::mirror::in_bin_paths(conn, &engine.config.root.path)?,
             paths: Paths::default(),
             done,
         };

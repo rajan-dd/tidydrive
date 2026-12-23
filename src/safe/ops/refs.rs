@@ -18,7 +18,7 @@ pub const PICK_FOLDER: &str = "Pick a folder to put it in.";
 pub const TWICE: &str = "The same thing is chosen twice.";
 pub const CHANGED: &str =
     "This changed while TidyDrive looked at it. Nothing was done; please try again.";
-pub const NOT_THIS_VERSION: &str = "Only the Archive can be changed in this version.";
+pub const NOT_THIS_VERSION: &str = "Only the Archive and drives can be changed in this version.";
 
 /// What an action needs of each chosen thing and of its target (04 E): a change for the things
 /// a move, rename or delete takes away; only a look for what a copy reads; a write into every
@@ -160,7 +160,8 @@ impl ToChange {
 /// own top and never through a link. It must be the very thing that was found (same device
 /// and inode, and still a folder or a file as it was), or nothing is done.
 pub fn open_to_change(engine: &Engine, open: &Open) -> Result<ToChange> {
-    if open.place != Place::Archive {
+    // The Archive, and a drive whose lock the caller holds (T8). Never a Safe Bin.
+    if !matches!(open.place, Place::Archive | Place::Drive(_)) {
         return Err(refused(NOT_THIS_VERSION));
     }
     let spot = engine.spot(&open.place)?;

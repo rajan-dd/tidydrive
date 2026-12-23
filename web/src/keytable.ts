@@ -12,7 +12,7 @@ export const PARTS = [
   { part: "preview", name: "Preview" },
   { part: "plan", name: "Plan" },
   { part: "safebin", name: "Safe Bin" },
-  { part: "drives", name: "Drives" },
+  { part: "drives", name: "Drives and shares" },
   { part: "history", name: "History" },
   { part: "dialogs", name: "Dialogs" },
   { part: "more", name: "More pages" },
@@ -92,13 +92,13 @@ export const KEYS = {
   swap: { keys: ["Alt+S"], what: "Swap sides", parts: ["panels"] },
   "same-folder": { keys: ["Alt+B"], what: "Same folder both sides", parts: ["panels"] },
   merge: { keys: ["Shift+F5"], what: "Merge: join this side's folder into the one opposite (you see the Plan first)", parts: ["panels"], who: "changes" },
-  "file-copy": { keys: ["F5"], what: "Copy what is ticked, or the row you are on, into another folder of the Archive (Two panels: to the other side when it shows the Archive); you see the Plan first, and a big copy runs as a job you can watch and stop. Not on a drive or in the Safe Bin", parts: ["folders", "panels"], who: "owner" },
-  "file-move": { keys: ["F6"], what: "Move what is ticked, or the row you are on, into another folder of the Archive (Two panels: to the other side when it shows the Archive); you see the Plan first. Not on a drive or in the Safe Bin", parts: ["folders", "panels"], who: "owner" },
-  "file-rename": { keys: ["F2", "Shift+F6"], what: "Rename what is ticked, or the row you are on", parts: ["folders", "panels"], who: "owner" },
-  "file-rename-many": { keys: ["Shift+F2"], what: "Rename many: the ticked things get new names from one rule (find and replace, a number, capitals); you see every new name first, and it is one action with one line in History", parts: ["folders", "panels"], who: "owner" },
-  "new-folder": { keys: ["F7"], what: "Make a new folder in the folder shown", parts: ["folders", "panels"], who: "owner" },
-  "new-file": { keys: ["Shift+F4"], what: "Make a new, empty file in the folder shown", parts: ["folders", "panels"], who: "owner" },
-  "file-delete": { keys: ["F8", "Delete"], what: "Delete what is ticked, or the row you are on: it goes to the Safe Bin, and Put back brings it back. The Plan always shows first; an only copy stays there until you delete it by hand", parts: ["folders", "panels"], who: "owner" },
+  "file-copy": { keys: ["F5"], what: "Copy what is ticked, or the row you are on, into another folder (Two panels: to the other side); you see the Plan first, and a big copy runs as a job you can watch and stop. From a drive into the Archive it opens Copy to Archive with what you chose. On a Windows share it opens Copy to Archive with what is ticked (owner and family). Not out of the Safe Bin, nor from one drive to another", parts: ["folders", "panels"], who: "changes" },
+  "file-move": { keys: ["F6"], what: "Move what is ticked, or the row you are on, into another folder (Two panels: to the other side); you see the Plan first. Between a drive and the Archive it copies, checks, then puts the originals in their own Safe Bin. On a drive only with changes allowed; not from one drive to another, nor from a Windows share", parts: ["folders", "panels"], who: "owner" },
+  "file-rename": { keys: ["F2", "Shift+F6"], what: "Rename what is ticked, or the row you are on (on a drive: with changes allowed)", parts: ["folders", "panels"], who: "owner" },
+  "file-rename-many": { keys: ["Shift+F2"], what: "Rename many: the ticked things get new names from one rule (find and replace, a number, capitals); you see every new name first, and it is one action with one line in History (on a drive: with changes allowed)", parts: ["folders", "panels"], who: "owner" },
+  "new-folder": { keys: ["F7"], what: "Make a new folder in the folder shown (on a drive: with changes allowed)", parts: ["folders", "panels"], who: "owner" },
+  "new-file": { keys: ["Shift+F4"], what: "Make a new, empty file in the folder shown (on a drive: with changes allowed)", parts: ["folders", "panels"], who: "owner" },
+  "file-delete": { keys: ["F8", "Delete"], what: "Delete what is ticked, or the row you are on: it goes to the Safe Bin, and Put back brings it back. The Plan always shows first; an only copy stays there until you delete it by hand (on a drive: tick first; it goes to the drive's own Safe Bin)", parts: ["folders", "panels"], who: "owner" },
   "tick-all": { keys: ["Alt+A"], what: "Tick everything in the folder shown; with a name typed or Only here, every row shown", parts: ["panels", "folders"] },
   "clear-marks": { keys: ["Alt+U"], what: "Unselect all: untick everything that is ticked", parts: ["panels", "folders"] },
   // The clipboard and Undo: heard in a list or a tree, never while a name is typed or text is selected.
@@ -108,7 +108,7 @@ export const KEYS = {
   "edit-undo": { keys: ["Ctrl+Z"], what: "Undo the last action you made here, as the Undo button in the bar below does (a delete is put back). Pressed again, or after a reload, it asks first and names the next line of yours from the last day", parts: ["folders", "panels"], group: "edit", who: "owner" },
 
   // ---- Drives ----
-  "drive-choose": { keys: ["Enter", "Space"], what: "Choose the drive you are on in the list", parts: ["drives"], group: "drives" },
+  "drive-choose": { keys: ["Enter", "Space"], what: "Choose the drive or the share you are on in the list", parts: ["drives"], group: "drives" },
   "copy-change": { keys: ["Alt+E"], what: "Copy to Archive: pick the folder it goes into", parts: ["drives"], who: "changes" },
   "drive-note": { keys: ["Esc"], what: "Close the note about Copy to Archive", parts: ["drives"], group: "drives", who: "changes" },
 

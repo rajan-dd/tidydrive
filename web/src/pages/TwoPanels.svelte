@@ -1,15 +1,17 @@
 <script lang="ts">
+  import { copyFromShare, onShare, shareChoice } from "../sharecopy";
+  import ShareCopyButton from "./ShareCopyButton.svelte";
   import { key, keyWords, tip } from "../keytable";
   import Icon from "./Icon.svelte";
-  import { archiveRef, fromTicks, namedTicks, ops, thingsOf, type Chosen } from "../ops.svelte";
+  import { archiveRef, driveTicks, fromTicks, namedTicks, ops, thingsOf, type Chosen } from "../ops.svelte";
   import { lightNames } from "../live";
   import FileTools from "./FileTools.svelte";
-  import { whyNotDelete } from "../delete";
+  import { DRIVE_TICK_FIRST, whyNotDelete } from "../delete";
   import type { CopyJob, FileRef, Found, Me } from "../api";
   import type { Dragging } from "../dnd";
   import CopyPlan from "./CopyPlan.svelte";
   import { flash } from "../live";
-  import { Panels, type Mode } from "../panels.svelte";
+  import { mergeWhy, Panels, type Mode } from "../panels.svelte";
   import ActionBar from "./ActionBar.svelte";
   import Gap from "./Gap.svelte";
   import StatusLine from "./StatusLine.svelte";
@@ -18,11 +20,13 @@
   import { useBar } from "../barctl.svelte";
   import { CLEARED, clearsTicks, noteKey, panelsHideWhy, readHide, writeHide } from "../hidebin";
   import { selection } from "../selection.svelte";
-  import { dragOf, dropped, menuSpec, type PageCtx, type RowTarget } from "../fileacts";
+  import { dragOf, dropped, menuSpec, sessionOrNull, type PageCtx, type RowTarget } from "../fileacts";
+  import { folderRef, handToArchive, lockedWhy, routeOf } from "../drivewire";
+  import { places } from "../places.svelte";
   import { clip, pasteInto } from "../clipboard.svelte";
   import { NOTHING_TO_CLIP, NOTHING_TO_PASTE } from "../clipboard";
   import { EDIT_EVENT } from "../keys";
-  import { NOT_ARCHIVE } from "../rowmenu";
+  import { FROM_A_SHARE, NOT_ARCHIVE, ON_A_SHARE } from "../rowmenu";
   import { bringsFiles, fromDrop, uploads, type Picked } from "../upload.svelte";
 
   // One engine for Two panels and for By folder; `dir` opens a folder in the second panel.
@@ -94,8 +98,13 @@
   // Merge: the folder on the active side goes into the folder opposite, which stays.
   let merging = $state<{ keep: number; goes: number; side: 0 | 1 } | null>(null);
   const mayMerge = $derived(!!me && me.role !== "viewer");
+  const noMerge = $derived(mergeWhy(p.sides[0].place, p.sides[1].place));
   function merge() {
     if (!mayMerge) return;
+    if (noMerge) {
+      ops.last = { text: noMerge, seq: null };
+      return;
+    }
     merging = { keep: p.sides[p.other(p.active)].dir, goes: p.sides[p.active].dir, side: p.active };
   }
   function merged(j: CopyJob) {
@@ -127,7 +136,10 @@
       },
     },
     ...(mayMerge ? [{ name: "Merge this side's folder into the one opposite", key: keyWords("merge"), run: merge }] : []),
-    ...(me?.owner && p.sides[p.active].place === "archive"
+    ...(me && me.role !== "viewer" && onShare(p.sides[p.active].place)
+      ? [{ name: "Copy what is ticked, or the row you are on, to the Archive", key: keyWords("file-copy"), run: shareCopyIt }]
+      : []),
+    ...(me?.owner && (p.sides[p.active].place === "archive" || p.sides[p.active].place.startsWith("drive:"))
       ? [
           { name: "Copy what is ticked, or the row you are on", key: keyWords("file-copy"), run: copyIt },
           { name: "Move what is ticked, or the row you are on", key: keyWords("file-move"), run: moveIt },
@@ -154,32 +166,74 @@
 
   const help = byFolder
     ? "Each file has one badge: KEEP, EXTRA, ONLY COPY, PLEASE CHECK or BOTH. A hollow badge means probably."
-    : `One badge for each row, and a grey word for where else it is. A diamond before a folder: everything inside is an only copy. The picker at the top of a panel opens the Archive, a drive or the Safe Bin. ${keyWords("list-mark")} ticks, ${keyWords("list-side")} goes to the other side, typing a name shows only rows with it, ${keyWords("preview")} previews the file opposite, ${keyWords("file-copy")} copies and ${keyWords("file-move")} moves what is ticked to the other side, ${keyWords("file-rename")} renames, ${keyWords("new-folder")} makes a new folder; each can be undone. ${keyWords("file-delete")} goes to the Safe Bin and can be put back. ${keyWords("help")} shows every key.`;
+    : `One badge for each row, and a grey word for where else it is. A diamond before a folder: everything inside is an only copy. The picker at the top of a panel opens the Archive, a drive, a Windows share or the Safe Bin. ${keyWords("list-mark")} ticks, ${keyWords("list-side")} goes to the other side, typing a name shows only rows with it, ${keyWords("preview")} previews the file opposite, ${keyWords("file-copy")} copies and ${keyWords("file-move")} moves what is ticked to the other side, ${keyWords("file-rename")} renames, ${keyWords("new-folder")} makes a new folder; each can be undone. ${keyWords("file-delete")} goes to the Safe Bin and can be put back. ${keyWords("help")} shows every key.`;
 
   // ---- The file actions (05 section 2.3): on the ticks, else on the row under the cursor ----
   const side = $derived(p.sides[p.active]);
   const there = $derived(p.sides[p.other(p.active)]);
-  const mayChange = $derived(!!me?.owner && side.place === "archive");
-  /** What an action works on: the Archive's ticks, else the cursor row; null when nothing. */
+  // A drive is a place of changes too (T8): with Allow changes off, every change is greyed
+  // with the words of 03 section 5 (`locked`); the engine asks again at run time.
+  const sideDrive = $derived(side.place.startsWith("drive:"));
+  const locked = $derived(lockedWhy(side.place, places.find(side.place)));
+  const mayChange = $derived(!!me?.owner && (side.place === "archive" || sideDrive));
+  /** The share shown has its own Copy to Archive button in the bar. */
+  const shareTools = $derived(!!me && me.role !== "viewer" && onShare(side.place));
+  /** The folder shown on a side, as the file actions take it. */
+  const refOf = (s: typeof side) => (s.place === "archive" || s.place.startsWith("drive:") ? folderRef(s.place, s.dir, s.rel) : undefined);
+  const thereRef = $derived(refOf(there));
+  /** A panel's folder in words ("Archive > Photos", "CAM > DCIM"), as the panel says it. */
+  const wordsOf = (n: 0 | 1) => document.querySelector<HTMLElement>(`[data-panel][data-side="${n}"]`)?.dataset.words ?? "";
+  /** Why Copy and Move cannot go to the folder opposite: a drive there whose changes are not
+   *  allowed (from the Archive, or inside that drive; between two drives the route says no). */
+  const toLocked = $derived(there.place.startsWith("drive:") && (side.place === "archive" || side.place === there.place) ? lockedWhy(there.place, places.find(there.place)) : "");
+  /** Delete's tooltip on a drive: the drive's words when it is locked, else that it takes ticks. */
+  const delWhy = $derived(sideDrive ? locked || (driveTicks() ? "" : DRIVE_TICK_FIRST) : "");
+  /** What an action works on: the ticks (a drive's whole ticks), else the cursor row; null when
+   *  nothing. */
   const chosen = $derived.by((): Chosen | null => {
+    const onDrive = driveTicks();
+    if (onDrive) return "why" in onDrive ? null : { things: onDrive.things, n: onDrive.things.length, words: onDrive.words, name: onDrive.things.length === 1 ? onDrive.words.slice(1, -1) : "" };
     const ticks = fromTicks();
     if (ticks === "elsewhere") return null;
     if (ticks) return ticks;
     const c = side.current;
-    if (!c || side.place !== "archive") return null;
+    if (!c) return null;
+    if (sideDrive && c.live && c.live.kind !== "link" && c.live.kind !== "other") return { things: [{ place: side.place, rel: c.live.rel }], n: 1, words: `'${c.name}'`, name: c.name };
+    if (side.place !== "archive") return null;
     return { things: [archiveRef(c.kind, c.id)], n: 1, words: `'${c.name}'`, name: c.name };
   });
+  /** Copy and Move go by one route (drivewire): from a drive into the Archive, Copy to
+   *  Archive's dialog; between two drives, refused in words; else the file actions' dialog. */
+  function routed(action: "copy" | "move"): boolean {
+    if (!chosen) return true;
+    const r = routeOf(action, side.place, { things: chosen.things }, thereRef);
+    if (r.kind === "refused") {
+      ops.last = { text: r.words, seq: null };
+      return true;
+    }
+    if (r.kind === "to-archive") {
+      const words = wordsOf(p.other(p.active));
+      location.hash = handToArchive(sessionOrNull(), r, words);
+      return true;
+    }
+    return false;
+  }
   /** Lights the rows an action touched, in both panels (05 section 0). */
   function lit(names: string[]) {
     p.reload();
     lightNames(names);
   }
   function moveIt() {
-    if (!chosen) return;
+    if (!chosen || routed("move")) return;
+    if (toLocked) {
+      ops.last = { text: toLocked, seq: null };
+      return;
+    }
     ops.ask({
       action: "move",
       ...thingsOf(chosen),
-      to: there.place === "archive" ? archiveRef("folder", there.dir) : undefined,
+      to: thereRef,
+      toWords: wordsOf(p.other(p.active)) || undefined,
       words: chosen.words,
       start: there.place === "archive" ? there.dir : side.dir,
       after: (names) => {
@@ -188,12 +242,29 @@
       },
     });
   }
+  /** From a share (T9): Copy to Archive, with the ticks (or the row you are on, or the folder
+   *  shown) and the folder opposite (ruling BT.2.1). Never a refusal. Its own function, run by
+   *  the share's Copy button (F5) and the palette, so copyIt stays the route of drives and the
+   *  Archive. */
+  function shareCopyIt() {
+    if (!onShare(side.place) || !me || me.role === "viewer") return;
+    copyFromShare({
+      place: side.place,
+      pick: shareChoice(side.place, selection, side.current?.live?.rel ?? (side.rel || null)),
+      into: there.place === "archive" ? { dir: there.dir, shown: "" } : undefined,
+    });
+  }
   function copyIt() {
-    if (!chosen) return;
+    if (!chosen || routed("copy")) return;
+    if (toLocked) {
+      ops.last = { text: toLocked, seq: null };
+      return;
+    }
     ops.ask({
       action: "copy",
       ...thingsOf(chosen),
-      to: there.place === "archive" ? archiveRef("folder", there.dir) : undefined,
+      to: thereRef,
+      toWords: wordsOf(p.other(p.active)) || undefined,
       words: chosen.words,
       start: there.place === "archive" ? there.dir : side.dir,
       flip: true,
@@ -208,30 +279,47 @@
     if (items && items.length > 1) ops.askMany({ items, after: (names) => { selection.clear(); lit(names); } });
   }
   function renameIt() {
-    if (!chosen || chosen.n !== 1) return;
+    if (!chosen || chosen.n !== 1 || locked) return;
     ops.ask({ action: "rename", ...thingsOf(chosen), words: chosen.words, name: chosen.name, after: lit });
   }
   /** Delete: always the dialog, with the Plan or the reason there is none (ruling W(e)). */
   function deleteIt() {
     if (!me?.owner) return;
+    // A drive whose changes are not allowed says so first, before asking for ticks (03 section 5);
+    // ticks on the other side are still theirs.
+    if (sideDrive && locked && (selection.count === 0 || selection.place === side.place)) {
+      ops.del({ why: locked, words: "" });
+      return;
+    }
+    // On a drive (T8): what is ticked goes to the drive's own Safe Bin, by its own Plan.
+    const onDrive = driveTicks();
+    if (onDrive) {
+      ops.del({ things: "why" in onDrive ? undefined : onDrive.things, why: "why" in onDrive ? onDrive.why : "", words: "why" in onDrive ? "" : onDrive.words, after: () => { selection.clear(); lit([]); } });
+      return;
+    }
     const ticks = fromTicks();
     const why = whyNotDelete(ticks === null && side.place !== "archive" ? "elsewhere" : ticks, ticks === null ? side.place : selection.place, chosen, "Tick something, or put the cursor on a row.");
     ops.del({ things: why ? undefined : chosen?.things, pick: why ? undefined : chosen?.pick, why, words: chosen?.words ?? "", after: () => { selection.clear(); lit([]); } });
   }
   function makeNew(action: "new_folder" | "new_file") {
-    ops.ask({ action, to: archiveRef("folder", side.dir), words: "", after: lit });
+    const to = refOf(side);
+    if (!to || locked) return;
+    ops.ask({ action, to, words: "", after: lit });
   }
   /** Upload (group 3 T5): into the folder shown on side `n` (the panel you are on unless a
    *  drop says which), when it shows the Archive; the dialog names that folder (05 section 2.5). */
   function uploadIt(files?: Picked[], n: 0 | 1 = p.active) {
     if (!me?.owner) return;
     const s = p.sides[n];
-    if (s.place !== "archive") {
-      ops.last = { text: NOT_ARCHIVE, seq: null };
+    const to = refOf(s);
+    // Into the Archive, or a drive whose changes are allowed (T8, brief 18 n).
+    const why = onShare(s.place) ? ON_A_SHARE : !to ? NOT_ARCHIVE : lockedWhy(s.place, places.find(s.place));
+    if (!to || why) {
+      ops.last = { text: why, seq: null };
       return;
     }
     const words = document.querySelector<HTMLElement>(`[data-panel][data-side="${n}"]`)?.dataset.words ?? "";
-    uploads.ask({ to: archiveRef("folder", s.dir), toWords: words, files, after: () => lit([]) });
+    uploads.ask({ to, toWords: words, files, after: () => lit([]) });
   }
   /** Files dropped from the desktop go into the folder of the panel they were dropped on. */
   async function droppedFiles(e: DragEvent) {
@@ -247,14 +335,17 @@
     get me() {
       return me!;
     },
-    placeWhy: () => (side.place === "archive" ? "" : NOT_ARCHIVE),
-    shown: () => (side.place === "archive" ? { ref: archiveRef("folder", side.dir), words: "" } : null),
+    placeWhy: () => (onShare(side.place) ? ON_A_SHARE : side.place === "archive" ? "" : sideDrive ? locked : NOT_ARCHIVE),
+    shown: () => {
+      const r = refOf(side);
+      return r ? { ref: r, words: "" } : null;
+    },
     after: (names) => {
       selection.clear();
       lit(names);
     },
     start: () => (there.place === "archive" ? there.dir : side.dir),
-    other: () => (there.place === "archive" ? { ref: archiveRef("folder", there.dir), words: "" } : null),
+    other: () => (thereRef ? { ref: thereRef, words: wordsOf(p.other(p.active)) } : null),
   };
   function menuFor(t: RowTarget) {
     return me ? menuSpec(ctx, t) : null;
@@ -269,13 +360,15 @@
   function pasteIt() {
     if (!me?.owner) return;
     if (!clip.value) ops.last = { text: NOTHING_TO_PASTE, seq: null };
-    else if (side.place !== "archive") ops.last = { text: NOT_ARCHIVE, seq: null };
-    else pasteInto({ ref: archiveRef("folder", side.dir), words: "" }, ctx);
+    else if (onShare(side.place)) ops.last = { text: ON_A_SHARE, seq: null };
+    else if (side.place !== "archive" && (!sideDrive || locked)) ops.last = { text: locked || NOT_ARCHIVE, seq: null };
+    else pasteInto({ ref: refOf(side)!, words: "" }, ctx);
   }
   function edit(id: string) {
     if (!me?.owner) return;
     if (id === "edit-copy" || id === "edit-cut") {
       if (chosen) clip.set(id === "edit-cut" ? "cut" : "copy", chosen);
+      else if (onShare(side.place)) ops.last = { text: FROM_A_SHARE, seq: null };
       else ops.last = { text: NOTHING_TO_CLIP, seq: null };
     } else if (id === "edit-paste") pasteIt();
   }
@@ -292,11 +385,11 @@
 </script>
 
 {#snippet fileTools()}
-  <FileTools {chosen} nothing="Tick something, or put the cursor on a row." moveWords={there.place === "archive" ? "Move to the other side" : "Move into a folder you pick"} move={moveIt} copy={copyIt} copyWords={there.place === "archive" ? "Copy to the other side" : "Copy into a folder you pick"} many={manyIt} rename={renameIt} make={makeNew} del={deleteIt} upload={() => uploadIt()} />
+  <FileTools {chosen} {locked} nothing="Tick something, or put the cursor on a row." moveWords={thereRef ? "Move to the other side" : "Move into a folder you pick"} move={moveIt} copy={copyIt} copyWords={sideDrive && there.place === "archive" ? "Copy to the other side, by Copy to Archive" : thereRef ? "Copy to the other side" : "Copy into a folder you pick"} many={manyIt} rename={renameIt} make={makeNew} del={deleteIt} upload={() => uploadIt()} {toLocked} {delWhy} />
 {/snippet}
 
-{#snippet deleteTool()}
-  <FileTools chosen={null} nothing="" moveWords="" move={() => {}} rename={() => {}} make={() => {}} del={deleteIt} onlyDelete />
+{#snippet shareTool()}
+  <ShareCopyButton copy={shareCopyIt} />
 {/snippet}
 
 <svelte:window ondragover={(e) => { if (me?.owner && bringsFiles(e)) e.preventDefault(); }} ondrop={droppedFiles} />
@@ -312,11 +405,11 @@
   {/if}
   <div class={["two", narrow && "one-at-a-time"]}>
     {#if !narrow || p.active === 0}<Panel {p} i={0} counts={byFolder} {hideBin} {menuFor} {dragFor} {dropTo} />{/if}
-    <Gap {p} search={() => (palette = true)} {help} merge={mayMerge && !byFolder ? merge : undefined} />
+    <Gap {p} search={() => (palette = true)} {help} merge={mayMerge && !byFolder ? merge : undefined} mergeNo={noMerge} />
     {#if !narrow || p.active === 1}<Panel {p} i={1} counts={byFolder} labels={byFolder} {hideBin} {menuFor} {dragFor} {dropTo} />{/if}
   </div>
   <StatusLine {p} note={hideNote} />
-  <ActionBar {me} paste={pasteIt} acted={() => p.reload()} tools={mayChange ? fileTools : me?.owner && side.place.startsWith("drive:") ? deleteTool : undefined} />
+  <ActionBar {me} paste={pasteIt} acted={() => p.reload()} tools={mayChange ? fileTools : shareTools ? shareTool : undefined} copies={shareTools ? side.place : ""} />
 </div>
 
 {#if merging && me}

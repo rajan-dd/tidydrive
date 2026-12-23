@@ -8,7 +8,7 @@ use super::*;
 /// once into a part-file while it is fingerprinted, then kept or taken away.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn one_file(
-    drive: &Folder,
+    source: &Source,
     park: &Folder,
     target_path: &[u8],
     maker: &Maker,
@@ -18,6 +18,7 @@ pub(super) fn one_file(
     archive: &mut Archive,
     gate: &Gate,
     picked: bool,
+    beat: &dyn Fn() -> Result<bool>,
 ) -> Result<Outcome> {
     if it.size == 0 {
         return Ok(Outcome {
@@ -28,14 +29,13 @@ pub(super) fn one_file(
             how: None,
         });
     }
+    let mut laps = super::Laps::new(it.n);
     let shown = lossy(&it.rel);
     let (above, name) = split(&it.rel);
-    let from_dir = drive
-        .open_names(&above)
-        .map_err(|e| Refusal::new(format!("{shown}: cannot open its folder ({e})")))?;
-    let st = from_dir
-        .stat(&name)
-        .map_err(|e| Refusal::new(format!("{shown}: cannot be found ({e})")))?;
+    let from_dir = source.dir(&above, &shown)?;
+    laps.lap("folder");
+    let st = from_dir.stat(&name, &shown)?;
+    laps.lap("stat");
     if st.kind != Kind::File {
         return refuse(format!("{shown} is not a plain file any more"));
     }
@@ -53,9 +53,9 @@ pub(super) fn one_file(
             how: Some(Decided::Full),
         });
     }
-    let src = from_dir
-        .open_file(&name)
-        .map_err(|e| Refusal::new(format!("{shown}: cannot be opened ({e})")))?;
+    laps.lap("known");
+    let src = from_dir.open(&name, &shown)?;
+    laps.lap("open");
     // How it will be told apart. `compare` is Some when the copy must be compared after it is
     // made (with the files a quick fingerprint left, or with every file of its size).
     let (how, mut compare): (Decided, Option<Option<Among>>) = if known.is_some() {
@@ -63,8 +63,8 @@ pub(super) fn one_file(
     } else if !archive.has_size(st.size) {
         (Decided::Size, None)
     } else {
-        match quick_print(&src, st.size) {
-            Ok(Some(q)) => {
+        match src.quick(st.size, &shown)? {
+            Some(q) => {
                 let among = archive.quick_matches(st.size, &q)?;
                 if among.is_empty() {
                     (Decided::Quick, None)
@@ -72,10 +72,10 @@ pub(super) fn one_file(
                     (Decided::Full, Some(Some(among)))
                 }
             }
-            Ok(None) => (Decided::Full, Some(None)),
-            Err(e) => return refuse(format!("{shown}: cannot be read ({e})")),
+            None => (Decided::Full, Some(None)),
         }
     };
+    laps.lap("quick");
     let free = free_space(park).unwrap_or(i64::MAX);
     if free < st.size.saturating_add(KEEP_FREE) {
         return Err(Refusal::not_allowed(format!(
@@ -88,18 +88,32 @@ pub(super) fn one_file(
     // The part-file sits in the deepest folder of the target that is there already; the
     // target and the folders below it are made only for a file that is kept, as it is about
     // to arrive (3a must-fix d): a copy that brings nothing makes no folder.
-    let (part, written) = match parts.make(&src, park, &it.n.to_string(), file_mode, st.mtime_ns) {
-        Ok(made) => made,
-        Err(e) if e.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOSPC) => {
-            return Err(Refusal::not_allowed("the Archive is full").into());
-        }
-        Err(e) => return Err(anyhow!("{shown}: cannot be copied ({e})")),
-    };
+    let (part, written) =
+        match parts.make_from(&src, park, &it.n.to_string(), file_mode, st.mtime_ns, beat) {
+            Ok(made) => made,
+            Err(e) if e.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOSPC) => {
+                return Err(Refusal::not_allowed("the Archive is full").into());
+            }
+            // The share stopped answering: the part-file is gone already (`disk` takes it away,
+            // only while it is that very file), and the copy stops.
+            Err(e) if e.is::<ShareStopped>() || e.is::<StopAsked>() || e.is::<Stopped>() => {
+                return Err(e);
+            }
+            Err(e) => return Err(anyhow!("{shown}: cannot be copied ({e})")),
+        };
+    laps.lap("copy");
     let gone = |why: String| -> Result<Outcome> {
         parts.drop(park, &part);
         refuse(why)
     };
-    let after = from_dir.stat(&name).ok();
+    let after = match from_dir.stat_after(&name) {
+        Ok(a) => a,
+        Err(e) => {
+            parts.drop(park, &part);
+            return Err(e);
+        }
+    };
+    laps.lap("stat after");
     if !after.is_some_and(|a| {
         a.size == st.size
             && a.mtime_ns == st.mtime_ns
@@ -107,7 +121,8 @@ pub(super) fn one_file(
             && a.ino == st.ino
     }) {
         return gone(format!(
-            "{shown}: it changed on the drive while it was copied, so the copy was taken away"
+            "{shown}: it changed on the {} while it was copied, so the copy was taken away",
+            source.word()
         ));
     }
     // A file that changed since its fingerprint was made (same time, other content) is
@@ -149,7 +164,8 @@ pub(super) fn one_file(
     };
     if !part.read_back_as(&got, None, &written) {
         return gone(format!(
-            "{shown}: the copy did not match the drive, so it was taken away"
+            "{shown}: the copy did not match the {}, so it was taken away",
+            source.word()
         ));
     }
     let dir_rel = above.join(&b'/');

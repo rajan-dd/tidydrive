@@ -131,8 +131,59 @@ enum Found<'a> {
     Gone(String),
 }
 
-/// What the walk was told to stop at: the person left, the stream was cut, a disk error.
+/// What the walk was told to stop at: the person left, the stream was cut, a disk error, a
+/// share that stopped answering or a walk on a share at one of its caps.
 struct Halt(String);
+
+/// A walk on a Windows share: its caps (file 12 P 6 and 7, the plan's numbers) and the words
+/// for a read that did not work.
+struct ShareWalk {
+    name: String,
+    folders: std::cell::Cell<usize>,
+    names: std::cell::Cell<usize>,
+}
+
+impl ShareWalk {
+    fn of(cx: &Ctx, opens: &[Open]) -> Option<ShareWalk> {
+        let Some(Place::Share(key)) = opens.first().map(|o| &o.place) else {
+            return None;
+        };
+        let name = crate::shares::find(cx.conn, cx.config, key)
+            .map(|s| s.name)
+            .unwrap_or_else(|_| "The share".into());
+        Some(ShareWalk {
+            name,
+            folders: 0.into(),
+            names: 0.into(),
+        })
+    }
+
+    fn read(&self, e: fsread::ReadError) -> Halt {
+        Halt(crate::places::refusal_text(&crate::shares::read_refusal(
+            &self.name, e,
+        )))
+    }
+
+    /// A folder entered at `depth` below the share's top, shown as `at`.
+    fn enter(&self, at: &[u8], depth: usize) -> Result<(), Halt> {
+        self.folders.set(self.folders.get() + 1);
+        match crate::shares::caps().folder(depth, self.folders.get()) {
+            Some(cap) => Err(Halt(crate::shares::cap_words(at, cap))),
+            None => Ok(()),
+        }
+    }
+
+    fn count(&self, n: usize, at: &[u8]) -> Result<(), Halt> {
+        self.names.set(self.names.get() + n);
+        if self.names.get() > crate::shares::caps().names {
+            return Err(Halt(crate::shares::cap_words(
+                at,
+                crate::shares::Cap::Names,
+            )));
+        }
+        Ok(())
+    }
+}
 
 /// The things chosen, found for the person; any that is hidden, gone, or not theirs gives the
 /// one same answer.
@@ -195,19 +246,40 @@ fn walk_dir<'a>(
     path: &[u8],
     zip_at: &str,
     dir: &'a fsread::Folder,
+    share: Option<(&ShareWalk, usize)>,
     visit: &mut dyn FnMut(Found<'_>) -> Result<bool, Halt>,
 ) -> Result<bool, Halt> {
-    let Ok(mut names) = dir.names() else {
-        return Ok(true);
+    let mut names = match dir.names() {
+        Ok(names) => names,
+        // On a share a read that does not work ends the zip in its words; elsewhere the folder
+        // is passed by, as before.
+        Err(e) => match share {
+            Some((sw, _)) if !matches!(e, fsread::ReadError::Denied | fsread::ReadError::Moved) => {
+                return Err(sw.read(e));
+            }
+            _ => return Ok(true),
+        },
     };
     names.sort();
+    names.retain(|name| !(places::ours(name) || name.starts_with(crate::scan::walk::PART_FILE)));
+    // On a share every name of the folder is looked at in one read, within its limit.
+    let mut looked: HashMap<Vec<u8>, Result<Facts, fsread::ReadError>> = HashMap::new();
+    if let Some((sw, _)) = share {
+        sw.count(names.len(), path)?;
+        looked = dir
+            .stat_many(names.clone())
+            .map_err(|e| sw.read(e))?
+            .into_iter()
+            .collect();
+    }
     let mut taken: HashSet<String> = HashSet::new();
     for name in names {
-        if places::ours(&name) || name.starts_with(crate::scan::walk::PART_FILE) {
-            continue;
-        }
         let p = crate::paths::join(path, &name);
-        let Ok(st) = dir.stat(&name) else {
+        let st = match looked.remove(&name) {
+            Some(st) => st,
+            None => dir.stat(&name),
+        };
+        let Ok(st) = st else {
             // Listed a moment ago and gone now: said in the read-this, never a broken zip.
             if shown(cx, archive, &p, false).1 {
                 let gone = format!(
@@ -243,8 +315,22 @@ fn walk_dir<'a>(
                     }
                     continue;
                 }
-                let Ok(inner) = dir.open_folder(&name) else {
-                    continue;
+                if let Some((sw, depth)) = share {
+                    sw.enter(&p, depth + 1)?;
+                }
+                let inner = match dir.open_folder(&name) {
+                    Ok(inner) => inner,
+                    Err(e) => match share {
+                        Some((sw, _))
+                            if !matches!(
+                                e,
+                                fsread::ReadError::Moved | fsread::ReadError::Denied
+                            ) =>
+                        {
+                            return Err(sw.read(e));
+                        }
+                        _ => continue,
+                    },
                 };
                 if inner.facts().map(|f| other(&f)).unwrap_or(true) {
                     if give && !visit(Found::OtherDisk(crate::db::lossy(&p)))? {
@@ -261,7 +347,16 @@ fn walk_dir<'a>(
                 {
                     return Ok(false);
                 }
-                if !walk_dir(cx, archive, dev, &p, &zname, &inner, visit)? {
+                if !walk_dir(
+                    cx,
+                    archive,
+                    dev,
+                    &p,
+                    &zname,
+                    &inner,
+                    share.map(|(sw, d)| (sw, d + 1)),
+                    visit,
+                )? {
                     return Ok(false);
                 }
             }
@@ -296,6 +391,7 @@ fn walk_all(
     visit: &mut dyn FnMut(Found<'_>) -> Result<bool, Halt>,
 ) -> Result<(), Halt> {
     let mut taken: HashSet<String> = HashSet::new();
+    let share = ShareWalk::of(cx, opens);
     for open in opens {
         let archive = open.place == Place::Archive;
         let own = open
@@ -318,7 +414,20 @@ fn walk_all(
                 })? {
                     return Ok(());
                 }
-                if !walk_dir(cx, archive, open.dev, &open.path, &name, dir, visit)? {
+                let depth = open.names.len();
+                if let Some(sw) = &share {
+                    sw.enter(&open.path, depth)?;
+                }
+                if !walk_dir(
+                    cx,
+                    archive,
+                    open.dev,
+                    &open.path,
+                    &name,
+                    dir,
+                    share.as_ref().map(|sw| (sw, depth)),
+                    visit,
+                )? {
                     return Ok(());
                 }
             }
@@ -327,7 +436,20 @@ fn walk_all(
                 let Some(dir) = parent_of(cx, open) else {
                     continue;
                 };
-                let Ok(facts) = dir.stat(&own) else { continue };
+                let facts = match dir.stat(&own) {
+                    Ok(f) => f,
+                    Err(e) => match &share {
+                        Some(sw)
+                            if !matches!(
+                                e,
+                                fsread::ReadError::Moved | fsread::ReadError::Denied
+                            ) =>
+                        {
+                            return Err(sw.read(e));
+                        }
+                        _ => continue,
+                    },
+                };
                 if !visit(Found::File {
                     name,
                     dir: &dir,
@@ -391,7 +513,9 @@ async fn make(
         };
         let opens = open_all(&cx, &form.things)?;
         let (mut files, mut folders, mut bytes, mut left) = (0u64, 0u64, 0u64, 0u64);
-        let _ = walk_all(&cx, &opens, &mut |f| {
+        // Only a walk on a share halts here: a cap, or the share stopped answering. The
+        // token is refused in its words (file 12 P 7).
+        let counted = walk_all(&cx, &opens, &mut |f| {
             match f {
                 Found::Folder { .. } => folders += 1,
                 Found::File { facts, .. } => {
@@ -404,6 +528,9 @@ async fn make(
             // The count goes a little past the limits, enough to say so.
             Ok(files + folders <= most_entries() && bytes <= most_bytes())
         });
+        if let Err(Halt(why)) = counted {
+            return Err(problem(StatusCode::CONFLICT, &why));
+        }
         let entries = files + folders;
         if entries > most_entries() {
             return Err(problem(
@@ -549,15 +676,20 @@ async fn send_answer(
     })
     .await?;
     let drive = ticket.things.iter().find_map(|t| match t.parse() {
-        Ok(r) => r.place().key().map(str::to_string),
+        Ok(r) => r.place().stream_key(),
         Err(_) => None,
     });
+    let on_share = drive.as_deref().is_some_and(|k| k.starts_with("share:"));
     if let Some(key) = drive.as_deref()
         && app.streams.closing(key)
     {
         return Err(problem(
             StatusCode::CONFLICT,
-            "This drive is being ejected or made read-only. Try again when it is back.",
+            if on_share {
+                "This share is being disconnected. Try again when it is connected."
+            } else {
+                "This drive is being ejected or made read-only. Try again when it is back."
+            },
         ));
     }
     let Some(slot) = app
@@ -572,7 +704,7 @@ async fn send_answer(
     let (send, receive) = tokio::sync::mpsc::channel(2);
     let name = ticket.name.clone();
     let things = ticket.things;
-    tokio::task::spawn_blocking(move || {
+    let zip_job = move || {
         let slot = slot;
         let out = (|| -> anyhow::Result<()> {
             let conn = crate::db::open(&app.config.db_path())?;
@@ -589,7 +721,16 @@ async fn send_answer(
             let _ = send.try_send(Err(std::io::Error::other(e.to_string())));
         }
         drop(slot);
-    });
+    };
+    if on_share {
+        // A share's reads run on threads of their own within their limits; the zip that waits
+        // for them is a plain thread too, never tokio's blocking pool (ruling BT.2.9).
+        let _ = std::thread::Builder::new()
+            .name("share-zip".into())
+            .spawn(zip_job);
+    } else {
+        tokio::task::spawn_blocking(zip_job);
+    }
     let mut response = Response::new(Body::from_stream(Chunks(receive)));
     let h = response.headers_mut();
     h.insert(
@@ -660,10 +801,16 @@ fn stream_zip(
                 if !name.contains('/') {
                     tops.insert(name.clone());
                 }
-                let opened = dir.open_for_view(file);
-                let Ok(view) = opened else {
-                    gone.push(name);
-                    return Ok(true);
+                let view = match dir.open_for_view(file) {
+                    Ok(view) => view,
+                    // A share that stopped answering ends the zip at once; its slot goes back.
+                    Err(e @ (fsread::ReadError::Stuck | fsread::ReadError::Busy)) => {
+                        return Err(Halt(format!("a file could not be read: {e}")));
+                    }
+                    Err(_) => {
+                        gone.push(name);
+                        return Ok(true);
+                    }
                 };
                 entries += 1;
                 // Never more than the size it had when opened (round 1, MUST 6): a file that

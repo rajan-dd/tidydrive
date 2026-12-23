@@ -8,7 +8,8 @@
   // Delete for good, of one Safe Bin item: the server's typed words, its warning, and its button.
   // The Safe Bin page and the Safe Bin as a place in Two panels use this one dialog (ruling J).
   let { item, done, close }: {
-    item: { batch: string; n: number; path: string };
+    /** `place`: "bin:<key>" for a drive's own Safe Bin (T8); the Archive's when left out. */
+    item: { batch: string; n: number; path: string; place?: string };
     /** The server's sentence after the item went. */
     done: (text: string) => void;
     /** Closed, or the words could not be had (then with the reason). */
@@ -22,7 +23,8 @@
 
   $effect(() => {
     const it = item;
-    void get<{ words: string; warning: string }>(`/api/safebin/delete-words/${it.batch}/${it.n}`).then(
+    const at = it.place ? `?place=${encodeURIComponent(it.place)}` : "";
+    void get<{ words: string; warning: string }>(`/api/safebin/delete-words/${it.batch}/${it.n}${at}`).then(
       async (w) => {
         words = w;
         // The words field is drawn first, so that the dialog opens with the typing place ready.
@@ -36,7 +38,7 @@
   async function go(event: SubmitEvent) {
     event.preventDefault();
     try {
-      const r = await send<{ text: string }>("/api/safebin/delete-now", { batch: item.batch, n: item.n, typed });
+      const r = await send<{ text: string }>("/api/safebin/delete-now", item.place ? { batch: item.batch, n: item.n, typed, place: item.place } : { batch: item.batch, n: item.n, typed });
       dialog?.close();
       done(r.text);
     } catch (e) {

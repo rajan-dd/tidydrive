@@ -49,6 +49,11 @@ fn nanos(secs: i64, nsec: i64) -> i64 {
     secs.saturating_mul(1_000_000_000).saturating_add(nsec)
 }
 
+/// What an open file is.
+pub fn stat_fd(fd: &OwnedFd) -> Result<Stat, Errno> {
+    Ok(stat_of(&rustix::fs::fstat(fd)?))
+}
+
 fn stat_of(st: &rustix::fs::Stat) -> Stat {
     let kind = match FileType::from_raw_mode(st.st_mode) {
         FileType::RegularFile => Kind::File,
@@ -172,13 +177,20 @@ impl Folder {
     }
 
     /// Whether the folder is on a file system whose change times and inode numbers do not show
-    /// that a file changed: FAT and exFAT (and anything through FUSE, which may be either).
+    /// that a file changed: FAT and exFAT (and anything through FUSE, which may be either), and
+    /// every Windows share (CIFS, SMB 2 and 3: inode numbers mean something only inside one
+    /// mount, file 12 P 9).
     pub fn times_untrusted(&self) -> Result<bool, Errno> {
         const MSDOS: i64 = 0x4d44;
         const EXFAT: i64 = 0x2011_bab0;
         const FUSEBLK: i64 = 0x6573_5546;
+        const CIFS: i64 = 0xFF53_4D42;
+        const SMB2: i64 = 0xFE53_4D42;
         let st = rustix::fs::fstatfs(&self.fd)?;
-        Ok(matches!(st.f_type as i64, MSDOS | EXFAT | FUSEBLK))
+        Ok(matches!(
+            st.f_type as i64,
+            MSDOS | EXFAT | FUSEBLK | CIFS | SMB2
+        ))
     }
 
     pub fn is_read_only(&self) -> Result<bool, Errno> {
@@ -463,6 +475,37 @@ pub fn copy_new_noted(
     mtime_ns: i64,
     made: &mut dyn FnMut(&Stat) -> Result<(), Errno>,
 ) -> Result<Vec<u8>, Errno> {
+    copy_new_from(
+        &mut |buf, at| pread_from(src, buf, at),
+        dir,
+        name,
+        mode,
+        mtime_ns,
+        made,
+    )
+}
+
+/// One read of an open file at an offset, again after a signal.
+fn pread_from(src: &OwnedFd, buf: &mut [u8], at: u64) -> Result<usize, Errno> {
+    loop {
+        match rustix::io::pread(src, &mut *buf, at) {
+            Err(Errno::INTR) => continue,
+            other => return other,
+        }
+    }
+}
+
+/// As copy_new_noted, reading the source through `read` (a block at an offset; 0 at its end):
+/// a share's file is read block by block within the share's time limits while the new file
+/// is written here, in the thread that writes (file 12 P; the plan's section 6 A 1).
+pub fn copy_new_from(
+    read: &mut dyn FnMut(&mut [u8], u64) -> Result<usize, Errno>,
+    dir: &Folder,
+    name: &[u8],
+    mode: u32,
+    mtime_ns: i64,
+    made: &mut dyn FnMut(&Stat) -> Result<(), Errno>,
+) -> Result<Vec<u8>, Errno> {
     let c = c_name(name)?;
     let out = rustix::fs::openat(
         &dir.fd,
@@ -473,7 +516,7 @@ pub fn copy_new_noted(
     // Without its device and inode the file cannot be told from another one: it then stays.
     let st = stat_of(&rustix::fs::fstat(&out)?);
     made(&st)
-        .and_then(|()| copy_written(&out, src, dir, mode, mtime_ns))
+        .and_then(|()| copy_written(&out, read, dir, mode, mtime_ns))
         .inspect_err(|_| {
             let _ = remove_if_same(dir, name, &st);
         })
@@ -481,7 +524,7 @@ pub fn copy_new_noted(
 
 fn copy_written(
     out: &OwnedFd,
-    src: &OwnedFd,
+    read: &mut dyn FnMut(&mut [u8], u64) -> Result<usize, Errno>,
     dir: &Folder,
     mode: u32,
     mtime_ns: i64,
@@ -490,11 +533,7 @@ fn copy_written(
     let mut buf = vec![0u8; 1024 * 1024];
     let mut at: u64 = 0;
     loop {
-        let got = match rustix::io::pread(src, &mut buf, at) {
-            Ok(n) => n,
-            Err(Errno::INTR) => continue,
-            Err(e) => return Err(e),
-        };
+        let got = read(&mut buf, at)?;
         if got == 0 {
             break;
         }
@@ -641,7 +680,13 @@ pub fn fill_part_file(
     let made = if from.size > 0 && clone_into(out, src) {
         Made::Cloned
     } else {
-        copy_written(out, src, dir, from.mode, from.mtime_ns)?;
+        copy_written(
+            out,
+            &mut |buf, at| pread_from(src, buf, at),
+            dir,
+            from.mode,
+            from.mtime_ns,
+        )?;
         // Test builds only: a written copy taken as a clone, on a file system without clones.
         if failpoint::fails("pretend_clone") {
             Made::Cloned
@@ -764,6 +809,66 @@ pub fn remove_part_folder(dir: &Folder, name: &[u8], dev: i64, ino: i64) -> Resu
     }
 }
 
+/// Takes away an EMPTY part-folder a job left on a drive (planning BT.1 3, for folders): only a
+/// name with the part prefix, a folder on the device `dev`, and only while it is empty (the
+/// kernel refuses to remove a folder with anything in it). False when it is not there, not a
+/// folder, on another device, or not empty: that is left alone.
+pub fn remove_empty_part_folder(dir: &Folder, name: &[u8], dev: i64) -> Result<bool, Errno> {
+    if !name.starts_with(crate::scan::walk::PART_FILE) {
+        return Err(Errno::INVAL);
+    }
+    match dir.stat_maybe(name)? {
+        Some(st) if st.kind == Kind::Folder && st.dev == dev => {}
+        _ => return Ok(false),
+    }
+    match rustix::fs::unlinkat(&dir.fd, &*c_name(name)?, AtFlags::REMOVEDIR) {
+        Ok(()) => {
+            dir.sync()?;
+            Ok(true)
+        }
+        Err(Errno::NOTEMPTY) | Err(Errno::EXIST) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Takes away a batch folder of a drive's Safe Bin whose items are all settled: exactly its
+/// `manifest.jsonl` (a plain file on the device `dev`), its `items` folder (only when empty) and
+/// then the batch folder itself (only when empty). Anything else someone put in the batch folder
+/// stays, and so does the folder (security review round 1 SHOULD 3). True when it went.
+pub fn remove_settled_batch(bin: &Folder, batch: &[u8], dev: i64) -> Result<bool, Errno> {
+    let b = bin.open(batch)?;
+    let st = b.stat_self()?;
+    if st.kind != Kind::Folder || st.dev != dev {
+        return Ok(false);
+    }
+    match b.stat_maybe(b"items")? {
+        Some(i) if i.kind == Kind::Folder && i.dev == dev => {
+            match rustix::fs::unlinkat(&b.fd, c"items", AtFlags::REMOVEDIR) {
+                Ok(()) => {}
+                Err(Errno::NOTEMPTY) | Err(Errno::EXIST) => return Ok(false),
+                Err(e) => return Err(e),
+            }
+        }
+        None => {}
+        Some(_) => return Ok(false),
+    }
+    if let Some(m) = b.stat_maybe(b"manifest.jsonl")? {
+        if m.kind != Kind::File || m.dev != dev {
+            return Ok(false);
+        }
+        rustix::fs::unlinkat(&b.fd, c"manifest.jsonl", AtFlags::empty())?;
+    }
+    b.sync()?;
+    match rustix::fs::unlinkat(&bin.fd, &*c_name(batch)?, AtFlags::REMOVEDIR) {
+        Ok(()) => {
+            bin.sync()?;
+            Ok(true)
+        }
+        Err(Errno::NOTEMPTY) | Err(Errno::EXIST) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Takes away a part-file this program made, and only while the name still holds the very file
 /// it made (same device and inode, as written down when it was made). False when something
 /// else has the name: that is left alone. A name without the part-file prefix is refused.
@@ -808,6 +913,19 @@ fn clone_into(out: &OwnedFd, src: &OwnedFd) -> bool {
 }
 
 /// The space this program may still write on the folder's file system.
+/// The size of the file system `dir` is on (a drive keeps 5 percent of it free, BT.1 6).
+pub fn size_bytes(dir: &Folder) -> Result<i64, Errno> {
+    #[cfg(feature = "testing")]
+    if let Some(n) = std::env::var("TIDYDRIVE_FAKE_SIZE")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+    {
+        return Ok(n);
+    }
+    let st = rustix::fs::fstatvfs(&dir.fd)?;
+    Ok((st.f_blocks as i64).saturating_mul(st.f_frsize as i64))
+}
+
 pub fn free_bytes(dir: &Folder) -> Result<i64, Errno> {
     let st = rustix::fs::fstatvfs(&dir.fd)?;
     Ok((st.f_bavail as i64).saturating_mul(st.f_frsize as i64))
@@ -847,6 +965,62 @@ pub fn make_empty_file(dir: &Folder, name: &[u8], mode: u32) -> Result<(), Errno
         Mode::from_raw_mode(0o600),
     )?;
     rustix::fs::fchmod(&fd, Mode::from_raw_mode(mode & 0o777))?;
+    rustix::fs::fsync(&fd)?;
+    dir.sync()
+}
+
+/// A new file opened to read and write, never over anything (EXCL, no link followed), mode
+/// 0600: only a part-file name (the drive's write probe, T8).
+pub fn create_new_rw(dir: &Folder, name: &[u8]) -> Result<OwnedFd, Errno> {
+    if !name.starts_with(crate::scan::walk::PART_FILE) {
+        return Err(Errno::INVAL);
+    }
+    rustix::fs::openat(
+        &dir.fd,
+        &*c_name(name)?,
+        OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+}
+
+/// A small new file with these bytes, never over one that is there (EXCL, no link followed),
+/// on the disk before this returns: the READ ME of a drive's Safe Bin (T8).
+pub fn write_new_small(dir: &Folder, name: &[u8], bytes: &[u8], mode: u32) -> Result<(), Errno> {
+    if our_own(name) {
+        return Err(Errno::INVAL);
+    }
+    let fd = rustix::fs::openat(
+        &dir.fd,
+        &*c_name(name)?,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(mode & 0o666),
+    )?;
+    let mut at = 0usize;
+    while at < bytes.len() {
+        match rustix::io::pwrite(&fd, &bytes[at..], at as u64) {
+            Ok(0) => return Err(Errno::IO),
+            Ok(n) => at += n,
+            Err(Errno::INTR) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    rustix::fs::fsync(&fd)?;
+    dir.sync()
+}
+
+/// `make_empty_file` on a drive of a Windows format: the mount gives every file its owner and
+/// mode, so none is set (brief 18 k); never replacing one, on the disk before this returns.
+pub fn make_empty_file_as_is(dir: &Folder, name: &[u8]) -> Result<(), Errno> {
+    if our_own(name) {
+        return Err(Errno::INVAL);
+    }
+    failpoint::hit("make_empty_file");
+    let fd = rustix::fs::openat(
+        &dir.fd,
+        &*c_name(name)?,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o644),
+    )?;
     rustix::fs::fsync(&fd)?;
     dir.sync()
 }
@@ -908,8 +1082,16 @@ impl NewFile {
     /// Gives the file `mode` (without set-id or sticky bits) and, when known, the modified time
     /// it had; puts it on the disk; returns the BLAKE3 of everything written.
     pub fn finish(self, mode: u32, mtime_ns: Option<i64>) -> Result<Vec<u8>, Errno> {
+        self.finish_with(Some(mode), mtime_ns)
+    }
+
+    /// `finish`, with `mode` None where the mount gives every file its mode (a drive of a
+    /// Windows format, brief 18 k), so none is set.
+    pub fn finish_with(self, mode: Option<u32>, mtime_ns: Option<i64>) -> Result<Vec<u8>, Errno> {
         failpoint::hit("new_file_written");
-        rustix::fs::fchmod(&self.fd, Mode::from_raw_mode(mode & 0o777))?;
+        if let Some(mode) = mode {
+            rustix::fs::fchmod(&self.fd, Mode::from_raw_mode(mode & 0o777))?;
+        }
         if let Some(t) = mtime_ns {
             let when = Timespec {
                 tv_sec: t.div_euclid(1_000_000_000),

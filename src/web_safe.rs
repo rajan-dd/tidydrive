@@ -118,6 +118,11 @@ pub fn viewer_may_use(path: &str, get: bool, everything: bool) -> bool {
     {
         return false;
     }
+    // The Immich list and its settings are the owner's (T15; planning's MUST on the plan):
+    // without this a viewer of everything would GET the settings.
+    if path.starts_with("/api/immich/") {
+        return false;
+    }
     everything || family_may_use(path)
 }
 
@@ -137,6 +142,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/safebin/put-back", post(put_back))
         .route("/api/safebin/delete-words/{batch}/{n}", get(delete_words))
         .route("/api/safebin/delete-now", post(delete_now))
+        .route("/api/safebin/empty", post(empty_drive_bin))
         .route("/api/history", get(history_page))
         .route("/api/history/kept/{batch}/{n}", get(kept_one))
         .route("/api/restore-points", get(restore_points))
@@ -252,7 +258,14 @@ async fn safebin(
                 "canAct": can_act,
             }));
         }
-        Ok(Json(json!({"line": line, "items": items, "total": total, "page": q.page, "perPage": per})))
+        // One section per plugged-in drive that has a Safe Bin (T8, brief 18 q), read live
+        // from the drive; a drive that is away has none. Viewers see no drive (12 G).
+        let drives = if matches!(access, Access::Viewer { .. }) || q.page != 0 {
+            Vec::new()
+        } else {
+            crate::drives::bin::sections(conn, &app.config, who.is_owner())
+        };
+        Ok(Json(json!({"line": line, "items": items, "total": total, "page": q.page, "perPage": per, "drives": drives})))
     })
     .await
 }
@@ -311,6 +324,23 @@ async fn make_plan(
         let days = form
             .days
             .unwrap_or(app.config.safety.default_retention_days);
+        // A delete on a drive goes to the drive's own Safe Bin (T8): its own Plan.
+        if let Ask::Things { things, pick, .. } = &form.ask
+            && crate::safe::ops::drive_delete::names_a_drive(things, pick.as_ref().map(|p| &p.base))
+        {
+            let (list, partly) = match pick {
+                None => (things.clone(), false),
+                Some(p) => (
+                    p.include.clone(),
+                    !p.exclude.is_empty() || p.include.is_empty(),
+                ),
+            };
+            let plan = app
+                .engine
+                .drive_delete_plan(conn, who, &list, partly, days)
+                .map_err(answer)?;
+            return Ok(Json(plan));
+        }
         let plan = app
             .engine
             .plan(conn, who, &form.ask, days)
@@ -382,6 +412,18 @@ async fn run_plan(
 ) -> Answer {
     with_db(&app, move |conn, app| {
         let who = who(conn, caller)?;
+        // A delete on a drive is always a job (T8).
+        if form
+            .plan
+            .starts_with(crate::safe::ops::drive_delete::ID_WORD)
+        {
+            let (id, text) = app
+                .engine
+                .drive_delete_press(conn, &who, &form.plan, &form.confirm, &form.typed)
+                .map_err(answer)?;
+            app.worker.add(crate::worker::Job::Files(id));
+            return Ok(Json(json!({"job": id, "text": text})));
+        }
         if let Some((_, _, body)) = crate::safe::plan::load(conn, &form.plan)?
             && body.typed
             && form.typed.trim() != "MOVE"
@@ -412,6 +454,9 @@ async fn run_plan(
 struct PutBackForm {
     batch: String,
     n: Option<u32>,
+    /// "bin:<key>" for a drive's Safe Bin (T8); the Archive's when left out.
+    #[serde(default)]
+    place: Option<String>,
     /// Only what of the batch is at or below this folder (the proof of a folder on Folders).
     dir: Option<i64>,
 }
@@ -424,6 +469,16 @@ async fn put_back(
 ) -> Answer {
     with_db(&app, move |conn, app| {
         let who = who(conn, caller)?;
+        if let Some(key) = drive_bin(form.place.as_deref())? {
+            let n = form.n.ok_or_else(|| {
+                problem(StatusCode::BAD_REQUEST, "Choose one item of the drive's Safe Bin.")
+            })?;
+            let text = app
+                .engine
+                .drive_put_back(conn, &who, &key, &form.batch, n)
+                .map_err(answer)?;
+            return Ok(Json(json!({"ok": true, "text": text})));
+        }
         if app.engine.merge_holding(conn, &form.batch)?.is_some() {
             return Err(problem(
                 StatusCode::CONFLICT,
@@ -497,12 +552,37 @@ async fn put_back(
     .await
 }
 
+#[derive(Deserialize)]
+struct PlaceAsk {
+    #[serde(default)]
+    place: Option<String>,
+}
+
+/// The drive's key of a "bin:<key>" place; None for the Archive's Safe Bin. Anything else is
+/// refused.
+fn drive_bin(place: Option<&str>) -> Result<Option<String>, Problem> {
+    match place.map(crate::places::Place::parse) {
+        None | Some(Some(crate::places::Place::Bin)) => Ok(None),
+        Some(Some(crate::places::Place::DriveBin(key))) => Ok(Some(key)),
+        _ => Err(problem(StatusCode::BAD_REQUEST, "That is not a Safe Bin.")),
+    }
+}
+
 async fn delete_words(
     State(app): Shared,
     Extension(caller): Extension<Caller>,
     Path((batch, n)): Path<(String, u32)>,
+    Query(at): Query<PlaceAsk>,
 ) -> Answer {
     with_db(&app, move |conn, app| {
+        if let Some(key) = drive_bin(at.place.as_deref())? {
+            let who = who(conn, caller)?;
+            let (words, warning) = app
+                .engine
+                .drive_delete_words(&who, &key, &batch, n)
+                .map_err(answer)?;
+            return Ok(Json(json!({"words": words, "warning": warning})));
+        }
         if !who(conn, caller)?.is_owner() {
             return Err(problem(
                 StatusCode::FORBIDDEN,
@@ -524,6 +604,8 @@ struct DeleteForm {
     batch: String,
     n: u32,
     typed: String,
+    #[serde(default)]
+    place: Option<String>,
 }
 
 async fn delete_now(
@@ -533,9 +615,46 @@ async fn delete_now(
 ) -> Answer {
     with_db(&app, move |conn, app| {
         let who = who(conn, caller)?;
+        if let Some(key) = drive_bin(form.place.as_deref())? {
+            let text = app
+                .engine
+                .drive_delete_now(conn, &who, &key, &form.batch, form.n, &form.typed)
+                .map_err(answer)?;
+            return Ok(Json(json!({"ok": true, "text": text})));
+        }
         let text = app
             .engine
             .delete_now(&who, &form.batch, form.n, &form.typed)
+            .map_err(answer)?;
+        Ok(Json(json!({"ok": true, "text": text})))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct EmptyForm {
+    place: String,
+    #[serde(default)]
+    typed: String,
+}
+
+/// "Empty this drive's Safe Bin" (T8, brief 18 q): the owner only, with the words typed.
+async fn empty_drive_bin(
+    State(app): Shared,
+    Extension(caller): Extension<Caller>,
+    Json(form): Json<EmptyForm>,
+) -> Answer {
+    with_db(&app, move |conn, app| {
+        let who = who(conn, caller)?;
+        let Some(key) = drive_bin(Some(&form.place))? else {
+            return Err(problem(
+                StatusCode::BAD_REQUEST,
+                "Only a drive's Safe Bin is emptied here. Nothing was changed.",
+            ));
+        };
+        let text = app
+            .engine
+            .drive_empty(conn, &who, &key, &form.typed)
             .map_err(answer)?;
         Ok(Json(json!({"ok": true, "text": text})))
     })

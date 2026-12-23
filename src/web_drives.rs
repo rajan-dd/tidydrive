@@ -37,6 +37,9 @@ pub fn routes() -> Router<Arc<App>> {
 /// How long Eject and Read-only wait for the previews and downloads of a drive to close.
 const STREAMS_CLOSE: Duration = Duration::from_secs(2);
 
+/// Said while a Put back, Delete now or Empty runs on the drive's Safe Bin.
+const BIN_BUSY: &str = "TidyDrive is putting back or deleting things in this drive's Safe Bin. Try again when it is done. Nothing was changed.";
+
 /// Said when a preview or download of the drive did not stop in time.
 const STILL_OPEN: &str =
     "A file of this drive is still being shown or downloaded. Close it and try again.";
@@ -58,9 +61,96 @@ async fn list(
         let seen = crate::access::seen(conn, caller, access)?;
         let mut list = fresh_list(conn, app)?;
         drive_copy::for_person(conn, &app.engine, &seen, &mut list).map_err(answer)?;
+        // How a passed write probe is known (planning, T8 part 1 question 3): "mount id" or
+        // "each hold"; a fact of the program, for the read-only smoke check.
+        if let Some(o) = list.as_object_mut() {
+            o.insert(
+                "mountCheck".into(),
+                json!(drives::change::mount_path(&app.config.data_dir)),
+            );
+        }
+
+        shares_for(conn, app, access, &mut list);
+        // Plans that count what is chosen on a share now, and how far each got.
+        list["counting"] = drive_copy::counting_now(&seen.who);
         Ok(Json(list))
     })
     .await
+}
+
+/// The shares of the list as this person may read them (MUST j): family and viewers the display
+/// name and the state in plain words only; the owner also the computer, the share name, the
+/// user and the helper's own words, from the helper's owner-only ask (ruling BT.2.5).
+fn shares_for(conn: &rusqlite::Connection, app: &App, access: Access, list: &mut Value) {
+    crate::web_shares::write_events(conn, app);
+    let Some(shares) = list.get_mut("shares").and_then(Value::as_array_mut) else {
+        return;
+    };
+    if access != Access::Owner {
+        for s in shares.iter_mut() {
+            if let Some(o) = s.as_object_mut() {
+                o.remove("dev");
+            }
+        }
+        if let Some(o) = list.as_object_mut() {
+            o.remove("sharesStuck");
+        }
+        return;
+    }
+    let details = crate::shares::details(&app.config).unwrap_or_default();
+    for s in shares.iter_mut() {
+        let key = s["key"].as_str().unwrap_or("").to_string();
+        if let Some(d) = details.get(&key) {
+            s["details"] = d.clone();
+        }
+    }
+}
+
+/// The routes below that name a part may be given a share's key: refused in words for what has
+/// no meaning on a share, before the helper is asked anything.
+fn not_for_share(part: &str, words: &str) -> Result<(), crate::web::Problem> {
+    if part.starts_with("share:") {
+        Err(problem(StatusCode::CONFLICT, words))
+    } else {
+        Ok(())
+    }
+}
+
+/// A share named by "share:<key>", as a part the Copy to Archive Plan reads: its key as the
+/// part's id, its display name as the label, its folder below the shares folder, and the
+/// device of its mount now (MUST i). Only while it is connected and answering.
+fn share_part(
+    conn: &rusqlite::Connection,
+    app: &App,
+    part: &str,
+) -> Result<Value, crate::web::Problem> {
+    let key = part.strip_prefix("share:").unwrap_or("");
+    if !crate::shares::key_ok(key) {
+        return Err(problem(
+            StatusCode::CONFLICT,
+            "That share is not there any more.",
+        ));
+    }
+    let share = crate::shares::find(conn, &app.config, key).map_err(answer)?;
+    if !share.open() {
+        return Err(problem(
+            StatusCode::CONFLICT,
+            &crate::shares::not_open_words(&share),
+        ));
+    }
+    // The mount the Plan is made on, by the kernel's own id of it (code round 1, SHOULD 3).
+    let mount = crate::shares::open_top(&app.config, &share)
+        .and_then(|top| {
+            top.mount_id()
+                .map_err(|e| crate::shares::read_refusal(&share.name, e))
+        })
+        .map_err(answer)?;
+    Ok(json!({
+        "mountId": mount,
+        "id": format!("share:{}", share.key), "uuid": "", "label": share.name,
+        "path": crate::shares::root().join(&share.name).to_string_lossy(),
+        "devNumber": share.dev_number(), "state": "share",
+    }))
 }
 
 #[derive(Deserialize)]
@@ -87,6 +177,7 @@ async fn scan(
     Extension(caller): Extension<Caller>,
     Json(form): Json<PartForm>,
 ) -> Answer {
+    not_for_share(&form.part, crate::shares::NO_SCAN)?;
     with_db(&app, move |conn, app| {
         let who = who(conn, caller)?;
         let (_, part) = drives::find_part(&app.config, &form.part).map_err(answer)?;
@@ -106,7 +197,9 @@ async fn stop(
 ) -> Answer {
     with_db(&app, move |conn, _| {
         let who = who(conn, caller)?;
-        let stopped = drives::stop(conn, &form.part, &who).map_err(answer)?;
+        // A Plan counting what is chosen on a share stops too (planning, round 1 question 1).
+        let counted = drive_copy::stop_counting(&form.part, &who);
+        let stopped = drives::stop(conn, &form.part, &who).map_err(answer)? || counted;
         forget_list();
         Ok(Json(json!({"ok": true, "stopped": stopped})))
     })
@@ -121,7 +214,14 @@ async fn plan(
 ) -> Answer {
     with_db(&app, move |conn, app| {
         let seen = crate::access::seen(conn, caller, access)?;
-        let (_, part) = drives::find_part(&app.config, &form.part).map_err(answer)?;
+        let part = if form.part.starts_with("share:") {
+            // Only the owner and family copy from a share (viewers never get here: POST).
+            share_part(conn, app, &form.part)?
+        } else {
+            drives::find_part(&app.config, &form.part)
+                .map_err(answer)?
+                .1
+        };
         let ask = drive_copy::CopyAsk {
             into: form.into.as_ref(),
             pick: form.pick.as_ref(),
@@ -212,6 +312,7 @@ async fn copy_names(
 ) -> Answer {
     with_db(&app, move |conn, app| {
         let seen = crate::access::seen(conn, caller, access)?;
+        refuse_share_copy(conn, id)?;
         let job = drive_copy::start_old_names(conn, &app.engine, &seen, id).map_err(answer)?;
         app.worker.add(Job::DriveCopy(job));
         forget_list();
@@ -247,13 +348,18 @@ async fn copy_names_out(
     let form = form.map(|Json(f)| f).unwrap_or_default();
     with_db(&app, move |conn, app| {
         let seen = crate::access::seen(conn, caller, access)?;
+        refuse_share_copy(conn, id)?;
         let (things, gone) =
             drive_copy::names_still(conn, &app.engine, &seen, id).map_err(answer)?;
         let count = things.len();
         let days = form
             .days
             .unwrap_or(app.config.safety.default_retention_days);
-        let ask = crate::safe::plan::Ask::Things { things, pick: None };
+        let ask = crate::safe::plan::Ask::Things {
+            things,
+            pick: None,
+            listed: Vec::new(),
+        };
         let plan = app
             .engine
             .plan(conn, &seen.who, &ask, days)
@@ -264,6 +370,23 @@ async fn copy_names_out(
         Ok(Json(out))
     })
     .await
+}
+
+/// "Second names later" and taking them out again are not offered for a copy from a share: they
+/// would go by the share copy's old fingerprints (file 12 P 9; the plan's section 5).
+fn refuse_share_copy(conn: &rusqlite::Connection, id: i64) -> Result<(), crate::web::Problem> {
+    let drive: Option<String> = conn
+        .query_row("SELECT drive FROM drive_copies WHERE id=?1", [id], |r| {
+            r.get(0)
+        })
+        .ok();
+    if drive.is_some_and(|d| d.starts_with("share:")) {
+        return Err(problem(
+            StatusCode::CONFLICT,
+            "This is not offered for a copy from a share: copy from the share to the Archive again instead. Nothing was changed.",
+        ));
+    }
+    Ok(())
 }
 
 async fn copy_job(
@@ -295,6 +418,7 @@ async fn inside(
     Extension(caller): Extension<Caller>,
     Query(ask): Query<InsideAsk>,
 ) -> Answer {
+    not_for_share(&ask.part, crate::shares::NO_SCAN)?;
     with_db(&app, move |conn, _| {
         let who = who(conn, caller)?;
         Ok(Json(
@@ -321,6 +445,8 @@ async fn allow_changes(
     Json(form): Json<PartForm>,
 ) -> Answer {
     owner_only(access)?;
+    // Never sent to the helper for a share: refused by rule here (MUST a).
+    not_for_share(&form.part, crate::shares::NO_CHANGE)?;
     switch(app, form.part, "allow_changes").await
 }
 
@@ -330,19 +456,55 @@ async fn read_only(
     Json(form): Json<PartForm>,
 ) -> Answer {
     owner_only(access)?;
+    not_for_share(
+        &form.part,
+        "A Windows share is always read-only in TidyDrive. Nothing was changed.",
+    )?;
     switch(app, form.part, "read_only").await
 }
 
 async fn switch(app: Arc<App>, key: String, op: &'static str) -> Answer {
     with_db(&app, move |conn, app| {
         let (_, part) = drives::find_part(&app.config, &key).map_err(answer)?;
+        let keys = [drives::part_key(&part)];
+        // Allow changes makes a fresh mount, which would cut a scan or Copy to Archive that
+        // reads the drive (planning BT.1); a job that waits for this drive to come back does
+        // not stop it (BT.1 MUST 1).
+        let busy = |conn: &rusqlite::Connection| -> anyhow::Result<Option<String>> {
+            if op == "read_only" {
+                drives::busy_on(conn, &keys)
+            } else {
+                drives::busy_on_now(conn, &keys)
+            }
+        };
+        // Read-only of a drive a job waits for: refused, saying how to go on (planning, part 2
+        // ruling 1): never a dead end.
         if op == "read_only"
-            && let Some(why) =
-                drives::busy_on(conn, std::slice::from_ref(&drives::part_key(&part)))?
+            && let Some(what) = crate::safe::ops::waiting_for(conn, &keys)?
         {
+            return Err(problem(
+                StatusCode::CONFLICT,
+                &format!(
+                    "{what} is waiting. Let it finish or press Stop on the Jobs page, then make it read-only."
+                ),
+            ));
+        }
+        if let Some(why) = busy(conn)? {
             return Err(problem(StatusCode::CONFLICT, &why));
         }
-        let keys = [drives::part_key(&part)];
+        // The drive's lock, then the same question again under it, and no new change starts
+        // until the helper has answered (route plan, the lock rule). No lock is held across
+        // the helper call.
+        let lock = drives::change::lock(&keys[0], drives::change::LOCK_WAIT, false)
+            .map_err(answer)?;
+        if let Some(why) = busy(conn)? {
+            return Err(problem(StatusCode::CONFLICT, &why));
+        }
+        if drives::change::bin_is_busy(&keys[0]) {
+            return Err(problem(StatusCode::CONFLICT, BIN_BUSY));
+        }
+        let closing = drives::change::closing(&lock);
+        drop(lock);
         // An open preview or download of the drive is cut first (04 G). One that does not
         // close in time stops the switch: the drive is still in use.
         if op == "read_only" && !app.streams.cut(&keys, STREAMS_CLOSE) {
@@ -352,11 +514,32 @@ async fn switch(app: Arc<App>, key: String, op: &'static str) -> Answer {
         let id = part["id"].as_str().unwrap_or("").to_string();
         let asked = drives::ask(&app.config, &json!({"op": op, "part": id}));
         app.streams.reopen(&keys);
-        asked.map_err(answer)?;
         forget_list();
+        drives::change::forget_answer();
+        drives::change::forget_probe(&keys[0]);
+        drop(closing);
+        asked.map_err(answer)?;
         let name = drives::shown_name(&part);
+        if op == "allow_changes" {
+            // A job waiting for this drive goes on at the worker's next look (BT.1 1).
+            crate::safe::ops::drive_job::look_for_away_now();
+        }
         let text = if op == "allow_changes" {
-            format!("Changes were allowed on {name}.")
+            // The write probe of the new mount, now (brief 18 a): its answer is said at once.
+            match drives::change::begin(
+                &app.config,
+                &keys[0],
+                drives::change::FRESH,
+                None,
+            ) {
+                Ok(_) => format!("Changes were allowed on {name}."),
+                Err(e) => match e.downcast_ref::<crate::safe::Refusal>() {
+                    Some(r) if r.text == drives::change::UNSAFE => format!(
+                        "Changes were allowed on {name}, but its format cannot be changed safely, so TidyDrive will not change it. You can still copy from it."
+                    ),
+                    _ => format!("Changes were allowed on {name}."),
+                },
+            }
         } else {
             format!("{name} is read-only again.")
         };
@@ -376,6 +559,9 @@ async fn switch(app: Arc<App>, key: String, op: &'static str) -> Answer {
 #[derive(Deserialize)]
 struct EjectForm {
     disk: String,
+    /// The owner answered the question about a job waiting for this drive (BT.1 1).
+    #[serde(default)]
+    anyway: bool,
 }
 
 async fn eject(
@@ -383,6 +569,10 @@ async fn eject(
     Extension(caller): Extension<Caller>,
     Json(form): Json<EjectForm>,
 ) -> Answer {
+    not_for_share(
+        &form.disk,
+        "A share is not a drive: use Disconnect. Nothing was changed.",
+    )?;
     with_db(&app, move |conn, app| {
         let who = who(conn, caller)?;
         let listed = drives::list(conn, &app.config)?;
@@ -404,8 +594,40 @@ async fn eject(
             .flatten()
             .map(drives::part_key)
             .collect();
-        if let Some(why) = drives::busy_on(conn, &keys)? {
+        // Work that reads or writes the drive now refuses Eject. A job that waits for this
+        // drive to come back does not: the owner is asked, never left where they can neither
+        // go on nor eject (planning BT.1 1); the job keeps waiting.
+        let busy =
+            |conn: &rusqlite::Connection, keys: &[String]| -> anyhow::Result<Option<String>> {
+                if form.anyway {
+                    drives::busy_on_now(conn, keys)
+                } else {
+                    drives::busy_on(conn, keys)
+                }
+            };
+        if let Some(why) = drives::busy_on_now(conn, &keys)? {
             return Err(problem(StatusCode::CONFLICT, &why));
+        }
+        if !form.anyway
+            && let Some(what) = crate::safe::ops::waiting_for(conn, &keys)?
+        {
+            return Ok(Json(json!({"ok": false, "ask": format!(
+                "{what} is waiting. Eject anyway? The job keeps waiting."
+            )})));
+        }
+        // Each part's lock, the busy question again under it, and no new change on any part
+        // until the helper has answered (route plan, the lock rule).
+        let mut closing = Vec::new();
+        for key in &keys {
+            let lock =
+                drives::change::lock(key, drives::change::LOCK_WAIT, false).map_err(answer)?;
+            if let Some(why) = busy(conn, std::slice::from_ref(key))? {
+                return Err(problem(StatusCode::CONFLICT, &why));
+            }
+            if drives::change::bin_is_busy(key) {
+                return Err(problem(StatusCode::CONFLICT, BIN_BUSY));
+            }
+            closing.push(drives::change::closing(&lock));
         }
         if !app.streams.cut(&keys, STREAMS_CLOSE) {
             app.streams.reopen(&keys);
@@ -413,8 +635,13 @@ async fn eject(
         }
         let asked = drives::ask(&app.config, &json!({"op": "eject", "disk": form.disk}));
         app.streams.reopen(&keys);
-        asked.map_err(answer)?;
         forget_list();
+        drives::change::forget_answer();
+        for key in &keys {
+            drives::change::forget_probe(key);
+        }
+        drop(closing);
+        asked.map_err(answer)?;
         let name = drive["parts"]
             .as_array()
             .and_then(|p| p.first())

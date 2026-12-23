@@ -22,7 +22,9 @@ fn turn() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// An Archive with Old/a.jpg and Keep/a.jpg, scanned, with Old/a.jpg written down as in the Safe Bin
-/// (the row only, as the index sees it until the next scan).
+/// (the row only, as the index sees it until the next scan). Old/a.jpg is gone from its place
+/// on the disk, as a move to the Safe Bin leaves it: a path counts as binned only while nothing
+/// stands there (planning BU; before T8 the file stayed on the disk here).
 fn setup() -> (Place, Config, Connection, i64) {
     let place = Place::new();
     let config = place.config("");
@@ -30,6 +32,7 @@ fn setup() -> (Place, Config, Connection, i64) {
     place.put("Keep/a.jpg", b"two");
     place.put("Other/notes.txt", b"three");
     let conn = place.scan(&config);
+    std::fs::remove_file(place.root().join("Old/a.jpg")).unwrap();
     let root = tidydrive::scan::root_id(&conn, &config).unwrap();
     conn.execute(
         "INSERT INTO bin_items(batch,n,kind,path,size,mtime_ns,ino,hash,files,bytes,grp,only_copy,retention_days,state)

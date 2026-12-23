@@ -156,9 +156,16 @@ impl Engine {
         let mut marks: HashMap<Vec<u8>, bool> = HashMap::new();
         for (list, on) in [(&pick.include, true), (&pick.exclude, false)] {
             for r in list {
-                let open = places::resolve(cx, &r.parse()?, places::Need::See)?;
+                let r = r.parse()?;
+                // A share is refused before anything is read there (MUST a).
+                if matches!(r.place(), places::Place::Share(_)) {
+                    return Err(refused(crate::shares::NO_CHANGE));
+                }
+                let open = places::resolve(cx, &r, places::Need::See)?;
                 if open.place != places::Place::Archive {
-                    return Err(refused(super::things::ON_A_DRIVE));
+                    return Err(refused(
+                        "This works only on things in the Archive. Nothing was changed.",
+                    ));
                 }
                 if open.path.is_empty() {
                     return Err(refused(refs::TOP));

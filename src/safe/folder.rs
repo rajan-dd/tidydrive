@@ -203,7 +203,7 @@ impl Engine {
                 ));
             }
         }
-        let in_bin = mirror::in_bin_paths(conn)?;
+        let in_bin = mirror::in_bin_paths(conn, &self.config.root.path)?;
         let done: i64 = conn.query_row(
             "SELECT coalesce(max(generation),0) FROM runs WHERE state='done' AND root_id=?1",
             [root_id],

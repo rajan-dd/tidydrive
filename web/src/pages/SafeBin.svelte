@@ -1,8 +1,11 @@
 <script lang="ts">
   import { putBackItems } from "../safebin";
-  import { get, problemText, send, type Me, type PutBackOutcome, type SafeBinPage, type SafeItem, type SafetyLine } from "../api";
+  import { ARCHIVE_BIN_EMPTY, bigEmpty, binActs, lockedLine } from "../drivewire";
+  import { said as pathWords } from "../delete";
+  import { get, problemText, send, type DriveBinSection, type Me, type PutBackOutcome, type SafeBinPage, type SafeItem, type SafetyLine } from "../api";
   import { day, keptFor, plural, size, when } from "../words";
   import DeleteNowDialog from "./DeleteNowDialog.svelte";
+  import EmptyDriveBin from "./EmptyDriveBin.svelte";
   import Empty from "./Empty.svelte";
   import Icon from "./Icon.svelte";
   import Loading from "./Loading.svelte";
@@ -17,7 +20,20 @@
   let tries = $state(0);
   let page = $state(0);
   let proof = $state(false);
-  let deleting = $state<SafeItem | null>(null);
+  let deleting = $state<{ batch: string; n: number; path: string; place?: string } | null>(null);
+  let emptying = $state<DriveBinSection | null>(null);
+
+  /** Put back of one item of a drive's own Safe Bin (T8): the engine's sentence. */
+  async function putBackOnDrive(place: string, batch: string, n: number) {
+    said = "";
+    try {
+      const r = await send<{ text: string }>("/api/safebin/put-back", { batch, n, place });
+      said = r.text;
+    } catch (e) {
+      said = problemText(e);
+    }
+    tries += 1;
+  }
 
   $effect(() => {
     void tries;
@@ -86,6 +102,10 @@
   after its kept copy is read again.
 </p>
 {#if problem}<Notice text={problem} again={() => (tries += 1)} />{/if}
+{#if data?.drives?.length}
+  <!-- With a drive's own Safe Bin below, the shield line and the rows up to the drives are the Archive's (05 section 9). -->
+  <h2 class="place-head"><Icon name="home" />Archive</h2>
+{/if}
 {#if line}
   <button class={["proof", line.keepers_missing || line.held ? "bad" : "good", "line"]} onclick={() => (proof = !proof)} aria-expanded={proof}>
     <Icon name="shield" /><span>{line.text}</span>
@@ -100,8 +120,10 @@
     </div>
   {/if}
   <p class="said" role="status">{said}</p>
-  {#if data.items.length === 0}
+  {#if bigEmpty(data.items.length, data.drives ?? [])}
     <Empty icon="bin" title="The Safe Bin is empty">Clean-ups from the Plan land here.</Empty>
+  {:else if data.items.length === 0}
+    {#if !line}<p class="muted">{ARCHIVE_BIN_EMPTY}</p>{/if}
   {:else}
     {#each batches as b (b.id)}
       <section class="card batch">
@@ -144,8 +166,48 @@
       </nav>
     {/if}
   {/if}
+  {#each data.drives ?? [] as d (d.place)}
+    {@const sec = binActs(me, d)}
+    <section class="card batch drive">
+      <header>
+        <h2 title="These wait on the drive itself. Each stays in this drive's Safe Bin until you delete it; a drive has no restore points."><Icon name="drive" />On {d.name}: {plural(d.items, "item", "items")}, {size(d.bytes)}</h2>
+        {#if sec.del}
+          <button class="quiet small danger" disabled={!!sec.why} title={sec.why || "Remove everything in this drive's Safe Bin for good. It asks you to type a confirmation."} onclick={() => (emptying = d)}><Icon name="bin" />Empty this drive's Safe Bin…</button>
+        {/if}
+      </header>
+      {#if sec.why}<p class="muted fine">{lockedLine(sec.why)}</p>{/if}
+      <ul class="plain">
+        {#each d.rows as it (`${it.batch}/${it.n}`)}
+          {@const acts = binActs(me, it)}
+          <li class="item in_bin">
+            <span class={["badge", it.kind]}><Icon name={it.kind} /></span>
+            <div class="what">
+              <p class="path">{pathWords(it.path)}</p>
+              <p class="muted">{it.kind === "folder" ? plural(it.files, "file", "files") + ", " : ""}{size(it.bytes)} · The only copy: stays until you delete it</p>
+            </div>
+            <div class="buttons">
+              {#if acts.put}<button class="quiet small" disabled={!!acts.why} title={acts.why || "Put back where it was, on the drive"} onclick={() => putBackOnDrive(d.place, it.batch, it.n)}><Icon name="undo" /><span class="word">Put back</span></button>{/if}
+              {#if acts.del}<button class="quiet small danger apart" disabled={!!acts.why} title={acts.why || "Delete now, for good. It asks you to type a confirmation."} onclick={() => (deleting = { batch: it.batch, n: it.n, path: it.path, place: d.place })}><Icon name="bin" /><span class="word">Delete now</span></button>{/if}
+            </div>
+          </li>
+        {/each}
+      </ul>
+      {#if d.items > d.rows.length}<p class="muted fine">And {plural(d.items - d.rows.length, "more item", "more items")}.</p>{/if}
+    </section>
+  {/each}
 {:else if !problem}
   <Loading rows={4} />
+{/if}
+
+{#if emptying}
+  <EmptyDriveBin
+    drive={emptying}
+    done={(text) => {
+      said = text;
+      tries += 1;
+    }}
+    close={() => (emptying = null)}
+  />
 {/if}
 
 {#if deleting}
@@ -175,5 +237,7 @@
   .item .buttons .apart { margin-left: 0.75rem; }
   .item .what p { margin: 0; overflow-wrap: anywhere; }
   .item.put_back, .item.purged { opacity: 0.7; }
+  .drive h2 { display: flex; align-items: center; gap: 0.4rem; }
+  .place-head { display: flex; align-items: center; gap: 0.4rem; font-size: 1rem; margin: 0.25rem 0; }
   .held { display: flex; gap: 0.35rem; align-items: center; color: var(--danger); }
 </style>

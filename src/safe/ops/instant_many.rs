@@ -60,7 +60,13 @@ impl Engine {
             super::many::Order::Go(order) => order,
             super::many::Order::Ring(words) => return Err(refused(words)),
         };
-        reindex::want_scan(conn)?;
+        if found
+            .things
+            .first()
+            .is_some_and(|t| t.place == crate::places::Place::Archive)
+        {
+            reindex::want_scan(conn)?;
+        }
         let mut stopped: Option<String> = None;
         for &i in &order {
             let (thing, tc) = &checked[i];
@@ -98,7 +104,7 @@ impl Engine {
                 to: to.clone(),
                 stat: st,
             });
-            self.follows(conn, &thing.path, &to, ctime)?;
+            self.follows_in(conn, &thing.place, &thing.path, &to, ctime)?;
             written?;
         }
         if let Some(why) = stopped {

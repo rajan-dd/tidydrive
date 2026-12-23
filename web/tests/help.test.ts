@@ -185,6 +185,10 @@ test("role greying for owner, family and viewer", () => {
   const del = MOUSE.find((r) => r.mouse?.startsWith("Click Delete now"))!;
   assert.equal(why(family, "safebin", del.who), "owner only");
   assert.equal(why(viewer, "safebin", del.who), "owner only");
+  // F5 on a Windows share opens Copy to Archive for the owner and family (UI round 2 NIT):
+  // its row is not greyed for family in Folders (Two panels is the owner's), only for a viewer.
+  assert.equal(why(family, "folders", KEYS["file-copy"].who), "");
+  assert.equal(why(viewer, "folders", KEYS["file-copy"].who), "owner and family only");
   // Finding by name in Folders is for whoever sees every folder.
   assert.equal(why(family, "folders", KEYS.find.who), "owner only");
   assert.equal(why(viewerAll, "folders", KEYS.find.who), "");

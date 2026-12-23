@@ -98,6 +98,10 @@ impl Detail<'_> {
 /// above (not Delete, which keeps Put back, and not an Undo), written with its `action`. An
 /// old `copied`, `copy` or `renamed` line never offers it (UI handover check #3).
 pub fn offers_undo(line: &Line) -> bool {
+    // A move between a drive and the Archive (T8): its own kind, with the move's action.
+    if line.kind == super::move_across::MOVED_ACROSS {
+        return line.detail.get("action").and_then(Value::as_str) == Some("move");
+    }
     matches!(
         line.kind.as_str(),
         MADE | RENAMED_TO | MOVED_TO | COPIED_TO | UPLOADED

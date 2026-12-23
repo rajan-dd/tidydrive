@@ -174,9 +174,8 @@ fn hidden_on_both(server: &Server, owner: &str, dir: i64) -> (Vec<String>, Vec<S
 /// Review round 2: both screens hide by one rule, today's. With hideBin=1 the panel hides
 /// exactly what the Folders screen marks binned: a folder by its mark only (a folder binned
 /// whole inside a Main folder keeps the mark "in a Main folder" and shows on both), a file by
-/// its path. A NEW file made later at a binned file's path is still treated as in the Safe Bin,
-/// by the screens and by the plans alike (they all match by path); one rule for both that tells
-/// them apart is carried to planning.
+/// its path. A NEW file made later at a binned file's path is a new file and is not hidden, on
+/// either screen (planning BU item 1, tests/binned_path_taken.rs).
 #[test]
 fn both_screens_hide_what_the_folders_screen_marks_binned() {
     let place = Place::new();
@@ -219,12 +218,15 @@ fn both_screens_hide_what_the_folders_screen_marks_binned() {
     );
     assert_eq!(panel, folders);
 
-    // A new a.jpg where the binned one was, then a scan: still "in the Safe Bin" on both
-    // screens, as the plans say too (carried to planning).
+    // Ruling BU item 1: a new a.jpg where the binned one was is a new file, so neither screen
+    // hides it (before T8 both did, and this test said so).
     place.put("Photos/a.jpg", &noise(11, 2000));
     server.scan_when_free(&owner);
     let (panel, folders) = hidden_on_both(&server, &owner, photos);
-    assert!(panel.contains(&"a.jpg".to_string()), "{panel:?}");
+    // (Old and Spare are gone from the index by that scan, so nothing is left to hide.)
+    assert!(panel.is_empty(), "{panel:?}");
+    let shown = server.get(&format!("/api/panel/{photos}?hideBin=1"), &owner);
+    assert!(names(&shown.json()).contains(&"a.jpg".to_string()));
     assert_eq!(
         panel, folders,
         "the same rows on both screens after the scan"

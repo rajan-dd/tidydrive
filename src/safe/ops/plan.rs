@@ -175,6 +175,24 @@ impl Engine {
         } else {
             req
         };
+        // A Windows share named anywhere in the request, ticks too: refused before anything is
+        // resolved or read there (safety round 1, SHOULD 3).
+        let on_share = |w: &RefWire| w.place.starts_with("share:");
+        if req.things.iter().any(on_share)
+            || req.to.as_ref().is_some_and(on_share)
+            || req.pick.as_ref().is_some_and(|p| {
+                on_share(&p.base)
+                    || p.include.iter().any(on_share)
+                    || p.exclude.iter().any(on_share)
+            })
+        {
+            let from_share = !req.to.as_ref().is_some_and(on_share);
+            return Err(refused(if req.action == Action::Copy && from_share {
+                "A copy from a Windows share goes through Copy to Archive. Nothing was changed."
+            } else {
+                crate::shares::NO_CHANGE
+            }));
+        }
         let rest;
         let (req, own) = match req.rest_of {
             None => (req, Vec::new()),
@@ -203,6 +221,26 @@ impl Engine {
             .map(RefWire::parse)
             .collect::<Result<_, _>>()?;
         let to_ref = req.to.as_ref().map(RefWire::parse).transpose()?;
+        // A Windows share is never changed and is never a file job's place (MUST a; ruling
+        // BT.2.1: a copy from a share is Copy to Archive): refused before anything is read
+        // there, and before any Plan row is made.
+        if to_ref
+            .iter()
+            .chain(wires.iter())
+            .any(|r| matches!(r.place(), Place::Share(_)))
+        {
+            return Err(refused(
+                if req.action == Action::Copy
+                    && !to_ref
+                        .as_ref()
+                        .is_some_and(|t| matches!(t.place(), Place::Share(_)))
+                {
+                    "A copy from a Windows share goes through Copy to Archive. Nothing was changed."
+                } else {
+                    crate::shares::NO_CHANGE
+                },
+            ));
+        }
         let found = resolve_for(cx, req.action, &wires, to_ref.as_ref())?;
         if req.taken.is_some() && !matches!(req.action, Action::Copy | Action::Move) {
             return Err(refused(
@@ -222,17 +260,36 @@ impl Engine {
             ));
         }
         if req.action == Action::Copy {
-            if found
+            // The Archive, and drives (T8): from the Archive to a drive and inside one drive
+            // by this job; from a drive into the Archive by Copy to Archive (BT.1 4); never
+            // between two drives, and never out of or into a Safe Bin.
+            let all: Vec<&Place> = found
                 .things
                 .iter()
                 .chain(found.to.iter())
-                .any(|o| o.place != Place::Archive)
+                .map(|o| &o.place)
+                .collect();
+            if all
+                .iter()
+                .any(|p| !matches!(p, Place::Archive | Place::Drive(_)))
             {
                 return Err(refused(COPY_ARCHIVE_ONLY));
+            }
+            let first_drive = all.iter().find(|p| matches!(p, Place::Drive(_)));
+            if let Some(d) = first_drive
+                && all.iter().any(|p| matches!(p, Place::Drive(_)) && p != d)
+            {
+                return Err(refused(super::copy_sides::TWO_DRIVES));
+            }
+            if found.to.as_ref().is_some_and(|t| t.place == Place::Archive)
+                && found.things.iter().any(|t| t.place != Place::Archive)
+            {
+                return Err(refused(super::copy_sides::USE_COPY_TO_ARCHIVE));
             }
             if let Some(to) = &found.to
                 && found.things.iter().any(|t| {
                     matches!(t.thing, places::Thing::Folder(_))
+                        && t.place == to.place
                         && crate::paths::within(&to.path, &t.path)
                 })
             {
@@ -377,6 +434,7 @@ impl Engine {
             taken: req.taken.unwrap_or_default(),
             clashes: Vec::new(),
             free: None,
+            free_on_drive: false,
             rest_of: req.rest_of,
             own,
             layout,
@@ -416,6 +474,69 @@ impl Engine {
                 );
             }
             self.copy_sizes(conn, cx.root_id, &mut plan)?;
+            if let Some(to) = found.to.as_ref()
+                && to.place != Place::Archive
+            {
+                if to.fs_kind == FsKind::Windows(places::WinFs::Vfat) {
+                    plan.lines.push(super::copy_sides::FAT_LINE.into());
+                }
+                if to.fs_kind.windows() {
+                    plan.lines.push(
+                        "A name this drive's format cannot hold is left out and listed.".into(),
+                    );
+                }
+            }
+        }
+        // A move between a drive and the Archive (brief 18 j; BT.1 11): a copy, then the
+        // originals to their own place's Safe Bin; the Plan says where the space goes.
+        if plan.action == Action::Move
+            && let Some(to) = found.to.as_ref()
+            && let Some(first) = found.things.first()
+            && first.place != to.place
+        {
+            if matches!(first.place, Place::Drive(_)) && matches!(to.place, Place::Drive(_)) {
+                return Err(refused(super::move_across::TWO_DRIVES));
+            }
+            let mut sized = plan.bytes;
+            for open in &found.things {
+                if let places::Thing::Folder(dir) = &open.thing {
+                    if open.place == Place::Archive {
+                        continue;
+                    }
+                    let mut seen = 0usize;
+                    let (_, b, _) = super::drive_delete::count_below(dir, open.dev, &mut seen);
+                    sized += b;
+                }
+            }
+            let before = plan.bytes;
+            let lines_before = plan.lines.len();
+            self.copy_sizes(conn, cx.root_id, &mut plan)?;
+            sized += plan.bytes - before;
+            plan.bytes = sized;
+            // A drive's folders are not in the scan: the size is the one just counted, said in
+            // the line below, not "as the last scan found".
+            if first.place != Place::Archive {
+                plan.lines.truncate(lines_before);
+            }
+            let drive = match (&first.place, &to.place) {
+                (Place::Drive(k), _) | (_, Place::Drive(k)) => self.drive_name(k),
+                _ => String::new(),
+            };
+            plan.lines.push(super::move_across::bin_line(
+                &first.place,
+                Some(sized),
+                &drive,
+            ));
+            if to.place != Place::Archive {
+                if to.fs_kind == FsKind::Windows(places::WinFs::Vfat) {
+                    plan.lines.push(super::copy_sides::FAT_LINE.into());
+                }
+                if to.fs_kind.windows() {
+                    plan.lines.push(
+                        "A name this drive's format cannot hold is left out and listed, and its original stays.".into(),
+                    );
+                }
+            }
         }
         // An upload (group 3 T5): the browser's files into one folder of the Archive.
         if plan.action == Action::Upload {
@@ -424,9 +545,15 @@ impl Engine {
                     "An upload takes files from the browser, not things of the Archive.",
                 ));
             }
-            if found.to.as_ref().is_none_or(|o| o.place != Place::Archive) {
+            // Into a folder of the Archive, or of a drive (T8, brief 18 n; the owner's, as every
+            // change on a drive); never into a Safe Bin.
+            if found
+                .to
+                .as_ref()
+                .is_none_or(|o| !matches!(o.place, Place::Archive | Place::Drive(_)))
+            {
                 return Err(refused(
-                    "Files are uploaded into a folder of the Archive in this version.",
+                    "Files are uploaded into a folder of the Archive or of a drive. Nothing was changed.",
                 ));
             }
             self.upload_plan(&mut plan, &req.files, found.to.as_ref(), fs)?;
@@ -434,11 +561,33 @@ impl Engine {
             return Err(refused("Only an upload takes files from the browser."));
         }
         self.names_free(&plan)?;
+        // On a drive, a new name is asked of the folder as the drive holds it now, in any
+        // capitals (brief 18 k); the run asks again under the drive's lock.
+        if matches!(plan.action, Action::NewFolder | Action::NewFile)
+            && let Some(to) = found.to.as_ref()
+            && to.place != Place::Archive
+            && let places::Thing::Folder(dir) = &to.thing
+            && let Some(name) = plan.name.as_deref().and_then(|h| hex::decode(h).ok())
+            && let Ok(Some(names)) = dir.names_up_to(places::MOST_NAMES)
+        {
+            let names: Vec<Vec<u8>> = names.into_iter().map(|(n, _)| n).collect();
+            places::taken_name(&names, &name, None)?;
+        }
         // Rename many: checked whole, against the folder's names now (`many::check`); a ring
         // is said as the Plan's problem, so nothing can be pressed.
         if plan.action == Action::RenameMany
             && let Some(first) = found.things.first()
         {
+            // On a drive the folder is read under the drive's lock, as every change does.
+            let _drive = match &first.place {
+                Place::Drive(key) => Some(crate::drives::change::begin(
+                    &self.config,
+                    key,
+                    crate::drives::change::FRESH,
+                    Some(first.dev),
+                )?),
+                _ => None,
+            };
             let tc = super::refs::open_to_change(self, first)?;
             let there = super::instant::names_in(&tc.parent)?;
             let olds: Vec<Vec<u8>> = plan
@@ -524,13 +673,30 @@ impl Engine {
             && let Some(to) = found.to.as_ref()
             && !to.writable
         {
+            plan.problem = match to.place {
+                Place::Drive(_) => crate::drives::change::ALLOW_FIRST.to_string(),
+                _ => format!(
+                    "{} is mounted read-only, so nothing can be changed.",
+                    self.config.root.name
+                ),
+            };
+        }
+        if plan.problem.is_empty()
+            && plan.action == Action::Copy
+            && plan.free_on_drive
+            && let Some(free) = plan.free
+            && free < plan.bytes
+        {
+            // A drive's free space less what is always kept free on it (BT.1 6).
             plan.problem = format!(
-                "{} is mounted read-only, so nothing can be changed.",
-                self.config.root.name
+                "There is not enough free space on the drive: {} is needed, and {} is free. Nothing was changed.",
+                size_words(plan.bytes),
+                size_words(free)
             );
         }
         if plan.problem.is_empty()
             && plan.action == Action::Copy
+            && !plan.free_on_drive
             && let Some(free) = plan.free
             && !enough(free, plan.bytes)
         {
@@ -563,8 +729,35 @@ impl Engine {
             return Ok(c);
         }
         let rules = super::guard::Rules::load(cx.conn)?;
-        for (from, to, place) in super::overlap::arrivals(plan) {
+        let across = matches!(plan.action, Action::Move | Action::Copy);
+        for (i, (from, to, place)) in super::overlap::arrivals(plan).into_iter().enumerate() {
+            // Where each thing comes from: a Move or Copy may take things from a drive into
+            // the Archive, or from the Archive to a drive (T8).
+            let from_place = match plan.things.get(i) {
+                Some(t) if across => t.place.as_str(),
+                _ => place.as_str(),
+            };
             if place != "archive" {
+                // An Archive thing that arrives on a drive: everything on a drive is in sight
+                // of family (ruling 12 G), so a hidden folder's things leave hiding there, said
+                // and through the dialog (ruling S(ii), AE MUST 2); a Move of a folder that is
+                // or holds a hidden one is refused before anything is copied (security review
+                // round 1 MUST 1).
+                if from_place == "archive"
+                    && place.starts_with("drive:")
+                    && let Some(f) = &from
+                {
+                    let x = rules.onto_drive(cx, f, plan.action == Action::Move)?;
+                    c.leaves_hidden |= x.leaves_hidden;
+                }
+                continue;
+            }
+            // A drive's path is never asked against the Archive's hidden folders or people's
+            // folders: only where it arrives in the Archive is ruled.
+            let from = from.filter(|_| from_place == "archive");
+            if from.is_none() && from_place != "archive" {
+                let x = rules.arrive(cx, None, &to)?;
+                c.enters_hidden |= x.enters_hidden || rules.hidden(&to);
                 continue;
             }
             let x = match &from {
@@ -718,10 +911,29 @@ impl Engine {
             return Err(refused(&why));
         }
         if plan.instant {
+            // A drive's helper answer first, with no lock held (brief 18 b, g).
+            let drives = plan_drives(&plan);
+            let mut asked = Vec::new();
+            for (key, _) in &drives {
+                asked.push(crate::drives::change::part_now(
+                    &self.config,
+                    key,
+                    crate::drives::change::FRESH,
+                )?);
+            }
             // Never waiting behind a long Safe Bin run (design review of the handover #15).
             let Some(_lock) = self.try_lock()? else {
                 return Err(refused(&self.busy_words()));
             };
+            // Then each drive's own lock, and its top checked again: the same drive, on the
+            // device of the Plan, on a mount whose write probe passed (brief 18 a, b, g).
+            let mut _drive_locks = Vec::new();
+            for ((key, dev), asked) in drives.iter().zip(asked) {
+                let lock =
+                    crate::drives::change::lock(key, crate::drives::change::LOCK_WAIT, true)?;
+                crate::drives::change::open_checked(&self.config, key, asked, Some(*dev), &lock)?;
+                _drive_locks.push(lock);
+            }
             let _holding = self.holding(if plan.undo_of.is_some() {
                 "the Undo"
             } else {
@@ -813,4 +1025,17 @@ impl Engine {
         }
         Ok(found)
     }
+}
+
+/// The drives an instant Plan changes, each with the device it was on when the Plan was made.
+pub(super) fn plan_drives(plan: &Plan) -> Vec<(String, i64)> {
+    let mut out: Vec<(String, i64)> = Vec::new();
+    for t in plan.things.iter().chain(plan.to.iter()) {
+        if let Some(Place::Drive(key)) = Place::parse(&t.place)
+            && !out.iter().any(|(k, _)| *k == key)
+        {
+            out.push((key, t.dev));
+        }
+    }
+    out
 }

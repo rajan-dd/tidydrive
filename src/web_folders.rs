@@ -468,7 +468,7 @@ async fn rows(
             sort_folders(conn, id, &mut folders, order)?;
         }
         let inside = c.seen.inside(&path);
-        let in_bin = mirror::in_bin_paths(conn)?;
+        let in_bin = mirror::in_bin_paths(conn, &app.config.root.path)?;
         // The files in this folder, the ones that exist only here first.
         type Row = (i64, Vec<u8>, i64, i64, String, i64, i64, i64, i64);
         let list: Vec<Row> = if inside {
@@ -696,6 +696,11 @@ async fn proof(
                 // THE rule for Safe Bin items, as the comment above promises (security review of
                 // group 2, NIT 9): never one from below a hidden folder for anyone but the owner.
                 if !c.seen.sees_binned(&item) {
+                    continue;
+                }
+                // A new thing at the item's path is not the binned one (planning BU): the
+                // roll-up above does not count it as binned, so neither does this list.
+                if !mirror::still_binned(&c.app.config.root.path, &item) {
                     continue;
                 }
                 match rows.last_mut() {

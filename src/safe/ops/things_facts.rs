@@ -148,7 +148,7 @@ pub(super) fn lines_now(root: &crate::safe::disk::Folder, facts: &[ChosenFact]) 
 pub const IN_THE_BIN: &str =
     "This is in the Safe Bin already. To remove it for good, use Delete now on the Safe Bin page.";
 /// Said for a thing on a drive or in a drive's Safe Bin (planning ruling W(c)).
-pub const ON_A_DRIVE: &str = "Delete works in the Archive in this version. Things on a drive, or in a drive's Safe Bin, cannot be deleted yet.";
+pub const ON_A_DRIVE: &str = "Things on a drive are deleted by themselves, never together with things of the Archive; a drive's Safe Bin only puts back or deletes for good. Nothing was changed.";
 /// The line of a delete of more than 200 files or 1 GiB (planning ruling W(b)).
 pub const BIG: &str = "This is a big delete: it can take a while, as every file is read once more before it moves. It goes on if you close the page; History shows it when it is done.";
 
@@ -311,6 +311,7 @@ pub(crate) fn delete_plan(cx: &Ctx, chosen: &[Vec<u8>]) -> OpsPlan {
         taken: Default::default(),
         clashes: Vec::new(),
         free: None,
+        free_on_drive: false,
         rest_of: None,
         own: Vec::new(),
         layout: Vec::new(),

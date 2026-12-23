@@ -244,7 +244,7 @@
   $effect(() => places.use());
 
   /** The places in the picker: the Archive and the drives, then the Safe Bins. */
-  const picked = $derived(places.list.filter((x) => x.kind === "archive" || x.kind === "drive"));
+  const picked = $derived(places.list.filter((x) => x.kind === "archive" || x.kind === "drive" || x.kind === "share"));
   const bins = $derived(places.list.filter((x) => x.kind === "bin" || x.kind === "drivebin"));
   const here = $derived(places.find(me.place));
   let lastName = $state("");
@@ -522,7 +522,7 @@
   class={["panel", active && "active"]}
   data-panel
   data-side={i}
-  data-words={archive ? (head?.path ? place(head.path) : places.name("archive")) : ""}
+  data-words={archive ? (head?.path ? place(head.path) : places.name("archive")) : me.place.startsWith("drive:") ? (live?.crumbs ?? []).map((c) => c.name).join(" > ") || places.name(me.place) : ""}
   data-active={active ? "" : undefined}
   aria-label={`Panel ${i + 1}: ${archive ? (head?.path ? place(head.path) : "Archive") : places.name(me.place)}`}
   onfocusin={() => (p.active = i)}
@@ -595,7 +595,7 @@
             <Chip icon="look" tone="" text="Not decided yet" />
           {/if}
           {#if head?.leave}<Chip icon="leave" tone="leave" text={`Leave: ${head.leave}`} />{/if}
-        {:else if live && here?.kind === "drive" && !live.writable}<Chip icon="lock" tone="" text="Read-only" />{/if}
+        {:else if live && (here?.kind === "drive" || here?.kind === "share") && !live.writable}<Chip icon="lock" tone="" text="Read-only" />{/if}
         {#if me.name}
           <span class="typed"><Icon name="search" />Names with “{me.name}” <button class="bare-x" aria-label="Show all names" onclick={() => (me.name = "")}>×</button></span>
         {/if}

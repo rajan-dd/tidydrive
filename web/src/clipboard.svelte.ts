@@ -3,6 +3,7 @@
 import { pasteAction, type Clip } from "./clipboard";
 import type { FileRef } from "./api";
 import { ops, thingsOf, type Chosen } from "./ops.svelte";
+import { handToArchive, routeOf, sessionOrNull } from "./drivewire";
 
 class Clipboard {
   value = $state<Clip | null>(null);
@@ -27,6 +28,17 @@ export function pasteInto(
   const c = clip.value;
   if (!c) return;
   if (!folder) return;
+  // Copied from a drive (T8, BT.1 4): into an Archive folder it is Copy to Archive with that
+  // folder and what was copied; onto another drive, refused in words. A cut stays a move.
+  const r = routeOf(pasteAction(c), c.things?.[0]?.place ?? "archive", { things: c.things }, folder.ref);
+  if (r.kind === "refused") {
+    ops.last = { text: r.words, seq: null };
+    return;
+  }
+  if (r.kind === "to-archive") {
+    location.hash = handToArchive(sessionOrNull(), r, folder.words);
+    return;
+  }
   ops.ask({
     action: pasteAction(c),
     ...(c.pick ? { pick: c.pick } : { things: c.things }),

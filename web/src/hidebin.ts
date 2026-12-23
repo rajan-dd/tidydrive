@@ -113,7 +113,7 @@ export function clearsTicks(on: boolean, place: string, ticks: number): boolean 
 
 /** Why the switch cannot be used here ("" when it can): it hides in the Archive's lists only. */
 export function hideWhy(place: string, tree: boolean): string {
-  if (place !== "archive") return "Only the Archive has a Safe Bin to hide.";
+  if (place !== "archive") return "This switch works in the Archive's lists only.";
   if (tree) return "The tree shows every folder. Switch to the list to hide what waits in the Safe Bin.";
   return "";
 }

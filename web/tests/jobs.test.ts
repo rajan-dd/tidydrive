@@ -129,3 +129,11 @@ test("a move job (T1b-2) says it moves, what Stop does, and keeps no lists of co
   // A copy's step words are its own still.
   assert.equal(sentenceOf(job()), "Copying, and checking each copy");
 });
+
+// T8 (brief 18 i; planning BT.1 2): a job waiting for its drive says what it waits for and how
+// to end it, on the Jobs page.
+test("a job waiting for its drive says so", () => {
+  const words = "The drive is gone. Waiting for CAM. Plug it in and allow changes, or press Stop.";
+  assert.equal(sentenceOf(job({ state: "waiting", step: "copy", message: words })), words);
+  assert.equal(sentenceOf(job({ state: "waiting", step: "count", message: "" })), "");
+});

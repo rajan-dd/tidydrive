@@ -21,6 +21,9 @@ pub(super) struct Lists<'a> {
     /// Whether second names were asked for: then skipped.csv holds only what was left out,
     /// with the reason, and linked.csv lists the second names made.
     pub(super) names: bool,
+    /// Folders of a share passed by or never looked at, and folders or names that could not be
+    /// read, with the reason (safety round 1, MUST 2; round 2, MUST 3). A folder ends in "/".
+    pub(super) left: std::cell::RefCell<Vec<(Vec<u8>, String)>>,
 }
 
 /// Where the lists of a copy into a picked folder are kept: `<data_dir>/drive-copies/<id>/`.
@@ -72,6 +75,9 @@ pub(super) fn archive_paths_for(conn: &Connection, who_key: &str) -> Result<Arch
 /// job's own list. They are for the person; a list that cannot be written undoes nothing.
 /// Where a file's copy is, is given only when the planner may see that place; otherwise the
 /// list says "in the Archive".
+/// Why a folder or a name that could not be read is in the list of what was not copied.
+pub const UNREAD_WHY: &str = "could not be read; not copied";
+
 pub(super) fn write_lists(conn: &Connection, lists: &Lists, own: i64, why: &HashMap<i64, String>) {
     let mut copied = String::from("drive path,size,blake3,copied to\n");
     let mut skipped = String::from(if lists.names {
@@ -94,7 +100,7 @@ pub(super) fn write_lists(conn: &Connection, lists: &Lists, own: i64, why: &Hash
     let rows = conn
         .prepare(
             "SELECT n,rel,size,hash,archive,state FROM drive_files
-              WHERE scan=?1 AND state IN ('copied','have','new','reserved') ORDER BY n",
+              WHERE scan=?1 AND state IN ('copied','have','new','reserved','unread') ORDER BY n",
         )
         .and_then(|mut stmt| {
             stmt.query_map([own], |r| {
@@ -166,6 +172,8 @@ pub(super) fn write_lists(conn: &Connection, lists: &Lists, own: i64, why: &Hash
                 any_failed = true;
                 let reason = if state == "reserved" {
                     "its name is kept for TidyDrive's own use"
+                } else if state == crate::drives::scan::UNREAD && !why.contains_key(&n) {
+                    UNREAD_WHY
                 } else {
                     why.get(&n)
                         .map(String::as_str)
@@ -179,16 +187,35 @@ pub(super) fn write_lists(conn: &Connection, lists: &Lists, own: i64, why: &Hash
             }
         }
     }
+    for (folder, reason) in lists.left.borrow().iter() {
+        any_failed = true;
+        failed.push_str(&format!(
+            "{},{}\n",
+            csv_field(&lossy(folder)),
+            csv_field(reason)
+        ));
+    }
     let _ = put(lists, "copied.csv", &copied);
     let _ = put(lists, "skipped.csv", &skipped);
     if lists.names {
         let _ = put(lists, "linked.csv", &linked);
     }
-    if any_failed {
-        let _ = put(lists, "not-copied.csv", &failed);
-    } else if let Some(dir) = &lists.data {
-        // A list from before a restart that no longer holds is not offered.
-        let _ = std::fs::remove_file(dir.join("not-copied.csv"));
+    let listed = if any_failed {
+        put(lists, "not-copied.csv", &failed).is_ok()
+    } else {
+        if let Some(dir) = &lists.data {
+            // A list from before a restart that no longer holds is not offered.
+            let _ = std::fs::remove_file(dir.join("not-copied.csv"));
+        }
+        false
+    };
+    // Whether there is a list of files not copied, for the page to offer it (UI review round
+    // 3, R3-1): folders passed by or unread count there though no file failed.
+    if let Err(e) = conn.execute(
+        "UPDATE drive_copies SET not_copied=?2 WHERE id=?1",
+        params![lists.parts.job, listed],
+    ) {
+        tracing::warn!("whether the copy has a list of files not copied was not written: {e}");
     }
 }
 

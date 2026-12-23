@@ -476,6 +476,23 @@ export interface SafeBinPage {
   total: number;
   page: number;
   perPage: number;
+  /** One section per plugged-in drive whose own Safe Bin holds something (T8). */
+  drives?: DriveBinSection[];
+}
+
+/** A drive's own Safe Bin, read live from the drive (T8, brief 18 q). */
+export interface DriveBinSection {
+  /** "bin:<key>" */
+  place: string;
+  key: string;
+  name: string;
+  items: number;
+  bytes: number;
+  rows: { batch: string; n: number; kind: "file" | "folder"; path: string; size: number; files: number; bytes: number; movedAt: number | null; canAct: boolean; lockedWhy?: string }[];
+  canAct: boolean;
+  /** Why the owner cannot act on it now ("" when they can): the words of 03 section 5 when the
+   *  drive is not writable. Its buttons then show greyed with these words. */
+  lockedWhy?: string;
 }
 
 /** What to ask the engine to plan. */
@@ -1046,10 +1063,11 @@ export interface MainChoice {
 // ---- Places: the Archive, each drive, the Safe Bin ----
 
 export interface PlaceInfo {
-  /** "archive", "drive:<key>", "bin". */
+  /** "archive", "drive:<key>", "share:<key>", "bin". */
   id: string;
   name: string;
-  kind: "archive" | "drive" | "bin" | "drivebin";
+  /** A Windows share (group 4 T9) is a place to look at and copy from, never to change. */
+  kind: "archive" | "drive" | "bin" | "drivebin" | "share";
   /** The helper's state for a drive: "mounted-ro", "mounted-rw", "locked"… */
   state: string;
   message?: string;

@@ -40,8 +40,29 @@ export interface DeleteWant {
   /** Why the dialog can only say no, in words ("" when there is something to delete). */
   why: string;
   words: string;
-  /** After it was done: the page reads what changed. */
-  after?: () => void;
+  /** After it ended: the page reads what changed. `ended.whole`: every chosen thing moved
+   *  (a run that moved all, or a job that ended done with nothing left behind); `ended.text`:
+   *  the engine's own sentence of what it did (T15, safety S2). */
+  after?: (ended: DeleteEnded) => void;
+  /** What a list showed of these files (T15, the Immich list): the Plan and the run check them
+   *  again and move nothing that changed since. */
+  listed?: Listed[];
+}
+
+/** How a delete ended, for the page that asked it. */
+export interface DeleteEnded {
+  whole: boolean;
+  text: string;
+}
+
+/** What a list showed of one file: its index id, size, time, inode and the scan's hash. */
+export interface Listed {
+  id: string;
+  size: number;
+  /** As text: nanoseconds and inodes are past what a number holds exactly. */
+  mtime_ns: string;
+  ino: string;
+  hash: string | null;
 }
 
 /** Rename many: the things, each with its name now. */
@@ -111,6 +132,23 @@ export function fromTicks(): Chosen | "elsewhere" | null {
     : { things: refs(on), n: on.length, words, name };
 }
 
+/** Ticks on a drive, for a delete into the drive's own Safe Bin (T8): whole ticked things only
+ *  (planning BT.1 12); null when the ticks are not on a drive. */
+export function driveTicks(): { things: FileRef[]; words: string } | { why: string } | null {
+  void selection.version;
+  if (selection.count === 0 || !selection.place.startsWith("drive:")) return null;
+  const list = selection.list();
+  if (list.some((x) => !x.on) || list.some((x) => x.ref.rel === undefined)) return { why: TICK_WHOLE };
+  const on = list.filter((x) => x.on);
+  return {
+    things: on.map((x) => ({ place: selection.place, rel: x.ref.rel! })),
+    words: on.length === 1 ? `'${on[0]!.ref.name}'` : `${on.length} ticked things`,
+  };
+}
+
+/** Said for partly ticked choices on a drive, as the engine says it (planning BT.1 12). */
+export const TICK_WHOLE = "On a drive, tick whole files and folders. Nothing was changed.";
+
 /** Why Move and Rename cannot be pressed now ("" when they can). */
 export function whyNot(chosen: Chosen | null, nothing: string): { move: string; rename: string } {
   return {
@@ -124,11 +162,18 @@ export function thingsOf(chosen: Chosen): Pick<OpsWant, "things" | "pick"> {
   return chosen.pick ? { pick: chosen.pick } : { things: chosen.things };
 }
 
-/** The ticked things of the Archive with their names, for Rename many; null when the ticks are
- *  elsewhere or there are none. */
+/** The ticked things with their names, for Rename many: the Archive's, or a drive's whole ticks
+ *  (T8; the engine's rename_many takes drive refs); null when the ticks are elsewhere, on part
+ *  of a drive's folder, or there are none. */
 export function namedTicks(): { ref: FileRef; name: string }[] | null {
   void selection.version;
-  if (selection.count === 0 || selection.place !== "archive") return null;
+  if (selection.count === 0) return null;
+  if (selection.place.startsWith("drive:")) {
+    const list = selection.list();
+    if (list.some((x) => !x.on || x.ref.rel === undefined)) return null;
+    return list.map((x) => ({ ref: { place: selection.place, rel: x.ref.rel! }, name: x.ref.name }));
+  }
+  if (selection.place !== "archive") return null;
   return selection
     .list()
     .filter((x) => x.on && x.ref.id !== undefined)

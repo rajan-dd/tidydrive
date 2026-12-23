@@ -2,17 +2,28 @@
  *  (DeleteDialog.svelte), as plain functions so they can be tested without a page. The engine
  *  makes the Plan (`Ask::Things`) and words its button; this only sorts what it sent. */
 import type { MovePlan } from "./api";
+import { ON_A_SHARE } from "./rowmenu";
 
 /** Said when what is chosen is on a drive (planning ruling W(c)), as the engine says it. */
-export const ON_A_DRIVE = "Delete works in the Archive in this version. Things on a drive, or in a drive's Safe Bin, cannot be deleted yet.";
+export const ON_A_DRIVE = "Tick what to delete on the drive first. Things in a drive's Safe Bin are deleted for good on the Safe Bin page.";
+/** Delete's tooltip on a drive with nothing ticked: there Delete takes ticks only (T8). */
+export const DRIVE_TICK_FIRST = "Tick what to delete on the drive first; it goes to the drive's own Safe Bin.";
 /** Said when what is ticked is in the Safe Bin already. */
 export const IN_THE_BIN = "What is ticked is in the Safe Bin already: Put back, or Delete for good, are in the bar below.";
+
+/** The place Delete is asked about: where the ticks are, else the place shown (`shown` null =
+ *  the Archive). A cleared selection keeps the place of its last ticks, so it is not asked then. */
+export function placeAsked(ticks: { count: number; place: string }, shown: string | null): string {
+  return ticks.count === 0 ? (shown ?? "archive") : ticks.place;
+}
 
 /** Why nothing can be deleted now, in words ("" when something can): `ticks` is what the
  *  shared tick rule gave (`fromTicks`), `place` where the ticks are, `nothing` the screen's own
  *  words for no choice at all. Ticks on part of a folder can be deleted (planning X(2), lifted
  *  with the delete job): the engine takes the whole things around what was unticked. */
 export function whyNotDelete(ticks: "elsewhere" | { pick?: unknown } | null, place: string, chosen: { pick?: unknown } | null, nothing: string): string {
+  // A Windows share has no Safe Bin and is never changed: its own words (group 4 panel).
+  if (place.startsWith("share:")) return ON_A_SHARE;
   if (ticks === "elsewhere") return place === "bin" ? IN_THE_BIN : ON_A_DRIVE;
   if (!chosen) return nothing;
   return "";

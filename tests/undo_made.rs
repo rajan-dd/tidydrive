@@ -48,14 +48,12 @@ fn an_undo_that_moved_nothing_leaves_its_line_to_be_undone() {
         panic!("a new folder is instant");
     };
     let seq = seq.unwrap();
-    // The Safe Bin says something is at that path already: the run leaves the folder where it
-    // is ("it is in the Safe Bin already") and moves nothing.
-    conn.execute(
-        "INSERT INTO bin_items(batch,n,kind,path,size,mtime_ns,ino,hash,files,bytes,grp,only_copy,retention_days,state)
-         VALUES('x',0,'folder',?1,0,0,1,'',0,0,0,1,-1,'in_bin')",
-        [b"Photos/Day 1".to_vec()],
-    )
-    .unwrap();
+    // The run leaves the folder where it is and moves nothing: here as a thing opened in
+    // another program in that instant leaves it (TIDYDRIVE_FAILSTEP=bin_stays:1). Before T8
+    // this test planted a Safe Bin row at the folder's path instead; a path counts as binned
+    // only while nothing stands there now (planning BU), so that plant no longer holds it.
+    // SAFETY: this file has one test, so no other thread reads the environment meanwhile.
+    unsafe { std::env::set_var("TIDYDRIVE_FAILSTEP", "bin_stays:1") };
     let e = engine
         .undo_action(&conn, &tidydrive::safe::Who::Owner, seq)
         .unwrap_err();
@@ -81,8 +79,6 @@ fn an_undo_that_moved_nothing_leaves_its_line_to_be_undone() {
     );
     let st = engine.undo_state(&conn, &tidydrive::safe::Who::Owner, &line, &done);
     assert!(!st.why.contains("undone already"), "{} {}", st.can, st.why);
-    conn.execute("DELETE FROM bin_items WHERE batch='x'", [])
-        .unwrap();
     engine
         .undo_action(&conn, &tidydrive::safe::Who::Owner, seq)
         .unwrap();
