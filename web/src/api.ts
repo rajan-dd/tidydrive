@@ -1105,6 +1105,8 @@ export interface PlaceRow {
   note?: string;
   /** Where in the Archive the copy is, when the person may see that folder. */
   where?: string;
+  /** When the scan that says so ended, in seconds. */
+  checked?: number;
   binned?: BinItem & { daysLeft?: number | null; onlyCopy?: boolean; files?: number; canAct?: boolean };
 }
 

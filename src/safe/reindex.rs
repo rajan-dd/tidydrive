@@ -47,7 +47,47 @@ pub fn scan_finished(conn: &Connection, run_id: i64) -> Result<()> {
         "DELETE FROM settings WHERE key=?1 AND CAST(value AS INTEGER) < ?2",
         params![WANTED, run_id],
     )?;
+    conn.execute("DELETE FROM index_missed WHERE run<?1", [run_id])?;
+    crate::proved::prune(conn)?;
     Ok(())
+}
+
+/// Hears the answer of an index edit after an action (ruling CK, A5): when the index could not
+/// follow (`false`), or the edit failed, that is logged and written down (`index_missed`, until
+/// a scan begun later has finished) and a whole scan is owed. The answer is handed on. Never
+/// inside a transaction the caller rolls back on an error.
+pub fn heard(conn: &Connection, what: &str, path: &[u8], got: Result<bool>) -> Result<bool> {
+    let got = if crate::safe::failpoint::fails("index_follow") {
+        Err(anyhow::anyhow!("a test made the index edit fail"))
+    } else {
+        got
+    };
+    match &got {
+        Ok(true) => {}
+        Ok(false) => missed(conn, what, path, "the index could not follow"),
+        Err(e) => missed(conn, what, path, &format!("{e:#}")),
+    }
+    got
+}
+
+/// Logs and writes down that the index did not follow an action. The log names no path.
+fn missed(conn: &Connection, what: &str, path: &[u8], why: &str) {
+    tracing::warn!(
+        what,
+        problem = why,
+        "the index did not follow an action; a whole scan is owed"
+    );
+    let written = conn
+        .execute(
+            "INSERT INTO index_missed(at,run,what,path,why)
+             VALUES(?1,(SELECT coalesce(max(id),0) FROM runs),?2,?3,?4)",
+            params![db::now(), what, path, why],
+        )
+        .map_err(anyhow::Error::from)
+        .and_then(|_| want_scan(conn));
+    if let Err(e) = written {
+        tracing::error!(what, problem = %format!("{e:#}"), "that the index did not follow could not be written down");
+    }
 }
 
 /// What one path is in the index of the last finished scan.
@@ -149,6 +189,24 @@ fn name_taken(conn: &Connection, root_id: i64, dir: i64, name: &[u8]) -> Result<
         .query_row(params![root_id, dir, name], |r| r.get(0))?)
 }
 
+/// Gives folder row `dir` another name in the folder it is in. False, and nothing is written,
+/// when a row holds that name already.
+pub(super) fn rename_dir_row(
+    conn: &Connection,
+    root_id: i64,
+    dir: i64,
+    name: &[u8],
+) -> Result<bool> {
+    let up: i64 = conn.query_row("SELECT parent_id FROM dirs WHERE id=?1", [dir], |r| {
+        r.get(0)
+    })?;
+    if name_taken(conn, root_id, up, name)? {
+        return Ok(false);
+    }
+    conn.execute("UPDATE dirs SET name=?2 WHERE id=?1", params![dir, name])?;
+    Ok(true)
+}
+
 fn depth_of(conn: &Connection, dir: i64) -> Result<i64> {
     Ok(conn.query_row("SELECT depth FROM dirs WHERE id=?1", [dir], |r| r.get(0))?)
 }
@@ -188,7 +246,7 @@ fn changed_below(conn: &Connection, dir: i64, bytes: i64, files: i64) -> Result<
 /// another connection wrote (the scan after a restart) can never become a write; SQLite says
 /// so at once ("database is locked", SQLITE_BUSY_SNAPSHOT) without waiting. Taken first, the
 /// lock is waited for (busy_timeout) and what is read is current.
-fn in_one<T>(conn: &Connection, edit: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(super) fn in_one<T>(conn: &Connection, edit: impl FnOnce() -> Result<T>) -> Result<T> {
     if !conn.is_autocommit() {
         return edit();
     }
@@ -200,8 +258,11 @@ fn in_one<T>(conn: &Connection, edit: impl FnOnce() -> Result<T>) -> Result<T> {
 
 /// A thing was renamed, or moved to another folder of the Archive, from `from` to `to` (paths
 /// below the top). The row keeps its id: a `dirs` row gets its new folder, name and depth (and
-/// every folder below its new depth), a `files` row its new folder, name, extension and, when
-/// given, the change time the rename gave it, so the next scan does not read it again. Then
+/// every folder below its new depth), a `files` row its new folder, name and extension. A file's
+/// stored fingerprints stay only when the row is the file as it was just before the rename
+/// (`before`: device, inode, size, both times); the row then gets the change time the rename
+/// gave it (`ctime_ns`), so the next scan does not read it again. Otherwise, and when either is
+/// not known, the fingerprints are dropped and the next scan reads the file (ruling CK, A2). Then
 /// every record kept by path follows (`follow_path`). The caller writes the rename beside the
 /// Safe Bin (`renames.jsonl`) itself, as that file is in the tree. False when the index could
 /// not follow and the settling scan will.
@@ -210,13 +271,14 @@ pub fn renamed(
     config: &Config,
     from: &[u8],
     to: &[u8],
+    before: Option<&Stat>,
     ctime_ns: Option<i64>,
 ) -> Result<bool> {
     let root_id = crate::scan::root_id(conn, config)?;
     in_one(conn, || {
         let done = done_generation(conn, root_id)?;
-        let edited = move_row(conn, root_id, done, from, to, ctime_ns)?;
-        follow_path(conn, config, from, to)?;
+        let edited = move_row(conn, root_id, done, from, to, before, ctime_ns)?;
+        follow_path(conn, config, from, to, edited)?;
         Ok(edited)
     })
 }
@@ -227,6 +289,7 @@ fn move_row(
     done: i64,
     from: &[u8],
     to: &[u8],
+    before: Option<&Stat>,
     ctime_ns: Option<i64>,
 ) -> Result<bool> {
     let Some(row) = find(conn, root_id, done, from)? else {
@@ -273,16 +336,35 @@ fn move_row(
         }
         Row::File { id, dir, size } => {
             conn.execute(
-                "UPDATE files SET dir_id=?2, name=?3, ext=?4, ctime_ns=coalesce(?5,ctime_ns)
-                  WHERE id=?1",
-                params![
-                    id,
-                    new_up,
-                    name,
-                    crate::scan::walk::extension(name),
-                    ctime_ns
-                ],
+                "UPDATE files SET dir_id=?2, name=?3, ext=?4 WHERE id=?1",
+                params![id, new_up, name, crate::scan::walk::extension(name)],
             )?;
+            let kept = match (before, ctime_ns) {
+                (Some(was), Some(ctime)) => conn.execute(
+                    "UPDATE files SET ctime_ns=?2 WHERE id=?1 AND dev=?3 AND ino=?4 AND size=?5
+                        AND mtime_ns=?6 AND ctime_ns=?7",
+                    params![
+                        id,
+                        ctime,
+                        was.dev,
+                        was.ino,
+                        was.size,
+                        was.mtime_ns,
+                        was.ctime_ns
+                    ],
+                )?,
+                _ => 0,
+            };
+            // Its name is another now: what was proved of it is proved again (ruling CL 6).
+            if let Some(was) = before {
+                crate::proved::drop_mark(conn, was.dev, was.ino)?;
+            }
+            if kept == 0 {
+                conn.execute(
+                    "UPDATE files SET partial_hash=NULL, full_hash=NULL, hashed_at=NULL WHERE id=?1",
+                    [id],
+                )?;
+            }
             changed_below(conn, dir, -size, -1)?;
             changed_below(conn, new_up, size, 1)?;
         }
@@ -332,17 +414,18 @@ pub fn added_folder(
 /// the BLAKE3 it was checked with and, when known, the scanner's quick hash. Its row is shaped
 /// as the scanner leaves a hashed file of the last finished scan, with the status `ADDED`, so
 /// it belongs to no finding and reads as "not checked yet" until the settling scan, which keeps
-/// its hashes (same size, times and inode). False when the index could not follow.
+/// its hashes (same size, times and inode). `full_hash` is None when the file is not proved to
+/// be as it was when it was checked (ruling CK, A1). False when the index could not follow.
 pub fn added_file(
     conn: &Connection,
     config: &Config,
     dir: &[u8],
     name: &[u8],
     stat: &Stat,
-    full_hash: &[u8],
+    full_hash: Option<&[u8]>,
     partial_hash: Option<&[u8]>,
 ) -> Result<bool> {
-    add_file(conn, config, dir, name, stat, Some(full_hash), partial_hash)
+    add_file(conn, config, dir, name, stat, full_hash, partial_hash)
 }
 
 /// An empty file `name` was made in the folder at `dir` (New file). Its row is shaped as the
@@ -449,7 +532,15 @@ pub fn removed(conn: &Connection, config: &Config, path: &[u8]) -> Result<bool> 
 /// and leave-alone marks, people's folders and the shared folders, the three files beside the
 /// index; proposals for the old path go (the next scan makes them again); and the roll-up counts
 /// again (`marks::raise_version`). `rename_everywhere` of a merge is this and its own row edit.
-pub fn follow_path(conn: &Connection, config: &Config, from: &[u8], to: &[u8]) -> Result<()> {
+/// `row_followed`: whether the index row has the new name; if not, its rows keep the old one
+/// until the next whole scan, so a hidden place below it stays hidden there too.
+pub fn follow_path(
+    conn: &Connection,
+    config: &Config,
+    from: &[u8],
+    to: &[u8],
+    row_followed: bool,
+) -> Result<()> {
     // Each table is asked only for the rows at or below `from`, in SQL (a path is its bytes):
     // never every row of it per thing moved, and an error is handed on, never taken as "none"
     // (code review of group 2, SHOULD 2; planning AY 2).
@@ -664,6 +755,9 @@ pub fn follow_path(conn: &Connection, config: &Config, from: &[u8], to: &[u8]) -
             let now = follow_key(&at).unwrap_or_else(|| at.clone());
             if now != at {
                 changed = true;
+                if !row_followed && !same(&at, entry) {
+                    db::leave_hidden(conn, &at)?;
+                }
             }
             if !same(&now, entry) && !next.iter().any(|n| same(n, &now)) {
                 next.push(now);
@@ -673,6 +767,16 @@ pub fn follow_path(conn: &Connection, config: &Config, from: &[u8], to: &[u8]) -
         // step (the entry's own folder stayed), is kept: only a place that came back to the
         // entry is dropped.
         *places = next;
+    }
+    // A place left behind by an earlier rename, below a folder that is renamed now: hidden
+    // under both names (its old one stays in the list).
+    for at in db::hidden_left(conn)? {
+        if let Some(now) = follow_key(&at)
+            && row_followed
+        {
+            db::leave_hidden(conn, &now)?;
+            changed = true;
+        }
     }
     taken.retain(|_, v| !v.is_empty());
     if changed {
@@ -714,9 +818,10 @@ pub fn linked(
 ) -> Result<bool> {
     let root_id = crate::scan::root_id(conn, config)?;
     let (full, partial): (Option<Vec<u8>>, Option<Vec<u8>>) = in_one(conn, || {
+        crate::proved::drop_mark(conn, was.dev, was.ino)?;
         conn.execute(
             "UPDATE files SET nlink=?5, ctime_ns=?6 WHERE dev=?1 AND ino=?2 AND size=?3
-               AND ctime_ns=?4 AND status IN ('ok',?7)",
+               AND ctime_ns=?4 AND mtime_ns=?8 AND status IN ('ok',?7)",
             params![
                 was.dev,
                 was.ino,
@@ -724,14 +829,15 @@ pub fn linked(
                 was.ctime_ns,
                 made.nlink,
                 made.ctime_ns,
-                ADDED
+                ADDED,
+                was.mtime_ns
             ],
         )?;
         Ok(conn
             .query_row(
-                "SELECT full_hash,partial_hash FROM files WHERE dev=?1 AND ino=?2
-                   AND full_hash IS NOT NULL ORDER BY id LIMIT 1",
-                params![was.dev, was.ino],
+                "SELECT full_hash,partial_hash FROM files WHERE dev=?1 AND ino=?2 AND size=?3
+                   AND mtime_ns=?4 AND ctime_ns=?5 AND full_hash IS NOT NULL ORDER BY id LIMIT 1",
+                params![was.dev, was.ino, was.size, was.mtime_ns, made.ctime_ns],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?

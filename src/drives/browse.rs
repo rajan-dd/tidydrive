@@ -41,27 +41,47 @@ impl ArchivePaths {
     }
 }
 
+/// What a scan found at and below one folder.
+#[derive(Default)]
+struct InFolder {
+    files: i64,
+    bytes: i64,
+    new: i64,
+    have: i64,
+    not_read: i64,
+}
+
 /// The files of a scan, folder by folder, for looking inside a drive: what each holds, and for
 /// each file whether the Archive has it, and where when the person may see that.
 pub fn browse(conn: &Connection, who: &Who, key: &str, folder: &str) -> Result<Value> {
     let paths = ArchivePaths::of(conn, who)?;
-    let Some(scan) = conn
+    let Some((scan, proved, finished, created, left)) = conn
         .query_row(
-            "SELECT id FROM drive_scans WHERE drive=?1 AND state='done' ORDER BY id DESC LIMIT 1",
+            "SELECT id,proved,finished,created,left_n FROM drive_scans WHERE drive=?1 AND state='done' ORDER BY id DESC LIMIT 1",
             [key],
-            |r| r.get::<_, i64>(0),
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, bool>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            },
         )
         .optional()?
     else {
         return refuse("Scan the drive first.");
     };
+    // TidyDrive changed the drive since: what the scan matched is said as that, no more.
+    let changed = super::changed_since(conn, key, created)?;
     let folder = folder.trim_matches('/');
     let prefix: Vec<u8> = if folder.is_empty() {
         Vec::new()
     } else {
         [folder.as_bytes(), b"/"].concat()
     };
-    let mut folders: HashMap<Vec<u8>, (i64, i64, i64)> = HashMap::new();
+    let mut folders: HashMap<Vec<u8>, InFolder> = HashMap::new();
     let mut files = Vec::new();
     let mut stmt = conn.prepare(
         "SELECT rel,size,state,archive FROM drive_files WHERE scan=?1 AND substr(rel,1,?2)=?3",
@@ -82,10 +102,13 @@ pub fn browse(conn: &Connection, who: &Who, key: &str, folder: &str) -> Result<V
         match rest.iter().position(|b| *b == b'/') {
             Some(p) => {
                 let e = folders.entry(rest[..p].to_vec()).or_default();
-                e.0 += 1;
-                e.1 += size;
-                if state == "new" {
-                    e.2 += 1;
+                e.files += 1;
+                e.bytes += size;
+                match state.as_str() {
+                    "new" => e.new += 1,
+                    "have" => e.have += 1,
+                    "empty" => {}
+                    _ => e.not_read += 1,
                 }
             }
             None => {
@@ -99,8 +122,9 @@ pub fn browse(conn: &Connection, who: &Who, key: &str, folder: &str) -> Result<V
     }
     let mut out_folders: Vec<Value> = folders
         .into_iter()
-        .map(|(name, (files, bytes, new))| {
-            json!({"name": lossy(&name), "files": files, "bytes": bytes, "new": new})
+        .map(|(name, f)| {
+            json!({"name": lossy(&name), "files": f.files, "bytes": f.bytes, "new": f.new,
+                   "have": f.have, "notRead": f.not_read})
         })
         .collect();
     out_folders.sort_by(|a, b| {
@@ -117,5 +141,13 @@ pub fn browse(conn: &Connection, who: &Who, key: &str, folder: &str) -> Result<V
             .to_lowercase()
             .cmp(&b["name"].as_str().unwrap_or("").to_lowercase())
     });
-    Ok(json!({"folder": folder, "folders": out_folders, "files": files}))
+    Ok(json!({
+        "folder": folder, "folders": out_folders, "files": files,
+        // What the words rest on: when the scan was, and whether it read the Archive's files
+        // (`proved.rs`); one by an earlier version did not.
+        "proved": proved && !changed, "changed": changed, "checked": finished,
+        // Something on the drive is not in the list (a link, a system folder): no folder is then
+        // said to be in the Archive whole (ruling CL 3).
+        "leftOut": left.max(0), "whole": left == 0,
+    }))
 }

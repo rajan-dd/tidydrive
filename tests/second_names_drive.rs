@@ -634,6 +634,91 @@ fn waiting_names_job(b: &Bench, old: i64) -> i64 {
     conn.last_insert_rowid()
 }
 
+/// The first copy of a drive, made before the Archive's files were read to be sure: a job of
+/// second names reads the Archive's file just before it names it (ruling CL 1). A stored
+/// fingerprint that its file does not hold, with the file's true times, makes no second name:
+/// the next file that holds the content is named; with none, the file is left out in plain
+/// words, the Archive's file keeps its one name, and the wrong row is put right.
+#[test]
+fn b1_second_names_of_an_old_copy_never_name_a_file_that_holds_something_else() {
+    let (one, two) = (noise(71, 4000), noise(72, 5000));
+    let b = bench(
+        "",
+        &[
+            ("Photos/one.jpg", one.clone()),
+            ("Photos/one-size.jpg", noise(73, 4000)),
+            ("Album/two.jpg", two.clone()),
+            ("Trip/two-again.jpg", two.clone()),
+        ],
+        &[
+            ("DCIM/one.jpg", one.clone()),
+            ("DCIM/two.jpg", two.clone()),
+            ("DCIM/new.jpg", noise(74, 4500)),
+        ],
+        &[],
+    );
+    let (id, into) = old_copy(&b, &b.owner, json!({}));
+    assert!(!into.join("DCIM/one.jpg").exists() && !into.join("DCIM/two.jpg").exists());
+    // Two Archive files get other bytes of the same size; their rows keep the old fingerprint
+    // and get the files' true times, as a rename or an upload could leave them.
+    let conn = b.index();
+    let wrong = |rel: &str, seed: u64, was: &[u8]| {
+        let path = b.place.root().join(rel);
+        let modified = meta(&path).modified().unwrap();
+        let other = noise(seed, was.len());
+        std::fs::write(&path, &other).unwrap();
+        let f = std::fs::File::options().write(true).open(&path).unwrap();
+        f.set_modified(modified).unwrap();
+        let m = meta(&path);
+        let n = conn
+            .execute(
+                "UPDATE files SET full_hash=?3, mtime_ns=?4, ctime_ns=?5 WHERE dev=?1 AND ino=?2",
+                rusqlite::params![
+                    m.dev() as i64,
+                    m.ino() as i64,
+                    blake3::hash(was).as_bytes().to_vec(),
+                    m.mtime() * 1_000_000_000 + m.mtime_nsec(),
+                    m.ctime() * 1_000_000_000 + m.ctime_nsec(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(n, 1, "{rel}");
+        (path, other)
+    };
+    let (bad_one, holds_one) = wrong("Photos/one.jpg", 75, &one);
+    let (bad_two, holds_two) = wrong("Album/two.jpg", 76, &two);
+    let r = ask_names(&b, &b.owner, id);
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    let done = wait_copy(&b.server, &b.owner, r.json()["id"].as_i64().unwrap());
+    assert_eq!(done["state"], "done", "{done}");
+    // No file holds one.jpg any more: no name, and the list says so.
+    assert!(!into.join("DCIM/one.jpg").exists(), "{done}");
+    let left = std::fs::read_to_string(into.join("left-out.csv")).unwrap();
+    assert!(
+        left.lines()
+            .any(|l| l.contains("DCIM/one.jpg") && l.contains("does not hold this content")),
+        "{left}"
+    );
+    // two.jpg is named after the file that holds it.
+    assert_eq!(
+        meta(&into.join("DCIM/two.jpg")).ino(),
+        meta(&b.place.root().join("Trip/two-again.jpg")).ino()
+    );
+    assert_eq!(std::fs::read(into.join("DCIM/two.jpg")).unwrap(), two);
+    for (path, holds) in [(&bad_one, &holds_one), (&bad_two, &holds_two)] {
+        assert_eq!(meta(path).nlink(), 1, "{}", path.display());
+        assert_eq!(&std::fs::read(path).unwrap(), holds);
+        let row: Vec<u8> = conn
+            .query_row(
+                "SELECT full_hash FROM files WHERE dev=?1 AND ino=?2",
+                [meta(path).dev() as i64, meta(path).ino() as i64],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(row, blake3::hash(holds).as_bytes(), "{}", path.display());
+    }
+}
+
 /// AG MUST 1 (file 15 G, same rule as 3a must-fix b): the folder a copy made must be on the
 /// disk at its path as the very folder the copy made (device and inode written down with it).
 /// Gone, or another folder at that path: refused at the press and at the run, in plain words,

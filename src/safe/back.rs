@@ -681,14 +681,25 @@ impl Engine {
         } else {
             Kind::File
         };
-        if verify::find(&root, &keeper).is_ok_and(|f| f.stat.kind == want) {
+        if let Some(there) = verify::find(&root, &keeper)
+            .ok()
+            .filter(|f| f.stat.kind == want)
+        {
+            // "Is" only by a mark that holds, as below: the page reads no file (ruling CL 6, Q4).
+            let proved = match hex::decode(&s.item.hash) {
+                Ok(hash) if want == Kind::File => {
+                    crate::proved::mark(conn, &there.stat)?.as_ref() == Some(&hash)
+                }
+                _ => false,
+            };
             let (path, words) = said(&keeper);
+            let at = if path.is_some() { "at " } else { "" };
             return Ok(KeptOne {
                 state: "here".into(),
-                text: if path.is_some() {
-                    format!("The kept copy is at {words}.")
+                text: if proved {
+                    format!("The kept copy is {at}{words}.")
                 } else {
-                    format!("The kept copy is {words}.")
+                    format!("At the last scan, the kept copy was {at}{words}.")
                 },
                 path,
             });
@@ -709,7 +720,27 @@ impl Engine {
                 .collect::<Result<_, _>>()?;
             for (dir, name) in rows {
                 let p = paths.bytes(conn, dir, Some(&name))?;
-                if p != s.item.path_bytes() && verify::find(&root, &p).is_ok() {
+                if p == s.item.path_bytes() {
+                    continue;
+                }
+                let Ok(there) = verify::find(&root, &p) else {
+                    continue;
+                };
+                // "Is" only by a mark that holds (`proved.rs`): the page reads no file, and a
+                // stored fingerprint may be wrong (ruling CL 6, Q4).
+                let proved = crate::proved::mark(conn, &there.stat)?.as_ref() == Some(&hash);
+                if !proved {
+                    let (path, words) = said(&p);
+                    return Ok(KeptOne {
+                        state: "moved".into(),
+                        text: if path.is_some() {
+                            format!("At the last scan, a copy was at {words}.")
+                        } else {
+                            format!("At the last scan, a copy was {words}.")
+                        },
+                        path,
+                    });
+                } else {
                     let (path, words) = said(&p);
                     return Ok(KeptOne {
                         state: "moved".into(),

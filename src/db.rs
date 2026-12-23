@@ -129,6 +129,14 @@ CREATE TABLE IF NOT EXISTS copy_jobs(
 const COUNTED: &str = "
 CREATE TABLE IF NOT EXISTS index_changes(
   id INTEGER PRIMARY KEY CHECK(id = 1), n INTEGER NOT NULL, made BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS index_missed(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, run INTEGER NOT NULL, what TEXT NOT NULL,
+  path BLOB NOT NULL, why TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS proved(
+  dev INTEGER NOT NULL, ino INTEGER NOT NULL, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,
+  ctime_ns INTEGER NOT NULL, hash BLOB NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(dev, ino)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS hidden_left(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, run INTEGER NOT NULL, place TEXT NOT NULL);
 CREATE TRIGGER IF NOT EXISTS dirs_added AFTER INSERT ON dirs BEGIN
   INSERT INTO index_changes(id,n,made) VALUES(1,1,randomblob(8)) ON CONFLICT(id) DO UPDATE SET n=n+1; END;
 CREATE TRIGGER IF NOT EXISTS dirs_changed AFTER UPDATE ON dirs BEGIN
@@ -155,7 +163,7 @@ pub fn index_changes(conn: &Connection) -> Result<(i64, Vec<u8>)> {
 }
 
 /// Columns that indexes made by an earlier version do not have yet.
-const ADDED: [(&str, &str, &str); 41] = [
+const ADDED: [(&str, &str, &str); 47] = [
     ("sessions", "who", "INTEGER NOT NULL DEFAULT 0"),
     ("groups", "rule", "TEXT NOT NULL DEFAULT ''"),
     ("groups", "confidence", "TEXT NOT NULL DEFAULT ''"),
@@ -207,6 +215,17 @@ const ADDED: [(&str, &str, &str); 41] = [
     ("bin_items", "dev", "INTEGER"),
     // A scan of some folders only (scan::begin_scoped): their paths, as JSON of hex. NULL: whole.
     ("runs", "scope", "TEXT"),
+    // Whether every "the Archive has it" of a drive's scan rests on a read of the Archive's file
+    // (`proved.rs`); 0 for a scan by an earlier version. How much of the Archive was read for it.
+    ("drive_scans", "proved", "INTEGER NOT NULL DEFAULT 0"),
+    ("drive_scans", "proof_bytes", "INTEGER NOT NULL DEFAULT 0"),
+    ("drive_copies", "proof_bytes", "INTEGER NOT NULL DEFAULT 0"),
+    // What a scan or copy of a drive did not list: how many names, and the first of them (JSON).
+    // -1: a list made by an earlier version, which did not count them.
+    ("drive_scans", "left_n", "INTEGER NOT NULL DEFAULT -1"),
+    // A match ('have') made by reading the Archive's file; 0 for one by an earlier version.
+    ("drive_files", "proved", "INTEGER NOT NULL DEFAULT 0"),
+    ("drive_scans", "left_names", "TEXT NOT NULL DEFAULT '[]'"),
 ];
 
 pub fn open(path: &Path) -> Result<Connection> {
@@ -467,18 +486,47 @@ pub fn hidden_or_kept(
 /// The hidden folders TidyDrive goes by, on the safe side (planning AS MUST 2): every folder of
 /// the settings file as it names it, and each place an owner's rename or move took one to
 /// (`hidden_taken`). A folder the settings file adds later is taken as it is; an entry taken
-/// out of the settings file takes its places with it.
+/// out of the settings file takes its places with it. And each place whose rows a rename or a
+/// move left behind in the index (`hidden_left`), until a whole scan begun later has ended.
 pub fn hidden_now(conn: &Connection, config: &[String]) -> Result<Vec<String>> {
     let taken = hidden_taken(conn)?;
     let mut out: Vec<String> = Vec::new();
-    for entry in config {
-        for h in std::iter::once(entry).chain(taken_for(&taken, entry)) {
-            if !out.iter().any(|o| prefix_keys(o) == prefix_keys(h)) {
-                out.push(h.clone());
-            }
+    let left = hidden_left(conn)?;
+    let places = config
+        .iter()
+        .flat_map(|entry| std::iter::once(entry).chain(taken_for(&taken, entry)))
+        .chain(&left);
+    for h in places {
+        if !out.iter().any(|o| prefix_keys(o) == prefix_keys(h)) {
+            out.push(h.clone());
         }
     }
     Ok(out)
+}
+
+/// The places hidden folders had in rows that did not follow a rename or a move: the pages
+/// still show those rows under the old name, so they stay hidden there (security review of the
+/// safety update, round 3, MUST 1).
+pub fn hidden_left(conn: &Connection) -> Result<Vec<String>> {
+    Ok(conn
+        .prepare("SELECT place FROM hidden_left ORDER BY id")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Keeps `place` hidden until a whole scan begun after now has ended.
+pub fn leave_hidden(conn: &Connection, place: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO hidden_left(run,place) VALUES((SELECT coalesce(max(id),0) FROM runs),?1)",
+        [place],
+    )?;
+    Ok(())
+}
+
+/// At the end of whole scan `run_id`: the rows left behind before it began are gone.
+pub fn hidden_left_settled(conn: &Connection, run_id: i64) -> Result<()> {
+    conn.execute("DELETE FROM hidden_left WHERE run<?1", [run_id])?;
+    Ok(())
 }
 
 /// The hidden prefixes as the scanner keeps them (`roots.hidden_prefixes`, written at start and

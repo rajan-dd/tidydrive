@@ -63,7 +63,7 @@ chmod 600 "$dir/c.toml"
 echo "a good long password" | "$tidy" set-password --config "$dir/c.toml" > /dev/null
 python3 -I "$here/fake-drive-helper.py" "$dir/drives.sock" "$dir/state.json" 2> "$dir/helper.log" & hpid=$!
 
-fail() { echo "FAILED ($fs): $*"; [ -f "$dir/log" ] && tail -20 "$dir/log"; exit 1; }
+fail() { echo "FAILED ($fs): $*"; tail -5 "$dir/helper.log" || true; cat "$dir/state.json" || true; echo; grep "$dir" /proc/self/mountinfo || true; [ -f "$dir/log" ] && tail -20 "$dir/log"; exit 1; }
 ask() { curl -s -c "$dir/jar" -b "$dir/jar" -H "Origin: http://127.0.0.1:$port" -H 'X-TidyDrive: 1' -H 'Content-Type: application/json' "$@"; }
 code() { curl -s -o "$dir/out" -w '%{http_code}' -c "$dir/jar" -b "$dir/jar" -H "Origin: http://127.0.0.1:$port" -H 'X-TidyDrive: 1' -H 'Content-Type: application/json' "$@"; }
 start() {

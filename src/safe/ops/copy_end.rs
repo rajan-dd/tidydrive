@@ -30,6 +30,13 @@ impl Engine {
                 f.stat.kind == Kind::File
                     && (f.stat.dev, f.stat.ino, f.stat.size, f.stat.mtime_ns)
                         == (m.dev, m.ino, m.size, m.mtime)
+                    // Another change time only: its content is read and compared (A1).
+                    && (m.ctime.is_none()
+                        || m.is_as_made(&f.stat)
+                        || f.parent.open_file(&f.name).is_ok_and(|fd| {
+                            crate::safe::disk::hash_open(&fd)
+                                .is_ok_and(|(h, _)| hex::encode(h) == m.hash)
+                        }))
             });
             if !good {
                 return Err(refused(format!(
@@ -66,11 +73,21 @@ impl Engine {
     }
 
     /// The index step: every folder and file made gets its row at once, in one transaction.
-    /// A row the index cannot take is left to the settling scan. Only the Archive has an index.
+    /// A row the index cannot take is written down and left to the settling scan (A5). A file
+    /// that is not as it was written down gets a row without a fingerprint (A1). Only the
+    /// Archive has an index.
     pub(super) fn copy_index(&self, conn: &Connection, job: &FileJob) -> Result<()> {
         if job.place_to != "archive" {
             return Ok(());
         }
+        let done = self.copy_index_rows(conn, job);
+        // The rows are one transaction: a failure is written down here, after it is undone.
+        reindex::heard(conn, "copy", b"", done.map(|()| true))?;
+        self.changed_now();
+        Ok(())
+    }
+
+    fn copy_index_rows(&self, conn: &Connection, job: &FileJob) -> Result<()> {
         let r = Replay::of(&self.files_journal().lines(job.id));
         let root = self.root()?;
         let tx = conn.unchecked_transaction()?;
@@ -81,7 +98,10 @@ impl Engine {
             if let Ok(found) = crate::safe::verify::find(&root, &f.to)
                 && (found.stat.dev, found.stat.ino) == (f.dev, f.ino)
             {
-                reindex::added_folder(conn, &self.config, parent(&f.to), &found.name, &found.stat)?;
+                let up = parent(&f.to);
+                if !reindex::added_folder(conn, &self.config, up, &found.name, &found.stat)? {
+                    reindex::heard(conn, "copied folder", &f.to, Ok(false))?;
+                }
             }
         }
         for m in &r.made {
@@ -91,19 +111,22 @@ impl Engine {
             if let Ok(found) = crate::safe::verify::find(&root, &m.to)
                 && (found.stat.dev, found.stat.ino) == (m.dev, m.ino)
             {
-                reindex::added_file(
+                let proved = m.is_as_made(&found.stat).then_some(&hash[..]);
+                let up = parent(&m.to);
+                if !reindex::added_file(
                     conn,
                     &self.config,
-                    parent(&m.to),
+                    up,
                     &found.name,
                     &found.stat,
-                    &hash,
+                    proved,
                     None,
-                )?;
+                )? {
+                    reindex::heard(conn, "copied file", &m.to, Ok(false))?;
+                }
             }
         }
         tx.commit()?;
-        self.changed_now();
         Ok(())
     }
 

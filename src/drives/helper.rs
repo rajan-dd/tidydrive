@@ -296,18 +296,50 @@ pub(crate) fn folder_name(label: &str) -> String {
     }
 }
 
+/// The first names of a scan that could not be read, or changed while they were read.
+fn unread_names(conn: &Connection, scan: i64) -> rusqlite::Result<Vec<String>> {
+    conn.prepare_cached(
+        "SELECT rel FROM drive_files WHERE scan=?1 AND state=?2 ORDER BY n LIMIT ?3",
+    )?
+    .query_map(
+        params![scan, super::scan::UNREAD, super::scan::NAMED as i64],
+        |r| Ok(lossy(&r.get::<_, Vec<u8>>(0)?)),
+    )?
+    .collect()
+}
+
 pub(super) fn last_scan(conn: &Connection, key: &str) -> Result<Option<Value>> {
     Ok(conn
         .query_row(
             "SELECT id,state,step,created,finished,files,bytes,done_files,done_bytes,new_files,new_bytes,
                     have_files,have_bytes,empty_files,unread,message,
                     EXISTS(SELECT 1 FROM drive_copies c WHERE c.own_scan=drive_scans.id),
-                    by_size,by_quick,by_full
+                    by_size,by_quick,by_full,proved,proof_bytes,left_n,left_names
                FROM drive_scans WHERE drive=?1 AND state<>'partial' ORDER BY id DESC LIMIT 1",
             [key],
             |r| {
+                let (id, state): (i64, String) = (r.get(0)?, r.get(1)?);
+                let (new, unread, left): (i64, i64, i64) = (r.get(9)?, r.get(14)?, r.get(22)?);
+                let proved: bool = r.get(20)?;
+                // Nothing to copy: every file the scan read is in the Archive, by a read of the
+                // Archive's files too. "All" is said only when nothing was left out of it either
+                // (ruling CL 3).
+                // TidyDrive's own change on the drive since then ends both.
+                let changed = super::changed_since(conn, key, r.get(3)?)?;
+                let nothing_new =
+                    state == "done" && proved && !changed && new == 0 && unread == 0;
+                let not_read = if state == "done" && unread > 0 {
+                    unread_names(conn, id)?
+                } else {
+                    Vec::new()
+                };
+                let left_names: Value =
+                    serde_json::from_str(&r.get::<_, String>(23)?).unwrap_or_else(|_| json!([]));
                 Ok(json!({
-                    "what": "a scan", "id": r.get::<_, i64>(0)?, "state": r.get::<_, String>(1)?,
+                    "proved": proved, "changed": changed, "nothingNew": nothing_new, "all": nothing_new && left == 0,
+                    "proofBytes": r.get::<_, i64>(21)?, "notRead": not_read,
+                    "leftOut": left.max(0), "leftNames": left_names,
+                    "what": "a scan", "id": id, "state": state,
                     "step": r.get::<_, String>(2)?, "created": r.get::<_, i64>(3)?,
                     "finished": r.get::<_, Option<i64>>(4)?, "files": r.get::<_, i64>(5)?,
                     "bytes": r.get::<_, i64>(6)?, "doneFiles": r.get::<_, i64>(7)?,
@@ -344,11 +376,13 @@ pub(super) fn copy_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "unread": r.get::<_, i64>(23)?,
         // A list of files not copied was written: the page offers it (UI review round 3, R3-1).
         "notCopied": r.get::<_, bool>(24)?,
+        // What was read of the Archive to be sure it has the files that were left out.
+        "proofBytes": r.get::<_, i64>(25)?,
     }))
 }
 
 pub(super) const COPY_COLS: &str = "id,state,created,finished,target,files,bytes,done_files,done_bytes,copied,skipped,failed,message,scan,step,copied_bytes,by_size,by_quick,by_full,picked,lists_kept,names,
-  (SELECT count(*) FROM drive_copy_links l WHERE l.copy=drive_copies.id AND l.state='linked'),unread,not_copied";
+  (SELECT count(*) FROM drive_copy_links l WHERE l.copy=drive_copies.id AND l.state='linked'),unread,not_copied,proof_bytes";
 
 pub fn last_copy(conn: &Connection, key: &str) -> Result<Option<Value>> {
     Ok(conn

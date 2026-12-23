@@ -6,6 +6,7 @@ use crate::config::Config;
 use crate::db;
 use crate::drive_match::{Archive, Decided, HowDecided, quick_print};
 use crate::gate::{Gate, Stopped};
+use crate::proved::Watch;
 use crate::safe::disk::{self, Folder, Kind, Stat};
 use crate::safe::verify::split;
 use crate::safe::{Refusal, Who, lossy, refuse};
@@ -294,6 +295,13 @@ pub(crate) fn free_space(dir: &Folder) -> Result<i64> {
         return Ok(n);
     }
     disk::free_bytes(dir).map_err(|e| anyhow!("cannot see the free space: {e}"))
+}
+
+/// Whether TidyDrive changed anything on the drive since a scan of it began: that scan then says
+/// nothing of the drive as a whole any more (ruling CL 3; the pages ask for a new scan).
+pub(crate) fn changed_since(conn: &Connection, key: &str, created: i64) -> rusqlite::Result<bool> {
+    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM drive_changed WHERE drive=?1 AND at>=?2)")?
+        .query_row(params![key, created], |r| r.get(0))
 }
 
 /// A TidyDrive change on a drive wrote into or took from the folder `dir` (brief 18 m): the

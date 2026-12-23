@@ -390,6 +390,16 @@ pub fn date_words(at: i64) -> String {
         .unwrap_or_default()
 }
 
+/// A moment in words: "23 Dec 2026, 07:40".
+pub fn when_words(secs: i64) -> String {
+    use chrono::TimeZone;
+    chrono::Local
+        .timestamp_opt(secs, 0)
+        .single()
+        .map(|t| t.format("%-d %b %Y, %H:%M").to_string())
+        .unwrap_or_default()
+}
+
 pub fn lossy(path: &[u8]) -> String {
     String::from_utf8_lossy(path).into_owned()
 }

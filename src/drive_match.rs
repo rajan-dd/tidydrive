@@ -4,9 +4,10 @@
 //! drive scan and Copy to Archive.
 
 use crate::db::Paths;
-use crate::drives::{hash_fd, open_rel};
-use crate::gate::{Gate, Stopped};
-use crate::safe::disk::{Folder, Kind};
+use crate::drives::open_rel;
+use crate::gate::Gate;
+use crate::proved::{self, Watch};
+use crate::safe::disk::{Folder, Kind, Stat};
 use anyhow::{Result, anyhow};
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::HashMap;
@@ -116,7 +117,11 @@ pub struct Archive<'a> {
     paths: Paths,
     sizes: HashMap<i64, Vec<i64>>,
     quick: HashMap<i64, Option<Vec<u8>>>,
-    full: HashMap<i64, Option<Vec<u8>>>,
+    /// What files read by this job held, by their five facts: only to not read them again for
+    /// other content, never to say the Archive has something.
+    other: HashMap<(i64, i64, i64, i64, i64), Vec<u8>>,
+    /// The job's count of what is read of the Archive, and its Stop.
+    watch: Option<&'a Watch<'a>>,
     this_job: HashMap<i64, Vec<JobFile>>,
 }
 
@@ -128,6 +133,13 @@ struct Row {
     mtime_ns: i64,
     ctime_ns: i64,
     ino: i64,
+}
+
+impl Row {
+    /// Whether these are the facts the row's fingerprints were made of.
+    fn is(&self, st: &Stat) -> bool {
+        st.mtime_ns == self.mtime_ns && st.ctime_ns == self.ctime_ns && st.ino == self.ino
+    }
 }
 
 impl<'a> Archive<'a> {
@@ -153,9 +165,16 @@ impl<'a> Archive<'a> {
             paths: Paths::default(),
             sizes,
             quick: HashMap::new(),
-            full: HashMap::new(),
+            other: HashMap::new(),
+            watch: None,
             this_job: HashMap::new(),
         })
+    }
+
+    /// The reads of the Archive are counted by `watch`, which asks for the job's Stop.
+    pub fn watched(mut self, watch: &'a Watch<'a>) -> Archive<'a> {
+        self.watch = Some(watch);
+        self
     }
 
     /// Notes a file this job copied in, so a second copy of it on the drive is found.
@@ -205,13 +224,7 @@ impl<'a> Archive<'a> {
         let Some(root) = self.root else { return false };
         open_rel(root, at)
             .and_then(|(f, name)| f.stat(&name))
-            .is_ok_and(|st| {
-                st.kind == Kind::File
-                    && st.size == size
-                    && st.mtime_ns == row.mtime_ns
-                    && st.ctime_ns == row.ctime_ns
-                    && st.ino == row.ino
-            })
+            .is_ok_and(|st| st.kind == Kind::File && st.size == size && row.is(&st))
     }
 
     /// The Archive files of this size whose quick fingerprint is `quick`. A fingerprint the
@@ -256,6 +269,10 @@ impl<'a> Archive<'a> {
 
     /// Where the Archive has a file with this full fingerprint, if it has one. `among` limits
     /// the look to the files a quick fingerprint left; None looks at every file of the size.
+    /// Never by a stored fingerprint alone (ruling CK, B1): the file that is answered was read
+    /// for this answer, or has a mark that holds (`proved.rs`). The stored ones, and what this
+    /// job wrote down of its own copies, only say which files are read: one said to hold other
+    /// content is not.
     pub fn find(
         &mut self,
         size: i64,
@@ -263,10 +280,28 @@ impl<'a> Archive<'a> {
         among: Option<&Among>,
         gate: &Gate,
     ) -> Result<Option<Vec<u8>>> {
+        let Some(root) = self.root else {
+            return Ok(None);
+        };
+        // What to read, best first: a mark says it is the content, then what is written down
+        // says so, then the files nothing holds of.
+        let mut look: Vec<(u8, Vec<u8>)> = Vec::new();
+        let stat = |at: &[u8]| {
+            open_rel(root, at)
+                .and_then(|(f, name)| f.stat(&name))
+                .ok()
+                .filter(|st| st.kind == Kind::File && st.size == size)
+        };
         if let Some(list) = self.this_job.get(&size) {
             for (k, f) in list.iter().enumerate() {
-                if among.is_none_or(|a| a.job.contains(&k)) && f.full == full {
-                    return Ok(Some(f.path.clone()));
+                if among.is_none_or(|a| a.job.contains(&k))
+                    && f.full == full
+                    && let Some(st) = stat(&f.path)
+                {
+                    let marked = proved::mark(self.conn, &st)?;
+                    if marked.as_deref().is_none_or(|h| h == full) {
+                        look.push((u8::from(marked.is_none()), f.path.clone()));
+                    }
                 }
             }
         }
@@ -279,27 +314,35 @@ impl<'a> Archive<'a> {
             let Ok(at) = self.paths.bytes(self.conn, row.dir, Some(&row.name)) else {
                 continue;
             };
-            let same = match &row.full {
-                // The index's fingerprint holds while the file is as the index saw it.
-                Some(h) if self.unchanged(&at, &row, size) => h == full,
-                _ => {
-                    if !self.full.contains_key(&id) {
-                        let made = match self.open(&at) {
-                            Some(fd) => match hash_fd(&fd, gate) {
-                                Ok(h) => Some(h),
-                                Err(e) if e.is::<Stopped>() => return Err(e),
-                                Err(_) => None,
-                            },
-                            None => None,
-                        };
-                        self.full.insert(id, made);
+            let Some(st) = stat(&at) else { continue };
+            let rank = match proved::mark(self.conn, &st)? {
+                Some(h) if h == full => 0,
+                Some(_) => continue,
+                None => match &row.full {
+                    Some(h) if row.is(&st) => {
+                        if h != full {
+                            continue;
+                        }
+                        1
                     }
-                    self.full[&id].as_deref() == Some(full)
-                }
+                    // Read before in this job, and it held something else.
+                    _ if self.other.get(&st.five_facts()).is_some_and(|h| h != full) => {
+                        continue;
+                    }
+                    _ => 2,
+                },
             };
-            if same {
+            look.push((rank, at));
+        }
+        look.sort_by_key(|(rank, _)| *rank);
+        for (_, at) in look {
+            let Some(proof) = proved::prove(self.conn, root, &at, gate, self.watch)? else {
+                continue;
+            };
+            if proof.hash == full {
                 return Ok(Some(at));
             }
+            self.other.insert(proof.stat.five_facts(), proof.hash);
         }
         Ok(None)
     }

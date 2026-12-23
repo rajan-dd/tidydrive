@@ -248,7 +248,7 @@ fn list_live(cx: &Ctx, r: &Ref, ask: &ListAsk) -> Result<Value> {
         // A name may have changed kind between the two looks; keep folders first all the same.
         rows.sort_by_key(|r| r.kind != Kind::Folder);
     }
-    let notes = match &open.place {
+    let (notes, checked) = match &open.place {
         Place::Drive(key) => drive_notes(cx, key, &open.names)?,
         _ => Default::default(),
     };
@@ -270,6 +270,8 @@ fn list_live(cx: &Ctx, r: &Ref, ask: &ListAsk) -> Result<Value> {
                     .is_some_and(|m| crate::drives::bin::same_time(fs, m, *mtime))
             {
                 v["note"] = json!(note);
+                // Dated: the Archive's file may have changed since (ruling CL 6, Q2).
+                v["checked"] = json!(checked);
                 if let Some(at) = at {
                     v["where"] = json!(db::lossy(at));
                 }
@@ -319,18 +321,20 @@ fn drive_notes(
     cx: &Ctx,
     key: &str,
     names: &[Vec<u8>],
-) -> Result<std::collections::HashMap<Vec<u8>, DriveNote>> {
+) -> Result<(std::collections::HashMap<Vec<u8>, DriveNote>, i64)> {
     let mut out = std::collections::HashMap::new();
-    let scan: Option<(i64, i64)> = cx
+    // A scan by an earlier version did not read the Archive's files to be sure: no words from it
+    // (ruling CL 6; the Drives page says to scan again).
+    let scan: Option<(i64, i64, bool, i64)> = cx
         .conn
         .query_row(
-            "SELECT id,created FROM drive_scans WHERE drive=?1 AND state='done' ORDER BY id DESC LIMIT 1",
+            "SELECT id,created,proved,coalesce(finished,created) FROM drive_scans WHERE drive=?1 AND state='done' ORDER BY id DESC LIMIT 1",
             [key],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let Some((scan, started)) = scan else {
-        return Ok(out);
+    let Some((scan, started, true, checked)) = scan else {
+        return Ok((out, 0));
     };
     // Brief 18 m, rule 2: a folder TidyDrive changed (or one above it) since that scan began
     // gets no words at all until a scan that starts after the change has finished.
@@ -350,7 +354,7 @@ fn drive_notes(
             |r| r.get(0),
         )?;
         if changed {
-            return Ok(out);
+            return Ok((out, checked));
         }
     }
     let shows = ArchivePaths::of(cx.conn, &cx.seen.who)?;
@@ -381,7 +385,7 @@ fn drive_notes(
         let at = archive.filter(|a| note == "in the Archive" && shows.shows(a));
         out.insert(rest.to_vec(), (note, at, r.get(3)?, r.get(4)?));
     }
-    Ok(out)
+    Ok((out, checked))
 }
 
 /// Days left before an item may be removed for good, or None when it waits until the owner

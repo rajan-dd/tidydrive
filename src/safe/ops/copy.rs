@@ -152,6 +152,12 @@ fn name_keys(dir: &Folder) -> Result<HashMap<String, Vec<u8>>> {
         .collect())
 }
 
+/// The change time to write down with a fingerprint read just now: the file's, when it was the
+/// same file by all five facts before the read and after it; else none.
+fn ctime_read(before: &Stat, after: &Stat) -> Option<i64> {
+    (before.five_facts() == after.five_facts()).then_some(after.ctime_ns)
+}
+
 impl Engine {
     /// A copy asked to stop, cut by a stop of the program (planning AV 1): a file it was making
     /// and had named just before the stop is its own when the name holds the very file of the
@@ -219,7 +225,7 @@ impl Engine {
             let Ok(fd) = folder.open_file(&name) else {
                 continue;
             };
-            let Ok((hash, _)) = disk::hash_open(&fd) else {
+            let Ok((hash, read)) = disk::hash_open(&fd) else {
                 continue;
             };
             self.copy_note(
@@ -227,7 +233,7 @@ impl Engine {
                 json!({"made": {
                     "part": hex::encode(&part), "n": n, "to": hex::encode(join(&dir, &name)),
                     "dev": st.dev, "ino": st.ino, "size": st.size, "mtime": st.mtime_ns,
-                    "hash": hex::encode(hash),
+                    "ctime": ctime_read(&st, &read), "hash": hex::encode(hash),
                 }}),
             )?;
         }
@@ -681,13 +687,18 @@ impl Engine {
         let there_as = dirs.taken_as(into, &name)?;
         let (keep, set_mode, to_place) = (dirs.keep, dirs.set_mode, dirs.to.clone());
         let dir = dirs.at(into)?;
-        let made_line = |to_name: &[u8], st: &Stat, hash: &[u8], part: &[u8]| -> Result<()> {
+        let made_line = |to_name: &[u8],
+                         st: &Stat,
+                         ctime: Option<i64>,
+                         hash: &[u8],
+                         part: &[u8]|
+         -> Result<()> {
             self.copy_note(
                 id,
                 json!({"made": {
                     "part": hex::encode(part), "n": w.n, "to": hex::encode(join(into, to_name)),
                     "dev": st.dev, "ino": st.ino, "size": st.size, "mtime": st.mtime_ns,
-                    "hash": hex::encode(hash),
+                    "ctime": ctime, "hash": hex::encode(hash),
                 }}),
             )
         };
@@ -700,8 +711,8 @@ impl Engine {
             && (st.size, st.mtime_ns) == (w.size, w.mtime)
         {
             let fd = dir.open_file(&m.to_name).map_err(|e| anyhow!("{e}"))?;
-            let (hash, _) = disk::hash_open(&fd).map_err(|e| anyhow!("{e}"))?;
-            made_line(&m.to_name, &st, &hash, &m.part)?;
+            let (hash, read) = disk::hash_open(&fd).map_err(|e| anyhow!("{e}"))?;
+            made_line(&m.to_name, &st, ctime_read(&st, &read), &hash, &m.part)?;
             dirs.named(&m.to_name);
             return Ok(None);
         }
@@ -815,6 +826,7 @@ impl Engine {
             }
         }
         crate::safe::failpoint::hit("files_named");
+        crate::safe::failpoint::slow("files_named_look");
         let st = dir.stat(&to_name).unwrap_or(Stat {
             kind: Kind::File,
             size: w.size,
@@ -829,7 +841,9 @@ impl Engine {
                 "the journal could not be written: a test made it fail"
             ));
         }
-        made_line(&to_name, &st, &hash, &part.name)?;
+        let ctime =
+            super::copy_list::ctime_of_made(&st, (part.dev, part.ino), w.size, Some(w.mtime));
+        made_line(&to_name, &st, ctime, &hash, &part.name)?;
         dirs.named(&to_name);
         Ok(None)
     }

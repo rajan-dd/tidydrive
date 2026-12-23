@@ -79,7 +79,7 @@ fn a_rename_followed_with_another_spelling_keeps_the_earlier_place() {
         r#"{"Owner/Private":["Owner/Secret"]}"#,
     )
     .unwrap();
-    tidydrive::safe::reindex::follow_path(&conn, &config, b"Owner/Secret", b"Owner/Hidden")
+    tidydrive::safe::reindex::follow_path(&conn, &config, b"Owner/Secret", b"Owner/Hidden", true)
         .unwrap();
     let now = tidydrive::db::hidden_now(&conn, &config.root.hidden_prefixes).unwrap();
     assert!(now.iter().any(|h| h == "Owner/Hidden"), "{now:?}");

@@ -267,17 +267,22 @@ impl Engine {
                 // "renamed" is written only after what follows the rename, so a stop in between
                 // does it again (both steps can be done twice without harm).
                 self.note_rename(&keep, &new_path)?;
-                let marks = rename_everywhere(conn, &self.config, &keep, &new_path);
+                let marks = crate::safe::reindex::heard(
+                    conn,
+                    "merge_rename",
+                    &new_path,
+                    rename_everywhere(conn, &self.config, &keep, &new_path),
+                );
                 result["renamed"] = json!(hex::encode(&new_path));
                 self.set_result(conn, id, &result)?;
                 self.journal(id, json!({"renamed": hex::encode(&new_path)}))?;
                 match marks {
-                    Ok(()) => format!(
+                    Ok(_) => format!(
                         "{name} renamed {} to {new_name}. Marks and protection moved with it.",
                         shown(&keep)
                     ),
                     Err(e) => format!(
-                        "{name} renamed {} to {new_name}, but the marks could not all follow ({e:#}). Check Protected and Main folders.",
+                        "{name} renamed {} to {new_name}, but the marks could not all follow ({e:#}). {CHECK_MARKS}",
                         shown(&keep)
                     ),
                 }
@@ -367,6 +372,7 @@ impl Engine {
             ))
             .into());
         }
+        let mut marks_behind = false;
         if let Some(now) = result
             .get("renamed")
             .and_then(|v| v.as_str())
@@ -397,13 +403,26 @@ impl Engine {
                 ))
             })?;
             self.note_rename(&now, &keep)?;
-            rename_everywhere(conn, &self.config, &now, &keep)?;
+            // The folder has its old name on the disk now: whatever the index says, the other
+            // folder still comes back. What did not follow is written down (`heard`) and said.
+            marks_behind = crate::safe::reindex::heard(
+                conn,
+                "merge_undo_rename",
+                &keep,
+                rename_everywhere(conn, &self.config, &now, &keep),
+            )
+            .is_err();
         }
         let mut text = format!(
             "{who_name} undid the merge of {} into {}.",
             shown(&plan.source_bytes()),
             shown(&keep)
         );
+        if marks_behind {
+            text.push_str(&format!(
+                " The marks could not all follow the old name back. {CHECK_MARKS}"
+            ));
+        }
         // The counters, and the batch itself: a stop after some leftovers moved but before
         // their count was written leaves them in the batch only.
         let in_batch = |batch: &str| -> Result<bool> {
@@ -428,7 +447,28 @@ impl Engine {
             .and_then(|v| v.as_str())
             .filter(|_| any_moved)
         {
-            let out = self.put_back(who, crate::safe::back::Target::Batch(batch))?;
+            let out = self
+                .put_back(who, crate::safe::back::Target::Batch(batch))
+                .map_err(|e| {
+                    if !marks_behind {
+                        return e;
+                    }
+                    // Said now: the name is back already, and a second press is refused.
+                    let more = format!(
+                        " {} has its old name again, but the marks could not all follow. {CHECK_MARKS}",
+                        shown(&keep)
+                    );
+                    match e.downcast::<Refusal>() {
+                        Ok(mut r) => {
+                            r.text.push_str(&more);
+                            r.into()
+                        }
+                        Err(e) => {
+                            tracing::error!(problem = %format!("{e:#}"), "Undo merge could not put its files back");
+                            Refusal::new(format!("The files could not be put back.{more}")).into()
+                        }
+                    }
+                })?;
             text.push(' ');
             text.push_str(&out.text);
         }
@@ -506,21 +546,28 @@ impl Engine {
     }
 }
 
+/// What to look at when the records kept by path did not follow a merge's rename.
+const CHECK_MARKS: &str = "Check Protected, Main folders, Leave alone and People.";
+
 /// After a rename: the index, Main folders, protection, leave-alone marks and people's folders
-/// follow the new name.
+/// follow the new name, in one transaction. False when the index has no row of the folder to
+/// rename, or a row of the new name already (a scan that began before the rename listed it):
+/// the marks follow all the same, and the whole scan that is then owed settles the rows.
 pub(super) fn rename_everywhere(
     conn: &Connection,
     config: &crate::config::Config,
     from: &[u8],
     to: &[u8],
-) -> Result<()> {
+) -> Result<bool> {
     let root_id = crate::scan::root_id(conn, config)?;
-    if let Some(dir) = db::dir_at(conn, root_id, from)? {
-        conn.execute(
-            "UPDATE dirs SET name=?2 WHERE id=?1",
-            params![dir, last_name(to)],
-        )?;
-    }
-    // Everything kept by path follows (the same as after any rename or move of the Archive).
-    crate::safe::reindex::follow_path(conn, config, from, to)
+    crate::safe::reindex::in_one(conn, || {
+        let row = db::dir_at(conn, root_id, from)?;
+        let followed = match row {
+            Some(dir) => crate::safe::reindex::rename_dir_row(conn, root_id, dir, last_name(to))?,
+            None => false,
+        };
+        // Everything kept by path follows (the same as after any rename or move of the Archive).
+        crate::safe::reindex::follow_path(conn, config, from, to, followed)?;
+        Ok(followed)
+    })
 }

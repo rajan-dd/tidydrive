@@ -4,7 +4,7 @@
 
 use super::manifest::{self, NEVER};
 use super::{Engine, Refusal, Who, count, lossy, mirror, refuse, size_words};
-use crate::db::{self, Paths};
+use crate::db::Paths;
 use crate::paths::below;
 use crate::scan::plan::Away;
 use crate::shield::Shield;
@@ -16,6 +16,8 @@ use std::collections::{HashMap, HashSet};
 /// The `ask` of a delete (`Ask::Things`): the 24-hour rule does not hold for it, as the person
 /// points at the very things and can put them back (03 section 6).
 pub const THINGS: &str = "things";
+/// The `ask` of an only-copy Plan (`Ask::OnlyCopy`).
+pub const ONLY: &str = "only_copy";
 
 /// The role of a Plan item that is another name of the very file that stays (a merge's second
 /// name, file 15 F5): it goes as an ordinary item, frees nothing, and its kept copy is that
@@ -122,6 +124,34 @@ pub struct PlanBody {
     /// run, its content too where the scan had a hash (planning MUST 7).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub listed: Vec<crate::safe::ops::things::Listed>,
+    /// Every folder that goes as a folder: what it holds, as the Plan found it (ruling CK, B3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<crate::safe::ops::held::Held>,
+    /// `Ask::OnlyCopy`: the thing as it was read for the Plan (ruling CK, B2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only: Option<OnlyFact>,
+}
+
+/// The one thing of an only-copy Plan, read when the Plan was made: at its move it must be this
+/// very thing with this very content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnlyFact {
+    pub dev: i64,
+    pub ino: i64,
+    pub size: i64,
+    pub mtime_ns: i64,
+    /// Hex of its BLAKE3; for a folder the digest of all it holds (`verify::content`).
+    pub hash: String,
+}
+
+impl OnlyFact {
+    /// Whether what is there now, read now, is what the Plan read.
+    pub fn is_still(&self, now: &super::disk::Stat, hash: &[u8]) -> bool {
+        (self.dev, self.ino) == (now.dev, now.ino)
+            && (now.kind == super::disk::Kind::Folder
+                || (self.size, self.mtime_ns) == (now.size, now.mtime_ns))
+            && self.hash == hex::encode(hash)
+    }
 }
 
 /// What a person asks the engine to plan.
@@ -165,7 +195,7 @@ impl Ask {
             Ask::Probably => "probably",
             Ask::Groups { .. } => "groups",
             Ask::Members { .. } => "members",
-            Ask::OnlyCopy { .. } => "only_copy",
+            Ask::OnlyCopy { .. } => ONLY,
             Ask::Folder { .. } => "folder",
             Ask::Things { .. } => THINGS,
         }
@@ -733,6 +763,8 @@ impl Engine {
             undo_of: None,
             undo_what: String::new(),
             listed: Vec::new(),
+            held: Vec::new(),
+            only: None,
         }
     }
 
@@ -802,7 +834,7 @@ impl Engine {
             );
         }
         let mut paths = Paths::default();
-        let Some((t, content, ok)) = thing(conn, &mut paths, item_kind, item)? else {
+        let Some((mut t, content, ok)) = thing(conn, &mut paths, item_kind, item)? else {
             return refuse("That is not in the index any more.");
         };
         let path = t.path_bytes();
@@ -829,7 +861,40 @@ impl Engine {
                 "{shown} is on a removable drive that may not be changed."
             ));
         }
-        let _ = db::lossy;
+        // Read now: the run moves only this very thing with this very content (ruling CK, B2).
+        let root = self.root()?;
+        let found = match super::verify::find(&root, &path) {
+            Ok(f) if (f.stat.kind == super::disk::Kind::Folder) == (item_kind == "folder") => f,
+            _ => return refuse(format!("{shown} is not there any more. Scan again.")),
+        };
+        let look = super::verify::Look {
+            now: self.now(),
+            not_recent: false,
+            not_in_use: false,
+            shield: None,
+            dev: None,
+        };
+        let read = match super::verify::content(&found.parent, &found.name, &found.stat, &look) {
+            Ok(c) => c,
+            Err(why) => return refuse(format!("{shown} cannot be planned: {why}.")),
+        };
+        (t.dev, t.ino, t.mtime_ns) = (found.stat.dev, found.stat.ino, found.stat.mtime_ns);
+        (t.size, t.files, t.bytes) = (read.bytes, read.files, read.bytes);
+        let only = OnlyFact {
+            dev: found.stat.dev,
+            ino: found.stat.ino,
+            size: found.stat.size,
+            mtime_ns: found.stat.mtime_ns,
+            hash: hex::encode(&read.hash),
+        };
+        let mut held = Vec::new();
+        if item_kind == "folder" {
+            let root_id = crate::scan::root_id(conn, &self.config)?;
+            let (apart, own) = (HashSet::new(), Default::default());
+            held.push(super::ops::held::look(
+                conn, root_id, &root, &path, &apart, &own,
+            )?);
+        }
         let group = PlanGroup {
             group: 0,
             kind: item_kind.into(),
@@ -842,7 +907,9 @@ impl Engine {
             item_kind: item_kind.into(),
             item,
         };
-        let body = self.finish_body(who, &ask, NEVER, true, vec![group], Vec::new());
+        let mut body = self.finish_body(who, &ask, NEVER, true, vec![group], Vec::new());
+        body.notes = super::ops::held::lines(&held)?;
+        (body.held, body.only) = (held, Some(only));
         self.store_plan(conn, body)
     }
 }

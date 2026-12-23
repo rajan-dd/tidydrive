@@ -411,7 +411,20 @@ fn names_steps(
         root: &root,
         top: top.map(|f| (target.clone(), f)),
     };
-    let mut linker = Linker::new(conn, engine, &root, old, id, &planner)?;
+    let read_before: i64 = conn.query_row(
+        "SELECT proof_bytes FROM drive_copies WHERE id=?1",
+        [id],
+        |r| r.get(0),
+    )?;
+    let beat = |read: i64, words: &str| -> Result<bool> {
+        conn.execute(
+            "UPDATE drive_copies SET proof_bytes=?2, message=?3 WHERE id=?1",
+            params![id, read, words],
+        )?;
+        stopping(conn, "drive_copies", id, gate)
+    };
+    let watch = crate::proved::Watch::new(&beat, read_before);
+    let mut linker = Linker::new(conn, engine, &root, old, id, &planner, gate, &watch)?;
     let items = left_out(conn, old, own)?;
     let mut since = Instant::now();
     let (mut done, mut done_bytes) = (0i64, 0i64);
@@ -434,6 +447,10 @@ fn names_steps(
             None => match linker.link(&maker, &target, *n, rel, *size, hash, found) {
                 Ok(Linked::Made | Linked::Left) => {}
                 Err(e) if e.is::<Stopped>() => return Err(e),
+                Err(e) if e.is::<StopAsked>() => {
+                    watch.flush();
+                    return Ok(None);
+                }
                 Err(e) => {
                     linker.left(*n, &path, &format!("no second name could be made ({e})"))?;
                 }
@@ -442,6 +459,7 @@ fn names_steps(
         done += 1;
         done_bytes += size;
     }
+    watch.flush();
     let made: i64 = conn.query_row(
         "SELECT count(*) FROM drive_copy_links WHERE copy=?1 AND job=?2 AND state='linked'",
         params![old, id],

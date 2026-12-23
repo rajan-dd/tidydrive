@@ -67,7 +67,31 @@ pub struct MadeFile {
     pub ino: i64,
     pub size: i64,
     pub mtime: i64,
+    /// Its change time when it was written down; None in a line of an earlier version.
+    pub ctime: Option<i64>,
     pub hash: String,
+}
+
+impl MadeFile {
+    /// Whether what is there now is the copy as it was written down, by all five facts (ruling
+    /// CK, A1): only then does the fingerprint of the line hold for it.
+    pub fn is_as_made(&self, now: &crate::safe::disk::Stat) -> bool {
+        self.ctime
+            .is_some_and(|c| now.five_facts() == (self.dev, self.ino, self.size, self.mtime, c))
+    }
+}
+
+/// The change time to write down for a file just named, by a look at its name: only while that
+/// is the very file that was written and read back, else another file's facts would stand
+/// beside this one's fingerprint (ruling CK, A1).
+pub(super) fn ctime_of_made(
+    now: &crate::safe::disk::Stat,
+    part: (i64, i64),
+    size: i64,
+    mtime: Option<i64>,
+) -> Option<i64> {
+    ((now.dev, now.ino) == part && now.size == size && mtime.is_none_or(|m| m == now.mtime_ns))
+        .then_some(now.ctime_ns)
 }
 
 /// A folder the copy made (`made`), or went inside (not `made`).
@@ -175,6 +199,7 @@ impl Replay {
                     ino: num("ino"),
                     size: num("size"),
                     mtime: num("mtime"),
+                    ctime: m.get("ctime").and_then(Value::as_i64),
                     hash: m
                         .get("hash")
                         .and_then(Value::as_str)

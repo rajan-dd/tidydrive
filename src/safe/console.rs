@@ -271,6 +271,9 @@ pub fn clean_up(config: &Config, args: &[String]) -> Result<ExitCode> {
     for why in plan.body.left_out.iter().take(20) {
         println!("  left out: {why}");
     }
+    for note in &plan.body.notes {
+        println!("  {note}");
+    }
     let Some(confirm) = confirm else {
         println!(
             "Nothing was moved. To move, run again with: --confirm \"{}\"",

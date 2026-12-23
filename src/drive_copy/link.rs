@@ -5,6 +5,8 @@
 //! - E2: the Archive file is found again on the disk, one name at a time from the top, never
 //!   through a link; a plain file with the device, inode, size, modified and change time of
 //!   its index row, and that row holds the full fingerprint the drive file matched.
+//!   What it holds was read just before, or has a mark that holds (`proved.rs`, ruling CL 1):
+//!   never by the stored fingerprint alone.
 //! - E3: after the link the new name must be that very file, or it is taken away again, only
 //!   by its device and inode (in `link_new`).
 //! - E4: written down before ("linking") and after ("linked"); after a cut a "linking" name is
@@ -17,6 +19,7 @@
 use super::file::deepest_there;
 use super::*;
 use crate::db::Paths;
+use crate::proved::{self, Watch};
 use crate::shield::Shield;
 use std::collections::HashSet;
 
@@ -75,6 +78,8 @@ pub(super) struct Linker<'a> {
     copy: i64,
     job: i64,
     seen: &'a Seen,
+    gate: &'a Gate,
+    watch: &'a Watch<'a>,
     shield: Shield,
     mains: Vec<Vec<u8>>,
     in_bin: HashSet<Vec<u8>>,
@@ -88,6 +93,7 @@ fn ours_on_the_way(path: &[u8]) -> bool {
 }
 
 impl<'a> Linker<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         conn: &'a Connection,
         engine: &'a Engine,
@@ -95,6 +101,8 @@ impl<'a> Linker<'a> {
         copy: i64,
         job: i64,
         seen: &'a Seen,
+        gate: &'a Gate,
+        watch: &'a Watch<'a>,
     ) -> Result<Linker<'a>> {
         let done: i64 = conn.query_row(
             "SELECT coalesce(max(generation),0) FROM runs WHERE state='done'",
@@ -108,6 +116,8 @@ impl<'a> Linker<'a> {
             copy,
             job,
             seen,
+            gate,
+            watch,
             shield: Shield::load(conn, &engine.config.root)?,
             mains: crate::rollup::main_paths(conn)?,
             in_bin: crate::safe::mirror::in_bin_paths(conn, &engine.config.root.path)?,
@@ -392,13 +402,25 @@ impl<'a> Linker<'a> {
                 why = XDEV.into();
                 continue;
             }
+            // What the Archive's file holds: read now, or by its mark (E2).
+            match proved::prove(self.conn, self.root, &c.path, self.gate, Some(self.watch))? {
+                Some(p) if p.stat.five_facts() == c.row.five_facts() && p.hash == hash => {}
+                Some(p) if p.stat.five_facts() == c.row.five_facts() => {
+                    why = "the Archive's file does not hold this content".into();
+                    continue;
+                }
+                _ => {
+                    why = "the Archive's file changed while it was read".into();
+                    continue;
+                }
+            }
             // E9: the folders are made only now, as the first file arrives.
             let dir = maker.folder(&dir_path)?;
             self.note(n, &path, Some(&c.path), Some(&c.row), "linking", None)?;
             return match disk::link_new(&from, &c_name, &dir, &name, &c.row) {
                 Ok(made) => {
                     self.note(n, &path, Some(&c.path), Some(&c.row), "linked", None)?;
-                    if let Err(e) = crate::safe::reindex::linked(
+                    let got = crate::safe::reindex::linked(
                         self.conn,
                         &self.engine.config,
                         self.root,
@@ -406,12 +428,9 @@ impl<'a> Linker<'a> {
                         &name,
                         &c.row,
                         &made,
-                    ) {
-                        tracing::warn!(
-                            copy = self.copy,
-                            "the index did not follow a second name: {e}"
-                        );
-                    }
+                    );
+                    // Written down when it did not follow; the name itself is made (A5).
+                    let _heard = crate::safe::reindex::heard(self.conn, "second name", &path, got);
                     Ok(Linked::Made)
                 }
                 Err(rustix::io::Errno::EXIST) => {

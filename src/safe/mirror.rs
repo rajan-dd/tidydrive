@@ -258,6 +258,23 @@ pub fn in_bin_paths(conn: &Connection, root: &Path) -> Result<HashSet<Vec<u8>>> 
     Ok(listed.into_iter().filter(|p| !disk.stands(p)).collect())
 }
 
+/// The folders that went to the Safe Bin since the last whole scan began. The index still has the
+/// row of each, but a folder that stands at such a path now is another one (`ops::held`).
+pub(crate) fn folders_binned_since_scan(
+    conn: &Connection,
+    root_id: i64,
+) -> Result<HashSet<Vec<u8>>> {
+    Ok(conn
+        .prepare(&format!(
+            "SELECT path FROM bin_items WHERE kind='folder' AND state IN ('{}','{}') AND coalesce(moved_at,0)>=
+               (SELECT coalesce(max(started),0) FROM runs WHERE state='done' AND scope IS NULL AND root_id=?1)",
+            State::Moved.word(),
+            State::Moving.word(),
+        ))?
+        .query_map([root_id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?)
+}
+
 /// One binned path by the same rule: true while the index's bin row for `path` names a thing in
 /// the Safe Bin and nothing stands at `path` under `root`.
 pub fn still_binned(root: &Path, path: &[u8]) -> bool {

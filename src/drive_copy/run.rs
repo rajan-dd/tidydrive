@@ -263,7 +263,6 @@ pub(super) struct Known {
     pub(super) mtime_ns: i64,
     pub(super) ctime_ns: Option<i64>,
     pub(super) ino: Option<i64>,
-    pub(super) hash: Vec<u8>,
     pub(super) have: bool,
 }
 
@@ -395,7 +394,7 @@ pub(super) fn copy_steps(
     // and the target is made when the first file arrives (3a must-fix d).
     let (mut park, mut park_path) = deepest_there(&root, &target_path)?;
     conn.execute(
-        "UPDATE drive_copies SET part_dir=?2 WHERE id=?1",
+        "UPDATE drive_copies SET part_dir=?2, message='' WHERE id=?1",
         params![id, park_path],
     )?;
     let maker = Maker {
@@ -416,14 +415,6 @@ pub(super) fn copy_steps(
         names: row.names,
         left: Default::default(),
     };
-    // Second names (file 15 E), when the person chose them.
-    let mut linker = if row.names {
-        Some(super::link::Linker::new(
-            conn, engine, &root, id, id, &planner,
-        )?)
-    } else {
-        None
-    };
     // A walk on a share stopped at a cap: its words, said at the end (file 12 P 7).
     let mut cap: Option<String> = None;
     // Second names asked for, but not made because the walk passed a folder by for depth.
@@ -438,6 +429,29 @@ pub(super) fn copy_steps(
             tracing::warn!(problem = %e, "an idle upload could not be ended");
         }
         stopping(conn, "drive_copies", id, gate)
+    };
+    // What is read of the Archive to be sure is written down for the card, with the words of a
+    // wait, and the job's Stop is asked for between blocks.
+    let read_before: i64 = conn.query_row(
+        "SELECT proof_bytes FROM drive_copies WHERE id=?1",
+        [id],
+        |r| r.get(0),
+    )?;
+    let proof_beat = |read: i64, words: &str| -> Result<bool> {
+        conn.execute(
+            "UPDATE drive_copies SET proof_bytes=?2, message=?3 WHERE id=?1",
+            params![id, read, words],
+        )?;
+        beat()
+    };
+    let watch = crate::proved::Watch::new(&proof_beat, read_before);
+    // Second names (file 15 E), when the person chose them.
+    let mut linker = if row.names {
+        Some(super::link::Linker::new(
+            conn, engine, &root, id, id, &planner, gate, &watch,
+        )?)
+    } else {
+        None
     };
     // 1. The job's own list of the drive. It is kept as a scan of the drive, so the next copy
     // or scan can use the fingerprints this one makes.
@@ -552,8 +566,9 @@ pub(super) fn copy_steps(
         )?;
         conn.execute("UPDATE drive_scans SET step='copy' WHERE id=?1", [own])?;
     }
-    // 2. What is known already: fingerprints from earlier scans and copies of this drive. The
-    // newest scan that saw a file wins, also when it kept no fingerprint of it. On FAT and
+    // 2. What earlier scans and copies of this drive found: only a hint which files are likely in
+    // the Archive and are read before they are copied (`one_file`). The newest scan that saw a
+    // file wins, also when it kept no fingerprint of it. On FAT and
     // exFAT the change time and inode cannot show a change, so nothing is known there.
     let mut seen: HashMap<Vec<u8>, Option<Known>> = HashMap::new();
     if !source.times_untrusted() {
@@ -567,12 +582,11 @@ pub(super) fn copy_steps(
             let state: String = r.get(6)?;
             let hash: Option<Vec<u8>> = r.get(5)?;
             let known = match hash {
-                Some(hash) => Some(Known {
+                Some(_) => Some(Known {
                     size: r.get(1)?,
                     mtime_ns: r.get(2)?,
                     ctime_ns: r.get(3)?,
                     ino: r.get(4)?,
-                    hash,
                     have: state == "have" || state == "copied",
                 }),
                 None => None,
@@ -584,6 +598,12 @@ pub(super) fn copy_steps(
         .into_iter()
         .filter_map(|(rel, k)| Some((rel, k?)))
         .collect();
+    // A copy that an earlier version began: what it matched by a stored fingerprint alone is done
+    // again, by reads (ruling CL 1), so every match below was made by this version.
+    conn.execute(
+        "UPDATE drive_files SET state='listed' WHERE scan=?1 AND state='have' AND proved=0",
+        [own],
+    )?;
     let items: Vec<Item> = conn
         .prepare(
             "SELECT n,rel,size,mtime_ns,ctime_ns,ino,state FROM drive_files WHERE scan=?1 ORDER BY n",
@@ -601,7 +621,7 @@ pub(super) fn copy_steps(
         })?
         .collect::<Result<_, _>>()?;
     let todo = |it: &Item| it.state == "listed" || it.state == "new";
-    let mut archive = Archive::new(conn, Some(&root))?;
+    let mut archive = Archive::new(conn, Some(&root))?.watched(&watch);
     // Files done before a restart are counted, and the ones copied are Archive files now.
     let mut t = Tally::default();
     {
@@ -724,9 +744,11 @@ pub(super) fn copy_steps(
                 save(conn, id, own, &mut pending, &t)?;
                 return Err(e);
             }
-            // Stop pressed in the middle of a share's file: the part-file is gone already.
+            // Stop pressed in the middle of a share's file, or of a read of the Archive's: the
+            // part-file is gone already.
             Err(e) if e.is::<StopAsked>() => {
                 save(conn, id, own, &mut pending, &t)?;
+                watch.flush();
                 write_lists(conn, &lists, own, &why);
                 return Ok(None);
             }
@@ -770,6 +792,12 @@ pub(super) fn copy_steps(
                     save(conn, id, own, &mut pending, &t)?;
                     return Err(e);
                 }
+                Err(e) if e.is::<StopAsked>() => {
+                    save(conn, id, own, &mut pending, &t)?;
+                    watch.flush();
+                    write_lists(conn, &lists, own, &why);
+                    return Ok(None);
+                }
                 Err(e) => {
                     linker.left(
                         it.n,
@@ -786,22 +814,25 @@ pub(super) fn copy_steps(
         pending.push(outcome);
     }
     save(conn, id, own, &mut pending, &t)?;
+    watch.flush();
     write_lists(conn, &lists, own, &why);
     // The job's list now stands for a scan of the drive.
     conn.execute(
         "UPDATE drive_scans SET done_files=files, done_bytes=bytes, new_files=?2, new_bytes=?3,
-                have_files=?4, have_bytes=?5, empty_files=?6, by_size=?7, by_quick=?8, by_full=?9
-          WHERE id=?1",
+                have_files=?4, have_bytes=?5, empty_files=?6, by_size=?7, by_quick=?8, by_full=?9,
+                proved=1, proof_bytes=?10 WHERE id=?1",
         params![
             own,
-            t.failed,
+            // What could not be read is said by itself, not as new.
+            t.failed - t.unread,
             t.failed_bytes,
             t.copied + t.skipped,
             t.copied_bytes + t.skipped_bytes,
             t.empty,
             t.how.size,
             t.how.quick,
-            t.how.full
+            t.how.full,
+            watch.bytes()
         ],
     )?;
     // A copy that brought nothing made no folder (3a must-fix d); its lists are kept by
@@ -967,7 +998,7 @@ pub(super) fn save(
     let tx = conn.unchecked_transaction()?;
     {
         let mut set = tx.prepare_cached(
-            "UPDATE drive_files SET state=?3, hash=?4, archive=?5 WHERE scan=?1 AND n=?2",
+            "UPDATE drive_files SET state=?3, hash=?4, archive=?5, proved=(?3='have') WHERE scan=?1 AND n=?2",
         )?;
         for o in pending.drain(..) {
             set.execute(params![own, o.n, o.state, o.hash, o.archive])?;

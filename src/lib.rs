@@ -26,6 +26,7 @@ pub mod panels;
 pub mod paths;
 pub mod places;
 pub mod preview;
+pub mod proved;
 pub mod rollup;
 pub mod safe;
 pub mod scan;

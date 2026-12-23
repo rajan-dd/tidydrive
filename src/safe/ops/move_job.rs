@@ -232,7 +232,7 @@ impl Engine {
                 && let Ok(f) = crate::safe::verify::find(root, &at)
                 && (f.stat.dev, f.stat.ino) == (t.dev, t.ino)
             {
-                self.follows(conn, &from, &at, Some(f.stat.ctime_ns))?;
+                self.follows(conn, &from, &at, None, None)?;
                 self.move_note(id, json!({"moved": n, "to": hex::encode(&at)}))?;
                 s.moved.insert(n, at);
             }
@@ -525,7 +525,7 @@ impl Engine {
             // A test build can stop the program here: renamed, not yet written as done.
             crate::safe::failpoint::hit("move_job_renamed");
             let (_, ctime) = after_rename(target, &name, &found.stat);
-            self.follows(conn, &from, &at, ctime)?;
+            self.follows(conn, &from, &at, Some(&found.stat), ctime)?;
             // A test build can play the `moved` line failing to be written.
             if crate::safe::failpoint::fails("move_job_moved_write") {
                 return Err(anyhow!(
@@ -587,7 +587,9 @@ impl Engine {
                 continue;
             };
             if crate::safe::disk::remove_made_folder(&up, last(&path), dev, ino).unwrap_or(false) {
-                let _ = reindex::removed(conn, &self.config, &path);
+                // Written down when it did not follow; the Undo itself is done (A5).
+                let got = reindex::removed(conn, &self.config, &path);
+                let _heard = reindex::heard(conn, "folder taken away", &path, got);
             }
         }
         Ok(())
@@ -704,13 +706,9 @@ impl Engine {
                         json!({"folder": hex::encode(&path), "dev": st.dev, "ino": st.ino}),
                     )
                     .map_err(|e| format!("{e:#}"))?;
-                    let _ = reindex::added_folder(
-                        conn,
-                        &self.config,
-                        &join(&top, &parent_rel),
-                        comp,
-                        &st,
-                    );
+                    let above = join(&top, &parent_rel);
+                    let got = reindex::added_folder(conn, &self.config, &above, comp, &st);
+                    let _heard = reindex::heard(conn, "folder of a move", &path, got);
                 }
             }
             let dir = up.dir.open(comp).map_err(plain)?;

@@ -5,8 +5,9 @@
 //!   job, its folder, its words); the owner the newest copy of anyone (every folder);
 //! - each drive says where a copy of this person would go by default (ruling N1).
 //!
-//! A scan is about the drive, not a person's folder, and carries no path, so it stays: Look
-//! inside and the Plan's figures need it.
+//! A scan is about the drive, not a person's folder, so its figures stay: Look inside and the
+//! Plan need them. The names it gives of things on the drive (not read, not looked at) are for
+//! those who may look inside: a viewer gets the counts only, as for the drive's files.
 
 use super::*;
 
@@ -42,6 +43,13 @@ pub fn for_person(conn: &Connection, engine: &Engine, seen: &Seen, list: &mut Va
             continue;
         };
         for part in parts {
+            if matches!(seen.access, crate::web_safe::Access::Viewer { .. })
+                && let Some(scan) = part.get_mut("scan").and_then(Value::as_object_mut)
+            {
+                for names in ["notRead", "leftNames", "proofBytes"] {
+                    scan.remove(names);
+                }
+            }
             let label = shown_name(part);
             // Family sees only their own copies: the newest one they made, even when someone
             // else copied the drive after them (design review 2b round 3, NIT B).

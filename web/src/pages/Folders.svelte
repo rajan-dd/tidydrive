@@ -4,6 +4,7 @@
   import { aria, key, match, tip, keyWords } from "../keytable";
   import { get, placeQuery, problemText, send, type PlaceList, type PlaceRow, type PlaceTree, type CopyJob, type CopyPlanAnswer, type MainPreview, type MainSet, type MarkWord, type Me, type MoveOutcome, type PersonNote, type Proof, type Roll, type TreeAnswer, type TreeFile, type TreeNode, type TreeRow, type TreeRows } from "../api";
   import { light, lightNames } from "../live";
+  import { wasIn } from "../scanwords";
   import { count, dateWords, folderSaid, markName, place, plural, said as saidOf, size } from "../words";
   import { copying, ended, pickUp, statusWords } from "../copyjob.svelte";
   import CopyPlan from "./CopyPlan.svelte";
@@ -808,7 +809,7 @@
   function driveWords(r: PlaceRow): string {
     if (r.kind === "link") return "a shortcut (link): not followed";
     if (r.kind === "other") return "not a file TidyDrive opens";
-    if (r.note === "in the Archive") return r.where ? `in the Archive: ${saidOf(r.where)}` : "in the Archive";
+    if (r.note === "in the Archive") return wasIn(r.checked, r.where ? saidOf(r.where) : "");
     return r.note ?? "";
   }
 
@@ -1429,7 +1430,7 @@
             {#if f.kind === "file"}<dt>Size</dt><dd>{size(f.size)}</dd>{/if}
             <dt>Changed</dt><dd>{dateWords(f.modified)}</dd>
             {#if f.kind !== "file"}<dt>What it is</dt><dd>{driveWords(f)}</dd>{/if}
-            {#if f.note}<dt>Archive</dt><dd>{f.note === "new" ? "Not in the Archive, as of the drive's last scan." : f.where ? `In the Archive: ${saidOf(f.where)}` : "In the Archive."}</dd>{/if}
+            {#if f.note}<dt>Archive</dt><dd>{f.note === "new" ? "Not in the Archive, as of the drive's last scan." : `This file ${wasIn(f.checked, f.where ? saidOf(f.where) : "")}`}</dd>{/if}
           </dl>
         </div>
       </div>

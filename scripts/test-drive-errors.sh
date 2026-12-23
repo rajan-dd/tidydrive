@@ -68,11 +68,12 @@ chmod 600 "$dir/c.toml"
 echo "a good long password" | "$tidy" set-password --config "$dir/c.toml" > /dev/null
 python3 -I "$here/fake-drive-helper.py" "$dir/drives.sock" "$dir/state.json" 2> "$dir/helper.log" & hpid=$!
 
-fail() { echo "FAILED ($fs): $*"; [ -f "$dir/log" ] && tail -20 "$dir/log"; exit 1; }
+fail() { echo "FAILED ($fs): $*"; tail -5 "$dir/helper.log" || true; cat "$dir/state.json" || true; echo; grep "$dir" /proc/self/mountinfo || true; [ -f "$dir/log" ] && tail -20 "$dir/log"; exit 1; }
 ask() { curl -s -c "$dir/jar" -b "$dir/jar" -H "Origin: http://127.0.0.1:$port" -H 'X-TidyDrive: 1' -H 'Content-Type: application/json' "$@"; }
 code() { curl -s -o "$dir/out" -w '%{http_code}' -c "$dir/jar" -b "$dir/jar" -H "Origin: http://127.0.0.1:$port" -H 'X-TidyDrive: 1' -H 'Content-Type: application/json' "$@"; }
 start() {
-  env TIDYDRIVE_SLOW=drive_locked:400,across_bin:2500,across_bin_item:3000 "$tidy" serve --config "$dir/c.toml" 2>> "$dir/log" & pid=$!
+  # The pauses before the first original and after each one are long: on a busy disk the cut itself can take seconds.
+  env TIDYDRIVE_SLOW=drive_locked:400,across_bin:10000,across_bin_item:10000 "$tidy" serve --config "$dir/c.toml" 2>> "$dir/log" & pid=$!
   for i in $(seq 100); do curl -s "http://127.0.0.1:$port/health" > /dev/null && break; sleep 0.1; done
   ask -d '{"password":"a good long password"}' "http://127.0.0.1:$port/api/login" > /dev/null
 }

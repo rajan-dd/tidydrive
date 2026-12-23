@@ -1,7 +1,9 @@
 //! Rename many, an instant action (moved out of instant.rs unchanged; code review of group 2,
 //! SHOULD 7: files past about 800 lines; group 3 T7).
 
-use super::instant::{Done, Rec, after_rename, names_in, plain, quoted, refused, step_of};
+use super::instant::{
+    Done, Rec, after_rename, just_before, names_in, plain, quoted, refused, step_of,
+};
 use super::plan::Plan;
 use super::refs::{self, Found, ToChange, said};
 use crate::paths::join;
@@ -80,7 +82,9 @@ impl Engine {
                 ));
                 break;
             }
+            crate::safe::failpoint::slow("files_next_thing");
             rec.doing(step_of(&thing.path, &to, &tc.stat))?;
+            let before = just_before(tc);
             if let Err(e) = disk::rename_new_known(
                 &tc.parent,
                 &tc.name,
@@ -96,7 +100,7 @@ impl Engine {
                 ));
                 break;
             }
-            let (st, ctime) = after_rename(&tc.parent, new, &tc.stat);
+            let (st, ctime) = after_rename(&tc.parent, new, &before.unwrap_or(tc.stat));
             // As for a rename: the records follow each one done, then a journal failure is
             // handed on.
             let written = rec.did(Done {
@@ -104,7 +108,7 @@ impl Engine {
                 to: to.clone(),
                 stat: st,
             });
-            self.follows_in(conn, &thing.place, &thing.path, &to, ctime)?;
+            self.follows_in(conn, &thing.place, &thing.path, &to, before.as_ref(), ctime)?;
             written?;
         }
         if let Some(why) = stopped {

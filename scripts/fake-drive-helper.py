@@ -93,16 +93,24 @@ def main():
         conn, _ = s.accept()
         with conn:
             data = b""
-            while not data.endswith(b"\n"):
-                chunk = conn.recv(65536)
-                if not chunk:
-                    break
-                data += chunk
+            try:
+                while not data.endswith(b"\n"):
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+            except OSError:
+                continue
             try:
                 out = answer(json.loads(data.decode() or "{}"))
             except Exception as e:  # a test helper: say it, never die
                 out = {"ok": False, "error": "helper", "message": str(e)}
-            conn.sendall((json.dumps(out) + "\n").encode())
+            try:
+                conn.sendall((json.dumps(out) + "\n").encode())
+            except OSError as e:
+                # The program was stopped, or gave up at its time limit (a slow mount): said, and
+                # the next one is served, as the host's helper does.
+                print(f"a client left before its answer: {e}", file=sys.stderr, flush=True)
 
 
 if __name__ == "__main__":

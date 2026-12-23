@@ -1714,3 +1714,265 @@ fn a_merge_stopped_at_its_end_has_one_history_line_after_the_restart_and_can_be_
         }
     }
 }
+
+/// The rename at the end of a merge goes through the same record as every other rename: when the
+/// index cannot follow it, that is written down and a whole scan is owed (ruling CK, A5).
+#[test]
+fn a5_a_merge_rename_the_index_could_not_follow_is_written_down() {
+    let place = Place::new();
+    for i in 0..3u64 {
+        place.put(&format!("Phones/One/{i}.jpg"), &noise(30 + i, 4000));
+    }
+    place.put("Phones/Two/new.jpg", &noise(40, 3500));
+    let (server, config) = serve_env(
+        &place,
+        "data",
+        "",
+        "[safety]\nsnapshots='off'\nowner_name='Sam'\n",
+        &[("TIDYDRIVE_FAILSTEP", "index_follow:1".into())],
+    );
+    let owner = server.login();
+    server.scan(&owner);
+    let conn = tidydrive::db::open(&config.db_path()).unwrap();
+    // The record is let go after the whole scan that follows the merge: kept here to be read.
+    conn.execute_batch(
+        "CREATE TABLE seen_missed(what TEXT);
+         CREATE TRIGGER keep_missed AFTER INSERT ON index_missed
+         BEGIN INSERT INTO seen_missed VALUES(new.what); END;",
+    )
+    .unwrap();
+    let plan = server
+        .post(
+            "/api/copy/plan",
+            &owner,
+            &json!({"kind": "merge", "dir": id_of(&server, &owner, "Phones/One"),
+                "other": id_of(&server, &owner, "Phones/Two"), "name": "Both", "days": 30})
+            .to_string(),
+        )
+        .json();
+    let run = json!({"id": plan["id"], "confirm": plan["button"], "typed": "MOVE"});
+    let go = server.post("/api/copy/run", &owner, &run.to_string());
+    assert_eq!(go.code, 200, "{}", String::from_utf8_lossy(&go.body));
+    wait_job(&server, &owner, plan["id"].as_i64().unwrap());
+    assert!(place.root().join("Phones/Both/new.jpg").exists());
+    let said: Vec<String> = conn
+        .prepare("SELECT what FROM seen_missed")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(said, ["merge_rename"]);
+}
+
+/// A merge of two folders that is done, with the scans after it: Keep (a Main folder) is Both now.
+fn merge_done(root: &str) -> (Place, Server, tidydrive::config::Config, String, i64) {
+    let place = Place::new();
+    place.put("Keep/x.txt", &noise(1, 1000));
+    place.put("Keep/Secret/s.txt", &noise(2, 1500));
+    for i in 0..3u64 {
+        place.put(&format!("Other/f{i}.bin"), &noise(100 + i, 2000));
+    }
+    let (server, config) = serve_root(
+        &place,
+        root,
+        "[safety]\nsnapshots='off'\nowner_name='Sam'\n",
+        &[],
+    );
+    let owner = server.login();
+    server.scan(&owner);
+    let keep = id_of(&server, &owner, "Keep");
+    let set = server.post(
+        "/api/main/set",
+        &owner,
+        &json!({"dir": keep, "main": true}).to_string(),
+    );
+    assert_eq!(set.code, 200);
+    let plan = server
+        .post(
+            "/api/copy/plan",
+            &owner,
+            &json!({"kind": "merge", "dir": keep, "other": id_of(&server, &owner, "Other"),
+                "name": "Both", "days": 30})
+            .to_string(),
+        )
+        .json();
+    let run = json!({"id": plan["id"], "confirm": plan["button"], "typed": "MOVE"});
+    let go = server.post("/api/copy/run", &owner, &run.to_string());
+    assert_eq!(go.code, 200, "{}", String::from_utf8_lossy(&go.body));
+    let id = plan["id"].as_i64().unwrap();
+    let job = wait_job(&server, &owner, id);
+    assert_eq!(job["renamed"], "Both", "{job}");
+    settled(&config);
+    (place, server, config, owner, id)
+}
+
+/// Undo merge while the index still has a row of the old name (a scan that began before the
+/// merge's rename and listed the folder under it): the folder is renamed back on the disk
+/// first, so what follows must not stop half way. The row is left to the whole scan.
+#[test]
+fn a5_undo_merge_goes_on_when_the_index_still_has_the_old_name() {
+    let (place, server, config, owner, id) = merge_done("");
+    let root = place.root();
+    let conn = tidydrive::db::open(&config.db_path()).unwrap();
+    conn.execute(
+        "INSERT INTO dirs(root_id,parent_id,depth,name,generation)
+         SELECT root_id,parent_id,depth,CAST('Keep' AS BLOB),generation FROM dirs
+          WHERE name=CAST('Both' AS BLOB)",
+        [],
+    )
+    .unwrap();
+    let undo = server.post("/api/copy/undo", &owner, &json!({"id": id}).to_string());
+    assert_eq!(undo.code, 200, "{}", String::from_utf8_lossy(&undo.body));
+    assert!(root.join("Keep/x.txt").exists());
+    assert!(!root.join("Both").exists());
+    for i in 0..3u64 {
+        assert!(root.join(format!("Other/f{i}.bin")).exists());
+    }
+    // The Main folder label went back with the folder, and the scan puts the index right.
+    settled(&config);
+    let mains = server.get("/api/copy/mains", &owner).json();
+    assert_eq!(mains[0]["path"], "Keep", "{mains}");
+    let tree = server.get("/api/tree/0", &owner).json();
+    let names: Vec<&str> = tree["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Keep", "Other"], "{tree}");
+}
+
+/// The same when the index edit fails outright: the files come back all the same, the answer
+/// says that the marks could not follow, and a whole scan puts the index right.
+#[test]
+fn a5_undo_merge_goes_on_when_the_index_edit_fails_and_says_so() {
+    let (place, server, config, owner, id) = merge_done("");
+    let root = place.root();
+    let conn = tidydrive::db::open(&config.db_path()).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER no_edit BEFORE UPDATE OF name ON dirs
+         BEGIN SELECT RAISE(ABORT, 'a test made the index edit fail'); END;",
+    )
+    .unwrap();
+    let undo = server.post("/api/copy/undo", &owner, &json!({"id": id}).to_string());
+    assert_eq!(undo.code, 200, "{}", String::from_utf8_lossy(&undo.body));
+    let text = undo.json()["text"].as_str().unwrap().to_string();
+    assert!(
+        text.contains("Check Protected, Main folders, Leave alone and People."),
+        "{text}"
+    );
+    assert!(root.join("Keep/x.txt").exists());
+    for i in 0..3u64 {
+        assert!(root.join(format!("Other/f{i}.bin")).exists());
+    }
+    settled(&config);
+}
+
+/// The same when the files cannot come back after it: the answer says both.
+#[test]
+fn a5_undo_merge_says_the_marks_did_not_follow_when_the_files_cannot_come_back_either() {
+    let (place, server, config, owner, id) = merge_done("");
+    let conn = tidydrive::db::open(&config.db_path()).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER no_edit BEFORE UPDATE OF name ON dirs
+         BEGIN SELECT RAISE(ABORT, 'a test made the index edit fail'); END;",
+    )
+    .unwrap();
+    let batch: String = conn
+        .query_row(
+            "SELECT json_extract(result,'$.batch') FROM copy_jobs WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    // The batch's folder is taken away by hand.
+    let bin = place
+        .root()
+        .join(std::str::from_utf8(tidydrive::safe::BIN).unwrap());
+    std::fs::rename(bin.join(&batch), place.dir.path().join("away")).unwrap();
+    let undo = server.post("/api/copy/undo", &owner, &json!({"id": id}).to_string());
+    let text = String::from_utf8_lossy(&undo.body).into_owned();
+    assert_ne!(undo.code, 200, "{text}");
+    assert!(
+        text.contains("That batch is not in the Safe Bin."),
+        "{text}"
+    );
+    assert!(
+        text.contains("Check Protected, Main folders, Leave alone and People."),
+        "{text}"
+    );
+}
+
+/// When the index cannot follow the old name, its rows keep the merge's name until the whole
+/// scan: a hidden folder inside stays hidden there too (security review of the safety update,
+/// round 3, MUST 1).
+#[test]
+fn a5_undo_merge_keeps_a_hidden_folder_hidden_until_the_scan_has_ended() {
+    let (place, server, config, owner, id) = merge_done("hidden_prefixes=['Keep/Secret']");
+    let viewer = server.person(&owner, "Tara", "viewer", &[]);
+    let sees = |path: &str| -> Vec<String> {
+        let mut tree = server.get("/api/tree/0", &viewer).json();
+        for name in path.split('/').filter(|n| !n.is_empty()) {
+            let id = child(&tree, name)["id"].as_i64().unwrap();
+            tree = server.get(&format!("/api/tree/{id}"), &viewer).json();
+        }
+        tree["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(sees("Both"), Vec::<String>::new(), "after the merge");
+    // An old row of the name Keep: a folder made and taken away again by another computer.
+    std::fs::create_dir(place.root().join("Keep")).unwrap();
+    server.scan(&owner);
+    std::fs::remove_dir(place.root().join("Keep")).unwrap();
+    server.scan(&owner);
+    settled(&config);
+    // The scan after the Undo waits, so that the rows of before are what the pages show.
+    assert_eq!(server.post("/api/pause", &owner, "{}").code, 200);
+    let undo = server.post("/api/copy/undo", &owner, &json!({"id": id}).to_string());
+    assert_eq!(undo.code, 200, "{}", String::from_utf8_lossy(&undo.body));
+    assert_eq!(sees("Both"), Vec::<String>::new(), "before the scan");
+    // After it: nothing of Secret at its own place, and nothing more is kept hidden.
+    assert_eq!(server.post("/api/resume", &owner, "{}").code, 200);
+    settled(&config);
+    assert_eq!(sees(""), ["Keep", "Other"]);
+    assert_eq!(sees("Keep"), Vec::<String>::new(), "after the scan");
+    let conn = tidydrive::db::open(&config.db_path()).unwrap();
+    let list: String = conn
+        .query_row("SELECT hidden_prefixes FROM roots", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(list, r#"["Keep/Secret"]"#);
+}
+
+/// The same for any rename or move whose row stays behind: the place a hidden folder was taken
+/// to stays hidden under the row's old name as well, and it goes along when a folder above that
+/// row is renamed later.
+#[test]
+fn a5_a_rename_the_index_could_not_follow_keeps_the_old_hidden_place() {
+    let (place, server, config, owner, _) = merge_done("hidden_prefixes=['Keep/Secret']");
+    std::fs::create_dir(place.root().join("Third")).unwrap();
+    server.scan(&owner);
+    std::fs::remove_dir(place.root().join("Third")).unwrap();
+    server.scan(&owner);
+    settled(&config);
+    let conn = tidydrive::db::open(&config.db_path()).unwrap();
+    let hidden = || tidydrive::db::hidden_now(&conn, &config.root.hidden_prefixes).unwrap();
+    assert_eq!(hidden(), ["Keep/Secret", "Both/Secret"]);
+    let renamed = |from: &str, to: &str| {
+        let (from, to) = (from.as_bytes(), to.as_bytes());
+        tidydrive::safe::reindex::renamed(&conn, &config, from, to, None, None).unwrap()
+    };
+    // A row left from an older scan holds the new name.
+    assert!(!renamed("Both", "Third"));
+    let now = hidden();
+    assert!(now.contains(&"Third/Secret".to_string()), "{now:?}");
+    assert!(now.contains(&"Both/Secret".to_string()), "{now:?}");
+    // The row still called Both gets another name: its hidden place goes with it.
+    assert!(renamed("Both", "Fourth"));
+    let now = hidden();
+    assert!(now.contains(&"Fourth/Secret".to_string()), "{now:?}");
+}

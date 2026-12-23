@@ -96,6 +96,19 @@ fn hash_at(root: &Folder, path: &[u8]) -> Result<Option<String>, rustix::io::Err
     Ok(Some(hex::encode(h)))
 }
 
+/// What a thing of the Archive is just now, all of it: a folder by the digest of every file in it
+/// (`held::look`), a file by its five facts. Empty when it cannot be looked at whole.
+fn seal_of(conn: &Connection, root_id: i64, root: &Folder, path: &[u8]) -> Result<String> {
+    let Ok(f) = crate::safe::verify::find(root, path) else {
+        return Ok(String::new());
+    };
+    if f.stat.kind != Kind::Folder {
+        return Ok(format!("{:?}", f.stat.five_facts()));
+    }
+    let (apart, own) = (HashSet::new(), Default::default());
+    Ok(super::held::look(conn, root_id, root, path, &apart, &own)?.digest)
+}
+
 /// Whether something below `dir` (at `path`) is not in `known`: a thing that arrived after the
 /// count. TidyDrive's own names are passed by, as the copy passes them by.
 fn something_new(
@@ -278,7 +291,15 @@ impl Engine {
         if lines.iter().any(|l| l.get(BINNED).is_some()) {
             return Ok(());
         }
-        let checked = lines.iter().rev().find_map(|l| l.get(CHECKED).cloned());
+        // Things of the Archive carry a seal from before their check. A check by an earlier version
+        // has none: it is made again, unless its Safe Bin Plan is there already.
+        let from_archive = job.place_from == "archive";
+        let planned = lines.iter().any(|l| l.get(RUN_PLAN).is_some());
+        let checked = lines
+            .iter()
+            .rev()
+            .find_map(|l| l.get(CHECKED).cloned())
+            .filter(|c| !from_archive || planned || c["seal"].is_object());
         let checked = match checked {
             Some(c) => c,
             None => {
@@ -291,8 +312,14 @@ impl Engine {
                 let mut go = Vec::new();
                 let mut stays = Vec::new();
                 let mut fps = serde_json::Map::new();
+                let mut seals = serde_json::Map::new();
+                let root_id = crate::scan::root_id(conn, &self.config)?;
                 for (i, t) in plan.things.iter().enumerate() {
                     let mut fp = None;
+                    if from_archive {
+                        let seal = seal_of(conn, root_id, &sides.src, &t.path_bytes())?;
+                        seals.insert(i.to_string(), json!(seal));
+                    }
                     // Test builds: the drive's read error at the check (code review round 1
                     // MUST 2).
                     let asked = if crate::safe::failpoint::fails("across_check_eio") {
@@ -321,7 +348,7 @@ impl Engine {
                 // Every drive of the move still there, the same one, before the answer is kept:
                 // a drive that went away while being read is waited for, not taken as "changed".
                 drop(sides.hold(&self.config)?);
-                let c = json!({"go": go, "stays": stays, "fp": fps});
+                let c = json!({"go": go, "stays": stays, "fp": fps, "seal": seals});
                 self.files_journal()
                     .add(job.id, json!({CHECKED: c}), self.now())?;
                 c
@@ -336,7 +363,7 @@ impl Engine {
         let out = if go.is_empty() {
             json!({"files": 0, "bytes": 0})
         } else if job.place_from == "archive" {
-            self.across_archive_bin(conn, who, job, &plan, &go)?
+            self.across_archive_bin(conn, who, job, &plan, &go, &checked)?
         } else {
             self.across_drive_bin(conn, gate, job, &plan, &go, &checked, &lines)?
         };
@@ -557,26 +584,61 @@ impl Engine {
         job: &FileJob,
         plan: &Plan,
         go: &[usize],
+        checked: &Value,
     ) -> Result<Value> {
         let lines = self.files_journal().lines(job.id);
         let known = lines.iter().rev().find_map(|l| l.get(RUN_PLAN).cloned());
-        let (plan_id, button) = match known {
+        let (plan_id, button, mut stays) = match known {
             Some(p) => (
                 p["id"].as_str().unwrap_or_default().to_string(),
                 p["button"].as_str().unwrap_or_default().to_string(),
+                str_list(&p["stays"]),
             ),
             None => {
-                let wires: Vec<_> = go
-                    .iter()
-                    .map(|&i| super::undo::rel(&plan.things[i].path_bytes()))
-                    .collect();
-                let body = self.things_body_for(
-                    conn,
-                    who,
-                    &wires,
-                    self.config.safety.default_retention_days,
-                    Some(job.id),
-                )?;
+                crate::safe::failpoint::slow("across_plan");
+                // A Plan nobody sees must not take what was never copied, or changed since (ruling
+                // CK, B3 and B2): the Plan writes down what each thing holds, and only then is
+                // each compared with its seal from before its check. What comes after the Plan is
+                // refused by the run, which compares with the Plan.
+                let root = self.root()?;
+                let root_id = crate::scan::root_id(conn, &self.config)?;
+                let mut stays: Vec<String> = Vec::new();
+                let mut left = go.to_vec();
+                let body = loop {
+                    if left.is_empty() {
+                        return Ok(json!({"files": 0, "bytes": 0, "stays": stays}));
+                    }
+                    let wires: Vec<_> = left
+                        .iter()
+                        .map(|&i| super::undo::rel(&plan.things[i].path_bytes()))
+                        .collect();
+                    let body = self.things_body_for(
+                        conn,
+                        who,
+                        &wires,
+                        self.config.safety.default_retention_days,
+                        Some(job.id),
+                    )?;
+                    let before = left.len();
+                    let mut still = Vec::new();
+                    for i in left {
+                        let t = &plan.things[i];
+                        let was = checked["seal"][i.to_string()].as_str();
+                        let now = seal_of(conn, root_id, &root, &t.path_bytes())?;
+                        if now.is_empty() || was != Some(now.as_str()) {
+                            stays.push(format!(
+                                "{} stayed where it was: something new is in it, or it changed, since it was copied.",
+                                t.shown
+                            ));
+                        } else {
+                            still.push(i);
+                        }
+                    }
+                    left = still;
+                    if left.len() == before {
+                        break body;
+                    }
+                };
                 let button = body.button.clone();
                 let stored = self.store_plan(conn, body)?;
                 conn.execute(
@@ -585,10 +647,10 @@ impl Engine {
                 )?;
                 self.files_journal().add(
                     job.id,
-                    json!({RUN_PLAN: {"id": stored.id, "button": button}}),
+                    json!({RUN_PLAN: {"id": stored.id, "button": button, "stays": stays}}),
                     self.now(),
                 )?;
-                (stored.id, button)
+                (stored.id, button, stays)
             }
         };
         let state: Option<String> = conn
@@ -617,14 +679,16 @@ impl Engine {
                 .unwrap_or((0, 0));
             return Ok(
                 json!({"batch": batch, "place": "bin", "files": files, "bytes": bytes,
-                             "binned": self.archive_batch_paths(conn, batch.as_deref())}),
+                             "binned": self.archive_batch_paths(conn, batch.as_deref()),
+                             "stays": stays}),
             );
         }
         let out = self.run_job(conn, who, &plan_id, &button, job.id)?;
+        stays.extend(out.skipped);
         Ok(json!({
             "batch": out.batch, "place": "bin", "files": out.moved_files, "bytes": out.bytes,
             "binned": self.archive_batch_paths(conn, out.batch.as_deref()),
-            "stays": out.skipped,
+            "stays": stays,
         }))
     }
 

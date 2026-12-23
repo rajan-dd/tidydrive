@@ -8,6 +8,9 @@
     lastTarget: { dir: number; shown: string } | null;
     chosen: { files: number; bytes: number } | null;
     scanned: boolean;
+    /** The scan read the Archive's files to be sure; one by an earlier version did not. */
+    proved?: boolean;
+    checked?: number | null;
     used: number | null;
     need: number;
     files: number;
@@ -43,6 +46,8 @@
     unread?: number;
     /** TidyDrive has a list of files not copied for this copy (UI review round 3, R3-1). */
     notCopied?: boolean;
+    /** Read of the Archive's own files, to be sure it has what was left out. */
+    proofBytes?: number;
   }
   export type Choice = { include: string[]; exclude: string[] };
 </script>
@@ -53,7 +58,8 @@
   import { get, problemText, send, type Me } from "../api";
   import { afterRefusedPlan, copyEndLook, countingWords } from "../sharecopy";
   import { tick } from "svelte";
-  import { plural, size } from "../words";
+  import { plural, size, when } from "../words";
+  import { proofLine } from "../scanwords";
   import ChooseTicks from "./ChooseTicks.svelte";
   import FolderPick from "./FolderPick.svelte";
   import Icon from "./Icon.svelte";
@@ -197,7 +203,7 @@
     try {
       await send("/api/drives/copy", { id: plan.id });
       pressed(plan.id);
-      say(plan.scanned ? copyingFiles(plan.files, label, plan.target) : `${copyingInto(label, plan.target)}. Each file is read once.`);
+      say(plan.scanned && plan.files ? copyingFiles(plan.files, label, plan.target) : `${copyingInto(label, plan.target)}. Each file is read once.`);
       // New folders exist once the copy starts: they are not offered as new again.
       if (into?.new.length) into = null;
       plan = null;
@@ -258,7 +264,7 @@
     {#if plan.scanned}
       <div class="figs">
         <div><strong class="acc">{plural(plan.files, "file", "files")}</strong><span>new · {size(plan.bytes)} · will be copied</span></div>
-        <div><strong>{plural(plan.have, "file", "files")}</strong><span>already in the Archive · {plan.names ? "shown here as second names" : "skipped"}</span></div>
+        <div><strong>{plural(plan.have, "file", "files")}</strong><span>{plan.proved ? `already in the Archive · ${plan.names ? "shown here as second names" : "skipped"}` : `matched at the last check · read again, then ${plan.names ? "shown here as second names" : "left out"} if the Archive has them`}</span></div>
         <div><strong class="path">{targetWords(plan.target).head}</strong><span>{targetWords(plan.target).rest}</span></div>
       </div>
     {:else}
@@ -279,7 +285,7 @@
       </p>
     {/if}
     <p class="small muted">
-      {#if plan.scanned}Matched by content, never by name, using what the scan found.{:else}Each file is fingerprinted as it is copied; one the Archive has already is taken away again, so only new files stay.{/if}
+      {#if plan.scanned}Matched by content, never by name: figures of the check of {when(plan.checked ?? null)}. Files are read again as they are copied.{:else}Each file is fingerprinted as it is copied; one the Archive has already is taken away again, so only new files stay.{/if}
       Each new copy is read back and compared before it gets its name. Nothing on the drive changes.
       {#if plan.picked}TidyDrive keeps the lists of copied and skipped files, with where every skipped file's copy is, and offers them here when the copy ends; nothing else is added to your folder.{:else}You get copied.csv and skipped.csv in the new folder, with where every skipped file's copy is.{/if}
     </p>
@@ -288,7 +294,7 @@
     <div class="btns">
       <button class="ib" onclick={() => (plan = null)} disabled={pending === "copy"}><Icon name="close" />Not now</button>
       <button class="ib pri" onclick={copyNow} disabled={!!plan.problem || !!pending}>
-        {#if pending === "copy"}<span class="spin light"></span>Starting…{:else}<Icon name="gather" />{plan.scanned ? `Copy ${plural(plan.files, "file", "files")}` : "Copy to Archive"}{/if}
+        {#if pending === "copy"}<span class="spin light"></span>Starting…{:else}<Icon name="gather" />{plan.scanned && plan.files ? `Copy ${plural(plan.files, "file", "files")}` : "Copy to Archive"}{/if}
       </button>
     </div>
   </div>
@@ -298,6 +304,7 @@
   <div class={["box", "ended", ended.state === "failed" && "failed", look?.tone === "warn" && "warn"]} role="status">
     <h3><Icon name={look?.icon ?? "warn"} />{look?.heading}</h3>
     <p class="small">{ended.message}</p>
+    {#if proofLine(ended.proofBytes)}<p class="small muted">{proofLine(ended.proofBytes)}</p>{/if}
     <p class="small lists">
       <a href={`/api/drives/copy/${ended.id}/list/copied`} download><Icon name="save" />List of copied files</a>
       <a href={`/api/drives/copy/${ended.id}/list/skipped`} download><Icon name="save" />List of files the Archive had already</a>

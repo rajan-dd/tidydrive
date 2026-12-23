@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -128,8 +129,11 @@ pub fn test_part(path: &Path, state: &str, fstype: &str) -> Value {
 }
 
 /// A stand-in for the helper that lists whatever `drives` holds now, so a test can change a
-/// part's state; Allow changes, Read-only and Eject only say yes and are recorded.
+/// part's state; Allow changes, Read-only and Eject only say yes and are recorded. With `opens`
+/// set, Allow changes mounts the first part for changes when it is asked to, as the host's
+/// helper does.
 pub struct FakeDrives {
+    pub opens: Arc<AtomicBool>,
     pub drives: Arc<Mutex<Value>>,
     pub asked: Arc<Mutex<Vec<Value>>>,
 }
@@ -143,6 +147,8 @@ pub fn fake_drives(socket: &Path, parts: Vec<Value>) -> FakeDrives {
     }])));
     let asked = Arc::new(Mutex::new(Vec::new()));
     let (list, log) = (drives.clone(), asked.clone());
+    let opens = Arc::new(AtomicBool::new(false));
+    let opens_now = opens.clone();
     std::thread::spawn(move || {
         for conn in listener.incoming() {
             let Ok(mut conn) = conn else { continue };
@@ -156,7 +162,12 @@ pub fn fake_drives(socket: &Path, parts: Vec<Value>) -> FakeDrives {
             log.lock().unwrap().push(req.clone());
             let answer = match req["op"].as_str() {
                 Some("list") => json!({"ok": true, "drives": list.lock().unwrap().clone()}),
-                Some("allow_changes" | "read_only" | "eject") => json!({"ok": true}),
+                Some(op @ ("allow_changes" | "read_only" | "eject")) => {
+                    if op == "allow_changes" && opens_now.load(Ordering::SeqCst) {
+                        list.lock().unwrap()[0]["parts"][0]["state"] = json!("mounted-rw");
+                    }
+                    json!({"ok": true})
+                }
                 // As the helper on the host answers a request it does not know (a share
                 // request, before the shares step there).
                 _ => json!({"ok": false, "error": "bad-op", "message": "Unknown request."}),
@@ -166,7 +177,11 @@ pub fn fake_drives(socket: &Path, parts: Vec<Value>) -> FakeDrives {
             let _ = conn.write_all(text.as_bytes());
         }
     });
-    FakeDrives { drives, asked }
+    FakeDrives {
+        opens,
+        drives,
+        asked,
+    }
 }
 
 impl FakeDrives {

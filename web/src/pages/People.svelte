@@ -299,7 +299,7 @@
 <style>
   .body { display: grid; gap: 0.7rem; padding: 0.75rem; align-content: start; }
   .body > p { margin: 0; }
-  .who.body { gap: 0; padding: 0.25rem 0.5rem; }
+  .who.body { gap: 0; padding: 0.25rem 0.75rem; }
   .body > button, .field > button { justify-self: start; }
   .right-side { gap: 1rem; overflow: visible; }
   .people { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 1rem; align-items: start; }

@@ -86,14 +86,18 @@ fn add_group(
 }
 
 pub fn folder_groups(scan: &mut Scan, root: &RootConfig) -> Result<()> {
-    // The settings file's hidden folders, where renames took them (T1b-2).
-    let (hidden, problem) = crate::db::hidden_or_kept(&scan.conn, &root.hidden_prefixes)?;
-    if let Some(words) = problem {
-        tracing::error!(problem = words, "hidden folders at the scan");
-    }
-    let hidden = &hidden;
     let (run_id, generation, root_id) = (scan.run_id, scan.generation, scan.root_id);
     scan.commit(|tx| {
+        // After a whole scan no row is left under a name of before it began.
+        if super::scope_of(tx, run_id)?.is_none() {
+            crate::db::hidden_left_settled(tx, run_id)?;
+        }
+        // The settings file's hidden folders, where renames took them (T1b-2).
+        let (hidden, problem) = crate::db::hidden_or_kept(tx, &root.hidden_prefixes)?;
+        if let Some(words) = problem {
+            tracing::error!(problem = words, "hidden folders at the scan");
+        }
+        let hidden = &hidden;
         clear(tx, "folder")?;
         let mut stmt = tx.prepare(
             "SELECT fingerprint,id,total_size,file_count FROM dirs

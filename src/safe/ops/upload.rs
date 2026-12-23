@@ -926,6 +926,8 @@ impl Engine {
             "part": hex::encode(&rec.part.name), "n": rec.n,
             "to": hex::encode(join(&rec.into, &to_name)),
             "dev": st.dev, "ino": st.ino, "size": st.size, "mtime": st.mtime_ns,
+            "ctime": super::copy_list::ctime_of_made(
+                &st, (rec.part.dev, rec.part.ino), rec.work.size, mtime),
             "hash": hex::encode(hash),
         }});
         if let Err(e) = self.copy_note(id, line) {

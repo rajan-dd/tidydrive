@@ -137,68 +137,74 @@
 
 <section class="card stack">
   <h2>Immich</h2>
-  {#if settings}
-    <p>
-      {settings.address ? `Address: ${settings.address}` : "Not set up."} · {keyLine(settings)}
-    </p>
-  {/if}
-  <form class="stack" onsubmit={save}>
-    <label>Address <input bind:value={address} placeholder="http://<address>:2283" autocomplete="off" spellcheck="false" /></label>
-    <label>Where Immich sees the Archive <input bind:value={folder} autocomplete="off" spellcheck="false" /></label>
-    <label>
-      New key (empty keeps the one set)
-      <input type="password" bind:value={newKey} autocomplete="off" spellcheck="false" />
-    </label>
-    <p class="muted">{UNENCRYPTED}</p>
-    <div class="row">
-      <button type="submit" disabled={busy}>Save</button>
-      <button type="button" class="quiet" disabled={busy || !settings?.keySet} onclick={test}>Test</button>
-      <button type="button" class="quiet" disabled={!forgetEnabled(settings, unreadable, busy)} onclick={() => forgetting?.showModal()}>Forget Immich…</button>
-    </div>
-  </form>
-  {#if testWords.length}
-    <ul>{#each testWords as w (w)}<li>{w}</li>{/each}</ul>
-  {/if}
-  <p class="muted">{TAKE_AWAY}</p>
+  <div class="body">
+    {#if settings}
+      <p>
+        {settings.address ? `Address: ${settings.address}` : "Not set up."} · {keyLine(settings)}
+      </p>
+    {/if}
+    <form onsubmit={save}>
+      <div class="fields">
+        <label for="immich-address">Address</label>
+        <input id="immich-address" bind:value={address} placeholder="http://<address>:2283" autocomplete="off" spellcheck="false" />
+        <label for="immich-folder">Where Immich sees the Archive</label>
+        <input id="immich-folder" bind:value={folder} autocomplete="off" spellcheck="false" />
+        <label for="immich-key">New key</label>
+        <input type="password" id="immich-key" bind:value={newKey} placeholder={settings?.keySet ? "Empty keeps the one set" : undefined} aria-describedby="immich-key-help" autocomplete="off" spellcheck="false" />
+      </div>
+      <p class="muted quiet-line" id="immich-key-help">{UNENCRYPTED}</p>
+      <div class="buttons">
+        <button type="submit" disabled={busy}>Save</button>
+        <button type="button" class="quiet" disabled={busy || !settings?.keySet} onclick={test}>Test</button>
+        <button type="button" class="quiet" disabled={!forgetEnabled(settings, unreadable, busy)} onclick={() => forgetting?.showModal()}>Forget Immich…</button>
+      </div>
+    </form>
+    {#if testWords.length}
+      <ul class="plain">{#each testWords as w (w)}<li>{w}</li>{/each}</ul>
+    {/if}
+    <p class="muted quiet-line">{TAKE_AWAY}</p>
+  </div>
 </section>
 
 <section class="card stack">
   <h2>The "To delete" album</h2>
-  <div class="row">
-    <button type="button" disabled={busy || !settings?.keySet} onclick={read}>{list || ran ? "Read the album again" : "Read the album"}</button>
+  <div class="body">
+    <div class="buttons">
+      <button type="button" disabled={busy || !settings?.keySet} onclick={read}>{list || ran ? "Read the album again" : "Read the album"}</button>
+    </div>
+    {#if ran}<p>{ran}</p>{/if}
+    {#if list}
+      <p>
+        {list.album.items} in the album, {list.ready.length} ready, {list.refused.length} not taken.
+      </p>
+      {#each list.words as w (w)}<p class="muted">{w}</p>{/each}
+      {#if list.ready.length}
+        <ul class="plain">
+          {#each list.ready as r (r.ref)}
+            <li>
+              <label class="tick-row">
+                <input type="checkbox" checked={ticked.has(r.ref)} onchange={() => flip(r.ref)} />
+                <span><PathText path={r.path} /> <span class="muted">{size(r.size)} · {copiesLine(r)}</span></span>
+              </label>
+            </li>
+          {/each}
+        </ul>
+        <div class="buttons">
+          <button type="button" class="danger" disabled={busy || ticked.size === 0} onclick={remove}>
+            Delete {ticked.size} to the Safe Bin…
+          </button>
+        </div>
+      {/if}
+      {#if list.refused.length}
+        <h3>Not taken</h3>
+        <ul class="plain">
+          {#each list.refused as f, i (i)}
+            <li><span class="muted">Immich path: {f.shown}</span><br />{f.why}</li>
+          {/each}
+        </ul>
+      {/if}
+    {/if}
   </div>
-  {#if ran}<p>{ran}</p>{/if}
-  {#if list}
-    <p>
-      {list.album.items} in the album, {list.ready.length} ready, {list.refused.length} not taken.
-    </p>
-    {#each list.words as w (w)}<p class="muted">{w}</p>{/each}
-    {#if list.ready.length}
-      <ul class="plain stack">
-        {#each list.ready as r (r.ref)}
-          <li>
-            <label class="row">
-              <input type="checkbox" checked={ticked.has(r.ref)} onchange={() => flip(r.ref)} />
-              <span><PathText path={r.path} /> <span class="muted">{size(r.size)} · {copiesLine(r)}</span></span>
-            </label>
-          </li>
-        {/each}
-      </ul>
-      <div class="row">
-        <button type="button" class="danger" disabled={busy || ticked.size === 0} onclick={remove}>
-          Delete {ticked.size} to the Safe Bin…
-        </button>
-      </div>
-    {/if}
-    {#if list.refused.length}
-      <h3>Not taken</h3>
-      <ul class="plain stack">
-        {#each list.refused as f, i (i)}
-          <li><span class="muted">Immich path: {f.shown}</span><br />{f.why}</li>
-        {/each}
-      </ul>
-    {/if}
-  {/if}
 </section>
 
 <dialog bind:this={forgetting} closedby="any" aria-labelledby="forget-title">
@@ -214,3 +220,26 @@
     </div>
   </form>
 </dialog>
+
+<style>
+  /* The page scrolls, not the cards: neither is squeezed under a long list. */
+  .card { flex: none; }
+  /* In line with the heading of the card (.stack > h2 in app.css). */
+  .body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.7rem; padding: 0.75rem; }
+  .body p, .body h3, .body ul, .body .buttons { margin: 0; }
+  .body h3 { font-size: 0.95rem; }
+  .body > p, .body li { overflow-wrap: anywhere; }
+  form { display: grid; gap: 0.7rem; }
+  /* The labels in one column, the fields in the other. */
+  .fields { display: grid; grid-template-columns: max-content minmax(0, 32rem); gap: 0.5rem 1rem; align-items: center; }
+  .fields label { font-weight: 600; font-size: 0.92rem; }
+  .fields input { width: 100%; }
+  .quiet-line { font-size: 0.88rem; }
+  .tick-row { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0.6rem; align-items: start; }
+  .tick-row input { width: 1.15rem; height: 1.15rem; margin: 0.2rem 0 0; }
+  @media (max-width: 760px) {
+    .fields { grid-template-columns: minmax(0, 1fr); gap: 0.25rem; }
+    .fields input:not(:last-child) { margin-bottom: 0.45rem; }
+    .tick-row { min-height: 2.75rem; }
+  }
+</style>

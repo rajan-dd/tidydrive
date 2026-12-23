@@ -7,6 +7,7 @@
   import type { Mode, Panels, SortBy } from "../panels.svelte";
   import { archiveKey, hexKey, selection, type TickRef } from "../selection.svelte";
   import { leftWords, places, stateWords } from "../places.svelte";
+  import { wasIn } from "../scanwords";
   import { LABELS, place, plural, size, when } from "../words";
   import Badge from "./Badge.svelte";
   import Chip from "./Chip.svelte";
@@ -109,7 +110,7 @@
     if (r.kind === "link") return "a shortcut (link): TidyDrive does not follow it";
     if (r.kind === "other") return "not a file TidyDrive opens";
     if (r.binned && !me.bin) return r.binned.daysLeft == null ? "until you delete it" : r.binned.daysLeft === 1 ? "1 day left" : `${r.binned.daysLeft} days left`;
-    if (r.note === "in the Archive" && r.where) return `in the Archive: ${place(r.where)}`;
+    if (r.note === "in the Archive") return wasIn(r.checked, r.where ? place(r.where) : "");
     return r.note ?? "";
   }
 
@@ -708,7 +709,7 @@
   {:else}
     <div class="scroller">
       {#if them.current?.live}
-        <Empty icon="both" title="Copies are counted in the Archive only">{them.current.live.note === "in the Archive" && them.current.live.where ? `This file is in the Archive at ${place(them.current.live.where)}.` : "Open an Archive folder on the other side to see its copies."}</Empty>
+        <Empty icon="both" title="Copies are counted in the Archive only">{them.current.live.note === "in the Archive" && them.current.live.where ? `This file ${wasIn(them.current.live.checked, place(them.current.live.where))}` : "Open an Archive folder on the other side to see its copies."}</Empty>
       {:else}
         <Copies row={them.current} open={(dir, find) => p.open(i, dir, find, true)} />
       {/if}

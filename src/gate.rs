@@ -106,6 +106,35 @@ impl Gate {
     /// Waits until `len` bytes may be read. `len` must be at most one chunk.
     /// The pause is checked last, right before the read, so a long file stops at 00:15.
     pub fn before_read(&self, len: usize) -> Result<(), Stopped> {
+        self.wait_for_pace(len)?;
+        self.wait_while_paused()
+    }
+
+    /// `before_read` for the read of a job that can be stopped: while a pause holds the read up,
+    /// also one that began during the wait for the pace, `ask` is called again and again, and an
+    /// error from it ends the wait.
+    pub fn before_read_asking(
+        &self,
+        len: usize,
+        ask: &mut dyn FnMut() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        self.wait_for_pace(len)?;
+        while self.user_paused() || self.in_pause_window() {
+            if self.stopping() {
+                return Err(Stopped.into());
+            }
+            self.waiting_in_pause.store(true, Ordering::SeqCst);
+            if let Err(e) = ask() {
+                self.waiting_in_pause.store(false, Ordering::SeqCst);
+                return Err(e);
+            }
+            std::thread::sleep(NAP);
+        }
+        self.waiting_in_pause.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn wait_for_pace(&self, len: usize) -> Result<(), Stopped> {
         debug_assert!(len <= CHUNK);
         let rate = self.rate_now();
         let until = {
@@ -115,8 +144,7 @@ impl Gate {
             pace.bytes_free_at = start + Duration::from_secs_f64(len as f64 / rate);
             start
         };
-        self.sleep_until(until)?;
-        self.wait_while_paused()
+        self.sleep_until(until)
     }
 
     /// Counts bytes that were really read.

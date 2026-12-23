@@ -48,6 +48,9 @@ pub const PRESSED: &str = "pressed";
 /// words for safety S1, round 2).
 pub const LEFT_CHANGED: &str = "changed since it was listed, left in place";
 
+/// An only copy (B2) or a folder (B3) that is not as its Plan found it, at its own move.
+pub const PLAN_CHANGED: &str = "changed since the Plan was made, left in place";
+
 /// At most this many files changed since the list are named one by one in the end words.
 const MOST_NAMED: usize = 20;
 
@@ -485,6 +488,14 @@ impl Engine {
             .collect();
         // A delete's record of names by device and inode (F6), read at each move.
         let names_by_inode = super::ops::names::by_inode(&body.names);
+        // B2 (ruling CK): the change time of each chosen file as its Plan saw it, and the change
+        // times this run's own moves make under a file's other names.
+        let ctimes: HashMap<&str, i64> = body
+            .facts
+            .iter()
+            .filter_map(|f| Some((f.path.as_str(), f.ctime_ns?)))
+            .collect();
+        let mut own = super::ops::held::OwnMoves::default();
         // T15, a delete from a list (safety S1, round 2): each listed file by its path, looked
         // at again at its own Safe Bin move; one changed since the list stays, by name.
         let listed_by_path: HashMap<Vec<u8>, &super::ops::things::Listed> = body
@@ -493,6 +504,8 @@ impl Engine {
             .map(|l| (hex::decode(&l.path).unwrap_or_default(), l))
             .collect();
         let mut changed_since_listed: Vec<String> = Vec::new();
+        let mut changed_since_plan: Vec<String> = Vec::new();
+        let root_id = crate::scan::root_id(conn, &self.config)?;
         let mut whole: HashMap<(i64, i64), Option<String>> = HashMap::new();
         let mut moved_inodes: std::collections::HashSet<(i64, i64)> = Default::default();
         'groups: for (gi, g) in body.groups.iter().enumerate() {
@@ -733,6 +746,40 @@ impl Engine {
                         continue;
                     }
                 }
+                // An only copy is the very thing of the Plan, at its own move (ruling CK, B2): by
+                // device, inode, size and time, and by its content where the Plan read it; a
+                // Plan of chosen things reads none, so there the change time tells of a write. A
+                // folder holds what the Plan wrote down (B3). Else it is left, by name.
+                if g.group == 0 && !second_name {
+                    // Looked at again after the read, which can take long for a big file.
+                    let after = found.parent.stat(&found.name).unwrap_or_default();
+                    let st = &after;
+                    let same = (st.dev, st.ino) == (t.dev, t.ino)
+                        && (t.kind == "folder" || (st.size, st.mtime_ns) == (t.size, t.mtime_ns))
+                        && body
+                            .only
+                            .as_ref()
+                            .map_or(body.ask != plan::ONLY, |o| o.is_still(st, &content.hash))
+                        && (t.kind == "folder"
+                            || body.ask != plan::THINGS
+                            || ctimes.get(t.path.as_str()) == Some(&own.ctime(st)));
+                    if !same {
+                        changed_since_plan.push(shown.clone());
+                        skip(&mut bd, &mut out, format!("it {PLAN_CHANGED}"))?;
+                        continue;
+                    }
+                    if t.kind == "folder" {
+                        super::failpoint::slow("bin_folder_look");
+                        let was = body.held.iter().find(|h| h.path == t.path);
+                        let none = Default::default();
+                        let now = super::ops::held::look(conn, root_id, &root, &path, &none, &own)?;
+                        if let Some(why) = super::ops::held::why_it_stays(was, &now) {
+                            changed_since_plan.push(shown.clone());
+                            skip(&mut bd, &mut out, why)?;
+                            continue;
+                        }
+                    }
+                }
                 if let Some(k) = &keeper {
                     // The copy that stays, looked at again just before this move: the same
                     // file, not changed or gone while the copies before were moved.
@@ -808,7 +855,14 @@ impl Engine {
                     continue;
                 }
                 match self.move_in(&mut bd, &items, &found, &item, body.retention_days)? {
-                    MoveIn::Moved => {}
+                    MoveIn::Moved => {
+                        if t.kind == "file"
+                            && found.stat.nlink > 1
+                            && let Ok(now) = items.stat(n.to_string().as_bytes())
+                        {
+                            own.moved(&found.stat, now.ctime_ns);
+                        }
+                    }
                     MoveIn::Stays(why) => {
                         out.skipped.push(format!("{shown} stays: {why}."));
                         continue;
@@ -900,6 +954,17 @@ impl Engine {
             text.push_str(&format!(
                 " {more} more files changed since they were listed and were left in place."
             ));
+        }
+        // The same for only copies and folders that changed since their Plan (CK, B2 and B3).
+        for shown in changed_since_plan.iter().take(MOST_NAMED) {
+            text.push_str(&format!(" {shown} {PLAN_CHANGED}."));
+        }
+        match changed_since_plan.len().saturating_sub(MOST_NAMED) {
+            0 => {}
+            1 => text.push_str(" 1 more thing changed since the Plan and was left in place."),
+            more => text.push_str(&format!(
+                " {more} more things changed since the Plan and were left in place."
+            )),
         }
         if let Some(why) = &out.stopped {
             if out.not_moved > 0 {

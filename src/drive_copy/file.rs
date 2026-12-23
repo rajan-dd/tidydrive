@@ -4,8 +4,11 @@
 use super::run::{Item, Known, Outcome};
 use super::*;
 
-/// One drive file: skipped unread when a fingerprint says the Archive has it, otherwise copied
-/// once into a part-file while it is fingerprinted, then kept or taken away.
+/// One drive file: copied into a part-file while it is fingerprinted, then kept, or taken away
+/// when the Archive has it. A file an earlier scan matched is read first, and is not copied when
+/// the Archive's file still holds what was read. Never left out by a fingerprint from before,
+/// the drive's or the Archive's (rulings CK B1, CL 2): both files are read, or the Archive's has
+/// a mark that holds.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn one_file(
     source: &Source,
@@ -39,28 +42,14 @@ pub(super) fn one_file(
     if st.kind != Kind::File {
         return refuse(format!("{shown} is not a plain file any more"));
     }
-    // A fingerprint from before counts while the file is just as it was then.
+    // What an earlier scan found only says which file is likely in the Archive.
     let known =
         known.filter(|k| k.holds_for(st.size, st.mtime_ns, Some(st.ctime_ns), Some(st.ino)));
-    if let Some(k) = known
-        && let Some(at) = archive.find(st.size, &k.hash, None, gate)?
-    {
-        return Ok(Outcome {
-            n: it.n,
-            state: "have",
-            hash: Some(k.hash.clone()),
-            archive: Some(at),
-            how: Some(Decided::Full),
-        });
-    }
-    laps.lap("known");
     let src = from_dir.open(&name, &shown)?;
     laps.lap("open");
     // How it will be told apart. `compare` is Some when the copy must be compared after it is
     // made (with the files a quick fingerprint left, or with every file of its size).
-    let (how, mut compare): (Decided, Option<Option<Among>>) = if known.is_some() {
-        (Decided::Full, None)
-    } else if !archive.has_size(st.size) {
+    let (how, compare): (Decided, Option<Option<Among>>) = if !archive.has_size(st.size) {
         (Decided::Size, None)
     } else {
         match src.quick(st.size, &shown)? {
@@ -76,6 +65,28 @@ pub(super) fn one_file(
         }
     };
     laps.lap("quick");
+    if known.is_some_and(|k| k.have)
+        && let Some(among) = &compare
+        && let SrcFile::Drive(fd) = &src
+    {
+        let mine = match hash_fd(fd, gate) {
+            Ok(h) => h,
+            Err(e) if e.is::<Stopped>() => return Err(e),
+            Err(e) => return refuse(format!("{shown}: cannot be read ({e})")),
+        };
+        // Changed while it was read: it is copied, which looks at that again.
+        let as_it_was = disk::stat_fd(fd).is_ok_and(|is| is.five_facts() == st.five_facts());
+        if as_it_was && let Some(at) = archive.find(st.size, &mine, among.as_ref(), gate)? {
+            return Ok(Outcome {
+                n: it.n,
+                state: "have",
+                hash: Some(mine),
+                archive: Some(at),
+                how: Some(how),
+            });
+        }
+        laps.lap("read before");
+    }
     let free = free_space(park).unwrap_or(i64::MAX);
     if free < st.size.saturating_add(KEEP_FREE) {
         return Err(Refusal::not_allowed(format!(
@@ -124,11 +135,6 @@ pub(super) fn one_file(
             "{shown}: it changed on the {} while it was copied, so the copy was taken away",
             source.word()
         ));
-    }
-    // A file that changed since its fingerprint was made (same time, other content) is
-    // compared as if nothing were known.
-    if known.is_some_and(|k| k.hash != written) {
-        compare = Some(None);
     }
     // A copy whose content the Archive has: taken away again, nothing kept.
     if let Some(among) = compare {

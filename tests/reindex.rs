@@ -58,6 +58,7 @@ fn a_file_renamed_keeps_its_row_and_is_not_hashed_again() {
     let was = row(&conn, "Keep/notes.txt").unwrap();
     assert!(was.full_hash.is_some(), "the scan hashed it");
     let root = place.root();
+    let before = stat(&place, "Keep/notes.txt");
     std::fs::rename(root.join("Keep/notes.txt"), root.join("Keep/0.jpg")).unwrap();
     let count = changes(&conn);
     let ctime = stat(&place, "Keep/0.jpg").ctime_ns;
@@ -67,6 +68,7 @@ fn a_file_renamed_keeps_its_row_and_is_not_hashed_again() {
             &config,
             b"Keep/notes.txt",
             b"Keep/0.jpg",
+            Some(&before),
             Some(ctime)
         )
         .unwrap()
@@ -104,6 +106,7 @@ fn a_folder_moved_to_another_parent_takes_everything_below_with_it() {
             &config,
             b"Photos/Trip 2019",
             b"Keep/Spare/Trip 2019",
+            None,
             None
         )
         .unwrap()
@@ -170,7 +173,7 @@ fn added_files_and_folders_read_as_not_checked_yet_until_the_scan() {
             b"Keep/Album",
             b"a.jpg",
             &stat(&place, "Keep/Album/a.jpg"),
-            hash.as_bytes(),
+            Some(hash.as_bytes()),
             None,
         )
         .unwrap()
@@ -182,7 +185,7 @@ fn added_files_and_folders_read_as_not_checked_yet_until_the_scan() {
             b"Keep/Album",
             b"notes.txt",
             &stat(&place, "Keep/Album/notes.txt"),
-            blake3::hash(b"").as_bytes(),
+            Some(blake3::hash(b"").as_bytes()),
             None,
         )
         .unwrap()
@@ -236,7 +239,7 @@ fn what_the_index_cannot_follow_is_left_to_the_settling_scan() {
     // Not in the index: made after the last scan.
     std::fs::write(root.join("Keep/0.jpg"), b"late").unwrap();
     std::fs::rename(root.join("Keep/0.jpg"), root.join("Keep/1.jpg")).unwrap();
-    assert!(!reindex::renamed(&conn, &config, b"Keep/0.jpg", b"Keep/1.jpg", None).unwrap());
+    assert!(!reindex::renamed(&conn, &config, b"Keep/0.jpg", b"Keep/1.jpg", None, None).unwrap());
     // Into a folder the index does not know.
     std::fs::create_dir(root.join("Keep/Album")).unwrap();
     std::fs::rename(
@@ -250,6 +253,7 @@ fn what_the_index_cannot_follow_is_left_to_the_settling_scan() {
             &config,
             b"Keep/notes.txt",
             b"Keep/Album/notes.txt",
+            None,
             None
         )
         .unwrap()
@@ -261,7 +265,7 @@ fn what_the_index_cannot_follow_is_left_to_the_settling_scan() {
             b"Other",
             b"a.jpg",
             &Stat::default(),
-            b"",
+            Some(b""),
             None
         )
         .unwrap()
@@ -275,10 +279,18 @@ fn what_the_index_cannot_follow_is_left_to_the_settling_scan() {
         [old],
     )
     .unwrap();
-    assert!(!reindex::renamed(&conn, &config, b"Old/a.jpg", b"Old/1.jpg", None).unwrap());
+    assert!(!reindex::renamed(&conn, &config, b"Old/a.jpg", b"Old/1.jpg", None, None).unwrap());
     // A folder into itself.
     assert!(
-        !reindex::renamed(&conn, &config, b"Photos", b"Photos/Trip 2019/Photos", None).unwrap()
+        !reindex::renamed(
+            &conn,
+            &config,
+            b"Photos",
+            b"Photos/Trip 2019/Photos",
+            None,
+            None
+        )
+        .unwrap()
     );
     assert!(reindex::scan_wanted(&conn).unwrap());
     let conn = place.scan(&config);

@@ -182,8 +182,12 @@ impl Bench {
         self.owner = self.server.login();
     }
 
+    /// The drive opens for changes when the helper is asked to, not before: else the worker's
+    /// look could let a waiting job go on before the press, which is then rightly refused.
     fn allow_changes(&self) -> Reply {
-        self.helper.set("state", json!("mounted-rw"));
+        self.helper
+            .opens
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.server.post(
             "/api/drives/allow-changes",
             &self.owner,
@@ -609,6 +613,36 @@ fn a_move_from_the_archive_to_a_drive_and_its_undo() {
     assert!(!b.drive.join("Cam/Trip").exists());
     let in_bin = files_below(&b.drive.join(".tidydrive-safebin"));
     assert!(in_bin.iter().any(|p| p.contains("/items/")), "{in_bin:?}");
+}
+
+/// A file that comes into a folder, or changes in it, after its copy was checked and before the
+/// originals go to the Safe Bin: the drive does not have it, so the folder stays and that is
+/// said; the other folder goes (ruling CK, B2 and B3).
+#[test]
+fn a_file_new_or_changed_after_the_check_of_a_move_keeps_its_folder() {
+    for file in ["Trip/late.jpg", "Trip/0.jpg"] {
+        let b = bench(&[("TIDYDRIVE_SLOW", "across_plan:2500".into())], |_| {});
+        let id = b.start(json!({"action": "move",
+            "things": [in_archive("Trip"), in_archive("Photos")], "to": on_drive("Cam")}));
+        b.wait_job(id, |j| j["step"] == "bin");
+        // The check of so few files is over long before the wait that follows it.
+        std::thread::sleep(Duration::from_millis(1200));
+        b.place.put(file, &noise(77, 3000));
+        let job = b.wait_end(id);
+        let root = b.place.root();
+        assert_eq!(
+            std::fs::read(root.join(file)).ok(),
+            Some(noise(77, 3000)),
+            "{file}: {job}"
+        );
+        assert!(root.join("Trip/1.jpg").exists(), "{job}");
+        assert!(!root.join("Photos").exists(), "{job}");
+        let said = format!("{job} {}", moved_across(&b));
+        assert!(
+            said.contains("something new is in it, or it changed"),
+            "{said}"
+        );
+    }
 }
 
 /// (j, l) Undo of a move across while its drive is away: refused in words, nothing changed.

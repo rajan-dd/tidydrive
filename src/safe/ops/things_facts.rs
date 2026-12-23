@@ -44,6 +44,11 @@ pub struct ChosenFact {
     /// A file's size and modified time.
     pub size: Option<i64>,
     pub mtime_ns: Option<i64>,
+    /// A file's change time: it stands for the content the Plan did not read, as a write in
+    /// place moves it whatever is done to the size and the modified time (ruling CK, B2).
+    /// None in a Plan of an earlier version.
+    #[serde(default)]
+    pub ctime_ns: Option<i64>,
     /// "extra", "only", or "whole" (a folder that is a whole copy).
     pub role: String,
     /// A whole copy: how many of its files go as extras of their findings.
@@ -240,6 +245,7 @@ pub(super) fn folder_fact(open: &places::Open, path: &[u8]) -> Result<ChosenFact
         ino: facts.ino,
         size: None,
         mtime_ns: None,
+        ctime_ns: None,
         role: "only".into(),
         extras: 0,
     })

@@ -141,6 +141,14 @@ pub struct Tree {
     pub dev: i64,
 }
 
+impl Tree {
+    /// Whether times and inodes of the tree cannot show that a file changed
+    /// (`disk::times_untrusted`); also when that cannot be told.
+    pub fn times_untrusted(&self) -> bool {
+        crate::safe::disk::times_untrusted(&self.root).unwrap_or(true)
+    }
+}
+
 /// An open folder of the tree. On a Windows share it carries the share's guard, and every
 /// read through it, and through every folder and file opened from it, runs on a thread of its
 /// own with a time limit (`shares::io`, file 12 P).

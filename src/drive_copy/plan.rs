@@ -442,15 +442,17 @@ pub fn plan_copy(
     }
     // The newest scan that finished counts; a copy of the whole drive that finished is as good
     // as one. The list a copy of a choice made is not one (design review 2b #2).
-    let scan: Option<(i64, i64, i64, i64, i64, i64, i64)> = if share {
+    type Figures = (i64, i64, i64, i64, i64, i64, i64);
+    let scan: Option<(Figures, Checked)> = if share {
         None
     } else {
         conn.query_row(
-            "SELECT id,new_files,new_bytes,have_files,have_bytes,empty_files,unread
+            "SELECT id,new_files,new_bytes,have_files,have_bytes,empty_files,unread,
+                    proved,coalesce(finished,created),left_n,left_names,created
                FROM drive_scans WHERE drive=?1 AND state='done' ORDER BY id DESC LIMIT 1",
             [&key],
             |r| {
-                Ok((
+                let figures = (
                     r.get(0)?,
                     r.get(1)?,
                     r.get(2)?,
@@ -458,12 +460,23 @@ pub fn plan_copy(
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
-                ))
+                );
+                let checked = Checked {
+                    // TidyDrive's own change on the drive since then: the files are matched
+                    // again, as after a scan by an earlier version.
+                    proved: r.get(7)? && !crate::drives::changed_since(conn, &key, r.get(11)?)?,
+                    at: r.get(8)?,
+                    left: r.get(9)?,
+                    names: serde_json::from_str(&r.get::<_, String>(10)?).unwrap_or_default(),
+                };
+                Ok((figures, checked))
             },
         )
         .optional()?
     };
     let scanned = scan.is_some();
+    let (scan, checked) = scan.unzip();
+    let checked = checked.unwrap_or_default();
     let (scan_id, mut new_files, mut new_bytes, mut have_files, mut have_bytes, mut empty, unread) =
         scan.unwrap_or((0, 0, 0, 0, 0, 0, 0));
     let chosen = ask.pick.map(|p| p.read()).transpose()?;
@@ -601,7 +614,12 @@ pub fn plan_copy(
                 count(new_files, "file", "files"),
                 size_words(new_bytes)
             ),
-            if names {
+            if !checked.proved {
+                format!(
+                    "{} matched the Archive at the last check · each is read again before it is left out",
+                    count(have_files, "file", "files")
+                )
+            } else if names {
                 format!(
                     "{} already in the Archive · shown here as second names (no extra space)",
                     count(have_files, "file", "files")
@@ -673,8 +691,8 @@ pub fn plan_copy(
             },
             size_words(need)
         ))
-    } else if scanned && new_files == 0 {
-        Some("Every file on this drive is in the Archive already. Nothing to copy.".to_string())
+    } else if scanned && checked.proved && new_files == 0 && (unread == 0 || chosen.is_some()) {
+        Some(checked.nothing_words(chosen.is_some(), have_files, empty))
     } else {
         None
     };
@@ -682,13 +700,62 @@ pub fn plan_copy(
         "id": id, "target": lossy(&target), "targetShown": shown_path(engine, &target, &target_new),
         "targetNew": target_new, "picked": picked, "lastTarget": last_target(conn, engine, ask, &key)?,
         "chosen": chosen_files.map(|(n, b)| json!({"files": n, "bytes": b})),
-        "scanned": scanned, "files": new_files, "bytes": new_bytes,
+        "scanned": scanned, "proved": checked.proved, "checked": scanned.then_some(checked.at),
+        "files": new_files, "bytes": new_bytes,
         "have": have_files, "haveBytes": have_bytes, "empty": empty, "unread": unread,
         "used": used, "need": need, "free": free, "enough": enough, "lines": lines,
         "problem": problem, "partial": partial,
         "names": names, "namesDefault": names_default && names_allowed, "namesAllowed": names_allowed,
         "namesLast": names_last,
     }))
+}
+
+/// What the figures of a Plan rest on: the last scan of the drive, whether it read the Archive's
+/// files to be sure (`proved.rs`), and what it did not list.
+#[derive(Default)]
+struct Checked {
+    proved: bool,
+    at: i64,
+    /// How many things it did not list; -1 when that is not known.
+    left: i64,
+    names: Vec<String>,
+}
+
+impl Checked {
+    /// Said when there is nothing to copy: dated, and "every file" only of what was read and
+    /// matched (ruling CL 3): empty files match nothing, and what the scan left out is named.
+    /// A choice may hold something left out too, so it is said there as well.
+    fn nothing_words(&self, chosen: bool, have: i64, empty: i64) -> String {
+        let when = crate::safe::when_words(self.at);
+        let of = match (chosen, self.left == 0) {
+            (true, true) => "you chose",
+            (true, false) => "TidyDrive read of what you chose",
+            (false, true) => "on this drive",
+            (false, false) => "TidyDrive read on this drive",
+        };
+        let mut said = if have == 0 {
+            format!("At the check of {when}, no file {of} held anything. Nothing to copy.")
+        } else {
+            format!(
+                "At the check of {when}, every file {of}{} was in the Archive. Nothing to copy.",
+                if empty > 0 {
+                    " that holds anything"
+                } else {
+                    ""
+                }
+            )
+        };
+        if self.left > 0 {
+            let names: Vec<&str> = self.names.iter().take(3).map(String::as_str).collect();
+            said.push_str(&format!(
+                " {} on this drive not looked at: {}{}.",
+                count(self.left, "thing was", "things were"),
+                names.join(", "),
+                if self.left > 3 { " and more" } else { "" }
+            ));
+        }
+        said
+    }
 }
 
 pub(super) fn on_disk(root: &Folder, path: &[u8]) -> bool {

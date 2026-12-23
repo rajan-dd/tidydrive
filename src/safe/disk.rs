@@ -54,6 +54,20 @@ pub fn stat_fd(fd: &OwnedFd) -> Result<Stat, Errno> {
     Ok(stat_of(&rustix::fs::fstat(fd)?))
 }
 
+/// `Folder::times_untrusted`, for any open folder.
+pub fn times_untrusted(fd: &OwnedFd) -> Result<bool, Errno> {
+    const MSDOS: i64 = 0x4d44;
+    const EXFAT: i64 = 0x2011_bab0;
+    const FUSEBLK: i64 = 0x6573_5546;
+    const CIFS: i64 = 0xFF53_4D42;
+    const SMB2: i64 = 0xFE53_4D42;
+    let st = rustix::fs::fstatfs(fd)?;
+    Ok(matches!(
+        st.f_type as i64,
+        MSDOS | EXFAT | FUSEBLK | CIFS | SMB2
+    ))
+}
+
 fn stat_of(st: &rustix::fs::Stat) -> Stat {
     let kind = match FileType::from_raw_mode(st.st_mode) {
         FileType::RegularFile => Kind::File,
@@ -84,6 +98,13 @@ impl Stat {
             && self.ino == other.ino
             && (self.kind == Kind::Folder
                 || (self.size == other.size && self.mtime_ns == other.mtime_ns))
+    }
+
+    /// The five facts a stored fingerprint of a file rests on: device, inode, size, modified
+    /// time and change time (ruling CK). A program can put size and modified time back; the
+    /// change time shows it.
+    pub fn five_facts(&self) -> (i64, i64, i64, i64, i64) {
+        (self.dev, self.ino, self.size, self.mtime_ns, self.ctime_ns)
     }
 }
 
@@ -181,16 +202,7 @@ impl Folder {
     /// every Windows share (CIFS, SMB 2 and 3: inode numbers mean something only inside one
     /// mount, file 12 P 9).
     pub fn times_untrusted(&self) -> Result<bool, Errno> {
-        const MSDOS: i64 = 0x4d44;
-        const EXFAT: i64 = 0x2011_bab0;
-        const FUSEBLK: i64 = 0x6573_5546;
-        const CIFS: i64 = 0xFF53_4D42;
-        const SMB2: i64 = 0xFE53_4D42;
-        let st = rustix::fs::fstatfs(&self.fd)?;
-        Ok(matches!(
-            st.f_type as i64,
-            MSDOS | EXFAT | FUSEBLK | CIFS | SMB2
-        ))
+        times_untrusted(&self.fd)
     }
 
     pub fn is_read_only(&self) -> Result<bool, Errno> {

@@ -1510,6 +1510,7 @@ fn merge_with_a_move_in_its_scan(
                 &w.config,
                 from.as_bytes(),
                 to.as_bytes(),
+                None,
                 None
             )
             .unwrap(),

@@ -4,6 +4,7 @@
   import { tick } from "svelte";
   import { count, plural, size, when } from "../words";
   import { copyingInto } from "../copywords";
+  import { folderChip, nothingNewHead, notWhole, proofLine, scanAgain, scanEnded } from "../scanwords";
   import { shareCopyTone, takeShareHanded } from "../sharecopy";
   import { shareTone as toneOf, shareWhy as whyOf, showsServerWords, type ShareState } from "../sharestate";
   import Crumbs from "./Crumbs.svelte";
@@ -31,6 +32,17 @@
     emptyFiles: number;
     unread: number;
     message: string;
+    /** What the figures rest on, and what was not read or not listed (scanwords.ts). */
+    proved?: boolean;
+    /** TidyDrive changed something on the drive after the scan began. */
+    changed?: boolean;
+    nothingNew?: boolean;
+    all?: boolean;
+    notRead?: string[];
+    leftOut?: number;
+    leftNames?: string[];
+    /** Read of the Archive's own files, to be sure it has what was matched. */
+    proofBytes?: number;
     /** Made by Copy to Archive, which reads the drive as a scan does. */
     byCopy: boolean;
     by: Decided;
@@ -58,6 +70,8 @@
     message: string;
     step: "" | "list" | "copy";
     by: Decided;
+    /** Read of the Archive's own files, to be sure it has what was left out. */
+    proofBytes?: number;
     /** Folders or files of a share that could not be read: the copy is not whole. */
     unread?: number;
     /** Into a folder the person picked: the lists are kept by TidyDrive. */
@@ -127,8 +141,12 @@
   }
   interface Inside {
     folder: string;
-    folders: { name: string; files: number; bytes: number; new: number }[];
+    folders: { name: string; files: number; bytes: number; new: number; have?: number; notRead?: number }[];
     files: { name: string; size: number; state: "new" | "have" | "empty" | "unread"; archive: string | null }[];
+    proved?: boolean;
+    changed?: boolean;
+    whole?: boolean;
+    checked?: number | null;
   }
 
   let list = $state<DriveList | null>(null);
@@ -323,7 +341,7 @@
   $effect(() => {
     const s = scan ? `${scan.id}:${scan.state}` : "";
     if (lastScanState && s !== lastScanState && scan?.state === "done" && !scan.byCopy) {
-      say(`Scan finished: ${plural(scan.newFiles, "file is", "files are")} new, ${plural(scan.haveFiles, "is", "are")} in the Archive already.`);
+      say(scanEnded(scan));
       if (looking) void look(folder);
     } else if (lastScanState && s !== lastScanState && scan?.state === "failed") {
       say(scan.message, true);
@@ -611,6 +629,10 @@
   const ejectBlock = $derived(drive ? ejectWhy(drive.busy, drive.can_eject) : "");
 </script>
 
+{#snippet proof(job: { proofBytes?: number; message: string; state: string })}
+  {#if proofLine(job.proofBytes)}<p class="small muted">{proofLine(job.proofBytes)}</p>{/if}
+  {#if job.state === "running" && job.message}<p class="small">{job.message}</p>{/if}
+{/snippet}
 {#snippet decided(by: Decided | undefined)}
   {#if by && by.size + by.quick + by.full > 0}
     <p class="small muted decided">
@@ -621,7 +643,7 @@
       <ul class="small muted whylist">
         <li><b>Size alone</b>: no file in the Archive has that size, so it is new. It is not read to compare.</li>
         <li><b>Quick check</b>: a few small parts of the file (its start and end) differ from every Archive file of that size, so it is new.</li>
-        <li><b>Full fingerprint</b>: the whole file was read, now or by a scan before, and compared with the Archive's files.</li>
+        <li><b>Full fingerprint</b>: the whole file was read and compared with the Archive's files.</li>
       </ul>
     {/if}
   {/if}
@@ -799,6 +821,7 @@
               <span class="num">{pct(shareCopy.doneBytes, shareCopy.bytes)}%</span>
             </div>
             <p class="small muted">{count(shareCopy.doneFiles)} of {plural(shareCopy.files, "file", "files")} · {count(shareCopy.copied)} copied · {count(shareCopy.skipped)} already in the Archive</p>
+            {@render proof(shareCopy)}
           {/if}
         </div>
       {:else if shareCopy && !sharePlan && ["done", "failed", "stopped"].includes(shareCopy.state) && said !== shareCopy.message}
@@ -894,7 +917,7 @@
               <span>The files copied so far stay in the Archive.</span>
             </button>
           {:else}
-            <button class="act pri" onclick={makePlan} disabled={scanning || !!pending || (scanned && scan?.newFiles === 0)} aria-busy={pending === "plan"} title={scanned && scan?.newFiles === 0 ? "Nothing to copy: the Archive has every file." : ""}>
+            <button class="act pri" onclick={makePlan} disabled={scanning || !!pending || (scanned && !!scan?.nothingNew)} aria-busy={pending === "plan"} title={scanned && scan?.nothingNew ? "Nothing to copy: at the last scan the Archive had every file that was read." : ""}>
               <b>{#if pending === "plan"}<span class="spin light"></span>Making the Plan…{:else}<Icon name="gather" />Copy to Archive{/if}</b>
               <span>Reads each file once. Keeps only what the Archive doesn't have.</span>
             </button>
@@ -914,13 +937,13 @@
           <div class="box plan copy-tip" role="dialog" aria-labelledby="notice-title" aria-describedby="notice-text" tabindex="-1" onkeydown={(e) => match(e, "drives") === "drive-note" && (notice = false)}>
             <h3 id="notice-title"><Icon name="gather" />Copy to Archive is the quicker choice</h3>
             <p id="notice-text">
-              To spot duplicates, a scan has to read every file in full. Copy to Archive reads each file just once: it keeps what is new and skips
+              To spot duplicates, a scan has to read files in full. Copy to Archive copies as it reads: it keeps what is new and skips
               what the Archive already has. The Archive has room for all of it: <b>{size(list?.archiveFree ?? 0)} free</b>, and this drive holds
               <b>{size(usedOn ?? 0)}</b>.
             </p>
             <details class="why">
               <summary>When is Scan only better?</summary>
-              <p class="small muted">When you only want to look: Scan only lists what is new and what the Archive has, and changes nothing. Its work is not lost; a later Copy to Archive uses what it found.</p>
+              <p class="small muted">When you only want to look: Scan only lists what is new and what the Archive has, and changes nothing. A later Copy to Archive reads the drive's files again, to be sure.</p>
             </details>
             <div class="btns">
               <button class="ib" onclick={startScan} disabled={!!pending}>{#if pending === "scan"}<span class="spin"></span>Starting…{:else}<Icon name="search" />Scan only{/if}</button>
@@ -940,6 +963,7 @@
               <p class="small muted">
                 {count(copy.doneFiles)} of {plural(copy.files, "file", "files")} · {count(copy.copied)} copied · {count(copy.skipped)} already in the Archive{copy.failed ? ` · ${count(copy.failed)} could not be copied` : ""}
               </p>
+              {@render proof(copy)}
               {@render decided(copy.by)}
             {:else if copy.state !== "waiting"}
               <p class="small muted">{plural(copy.files, "file", "files")} found · {size(copy.bytes)}. Then each is read once, as it is copied.</p>
@@ -954,6 +978,7 @@
                 <span class="num">{pct(scan.doneBytes, scan.bytes)}%</span>
               </div>
               <p class="small muted">{count(scan.doneFiles)} of {plural(scan.files, "file", "files")} · so far {count(scan.newFiles)} new, {count(scan.haveFiles)} in the Archive already</p>
+              {@render proof(scan)}
               {@render decided(scan.by)}
             {:else}
               <p class="small muted">{scan.state === "waiting" ? "Waiting for the other work to finish…" : `${plural(scan.files, "file", "files")} found · ${size(scan.bytes)}`}</p>
@@ -973,6 +998,7 @@
             </Crumbs>
             {#if insideProblem}<p class="bad">{insideProblem}</p>{/if}
             {#if inside}
+              <p class="small muted">{inside.proved ? `As the check of ${when(inside.checked ?? null)} found it.` : scanAgain(inside, viewer, me.ownerName)}</p>
               <ul class="files">
                 {#each inside.folders as f (f.name)}
                   <li>
@@ -980,17 +1006,17 @@
                       <Icon name="folder" />
                       <span class="fn">{f.name}</span>
                       <span class="g">{plural(f.files, "file", "files")} · {size(f.bytes)}</span>
-                      {#if f.new}<span class="fchip new">{count(f.new)} new</span>{:else}<span class="fchip have">All in the Archive</span>{/if}
+                      <span class={["fchip", folderChip(f, inside).cls]}>{folderChip(f, inside).text}</span>
                     </button>
                   </li>
                 {/each}
                 {#each inside.files as f (f.name)}
-                  <li class="frow file" title={f.archive ? `In the Archive at ${f.archive}` : undefined}>
+                  <li class="frow file" title={f.archive ? `${inside.proved ? "In the Archive at" : "Matched at the last check with"} ${f.archive}` : undefined}>
                     <Icon name="file" />
                     <span class="fn">{f.name}</span>
                     <span class="g">{size(f.size)}</span>
                     {#if f.state === "have"}
-                      <span class="fchip have" title={f.archive ?? ""}>In the Archive</span>
+                      <span class={["fchip", inside.proved ? "have" : "grey"]} title={f.archive ?? ""}>{inside.proved ? "In the Archive" : "Matched"}</span>
                     {:else if f.state === "new"}
                       <span class="fchip new">New</span>
                     {:else if f.state === "empty"}
@@ -1002,13 +1028,15 @@
                 {/each}
                 {#if inside.folders.length === 0 && inside.files.length === 0}<li class="frow muted">Nothing in this folder.</li>{/if}
               </ul>
-              {#if inside.files.some((f) => f.archive)}<p class="small muted">Point at "In the Archive" to see where its copy is.</p>{/if}
+              {#if inside.files.some((f) => f.archive)}<p class="small muted">Point at a file's label to see where its copy is.</p>{/if}
             {/if}
           </div>
-        {:else if scanned && scan && scan.newFiles === 0}
+        {:else if scanned && scan && nothingNewHead(scan)}
           <div class="box all-in">
-            <h3><Icon name="check" />Everything on this drive is in the Archive</h3>
-            <p class="small muted">{plural(scan.haveFiles, "file was", "files were")} matched by content{scan.emptyFiles ? `, and ${plural(scan.emptyFiles, "empty file holds", "empty files hold")} nothing` : ""}. You can eject it.</p>
+            <h3><Icon name="check" />{nothingNewHead(scan)}</h3>
+            <p class="small muted">{plural(scan.haveFiles, "file was", "files were")} matched by content{scan.emptyFiles ? `, and ${plural(scan.emptyFiles, "empty file holds", "empty files hold")} nothing` : ""}.{scan.all && !viewer ? " You can eject it." : ""}</p>
+            {#each notWhole(scan) as line}<p class="small names">{line}</p>{/each}
+            {@render proof(scan)}
             {@render decided(scan.by)}
             {#if lastCopy && !lastCopy.picked}
               <p class={["small", lastCopy.state === "failed" ? "bad" : "muted"]}>Last copy: {lastCopy.message}</p>
@@ -1023,9 +1051,10 @@
         {:else if scanned && scan}
           <div class="box">
             <h3>{viewer ? "What is on this drive" : "Copy to Archive · what will happen"}</h3>
+            {#if scanAgain(scan, viewer, me.ownerName)}<p class="warnline"><Icon name="warn" />{scanAgain(scan, viewer, me.ownerName)}</p>{/if}
             <div class="figs">
               <div><strong class="acc">{plural(scan.newFiles, "file", "files")}</strong><span>new · {size(scan.newBytes)}{viewer ? "" : " · will be copied"}</span></div>
-              <div><strong>{plural(scan.haveFiles, "file", "files")}</strong><span>already in the Archive{viewer ? "" : " · skipped"}</span></div>
+              <div><strong>{plural(scan.haveFiles, "file", "files")}</strong><span>{scan.proved && !scan.changed ? `already in the Archive${viewer ? "" : " · skipped"}` : `matched at the last check${viewer ? "" : " · read again before they are left out"}`}</span></div>
               {#if viewer}
                 <div><strong class="path">You look only</strong><span>copying is for {me.ownerName}</span></div>
               {:else if part.copyTo?.path}
@@ -1035,6 +1064,8 @@
               {/if}
             </div>
             <p class="small muted">{scan.byCopy ? "Last copied" : "Scanned"} {when(scan.finished)}. Matched by content, never by name.{viewer ? "" : " You get a list of every skipped file and where its copy is."}</p>
+            {#each notWhole(scan) as line}<p class="small names">{line}</p>{/each}
+            {@render proof(scan)}
             {@render decided(scan.by)}
             {#if lastCopy && !lastCopy.picked}
               <p class={["small", lastCopy.state === "failed" ? "bad" : "muted"]}>Last copy: {lastCopy.message}</p>
@@ -1192,6 +1223,7 @@
   .figs .acc { color: var(--accent); }
   .figs span { color: var(--muted); font-size: 0.82rem; overflow-wrap: anywhere; }
   .small { font-size: 0.85rem; }
+  .names { overflow-wrap: anywhere; }
   .warnline { display: flex; gap: 0.45rem; align-items: center; color: var(--extra-solid); font-weight: 650; }
   .btns { display: flex; gap: 0.5rem; justify-content: flex-end; flex-wrap: wrap; }
   /* The small buttons are in app.css. Here they are a little wider, as narrow as their words
@@ -1216,6 +1248,7 @@
   .c[aria-current="page"] { color: var(--ink); font-weight: 800; }
   .files { list-style: none; margin: 0; padding: 0; max-height: 26rem; overflow: auto; }
   .files li { padding: 0 !important; border: 0 !important; }
+  .files li.frow { padding-inline: 0.9rem !important; }
   .frow { display: flex; align-items: center; gap: 0.55rem; width: 100%; min-height: 2.3rem; padding: 0 0.9rem; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: none; color: var(--ink); font: inherit; text-align: left; }
   button.frow:hover { background: var(--sunk); filter: none; }
   .frow :global(.icon) { color: var(--muted); }
@@ -1257,6 +1290,9 @@
     .figs { grid-template-columns: 1fr 1fr; }
     .figs > div:last-child { grid-column: 1 / -1; }
     .ib, .frow { min-height: 2.75rem; }
+    /* The name has the first line to itself; what is said of it goes below. */
+    .frow { flex-wrap: wrap; justify-content: flex-start; row-gap: 0.1rem; padding-block: 0.35rem; }
+    .frow .fn { flex-basis: calc(100% - 2.5rem); }
     .btns .ib { flex: 1; }
     .qm { width: 2.25rem; height: 2.25rem; }
     .st { flex-wrap: wrap; position: sticky; bottom: calc(4.4rem + env(safe-area-inset-bottom)); }

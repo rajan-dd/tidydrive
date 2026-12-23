@@ -165,7 +165,7 @@ pub(super) fn scan_steps(
     path: &str,
 ) -> Result<bool> {
     conn.execute(
-        "UPDATE drive_scans SET state='running', step='list', files=0, bytes=0, done_files=0, done_bytes=0 WHERE id=?1",
+        "UPDATE drive_scans SET state='running', step='list', files=0, bytes=0, done_files=0, done_bytes=0, proved=0, proof_bytes=0, message='' WHERE id=?1",
         [id],
     )?;
     let drive = open_drive(config, path)?;
@@ -184,12 +184,30 @@ pub(super) fn scan_steps(
     // fingerprint of parts of the file, and only then by reading it in full.
     conn.execute("UPDATE drive_scans SET step='compare' WHERE id=?1", [id])?;
     let root = Folder::open_path(&config.root.path).ok();
-    let mut archive = Archive::new(conn, root.as_ref())?;
+    // What is read of the Archive to be sure is written down for the card, with the words of a
+    // wait, and the scan's Stop is asked for between blocks.
+    let beat = |read: i64, words: &str| -> Result<bool> {
+        conn.execute(
+            "UPDATE drive_scans SET proof_bytes=?2, message=?3 WHERE id=?1",
+            params![id, read, words],
+        )?;
+        stopping(conn, "drive_scans", id, gate)
+    };
+    let watch = Watch::new(&beat, 0);
+    let mut archive = Archive::new(conn, root.as_ref())?.watched(&watch);
     let rows: Vec<(i64, Vec<u8>, i64)> = conn
-        .prepare("SELECT n,rel,size FROM drive_files WHERE scan=?1 ORDER BY n")?
-        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .prepare("SELECT n,rel,size FROM drive_files WHERE scan=?1 AND state<>?2 ORDER BY n")?
+        .query_map(params![id, UNREAD], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
         .collect::<Result<_, _>>()?;
     let mut t = Tally::default();
+    // Names the list could not read keep their rows as they are, and are done.
+    let listed_files: i64 =
+        conn.query_row("SELECT files FROM drive_scans WHERE id=?1", [id], |r| {
+            r.get(0)
+        })?;
+    t.done_files = listed_files - rows.len() as i64;
     let mut since = std::time::Instant::now();
     for (k, (fnum, rel, size)) in rows.iter().enumerate() {
         if since.elapsed() > Duration::from_millis(700) || k + 1 == rows.len() {
@@ -218,6 +236,7 @@ pub(super) fn scan_steps(
             set_file(conn, id, *fnum, "unread", None, None)?;
             continue;
         };
+        let was = disk::stat_fd(&fd).ok().filter(|st| st.size == *size);
         let among = match quick_print(&fd, *size) {
             Ok(Some(q)) => {
                 let among = archive.quick_matches(*size, &q)?;
@@ -246,8 +265,26 @@ pub(super) fn scan_steps(
                 continue;
             }
         };
+        // A file that changed while it was read is not matched: what was read is not what it is.
+        crate::safe::failpoint::slow("drive_file_read");
+        if was.is_none_or(|was| {
+            !disk::stat_fd(&fd).is_ok_and(|is| is.five_facts() == was.five_facts())
+        }) {
+            t.unread += 1;
+            set_file(conn, id, *fnum, UNREAD, None, None)?;
+            continue;
+        }
         t.how.add(Decided::Full);
-        match archive.find(*size, &mine, among.as_ref(), gate)? {
+        let found = match archive.find(*size, &mine, among.as_ref(), gate) {
+            Ok(found) => found,
+            Err(e) if e.is::<crate::drive_copy::StopAsked>() => {
+                t.save(conn, id)?;
+                watch.flush();
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        };
+        match found {
             Some(at) => {
                 t.have_files += 1;
                 t.have_bytes += size;
@@ -261,8 +298,9 @@ pub(super) fn scan_steps(
         }
     }
     t.save(conn, id)?;
+    watch.flush();
     conn.execute(
-        "UPDATE drive_scans SET state='done', step='', finished=?2, unread=unread+?3 WHERE id=?1",
+        "UPDATE drive_scans SET state='done', step='', finished=?2, unread=unread+?3, proved=1, message='' WHERE id=?1",
         params![id, db::now(), t.unread],
     )?;
     // The folders TidyDrive changed before this scan began are as this scan saw them now
@@ -290,6 +328,15 @@ pub(crate) fn list_into(
     let mut todo: Vec<Vec<u8>> = vec![Vec::new()];
     let (mut n, mut bytes, mut unread) = (0i64, 0i64, 0i64);
     let mut batch: Vec<(Vec<u8>, disk::Stat, &str)> = Vec::new();
+    // What is not listed is counted, and the first of it named: a drive with such a thing is
+    // never said to be in the Archive whole (ruling CL 3).
+    let (mut left_n, mut left): (i64, Vec<String>) = (0, Vec::new());
+    let mut leave = |rel: &[u8]| {
+        left_n += 1;
+        if left.len() < NAMED {
+            left.push(lossy(rel));
+        }
+    };
     while let Some(rel) = todo.pop() {
         if stop()? {
             return Ok(None);
@@ -299,27 +346,34 @@ pub(crate) fn list_into(
         } else {
             drive.open_names(&split_all(&rel))
         };
-        let Ok(folder) = folder else {
-            unread_row(&mut batch, &rel, &mut unread);
-            continue;
-        };
-        let Ok(mut names) = folder.names() else {
-            unread_row(&mut batch, &rel, &mut unread);
-            continue;
+        // A folder that cannot be read is written down as that, and the list goes on to the
+        // saving below: when it is the last folder, what was listed before it is saved too.
+        let read = folder.and_then(|f| f.names().map(|names| (f, names)));
+        let (folder, mut names) = match read {
+            Ok((folder, names)) => (Some(folder), names),
+            Err(_) => {
+                unread_row(&mut batch, &rel, &mut unread);
+                (None, Vec::new())
+            }
         };
         // In name order, so of two same files on the drive the first by name is the one kept.
         names.sort();
         let mut below = Vec::new();
         for name in names {
-            if super::passed_by(&rel, &name) {
-                continue;
-            }
             let child = if rel.is_empty() {
                 name.clone()
             } else {
                 [rel.as_slice(), b"/", &name].concat()
             };
-            let Ok(st) = folder.stat(&name) else {
+            if super::passed_by(&rel, &name) {
+                if name == SAFE_BIN {
+                    leave(BIN_WORDS.as_bytes());
+                } else {
+                    leave(&child);
+                }
+                continue;
+            }
+            let Some(Ok(st)) = folder.as_ref().map(|f| f.stat(&name)) else {
                 unread_row(&mut batch, &child, &mut unread);
                 continue;
             };
@@ -334,7 +388,7 @@ pub(crate) fn list_into(
                     };
                     batch.push((child, st, state));
                 }
-                _ => {}
+                _ => leave(&child),
             }
         }
         below.reverse();
@@ -368,8 +422,18 @@ pub(crate) fn list_into(
             saved(n, bytes)?;
         }
     }
+    conn.execute(
+        "UPDATE drive_scans SET left_n=?2, left_names=?3 WHERE id=?1",
+        params![scan, left_n, serde_json::to_string(&left)?],
+    )?;
     Ok(Some((n, bytes, unread)))
 }
+
+/// What a drive's own Safe Bin is called among the things a scan did not look at.
+const BIN_WORDS: &str = "this drive's Safe Bin";
+
+/// How many names of things not read or not listed are said on a card.
+pub(super) const NAMED: usize = 20;
 
 /// A folder (open or list failed) or a name (stat failed) of a drive or share that could not be
 /// read: never only counted, it is a row of the list with the state "unread", so a copy names it
@@ -657,7 +721,7 @@ pub(super) fn set_file(
     archive: Option<&[u8]>,
 ) -> Result<()> {
     conn.prepare_cached(
-        "UPDATE drive_files SET state=?3, hash=?4, archive=?5 WHERE scan=?1 AND n=?2",
+        "UPDATE drive_files SET state=?3, hash=?4, archive=?5, proved=(?3='have') WHERE scan=?1 AND n=?2",
     )?
     .execute(params![scan, n, state, hash, archive])?;
     Ok(())

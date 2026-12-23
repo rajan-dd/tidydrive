@@ -212,7 +212,9 @@ fn work(config: &Config, gate: &Gate, engine: &Engine, jobs: &Receiver<Job>) {
                 }
                 settle(&conn, config, gate)
             }),
-            Job::DriveScan(id) => crate::drives::run_scan(&conn, config, gate, id),
+            // A stored fingerprint the scan found wrong asks for a whole scan (`proved.rs`).
+            Job::DriveScan(id) => crate::drives::run_scan(&conn, config, gate, id)
+                .and_then(|()| settle(&conn, config, gate)),
             Job::DriveCopy(id) => {
                 crate::drive_copy::run_copy(&conn, engine, gate, id).and_then(|copied| {
                     // The index learns of the new files in the Archive.

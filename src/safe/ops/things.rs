@@ -273,6 +273,7 @@ impl Engine {
                             ino: f.ino,
                             size: Some(f.size),
                             mtime_ns: Some(f.mtime_ns),
+                            ctime_ns: Some(f.ctime_ns),
                             role: SECOND_NAME.into(),
                             extras: 0,
                         });
@@ -328,6 +329,7 @@ impl Engine {
                         ino: f.ino,
                         size: Some(f.size),
                         mtime_ns: Some(f.mtime_ns),
+                        ctime_ns: Some(f.ctime_ns),
                         role: if extra.is_some() { "extra" } else { "only" }.into(),
                         extras: 0,
                     });
@@ -438,6 +440,25 @@ impl Engine {
             .iter()
             .chain(&only_folders)
             .any(|t| t.role == "only");
+        // Ruling CK, B3: what each folder holds, and every file in it the index does not know,
+        // named in the Plan. Its files that go as extras of their own are looked at by themselves.
+        let apart: std::collections::HashSet<Vec<u8>> = extras
+            .iter()
+            .flat_map(|g| g.extras.iter().map(Thing::path_bytes))
+            .collect();
+        let mut held = Vec::new();
+        let own = Default::default();
+        for fact in facts.iter().filter(|f| f.folder) {
+            let path = hex::decode(&fact.path).unwrap_or_default();
+            held.push(super::held::look(
+                conn, root_id, &root, &path, &apart, &own,
+            )?);
+        }
+        // The Plan a job makes for what it moved to another disk is seen by nobody: the job looks
+        // through each folder itself for what it did not copy (`across_archive_bin`).
+        if except.is_none() {
+            notes.extend(super::held::lines(&held)?);
+        }
         let mut groups = extras;
         for (kind, things) in [("file", only_files), ("folder", only_folders)] {
             if !things.is_empty() {
@@ -511,6 +532,7 @@ impl Engine {
         body.facts = facts;
         body.lines = lines;
         body.names = names;
+        body.held = held;
         Ok(body)
     }
 
@@ -732,8 +754,7 @@ impl Engine {
         self.things_rules(conn, &cx, &chosen, except)?;
         // F6, under the lock: every file with more than one name is as the Plan found it.
         super::names::names_as_planned(conn, &self.root()?, &chosen, &body.names)?;
-        // Section Z (security 1): every chosen thing is the very thing of the Plan, and none
-        // crosses a line the Plan did not (typed MOVE, a big delete, an only copy).
+        // Section Z (security 1): every chosen thing is the very thing of the Plan.
         let root = self.root()?;
         if body.facts.len() != chosen.len() {
             return Err(refused(CHANGED_SINCE));
@@ -762,10 +783,32 @@ impl Engine {
         }
         // T15: a delete from a list, its files as the list showed them (planning MUST 7).
         self.listed_again(&root, &body.listed)?;
+        // Section Z again: none crosses a line the Plan did not (typed MOVE, a big delete, an
+        // only copy).
         let now = lines_now(&root, &body.facts);
         let was = body.lines;
         if (now.many && !was.many) || (now.only_many && !was.only_many) || (now.big && !was.big) {
             return Err(refused(CHANGED_SINCE));
+        }
+        // Ruling CK, B3: every chosen folder holds what the Plan wrote down, nothing else.
+        let apart: std::collections::HashSet<Vec<u8>> = body
+            .groups
+            .iter()
+            .flat_map(|g| g.extras.iter())
+            .filter(|t| t.kind == "file")
+            .map(Thing::path_bytes)
+            .collect();
+        let own = Default::default();
+        for fact in body.facts.iter().filter(|f| f.folder) {
+            let path = hex::decode(&fact.path).unwrap_or_default();
+            let was = body.held.iter().find(|h| h.path == fact.path);
+            let now = super::held::look(conn, root_id, &root, &path, &apart, &own)?;
+            if let Some(why) = super::held::why_it_stays(was, &now) {
+                return Err(refused(format!(
+                    "Nothing was moved: {} stays, as {why}.",
+                    super::refs::said(&path)
+                )));
+            }
         }
         Ok(())
     }

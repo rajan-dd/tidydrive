@@ -406,17 +406,14 @@ impl Engine {
             for d in &done {
                 let Some(from) = &d.from else { continue };
                 if let Some(place) = &drive {
-                    if let Err(e) = self.follows_in(conn, place, from, &d.to, None) {
+                    if let Err(e) = self.follows_in(conn, place, from, &d.to, None, None) {
                         notes.push(format!("file action {id}: {e:#}"));
                     }
                     continue;
                 }
-                // The thing as it is now (its change time, for the index row), when it is still
-                // the very thing; else what the journal says.
-                let ctime = look(&root, &d.to)
-                    .filter(|st| (st.dev, st.ino) == (d.stat.dev, d.stat.ino))
-                    .map(|st| st.ctime_ns);
-                if let Err(e) = self.follows(conn, from, &d.to, ctime) {
+                // Nothing says a file was not changed around the stop, so its row keeps no
+                // fingerprint (ruling CK, A2); the next scan reads it.
+                if let Err(e) = self.follows(conn, from, &d.to, None, None) {
                     notes.push(format!(
                         "file action {id}: the records of a rename could not follow: {e:#}"
                     ));
@@ -454,12 +451,6 @@ fn done_of(v: &Value) -> Option<super::instant::Done> {
             ..Default::default()
         },
     })
-}
-
-/// What is at `path` below the top now.
-fn look(root: &crate::safe::disk::Folder, path: &[u8]) -> Option<crate::safe::disk::Stat> {
-    let (above, name) = crate::safe::verify::split(path);
-    root.open_names(&above).ok()?.stat(&name).ok()
 }
 
 /// A step the program was in when it stopped, when the disk shows it was made: a rename or a

@@ -138,7 +138,10 @@ fn next_jobs(conn: &Connection, after: i64) -> Result<Vec<Job>> {
 fn pass(scan: &mut Scan, cursor: i64, kind: HashKind) -> Result<()> {
     let mut at = cursor;
     let mut paths = Paths::default();
-    let mut results: Vec<(Facts, HashOutcome)> = Vec::new();
+    let mut results: Vec<(Facts, HashOutcome, bool)> = Vec::new();
+    // A whole read of a file is a proof of what it holds (`proved.rs`): the scan's reads leave
+    // their marks too. `hash_file` looked at the open file before and after the read.
+    let marks = kind == HashKind::Full && !scan.tree.times_untrusted();
     loop {
         let jobs = next_jobs(&scan.conn, at)?;
         if jobs.is_empty() {
@@ -146,8 +149,9 @@ fn pass(scan: &mut Scan, cursor: i64, kind: HashKind) -> Result<()> {
         }
         for job in jobs {
             let names = paths.names(&scan.conn, job.dir_id)?;
+            let mark = marks && crate::proved::settled(job.facts.ctime_ns);
             let outcome = hash_file(&scan.tree, &names, &job.name, &job.facts, kind, scan.gate)?;
-            results.push((job.facts, outcome));
+            results.push((job.facts, outcome, mark));
             at = job.seq;
             if scan.batch_due(results.len()) {
                 write(scan, &mut results, kind, at)?;
@@ -159,14 +163,18 @@ fn pass(scan: &mut Scan, cursor: i64, kind: HashKind) -> Result<()> {
 
 fn write(
     scan: &mut Scan,
-    results: &mut Vec<(Facts, HashOutcome)>,
+    results: &mut Vec<(Facts, HashOutcome, bool)>,
     kind: HashKind,
     at: i64,
 ) -> Result<()> {
     let rows = std::mem::take(results);
     let (run_id, generation) = (scan.run_id, scan.generation);
     scan.commit(|tx| {
-        for (facts, outcome) in rows {
+        for (facts, outcome, mark) in rows {
+            if let (true, HashOutcome::Hashed(hash)) = (mark, &outcome) {
+                let f = &facts;
+                crate::proved::set_mark(tx, (f.dev, f.ino, f.size, f.mtime_ns, f.ctime_ns), hash)?;
+            }
             write_one(tx, generation, kind, &facts, outcome)?;
         }
         tx.execute("UPDATE runs SET cursor=?2 WHERE id=?1", params![run_id, at])?;

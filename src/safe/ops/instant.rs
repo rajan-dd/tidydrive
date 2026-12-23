@@ -347,9 +347,11 @@ impl Engine {
         if !archive {
             crate::drives::note_changed(conn, &to.place, &to.path)?;
         } else if folder {
-            reindex::added_folder(conn, &self.config, &to.path, &name, &st)?;
+            let got = reindex::added_folder(conn, &self.config, &to.path, &name, &st);
+            reindex::heard(conn, "new folder", &path, got)?;
         } else if st.size == 0 {
-            reindex::added_empty_file(conn, &self.config, &to.path, &name, &st)?;
+            let got = reindex::added_empty_file(conn, &self.config, &to.path, &name, &st);
+            reindex::heard(conn, "new file", &path, got)?;
         }
         let what = if folder { "folder" } else { "file" };
         Ok((
@@ -418,7 +420,7 @@ impl Engine {
             to: to.clone(),
             stat: st,
         });
-        self.follows_in(conn, &thing.place, &thing.path, &to, ctime)?;
+        self.follows_in(conn, &thing.place, &thing.path, &to, Some(&tc.stat), ctime)?;
         written?;
         Ok(match plan.undo_of {
             None => (
@@ -526,7 +528,9 @@ impl Engine {
         for (i, (thing, tc)) in checked.iter().enumerate() {
             let name = chosen[i].clone();
             let at = join(&to.path, &name);
+            crate::safe::failpoint::slow("files_next_thing");
             rec.doing(step_of(&thing.path, &at, &tc.stat))?;
+            let before = just_before(tc);
             if let Err(e) = disk::rename_new_known(
                 &tc.parent,
                 &tc.name,
@@ -542,7 +546,7 @@ impl Engine {
                 ));
                 break;
             }
-            let (st, ctime) = after_rename(&target, &name, &tc.stat);
+            let (st, ctime) = after_rename(&target, &name, &before.unwrap_or(tc.stat));
             // As for a rename: the records follow every thing moved, then a journal failure
             // is handed on.
             let written = rec.did(Done {
@@ -550,7 +554,7 @@ impl Engine {
                 to: at.clone(),
                 stat: st,
             });
-            self.follows_in(conn, &thing.place, &thing.path, &at, ctime)?;
+            self.follows_in(conn, &thing.place, &thing.path, &at, before.as_ref(), ctime)?;
             written?;
             if name != tc.name {
                 numbered.push(format!("{} arrived as {}", quoted(&tc.name), quoted(&name)));
@@ -602,15 +606,19 @@ impl Engine {
 
     /// After a rename or a move of `from` to `to`: the index row keeps its id and every record
     /// kept by path follows (`reindex::renamed`), and the rename is written beside the Safe Bin
-    /// so kept copies, and things in the Safe Bin, are found under the new name.
+    /// so kept copies, and things in the Safe Bin, are found under the new name. `before`: the
+    /// thing as it was just before the rename; None (after a restart) drops a file's stored
+    /// fingerprint, as nothing says it still holds.
     pub(super) fn follows(
         &self,
         conn: &Connection,
         from: &[u8],
         to: &[u8],
+        before: Option<&Stat>,
         ctime_ns: Option<i64>,
     ) -> Result<()> {
-        reindex::renamed(conn, &self.config, from, to, ctime_ns)?;
+        let got = reindex::renamed(conn, &self.config, from, to, before, ctime_ns);
+        reindex::heard(conn, "rename or move", to, got)?;
         self.note_rename(from, to).map_err(|e| {
             tracing::error!(problem = %format!("{e:#}"), "a rename could not be written beside the Safe Bin");
             refused("the rename could not be written beside the Safe Bin")
@@ -625,10 +633,11 @@ impl Engine {
         place: &Place,
         from: &[u8],
         to: &[u8],
+        before: Option<&Stat>,
         ctime_ns: Option<i64>,
     ) -> Result<()> {
         match place {
-            Place::Archive => self.follows(conn, from, to, ctime_ns),
+            Place::Archive => self.follows(conn, from, to, before, ctime_ns),
             _ => {
                 crate::drives::note_changed(conn, place, parent(from))?;
                 crate::drives::note_changed(conn, place, parent(to))
@@ -741,6 +750,17 @@ pub(super) fn after_rename(dir: &Folder, name: &[u8], before: &Stat) -> (Stat, O
             (*before, None)
         }
     }
+}
+
+/// A thing as it is right before its own rename. The check of a list of things looked at all of
+/// them first, which can be a while ago: a file written meanwhile must not keep the fingerprint
+/// of its row (ruling CK, A2).
+/// None when it cannot be looked at: then its row keeps no fingerprint.
+pub(super) fn just_before(tc: &ToChange) -> Option<Stat> {
+    tc.parent
+        .stat(&tc.name)
+        .ok()
+        .filter(|st| (st.dev, st.ino) == (tc.stat.dev, tc.stat.ino))
 }
 
 /// The journal line before a rename or a move: where from, where to, and which thing (its
