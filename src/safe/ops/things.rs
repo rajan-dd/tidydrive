@@ -787,9 +787,8 @@ impl Engine {
         // only copy).
         let now = lines_now(&root, &body.facts);
         let was = body.lines;
-        if (now.many && !was.many) || (now.only_many && !was.only_many) || (now.big && !was.big) {
-            return Err(refused(CHANGED_SINCE));
-        }
+        let crossed =
+            (now.many && !was.many) || (now.only_many && !was.only_many) || (now.big && !was.big);
         // Ruling CK, B3: every chosen folder holds what the Plan wrote down, nothing else.
         let apart: std::collections::HashSet<Vec<u8>> = body
             .groups
@@ -804,11 +803,17 @@ impl Engine {
             let was = body.held.iter().find(|h| h.path == fact.path);
             let now = super::held::look(conn, root_id, &root, &path, &apart, &own)?;
             if let Some(why) = super::held::why_it_stays(was, &now) {
-                return Err(refused(format!(
-                    "Nothing was moved: {} stays, as {why}.",
-                    super::refs::said(&path)
-                )));
+                let folder = super::refs::said(&path);
+                // Also when a line is crossed: the folder that changed is named (ruling CQ 6).
+                return Err(refused(if crossed {
+                    format!("{CHANGED_SINCE} {folder} stays, as {why}.")
+                } else {
+                    format!("Nothing was moved: {folder} stays, as {why}.")
+                }));
             }
+        }
+        if crossed {
+            return Err(refused(CHANGED_SINCE));
         }
         Ok(())
     }

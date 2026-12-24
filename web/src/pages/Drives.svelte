@@ -78,6 +78,10 @@
     picked?: boolean;
     /** Second names it made (file 15 D). */
     linked?: number;
+    /** Left-out files that a job of second names did not show, one line per reason. */
+    notShown?: { why: string; count: number }[];
+    /** It left files out, and its list of them is gone: no more can be shown. */
+    listGone?: boolean;
   }
   interface Part {
     id: string;
@@ -629,6 +633,22 @@
   const ejectBlock = $derived(drive ? ejectWhy(drive.busy, drive.can_eject) : "");
 </script>
 
+{#snippet names()}
+  {#if lastCopy && !viewer}
+    {#each lastCopy.notShown ?? [] as r (r.why)}<p class="small muted">{r.count.toLocaleString("en-IN")} not shown: {r.why}.</p>{/each}
+    {#if lastCopy.skipped > (lastCopy.linked ?? 0)}
+      {#if lastCopy.listGone}
+        <p class="small muted">The list of the files this copy left out is not kept any more, so they cannot be shown as second names. A new Copy to Archive can show them.</p>
+      {:else}
+        <button class="ib sm names" title="The same files, shown in the copy's folder too. No extra space; a second name is not a second copy." onclick={() => showNames(lastCopy.id)}><Icon name="link" />Show the left-out files in this folder as second names</button>
+      {/if}
+    {/if}
+    {#if owner && (lastCopy.linked ?? 0) > 0}
+      <button class="ib sm names" title="An ordinary delete of the second names this copy made that are still that file. The files keep their other names; nothing else is touched." onclick={() => takeNamesOut(lastCopy.id)}><Icon name="bin" />Take the second names out again</button>
+    {/if}
+  {/if}
+{/snippet}
+
 {#snippet proof(job: { proofBytes?: number; message: string; state: string })}
   {#if proofLine(job.proofBytes)}<p class="small muted">{proofLine(job.proofBytes)}</p>{/if}
   {#if job.state === "running" && job.message}<p class="small">{job.message}</p>{/if}
@@ -1041,12 +1061,7 @@
             {#if lastCopy && !lastCopy.picked}
               <p class={["small", lastCopy.state === "failed" ? "bad" : "muted"]}>Last copy: {lastCopy.message}</p>
             {/if}
-            {#if lastCopy && !viewer && lastCopy.skipped > (lastCopy.linked ?? 0)}
-              <button class="ib sm" title="The same files, shown in the copy's folder too. No extra space; a second name is not a second copy." onclick={() => showNames(lastCopy.id)}><Icon name="link" />Show the left-out files in this folder as second names</button>
-            {/if}
-            {#if lastCopy && owner && (lastCopy.linked ?? 0) > 0}
-              <button class="ib sm" title="An ordinary delete of the second names this copy made that are still that file. The files keep their other names; nothing else is touched." onclick={() => takeNamesOut(lastCopy.id)}><Icon name="bin" />Take the second names out again</button>
-            {/if}
+            {@render names()}
           </div>
         {:else if scanned && scan}
           <div class="box">
@@ -1070,12 +1085,7 @@
             {#if lastCopy && !lastCopy.picked}
               <p class={["small", lastCopy.state === "failed" ? "bad" : "muted"]}>Last copy: {lastCopy.message}</p>
             {/if}
-            {#if lastCopy && !viewer && lastCopy.skipped > (lastCopy.linked ?? 0)}
-              <button class="ib sm" title="The same files, shown in the copy's folder too. No extra space; a second name is not a second copy." onclick={() => showNames(lastCopy.id)}><Icon name="link" />Show the left-out files in this folder as second names</button>
-            {/if}
-            {#if lastCopy && owner && (lastCopy.linked ?? 0) > 0}
-              <button class="ib sm" title="An ordinary delete of the second names this copy made that are still that file. The files keep their other names; nothing else is touched." onclick={() => takeNamesOut(lastCopy.id)}><Icon name="bin" />Take the second names out again</button>
-            {/if}
+            {@render names()}
           </div>
         {:else if scan && scan.state === "failed"}
           <div class="box"><h3>The scan did not finish</h3><p class="bad small">{scan.message}</p></div>
@@ -1246,8 +1256,10 @@
   .c .t { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .c:hover { background: var(--accent-soft); filter: none; }
   .c[aria-current="page"] { color: var(--ink); font-weight: 800; }
+  button.names { white-space: normal; max-width: 100%; text-align: left; padding-block: 0.3rem; }
   .files { list-style: none; margin: 0; padding: 0; max-height: 26rem; overflow: auto; }
   .files li { padding: 0 !important; border: 0 !important; }
+  @media (max-width: 520px) { .files li { padding-block: 0.35rem !important; } }
   .files li.frow { padding-inline: 0.9rem !important; }
   .frow { display: flex; align-items: center; gap: 0.55rem; width: 100%; min-height: 2.3rem; padding: 0 0.9rem; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: none; color: var(--ink); font: inherit; text-align: left; }
   button.frow:hover { background: var(--sunk); filter: none; }

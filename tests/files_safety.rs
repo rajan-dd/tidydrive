@@ -753,22 +753,31 @@ fn an_action_during_a_running_scan_is_done_and_one_more_scan_follows() {
         tidydrive::safe::reindex::scan_wanted(&w.conn).unwrap(),
         "the running scan does not settle an action made during it"
     );
+    let owed = w
+        .conn
+        .query_row(
+            "SELECT count(*) FROM whole_owed WHERE why=?1",
+            [tidydrive::scan::owed::DURING_SCAN],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap();
+    assert_eq!(owed, 1, "a whole scan, not only the pass");
 }
 
 #[test]
-fn a_second_action_moves_the_settling_scan_on() {
+fn a_second_action_moves_the_pass_on() {
     let w = world();
     w.act(json!({"action": "new_folder", "to": rel("Photos"), "name": hex_of(b"Day 1")}))
         .unwrap();
-    w.clock.set(T0 + 50);
+    w.clock.set(T0 + 8);
     w.act(json!({"action": "new_folder", "to": rel("Photos"), "name": hex_of(b"Day 2")}))
         .unwrap();
-    w.clock.set(T0 + 61);
+    w.clock.set(T0 + 11);
     assert!(
         !w.engine.settle_due(),
-        "60 seconds after the last action, not the first"
+        "10 seconds after the last action, not the first (ruling CO a)"
     );
-    w.clock.set(T0 + 111);
+    w.clock.set(T0 + 18);
     assert!(w.engine.settle_due());
     assert!(!w.engine.settle_due(), "once");
 }

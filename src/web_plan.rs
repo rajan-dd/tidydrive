@@ -230,7 +230,12 @@ async fn plan(State(app): Shared, Query(q): Query<Paged>) -> Answer {
 // ---- The trust test ----
 
 async fn trust_page(State(app): Shared) -> Answer {
-    with_db(&app, |conn, _| Ok(Json(trust::list(conn)?))).await
+    with_db(&app, |conn, _| {
+        let mut out = trust::list(conn)?;
+        out["from"] = crate::web::rests_on(conn)?;
+        Ok(Json(out))
+    })
+    .await
 }
 
 #[derive(Deserialize)]

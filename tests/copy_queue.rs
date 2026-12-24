@@ -681,7 +681,14 @@ fn a_merge_scans_the_whole_archive_when_the_last_scan_did_not_finish() {
     assert_eq!(w.state(a.0), "done", "{}", w.message(a.0));
     let run = *w.runs_done().last().unwrap();
     assert_eq!(scope_of(&w, run), None);
-    assert!(!tidydrive::safe::reindex::scan_wanted(&w.conn).unwrap());
+    // The whole scan met every reason for one; only the pass over the folders whose things went
+    // to the Safe Bin after it is still to come (ruling CO).
+    let owed: i64 = w
+        .conn
+        .query_row("SELECT count(*) FROM whole_owed", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(owed, 0);
+    assert!(tidydrive::scan::owed::pass_due(&w.conn).unwrap());
     assert!(!w.exists("Other"));
 }
 
@@ -1529,6 +1536,15 @@ fn merge_with_a_move_in_its_scan(
         tidydrive::safe::reindex::scan_wanted(&w.conn).unwrap(),
         "a whole scan stays owed"
     );
+    let owed: i64 = w
+        .conn
+        .query_row(
+            "SELECT count(*) FROM whole_owed WHERE why=?1",
+            [tidydrive::scan::owed::NOT_AS_THOUGHT],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(owed, 1, "the wish itself, not only folders to list");
     // Nothing is lost from sight: every content there was is still there outside the Safe Bin,
     // and each file of Other that went has its content in Keep.
     let after = files_now(&w);

@@ -287,12 +287,16 @@ impl NewBatch {
     /// a file that reads otherwise now changed after it was copied and stays where it is (M7;
     /// safety review round 1 MUST 1). A read or write error of the drive keeps its errno, so
     /// ruling B handles it (code review round 1 MUST 2).
+    ///
+    /// `as_planned`: for a folder, asked before it is read and again just before its rename; its
+    /// words are why the folder stays.
     pub fn move_in(
         &mut self,
         top: &DriveTop,
         path: &[u8],
         now: i64,
         expect: Option<&str>,
+        as_planned: Option<&FolderCheck>,
     ) -> Result<MovedIn> {
         let Some(names) = safe_names(path) else {
             return Ok(MovedIn::Stays("its name cannot be used".into()));
@@ -320,6 +324,12 @@ impl NewBatch {
             return Ok(MovedIn::Stays(
                 "it is a link or an odd thing, which is never moved".into(),
             ));
+        }
+        if let Some(ask) = as_planned
+            && st.kind == Kind::Folder
+            && let Some(why) = ask(&parent, name).map_err(away_or)?
+        {
+            return Ok(MovedIn::Stays(why));
         }
         let look = Look {
             now,
@@ -370,6 +380,17 @@ impl NewBatch {
         self.b.add(Line::Item(item))?;
         self.b.add(Line::Moving { n, at: now })?;
         crate::safe::failpoint::slow("drive_bin_move");
+        if let Some(ask) = as_planned
+            && st.kind == Kind::Folder
+            && let Some(why) = ask(&parent, name).map_err(away_or)?
+        {
+            self.b.add(Line::NotMoved {
+                n,
+                at: now,
+                why: why.clone(),
+            })?;
+            return Ok(MovedIn::Stays(why));
+        }
         let key = n.to_string().into_bytes();
         match disk::rename_new_known(
             &parent,
@@ -409,6 +430,9 @@ impl NewBatch {
         Ok(self.b)
     }
 }
+
+/// Why the folder of this name may not go now, or None when it is as its Plan showed it.
+pub type FolderCheck<'a> = dyn Fn(&disk::Folder, &[u8]) -> Result<Option<String>, Errno> + 'a;
 
 /// A disk error that means the drive went away (brief 18 i): EIO, ENODEV; ENOENT only when the
 /// top itself is gone (the caller asks that).

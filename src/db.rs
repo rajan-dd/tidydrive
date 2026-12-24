@@ -135,6 +135,11 @@ CREATE TABLE IF NOT EXISTS index_missed(
 CREATE TABLE IF NOT EXISTS proved(
   dev INTEGER NOT NULL, ino INTEGER NOT NULL, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,
   ctime_ns INTEGER NOT NULL, hash BLOB NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(dev, ino)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS changed_dirs(
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, run INTEGER NOT NULL, dir INTEGER, path BLOB NOT NULL,
+  deep INTEGER NOT NULL, at INTEGER NOT NULL, not_before INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS whole_owed(
+  why TEXT PRIMARY KEY, soon INTEGER NOT NULL, run INTEGER NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS hidden_left(
   id INTEGER PRIMARY KEY AUTOINCREMENT, run INTEGER NOT NULL, place TEXT NOT NULL);
 CREATE TRIGGER IF NOT EXISTS dirs_added AFTER INSERT ON dirs BEGIN
@@ -163,7 +168,7 @@ pub fn index_changes(conn: &Connection) -> Result<(i64, Vec<u8>)> {
 }
 
 /// Columns that indexes made by an earlier version do not have yet.
-const ADDED: [(&str, &str, &str); 47] = [
+const ADDED: [(&str, &str, &str); 49] = [
     ("sessions", "who", "INTEGER NOT NULL DEFAULT 0"),
     ("groups", "rule", "TEXT NOT NULL DEFAULT ''"),
     ("groups", "confidence", "TEXT NOT NULL DEFAULT ''"),
@@ -215,6 +220,10 @@ const ADDED: [(&str, &str, &str); 47] = [
     ("bin_items", "dev", "INTEGER"),
     // A scan of some folders only (scan::begin_scoped): their paths, as JSON of hex. NULL: whole.
     ("runs", "scope", "TEXT"),
+    // Why a scan ran (`scan::owed`): 'whole' (the person's own), 'owed', 'nightly', 'part' (some
+    // folders only). Empty: by a version without the list of changed folders.
+    ("export_jobs", "rests_on", "TEXT NOT NULL DEFAULT ''"),
+    ("runs", "kind", "TEXT NOT NULL DEFAULT ''"),
     // Whether every "the Archive has it" of a drive's scan rests on a read of the Archive's file
     // (`proved.rs`); 0 for a scan by an earlier version. How much of the Archive was read for it.
     ("drive_scans", "proved", "INTEGER NOT NULL DEFAULT 0"),
@@ -517,7 +526,9 @@ pub fn hidden_left(conn: &Connection) -> Result<Vec<String>> {
 /// Keeps `place` hidden until a whole scan begun after now has ended.
 pub fn leave_hidden(conn: &Connection, place: &str) -> Result<()> {
     conn.execute(
-        "INSERT INTO hidden_left(run,place) VALUES((SELECT coalesce(max(id),0) FROM runs),?1)",
+        "INSERT INTO hidden_left(run,place) SELECT (SELECT coalesce(max(id),0) FROM runs),?1
+          WHERE NOT EXISTS(SELECT 1 FROM hidden_left
+                           WHERE place=?1 AND run=(SELECT coalesce(max(id),0) FROM runs))",
         [place],
     )?;
     Ok(())

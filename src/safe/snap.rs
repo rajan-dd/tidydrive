@@ -492,6 +492,8 @@ impl Engine {
                 "The root folder is mounted read-only, so nothing can be copied back now.",
             );
         }
+        super::reindex::want(conn, &[(&above.join(&b'/'), false)])?;
+        self.changed_now();
         // The folders on the way, made again like they are in the restore point.
         let mut at = root
             .open_self()
@@ -578,6 +580,8 @@ impl Engine {
             )
         };
         self.log(Some(conn), &who.name(self.owner()), "copied_back", "", &text, json!({"from": name, "path": lossy(rel), "to": lossy(&to), "date": date_words(st.mtime_ns / 1_000_000_000)}))?;
+        let got = super::reindex::came_back(conn, &self.config, &root, &to);
+        let _heard = super::reindex::heard(conn, "copy back", &to, got);
         let _ = verify::DAY;
         Ok(text)
     }

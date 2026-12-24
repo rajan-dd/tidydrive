@@ -343,10 +343,69 @@ pub(super) struct Maker<'a> {
     /// MUST 1, file 15 G), with its path now. Folders are then made only below it, from this
     /// open folder: it, and every folder above it, are never made again.
     pub(super) top: Option<(Vec<u8>, Folder)>,
+    /// For a later job on an old copy: the folders below the copy's folder (as on the drive)
+    /// that its own list says it had. One it had and that is gone, or another one now, was
+    /// taken away by a person: it is never made again (backlog 19 a).
+    pub(super) had: Option<std::collections::HashSet<Vec<u8>>>,
 }
 
+/// Why a left-out file of such a folder gets no second name.
+pub(super) const TAKEN_AWAY: &str = "this folder of the copy was moved or removed since";
+
 impl Maker<'_> {
+    /// Whether a folder on the way from the copy's folder down to `path` was in the copy and
+    /// is not there any more as that very folder: the copy's record names it (its device and
+    /// inode), or, where nothing was written down (copies made before 3a), its list has a file
+    /// that arrived at or below it.
+    pub(super) fn taken_away(&self, path: &[u8]) -> Result<bool> {
+        let (Some(had), Some((top, open))) = (&self.had, &self.top) else {
+            return Ok(false);
+        };
+        if !crate::paths::within(path, top) {
+            return Ok(false);
+        }
+        let mut at = Some(open.open_self().map_err(|e| anyhow!("{e}"))?);
+        let (mut so_far, mut below) = (top.clone(), Vec::new());
+        for name in split_all(&path[top.len()..]) {
+            so_far = crate::paths::join(&so_far, &name);
+            below = crate::paths::join(&below, &name);
+            let made: Option<(Option<i64>, Option<i64>)> = self
+                .conn
+                .prepare_cached("SELECT dev,ino FROM drive_copy_folders WHERE copy=?1 AND path=?2")?
+                .query_row(params![self.job, so_far], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            at = match &at {
+                None => None,
+                Some(f) => match f.open(&name) {
+                    Ok(next) => Some(next),
+                    Err(rustix::io::Errno::NOENT) => None,
+                    // A file or a link has its name now: what was there is gone.
+                    Err(rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {
+                        return Ok(true);
+                    }
+                    Err(e) => return Err(anyhow!("cannot open the folder {}: {e}", lossy(&name))),
+                },
+            };
+            let gone = match (&made, &at) {
+                (None, None) => had.contains(&below),
+                (Some(_), None) => true,
+                (Some((Some(dev), Some(ino))), Some(f)) => {
+                    let st = f.stat_self().map_err(|e| anyhow!("{e}"))?;
+                    (st.dev, st.ino) != (*dev, *ino)
+                }
+                (_, Some(_)) => false,
+            };
+            if gone {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) fn folder(&self, path: &[u8]) -> Result<Folder> {
+        if self.taken_away(path)? {
+            return refuse(TAKEN_AWAY);
+        }
         let (mut at, mut so_far, rest) = match &self.top {
             Some((top, open)) => {
                 if !crate::paths::within(path, top) {

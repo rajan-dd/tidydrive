@@ -214,6 +214,9 @@ pub struct Thing {
     /// A file's size and modified time when the Plan was made.
     pub size: Option<i64>,
     pub mtime_ns: Option<i64>,
+    /// What a folder on a drive held, in a Plan that takes the folder itself (ruling CQ 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<super::held_drive::HeldOnDrive>,
 }
 
 impl Thing {
@@ -232,6 +235,7 @@ impl Thing {
             ino: facts.ino,
             size: (!folder).then_some(facts.size),
             mtime_ns: (!folder).then_some(facts.mtime_ns),
+            held: None,
         })
     }
 

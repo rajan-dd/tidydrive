@@ -439,3 +439,123 @@ pub fn picture(conn: &Connection) -> String {
     }
     out
 }
+
+/// `picture`, and every row of the index as it is now: each file and folder by its path with
+/// what the walk wrote of it, what was skipped where, and what each copy of a finding is.
+pub fn all(conn: &Connection) -> String {
+    let done: i64 = conn
+        .query_row(
+            "SELECT max(generation) FROM runs WHERE state='done'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut paths = tidydrive::db::Paths::default();
+    let mut lines = BTreeSet::new();
+    let mut stmt = conn
+        .prepare("SELECT dir_id,name,size,mtime_ns,ctime_ns,ino,nlink,status,generation>=?1,hex(coalesce(full_hash,x'')) FROM files")
+        .unwrap();
+    let mut rows = stmt.query([done]).unwrap();
+    while let Some(r) = rows.next().unwrap() {
+        let name: Vec<u8> = r.get(1).unwrap();
+        let path = paths.bytes(conn, r.get(0).unwrap(), Some(&name)).unwrap();
+        let now: bool = r.get(8).unwrap();
+        let status: String = r.get(7).unwrap();
+        if !now || status == "gone" {
+            lines.insert(format!("file {} not there", hex::encode(path)));
+            continue;
+        }
+        lines.insert(format!(
+            "file {} {} {} {} {} {} {status} {}",
+            hex::encode(path),
+            r.get::<_, i64>(2).unwrap(),
+            r.get::<_, i64>(3).unwrap(),
+            r.get::<_, i64>(4).unwrap(),
+            r.get::<_, i64>(5).unwrap(),
+            r.get::<_, i64>(6).unwrap(),
+            r.get::<_, String>(9).unwrap(),
+        ));
+    }
+    let mut stmt = conn
+        .prepare("SELECT id,walked,listed_whole,generation>=?1,hex(coalesce(fingerprint,x'')),total_size,file_count FROM dirs")
+        .unwrap();
+    let mut rows = stmt.query([done]).unwrap();
+    while let Some(r) = rows.next().unwrap() {
+        let path = paths.bytes(conn, r.get(0).unwrap(), None).unwrap();
+        if !r.get::<_, bool>(3).unwrap() {
+            lines.insert(format!("folder {} not there", hex::encode(path)));
+            continue;
+        }
+        lines.insert(format!(
+            "folder {} {} {} {} {} {}",
+            hex::encode(path),
+            r.get::<_, i64>(1).unwrap(),
+            r.get::<_, i64>(2).unwrap(),
+            r.get::<_, String>(4).unwrap(),
+            r.get::<_, i64>(5).unwrap(),
+            r.get::<_, i64>(6).unwrap(),
+        ));
+    }
+    let mut stmt = conn
+        .prepare("SELECT dir_id,name,reason,generation>=?1 FROM skipped")
+        .unwrap();
+    let mut rows = stmt.query([done]).unwrap();
+    while let Some(r) = rows.next().unwrap() {
+        let name: Vec<u8> = r.get(1).unwrap();
+        let path = paths.bytes(conn, r.get(0).unwrap(), Some(&name)).unwrap();
+        lines.insert(format!(
+            "skipped {} {} {}",
+            hex::encode(path),
+            r.get::<_, String>(2).unwrap(),
+            r.get::<_, bool>(3).unwrap()
+        ));
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT f.dir_id,f.name,m.role,m.keeper,m.inside,g.confidence,g.rule,g.guard,hex(g.key_hash)
+               FROM group_members m JOIN groups g ON g.id=m.group_id AND g.kind='file'
+               JOIN files f ON f.id=m.item_id",
+        )
+        .unwrap();
+    let mut rows = stmt.query([]).unwrap();
+    while let Some(r) = rows.next().unwrap() {
+        let name: Vec<u8> = r.get(1).unwrap();
+        let path = paths.bytes(conn, r.get(0).unwrap(), Some(&name)).unwrap();
+        lines.insert(format!(
+            "copy {} {} {} {} {} {} {} {}",
+            hex::encode(path),
+            r.get::<_, String>(2).unwrap(),
+            r.get::<_, i64>(3).unwrap(),
+            r.get::<_, i64>(4).unwrap(),
+            r.get::<_, String>(5).unwrap(),
+            r.get::<_, String>(6).unwrap(),
+            r.get::<_, String>(7).unwrap(),
+            r.get::<_, String>(8).unwrap(),
+        ));
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.item_id,m.role,m.keeper,g.confidence,g.rule,hex(g.key_hash)
+               FROM group_members m JOIN groups g ON g.id=m.group_id AND g.kind='folder'",
+        )
+        .unwrap();
+    let mut rows = stmt.query([]).unwrap();
+    while let Some(r) = rows.next().unwrap() {
+        let path = paths.bytes(conn, r.get(0).unwrap(), None).unwrap();
+        lines.insert(format!(
+            "folder copy {} {} {} {} {} {}",
+            hex::encode(path),
+            r.get::<_, String>(1).unwrap(),
+            r.get::<_, i64>(2).unwrap(),
+            r.get::<_, String>(3).unwrap(),
+            r.get::<_, String>(4).unwrap(),
+            r.get::<_, String>(5).unwrap(),
+        ));
+    }
+    let mut out = picture(conn);
+    for line in lines {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}

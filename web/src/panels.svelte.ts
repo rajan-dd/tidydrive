@@ -127,7 +127,7 @@ export class Panels {
   }
 
   private was(s: Side): Was {
-    return { place: s.place, dir: s.dir, rel: s.rel, bin: s.bin, find: s.current && s.place === "archive" ? `${s.current.kind[0]}${s.current.id}` : "" };
+    return { place: s.place, dir: s.dir, rel: s.rel, bin: s.bin, find: s.current && s.place === "archive" ? `${s.current.kind === "file" ? "f" : "d"}${s.current.id}` : "" };
   }
 
   /** An Archive folder. */

@@ -17,8 +17,9 @@ mod seen_by;
 mod source;
 
 pub use file::clean_left_parts;
+pub use link::why_of_many;
 pub use lists::list_path;
-pub use old::{names_still, start_old_names};
+pub use old::{may_show_later, names_still, start_old_names};
 pub use pick::Pick;
 pub use plan::{CopyAsk, Into, MOST_NEW, counting_now, plan_copy, start_copy, stop_counting};
 pub use run::run_copy;

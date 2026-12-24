@@ -518,9 +518,13 @@ impl Engine {
                     }
                 };
                 let path = t.path_bytes();
-                if let MovedIn::Stays(why) =
-                    nb.move_in(top, &path, self.now(), fps.get(&i).map(String::as_str))?
-                {
+                if let MovedIn::Stays(why) = nb.move_in(
+                    top,
+                    &path,
+                    self.now(),
+                    fps.get(&i).map(String::as_str),
+                    None,
+                )? {
                     let why = format!("{} stayed where it was: {why}.", t.shown);
                     self.files_journal().add(
                         job.id,

@@ -4,7 +4,7 @@
 //! plugged in. A job of its own (a row of `drive_copies` with `names_of` set), with progress,
 //! Stop and one History line, and the same record of names as a copy makes (for Undo, F10).
 
-use super::file::{Maker, clean_parts};
+use super::file::{Maker, TAKEN_AWAY, clean_parts};
 use super::landing::Landing;
 use super::link::{Linked, Linker};
 use super::lists::{Lists, archive_paths_for, list_path, write_left_out, write_linked};
@@ -26,6 +26,76 @@ fn left_out(conn: &Connection, old: i64, own: i64) -> Result<Vec<Left>> {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })?
         .collect::<Result<_, _>>()?)
+}
+
+fn parent_of(path: &[u8]) -> &[u8] {
+    path.iter()
+        .rposition(|b| *b == b'/')
+        .map_or(&b""[..], |cut| &path[..cut])
+}
+
+/// The folders copy `old` had below its own, as on the drive: every folder above a file that
+/// arrived, copied or as a second name (backlog 19 a).
+fn folders_had(
+    conn: &Connection,
+    old: i64,
+    own: i64,
+) -> Result<std::collections::HashSet<Vec<u8>>> {
+    let mut stmt = conn.prepare(
+        "SELECT rel FROM drive_files WHERE scan=?2 AND (state='copied'
+            OR n IN (SELECT n FROM drive_copy_links WHERE copy=?1 AND state='linked'))",
+    )?;
+    let mut rows = stmt.query(params![old, own])?;
+    let mut out = std::collections::HashSet::new();
+    while let Some(r) = rows.next()? {
+        let rel: Vec<u8> = r.get(0)?;
+        let mut at = parent_of(&rel);
+        while !at.is_empty() && out.insert(at.to_vec()) {
+            at = parent_of(at);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether copy `old` can still show left-out files as second names: it is a finished copy
+/// with such files on its list, and a folder it made or was copied into is there. Its record is
+/// then kept, however old it is (backlog 19 b).
+pub fn may_show_later(conn: &Connection, config: &crate::config::Config, old: i64) -> Result<bool> {
+    let left: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM drive_copies c JOIN drive_files f ON f.scan=c.own_scan
+            WHERE c.id=?1 AND c.names_of IS NULL AND c.state IN ('done','stopped','failed')
+              AND f.state='have' AND f.hash IS NOT NULL AND f.archive IS NOT NULL AND f.size>0
+              AND f.n NOT IN (SELECT n FROM drive_copy_links WHERE copy=?1 AND state='linked'))",
+        [old],
+        |r| r.get(0),
+    )?;
+    if !left {
+        return Ok(false);
+    }
+    let Ok(root) = Folder::open_path(&config.root.path) else {
+        // Not known now: nothing is forgotten on a guess.
+        return Ok(true);
+    };
+    let (target, dir): (Vec<u8>, Option<i64>) = conn.query_row(
+        "SELECT target,target_dir FROM drive_copies WHERE id=?1",
+        [old],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let mut places = vec![target.clone()];
+    if let Some(dir) = dir {
+        places.push(db::Paths::default().bytes(conn, dir, None)?);
+    }
+    let made: Vec<Vec<u8>> = conn
+        .prepare("SELECT path FROM drive_copy_folders WHERE copy=?1 ORDER BY length(path)")?
+        .query_map([old], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    // The folders above its own ("Drives", and the drive's) hold other copies too: that they are
+    // there says nothing of this one.
+    let above = |p: &[u8]| p != target && crate::paths::at_or_below(&target, p);
+    places.extend(made.into_iter().filter(|p| !above(p)));
+    Ok(places
+        .iter()
+        .any(|p| !p.is_empty() && root.open_names(&split_all(p)).is_ok()))
 }
 
 /// Said when the folder of an old copy is gone (planning AG MUST 1).
@@ -179,19 +249,20 @@ fn holds_a_copied_file(
             continue;
         }
         let dir_path = crate::paths::join(now, &above.join(&b'/'));
-        let Some(dir_id) = db::dir_at(conn, root_id, &dir_path)? else {
-            continue;
-        };
-        let row: Option<(Option<Vec<u8>>, i64, i64, i64)> = conn
-            .query_row(
-                "SELECT full_hash,size,dev,ino FROM files WHERE dir_id=?1 AND name=?2 AND status='ok'",
-                params![dir_id, name],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()?;
-        let Some((full, isize, dev, ino)) = row else {
-            continue;
-        };
+        let row: Option<(Option<Vec<u8>>, i64, i64, i64)> =
+            match db::dir_at(conn, root_id, &dir_path)? {
+                Some(dir_id) => conn
+                    .query_row(
+                        "SELECT full_hash,size,dev,ino FROM files
+                          WHERE dir_id=?1 AND name=?2 AND status IN ('ok','added')",
+                        params![dir_id, name],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()?,
+                None => None,
+            };
+        // Not in the index yet (copied a moment ago): the file is read.
+        let (full, isize, dev, ino) = row.unwrap_or((None, *size, st.dev, st.ino));
         if isize != *size || (dev, ino) != (st.dev, st.ino) {
             continue;
         }
@@ -320,6 +391,7 @@ pub(super) fn run_names(
         "UPDATE drive_copies SET state='running', started=coalesce(started,?2) WHERE id=?1",
         params![id, db::now()],
     )?;
+    crate::safe::reindex::want(conn, &[(&target, true)])?;
     let result = names_steps(conn, engine, gate, id, old);
     if let Ok(root) = engine.root()
         && let Err(e) = clean_parts(conn, &root, id, &target)
@@ -410,6 +482,7 @@ fn names_steps(
         job: old,
         root: &root,
         top: top.map(|f| (target.clone(), f)),
+        had: Some(folders_had(conn, old, own)?),
     };
     let read_before: i64 = conn.query_row(
         "SELECT proof_bytes FROM drive_copies WHERE id=?1",
@@ -444,12 +517,22 @@ fn names_steps(
             Some((reason, _)) => {
                 linker.left(*n, &path, &reason)?;
             }
+            None if maker.taken_away(parent_of(&path))? => {
+                linker.left(*n, &path, TAKEN_AWAY)?;
+            }
             None => match linker.link(&maker, &target, *n, rel, *size, hash, found) {
                 Ok(Linked::Made | Linked::Left) => {}
                 Err(e) if e.is::<Stopped>() => return Err(e),
                 Err(e) if e.is::<StopAsked>() => {
                     watch.flush();
                     return Ok(None);
+                }
+                // Taken away while its files were read.
+                Err(e)
+                    if e.downcast_ref::<Refusal>()
+                        .is_some_and(|r| r.text == TAKEN_AWAY) =>
+                {
+                    linker.left(*n, &path, TAKEN_AWAY)?;
                 }
                 Err(e) => {
                     linker.left(*n, &path, &format!("no second name could be made ({e})"))?;

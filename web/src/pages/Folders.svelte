@@ -174,7 +174,8 @@
     alive = false;
   });
 
-  async function readFolder(id: number) {
+  /** `keep`: as many pages as are on show (Show more), so that nothing in the list goes away. */
+  async function readFolder(id: number, keep = false) {
     // The contents first, the proof as soon as it is here: neither waits for the other.
     const proofCame = get<Proof>(`/api/tree/${id}/proof`, true).then(
       (p) => {
@@ -185,10 +186,15 @@
       },
     );
     try {
-      const r = await get<TreeRows>(`/api/tree/${id}/rows`, true);
+      let r = await get<TreeRows>(`/api/tree/${id}/rows`, true);
+      const all = [...r.rows];
+      while (keep && r.page < (rows?.page ?? 0) && r.page + 1 < r.pages) {
+        r = await get<TreeRows>(`/api/tree/${id}/rows?page=${r.page + 1}`, true);
+        all.push(...r.rows);
+      }
       if (!alive || (currentId !== null && id !== currentId)) return;
       rows = r;
-      shownRows = r.rows;
+      shownRows = all;
       problem = "";
     } catch (e) {
       if (alive) problem = problemText(e);
@@ -207,11 +213,18 @@
   async function again(changed: number[] = []) {
     const ids = [...new Set([rootId ?? 0, ...open, ...(currentId !== null ? [currentId] : [])])];
     await Promise.all(ids.map((id) => load(id)));
-    if (currentId !== null) await readFolder(currentId);
+    if (currentId !== null) await readFolder(currentId, true);
     lit = new Set(changed);
     setTimeout(() => (lit = new Set()), 2600);
     for (const id of changed) light(`[data-node="${id}"]`);
   }
+
+  // A scan or the check of the changed folders ended: the marks can be other ones now.
+  $effect(() => {
+    const marks = () => void again();
+    window.addEventListener("td:marks", marks);
+    return () => window.removeEventListener("td:marks", marks);
+  });
 
   function go(id: number) {
     location.hash = `#/folders/${id}`;
@@ -862,7 +875,9 @@
    *  is itself in the Safe Bin everything shows. */
   const listSplit = $derived(splitRows(shownRows, hideBin && !onDrive, cur?.roll.mark === "binned"));
   const onlyRows = $derived(listSplit.shown.filter((r) => r.kind === "file" && r.state === "only"));
-  const otherFiles = $derived(listSplit.shown.filter((r) => r.kind === "file" && r.state !== "only"));
+  const otherFiles = $derived(listSplit.shown.filter((r) => r.kind === "file" && r.state !== "only" && r.state !== "unchecked"));
+  /** New or changed, and not read yet: nothing is said of copies of them. */
+  const newFiles = $derived(listSplit.shown.filter((r) => r.kind === "file" && r.state === "unchecked"));
   const folderRows = $derived(listSplit.shown.filter((r): r is TreeNode & { kind: "folder" } => r.kind === "folder"));
   const listHidden = $derived(hiddenWords(listSplit.folders, listSplit.files));
   const treeHidden = $derived(hiddenWords(tree.hidden.length, 0));
@@ -1075,6 +1090,21 @@
   file is also in a Main folder. Half-filled: partly a copy. A shield with a 1: only here. Dashed means TidyDrive only suggests it.
   Nothing moves without a Plan.
 </p>
+
+{#snippet plainFiles(files: typeof otherFiles)}
+  {#each files as f (f.id)}
+    {@const fr = f as TreeFile}
+    {@const t = tickBox("archive", hereKey === null ? null : archiveKey(hereKey, fr.name), { kind: "file", id: fr.id, name: fr.name })}
+    <div class={["row q", cutId("file", fr.id) && "cut", file?.id === fr.id && "sel", fr.state === "binned" && "gone", t.st !== "none" && "ticked"]} role="button" data-row tabindex="0" onclick={() => (file = fr)} onkeydown={(e) => rowKey(e, () => (file = fr), t.go)} {@attach menuOn(() => menuFor(archiveTarget("file", fr.id, fr.name)))} {@attach dragFrom(() => dragFor(archiveTarget("file", fr.id, fr.name)))}>
+      <input class="tick" type="checkbox" {@attach tri(t.now)} aria-label={`Tick ${fr.name}`} onclick={(e) => { e.stopPropagation(); t.go(); }} />
+      <span class="fi"><Icon name="file" /></span>
+      <span class="n">{fr.name}{#if fr.secondName}<span class="sn" title="Second name: the same file is also in another folder" aria-label="second name"><Icon name="link" /></span>{/if}</span>
+      <span class="w">{fileWords(fr)}</span>
+      <span class="g">{dateWords(fr.modified)}</span>
+      <span class="g sz">{size(fr.size)}</span>
+    </div>
+  {/each}
+{/snippet}
 
 {#snippet shareTool()}
   <ShareCopyButton copy={shareCopy} />
@@ -1344,7 +1374,7 @@
       {:else if r.mark === "unchecked"}
         <div class="ban grey">
           <span class="big"><Mark name="unchecked" /></span>
-          <div><h2>{plural(r.unchecked, "file was", "files were")} not checked yet</h2><p>No move is offered here until the next scan has read {r.unchecked === 1 ? "it" : "them"}.</p></div>
+          <div><h2>{plural(r.unchecked, "file was", "files were")} not checked yet</h2><p>TidyDrive checks {r.unchecked === 1 ? "it" : "them"} in the background, usually within a few minutes. No move is offered here until then.</p></div>
         </div>
       {:else if r.mark === "copies" && proof}
         <div class="ban grey">
@@ -1387,18 +1417,11 @@
         {/if}
         {#if otherFiles.length}
           {#if onlyRows.length}<div class="sec"><Mark name="whole" small />Also kept elsewhere · {plural(otherFiles.length, "file", "files")}</div>{/if}
-          {#each otherFiles as f (f.id)}
-            {@const fr = f as TreeFile}
-            {@const t = tickBox("archive", hereKey === null ? null : archiveKey(hereKey, fr.name), { kind: "file", id: fr.id, name: fr.name })}
-            <div class={["row q", cutId("file", fr.id) && "cut", file?.id === fr.id && "sel", fr.state === "binned" && "gone", t.st !== "none" && "ticked"]} role="button" data-row tabindex="0" onclick={() => (file = fr)} onkeydown={(e) => rowKey(e, () => (file = fr), t.go)} {@attach menuOn(() => menuFor(archiveTarget("file", fr.id, fr.name)))} {@attach dragFrom(() => dragFor(archiveTarget("file", fr.id, fr.name)))}>
-              <input class="tick" type="checkbox" {@attach tri(t.now)} aria-label={`Tick ${fr.name}`} onclick={(e) => { e.stopPropagation(); t.go(); }} />
-              <span class="fi"><Icon name="file" /></span>
-              <span class="n">{fr.name}{#if fr.secondName}<span class="sn" title="Second name: the same file is also in another folder" aria-label="second name"><Icon name="link" /></span>{/if}</span>
-              <span class="w">{fileWords(fr)}</span>
-              <span class="g">{dateWords(fr.modified)}</span>
-              <span class="g sz">{size(fr.size)}</span>
-            </div>
-          {/each}
+          {@render plainFiles(otherFiles)}
+        {/if}
+        {#if newFiles.length}
+          {#if onlyRows.length || otherFiles.length}<div class="sec"><Mark name="unchecked" small />Not checked yet · {plural(newFiles.length, "file", "files")}</div>{/if}
+          {@render plainFiles(newFiles)}
         {/if}
         {#if rows && rows.page + 1 < rows.pages}
           <button class="show-more" onclick={more}><Icon name="next" />Show more · {count(rows.total - shownRows.length)} left</button>

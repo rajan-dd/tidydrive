@@ -317,7 +317,7 @@ impl Engine {
         let folder = plan.action == Action::NewFolder;
         let path = join(&to.path, &name);
         if archive {
-            reindex::want_scan(conn)?;
+            reindex::want(conn, &[(&to.path, false)])?;
         }
         rec.doing(
             json!({"to": hex::encode(&path), "kind": if folder { "folder" } else { "file" }}),
@@ -394,9 +394,10 @@ impl Engine {
         let above = parent(&thing.path).to_vec();
         let to = join(&above, &new);
         if thing.place == Place::Archive {
-            reindex::want_scan(conn)?;
+            reindex::want(conn, &[(&above, false)])?;
         }
         rec.doing(step_of(&thing.path, &to, &tc.stat))?;
+        let hidden = self.hide_first(conn, &thing.place, &thing.path, &to)?;
         disk::rename_new_known(
             &tc.parent,
             &tc.name,
@@ -406,6 +407,8 @@ impl Engine {
             (tc.stat.dev, tc.stat.ino),
         )
         .map_err(|e| {
+            let still = tc.parent.holds(&tc.name, (tc.stat.dev, tc.stat.ino));
+            reindex::hide_undone(conn, hidden, still);
             refused(format!(
                 "{} could not be renamed: {}.",
                 quoted(&tc.name),
@@ -521,7 +524,8 @@ impl Engine {
             chosen.push(name);
         }
         if to.place == Place::Archive {
-            reindex::want_scan(conn)?;
+            reindex::want_parents(conn, found.things.iter().map(|t| t.path.as_slice()))?;
+            reindex::want(conn, &[(&to.path, false)])?;
         }
         let mut numbered: Vec<String> = Vec::new();
         let mut stopped: Option<String> = None;
@@ -530,6 +534,7 @@ impl Engine {
             let at = join(&to.path, &name);
             crate::safe::failpoint::slow("files_next_thing");
             rec.doing(step_of(&thing.path, &at, &tc.stat))?;
+            let hidden = self.hide_first(conn, &thing.place, &thing.path, &at)?;
             let before = just_before(tc);
             if let Err(e) = disk::rename_new_known(
                 &tc.parent,
@@ -539,6 +544,8 @@ impl Engine {
                 "files_move",
                 (tc.stat.dev, tc.stat.ino),
             ) {
+                let still = tc.parent.holds(&tc.name, (tc.stat.dev, tc.stat.ino));
+                reindex::hide_undone(conn, hidden, still);
                 stopped = Some(format!(
                     "{} could not be moved: {}",
                     said(&thing.path),
@@ -617,12 +624,46 @@ impl Engine {
         before: Option<&Stat>,
         ctime_ns: Option<i64>,
     ) -> Result<()> {
+        match self.record_rename(conn, from, to, before, ctime_ns)? {
+            None => Ok(()),
+            Some(e) => Err(e),
+        }
+    }
+
+    /// `follows`, for a job that goes on: the line beside the Safe Bin is written first and
+    /// always, whatever the index answers; an error is only that line's. An index that could not
+    /// be edited is a doubt, written down (`reindex::heard`) and handed back, never a lost record
+    /// (ruling CQ 5).
+    pub(super) fn record_rename(
+        &self,
+        conn: &Connection,
+        from: &[u8],
+        to: &[u8],
+        before: Option<&Stat>,
+        ctime_ns: Option<i64>,
+    ) -> Result<Option<anyhow::Error>> {
+        let noted = self.note_rename(from, to);
         let got = reindex::renamed(conn, &self.config, from, to, before, ctime_ns);
-        reindex::heard(conn, "rename or move", to, got)?;
-        self.note_rename(from, to).map_err(|e| {
+        let heard = reindex::heard(conn, "rename or move", to, got);
+        noted.map_err(|e| {
             tracing::error!(problem = %format!("{e:#}"), "a rename could not be written beside the Safe Bin");
             refused("the rename could not be written beside the Safe Bin")
-        })
+        })?;
+        Ok(heard.err())
+    }
+
+    /// `reindex::hide_first` for a thing of any place: hidden folders are the Archive's.
+    pub(super) fn hide_first(
+        &self,
+        conn: &Connection,
+        place: &Place,
+        from: &[u8],
+        to: &[u8],
+    ) -> Result<reindex::HiddenFirst> {
+        match place {
+            Place::Archive => reindex::hide_first(conn, &self.config, from, to),
+            _ => Ok(Default::default()),
+        }
     }
 
     /// `follows` for a thing of any place: on a drive nothing of the Archive follows; the drive

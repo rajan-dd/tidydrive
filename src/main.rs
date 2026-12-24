@@ -190,6 +190,11 @@ fn serve(config: Config) -> Result<()> {
         })
         .await;
         let _ = tokio::task::spawn_blocking(move || thread.join()).await;
+        if let Err(e) =
+            db::open(&config.db_path()).and_then(|conn| scan::owed::at_stop(&conn, &config))
+        {
+            tracing::warn!(problem = %e, "the clean stop could not be written down");
+        }
         Ok(())
     })
 }

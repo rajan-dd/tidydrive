@@ -28,6 +28,10 @@ pub struct Line {
     pub detail: Value,
     pub prev: String,
     pub hash: String,
+    /// Which programs wrote it: 1 for those that write down what each action changed; older ones
+    /// leave it out (and pass over it when they read). Not in the hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<u32>,
 }
 
 fn line_hash(l: &Line) -> String {
@@ -96,6 +100,7 @@ impl History {
             detail,
             prev,
             hash: String::new(),
+            by: Some(1),
         };
         line.hash = line_hash(&line);
         let mut bytes = serde_json::to_vec(&line)?;
@@ -108,6 +113,30 @@ impl History {
             let _ = insert(conn, &line);
         }
         Ok(line)
+    }
+
+    /// The number of the last line, and whether an older program wrote one after line `seen`.
+    pub fn older_after(&self, seen: i64) -> Result<(i64, bool)> {
+        let text = match std::fs::read(&self.path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, false)),
+            Err(e) => return Err(e.into()),
+        };
+        let mut last = 0;
+        for raw in text.rsplit(|b| *b == b'\n').filter(|raw| !raw.is_empty()) {
+            // A line that cannot be read is told of by the check of the whole History.
+            let Ok(line) = serde_json::from_slice::<Line>(raw) else {
+                continue;
+            };
+            last = last.max(line.seq);
+            if line.seq <= seen {
+                break;
+            }
+            if line.by.is_none() {
+                return Ok((last, true));
+            }
+        }
+        Ok((last, false))
     }
 
     /// Every line in the file, and what is wrong with the chain.
@@ -253,6 +282,7 @@ pub fn page(conn: &Connection, before: Option<i64>, limit: i64) -> Result<Vec<Li
             detail: serde_json::from_str(&detail).unwrap_or(Value::Null),
             prev: r.get(7)?,
             hash: r.get(8)?,
+            by: None,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)

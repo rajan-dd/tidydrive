@@ -9,7 +9,7 @@
 
 use super::plan::{Plan, RefWire, Thing};
 use super::refs::resolve_for;
-use super::{Action, NewJob, State, load};
+use super::{Action, NewJob, State, held_drive, load};
 use crate::drives::bin::{self, MovedIn};
 use crate::drives::change;
 use crate::places::{self, Ctx, Place, Ref};
@@ -151,21 +151,27 @@ impl Engine {
         };
         let found = resolve_for(&cx, Action::Delete, &refs, None)?;
         let mut things = Vec::new();
-        let (mut files, mut bytes, mut folders, mut whole) = (0i64, 0i64, 0i64, true);
-        let mut counted = 0usize;
+        let (mut files, mut bytes, mut folders) = (0i64, 0i64, 0i64);
         let mut items = Vec::new();
         for (w, open) in wires.iter().zip(&found.things) {
             if !open.writable {
                 return Err(refused(change::ALLOW_FIRST));
             }
-            let t = Thing::of(w, open)?;
+            let mut t = Thing::of(w, open)?;
             let (f, b) = match &open.thing {
                 places::Thing::File(v) => (1, v.facts.size),
                 places::Thing::Folder(dir) => {
                     folders += 1;
-                    let (f, b, w) = count_below(dir, open.dev, &mut counted);
-                    whole &= w;
-                    (f, b)
+                    // The run takes the folder only while it holds just this (ruling CQ 3).
+                    let found = held_drive::look(dir, open.dev, open.fs_kind);
+                    if !found.whole {
+                        return Err(refused(format!(
+                            "Not all of what is in {} can be looked at, so it cannot go to the Safe Bin as a whole. Nothing was changed.",
+                            open.shown
+                        )));
+                    }
+                    t.held = Some(found.held);
+                    (found.files, found.bytes)
                 }
             };
             files += f;
@@ -190,9 +196,8 @@ impl Engine {
         } else {
             count(things.len() as i64, "thing", "things")
         };
-        let at_least = if whole { "" } else { "at least " };
         let text = format!(
-            "{what} ({at_least}{}, {}) can go to this drive's Safe Bin, kept until you delete it.",
+            "{what} ({}, {}) can go to this drive's Safe Bin, kept until you delete it.",
             count(files, "file", "files"),
             size_words(bytes)
         );
@@ -219,7 +224,7 @@ impl Engine {
             lines: notes.clone(),
             files,
             bytes,
-            counting: !whole,
+            counting: false,
             problem: String::new(),
             left_out: Vec::new(),
             undo_of: None,
@@ -435,7 +440,20 @@ impl Engine {
                 }
             };
             let mut line = json!({"bin_done": i});
-            match nb.move_in(top, &path, self.now(), None)? {
+            // A folder goes only as the Plan showed it: looked at before it is read and once more
+            // just before it moves (ruling CQ 3).
+            let as_planned = |parent: &crate::safe::disk::Folder, name: &[u8]| {
+                held_drive::why_it_stays(
+                    t.held.as_ref(),
+                    parent,
+                    name,
+                    top.dev(),
+                    top.part.fs_kind,
+                    &t.shown,
+                )
+            };
+            let check: Option<&bin::FolderCheck> = if t.folder { Some(&as_planned) } else { None };
+            match nb.move_in(top, &path, self.now(), None, check)? {
                 MovedIn::Moved { files, bytes } => {
                     moved_files += files;
                     moved_bytes += bytes;
@@ -480,9 +498,13 @@ impl Engine {
         );
         if !stays.is_empty() {
             text.push_str(&format!(
-                " {} stayed.",
-                count(stays.len() as i64, "thing", "things")
+                " {} stayed: {}",
+                count(stays.len() as i64, "thing", "things"),
+                stays.iter().take(3).cloned().collect::<Vec<_>>().join(" ")
             ));
+            if stays.len() > 3 {
+                text.push_str(&format!(" And {} more.", stays.len() - 3));
+            }
         }
         // Written once, keyed by the job (planning P5-2; code review round 1 MUST 4): a line
         // written before a stop of the program is used again at the next start.

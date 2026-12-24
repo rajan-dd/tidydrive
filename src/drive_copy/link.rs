@@ -42,6 +42,8 @@ enum Why {
 
 const XDEV: &str = "the Archive's file is on another part of the Archive (another dataset), where a second name cannot reach";
 
+const WRONG_CONTENT: &str = "the Archive's file does not hold this content";
+
 const NO_FILE: &str =
     "the Archive has no file with this content that a second name could be made of";
 
@@ -59,6 +61,29 @@ impl Why {
             }
         }
     }
+}
+
+/// A reason of one file, said of many: "312 not shown: their Archive file is in the Safe Bin".
+/// A reason that names its own case (an error) keeps its words.
+pub fn why_of_many(why: &str) -> String {
+    let many = if why == Why::SafeBin.words() {
+        "their Archive file is in the Safe Bin"
+    } else if why == Why::LeftAlone.words() {
+        "their Archive file is left alone"
+    } else if why == Why::NotYours.words() {
+        "their Archive file is outside your folders"
+    } else if why == NO_FILE {
+        "the Archive has no such file now. Copy the drive again to be sure"
+    } else if why == WRONG_CONTENT {
+        "their Archive file holds something else now. Copy the drive again to be sure"
+    } else if why == XDEV {
+        "their Archive file is on another part of the Archive"
+    } else if why == super::file::TAKEN_AWAY {
+        "their folder of the copy was moved or removed since"
+    } else {
+        why
+    };
+    many.to_string()
 }
 
 /// One Archive file that may be named, as its index row has it, or as this copy wrote down the
@@ -202,11 +227,14 @@ impl<'a> Linker<'a> {
         hash: &[u8],
         found: &[u8],
     ) -> Result<(Vec<Candidate>, Option<Why>)> {
-        let rows: Vec<(i64, Vec<u8>, i64, i64, i64, i64, i64)> = self
+        // A file that went to the Safe Bin and whose place is listed since has a 'gone' row: it
+        // is no candidate, and still the reason to say.
+        let rows: Vec<(i64, Vec<u8>, i64, i64, i64, i64, i64, bool)> = self
             .conn
             .prepare_cached(
-                "SELECT dir_id,name,dev,ino,size,mtime_ns,ctime_ns FROM files
-                  WHERE full_hash=?1 AND size=?2 AND status='ok' AND generation>=?3 ORDER BY id",
+                "SELECT dir_id,name,dev,ino,size,mtime_ns,ctime_ns,status='gone' FROM files
+                  WHERE full_hash=?1 AND size=?2
+                    AND ((status='ok' AND generation>=?3) OR status='gone') ORDER BY id",
             )?
             .query_map(params![hash, size, self.done], |r| {
                 Ok((
@@ -217,13 +245,20 @@ impl<'a> Linker<'a> {
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
+                    r.get(7)?,
                 ))
             })?
             .collect::<Result<_, _>>()?;
         let mut out = Vec::new();
         let mut not: Option<Why> = None;
-        for (dir, name, dev, ino, size, mtime_ns, ctime_ns) in rows {
+        for (dir, name, dev, ino, size, mtime_ns, ctime_ns, gone) in rows {
             let path = self.paths.bytes(self.conn, dir, Some(&name))?;
+            if gone {
+                if self.in_bin.contains(&path) {
+                    not = not.max(Some(Why::SafeBin));
+                }
+                continue;
+            }
             if let Some(why) = self.may_name(&path, hash) {
                 not = not.max(Some(why));
                 continue;
@@ -406,7 +441,7 @@ impl<'a> Linker<'a> {
             match proved::prove(self.conn, self.root, &c.path, self.gate, Some(self.watch))? {
                 Some(p) if p.stat.five_facts() == c.row.five_facts() && p.hash == hash => {}
                 Some(p) if p.stat.five_facts() == c.row.five_facts() => {
-                    why = "the Archive's file does not hold this content".into();
+                    why = WRONG_CONTENT.into();
                     continue;
                 }
                 _ => {

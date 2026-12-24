@@ -184,6 +184,16 @@ impl Folder {
         }
     }
 
+    /// Whether `name` is seen here as the very thing with this device and inode (a link is not
+    /// followed). False also when the disk does not answer.
+    pub fn holds(&self, name: &[u8], (dev, ino): (i64, i64)) -> bool {
+        // A test build can play the disk not answering (TIDYDRIVE_FAILSTEP=look_after:n).
+        !failpoint::fails("look_after")
+            && self
+                .stat(name)
+                .is_ok_and(|st| (st.dev, st.ino) == (dev, ino))
+    }
+
     pub fn names(&self) -> Result<Vec<Vec<u8>>, Errno> {
         let mut names = Vec::new();
         for entry in Dir::read_from(&self.fd)? {
@@ -290,7 +300,10 @@ pub fn rename_new(
         return Err(Errno::IO);
     }
     from_dir.sync()?;
-    to_dir.sync()
+    to_dir.sync()?;
+    #[cfg(feature = "testing")]
+    failpoint::hit(&format!("{step}_done"));
+    Ok(())
 }
 
 /// `rename_new` for a thing known by its device and inode (`want`). When the rename answers an
@@ -310,13 +323,7 @@ pub fn rename_new_known(
         Ok(()) => Ok(()),
         Err(Errno::EXIST) => Err(Errno::EXIST),
         Err(e) => {
-            let at = |dir: &Folder, name: &[u8]| {
-                dir.stat_maybe(name)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|st| (st.dev, st.ino) == want)
-            };
-            if at(to_dir, to) && !at(from_dir, from) {
+            if to_dir.holds(to, want) && !from_dir.holds(from, want) {
                 tracing::warn!(problem = %e, step, "a rename was done, but a folder sync after it failed");
                 Ok(())
             } else {

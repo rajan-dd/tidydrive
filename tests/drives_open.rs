@@ -82,6 +82,9 @@ fn old_drive_records_go_only_from_the_drives_page_and_never_a_noted_part_file() 
         ),
         &[("TIDYDRIVE_FAKE_MOUNT", drive.display().to_string())],
     );
+    // The first answer comes after the start's own clean-up of part-files: rows written before it
+    // could be taken for ones of the last run.
+    let owner = server.login();
     let conn = tidydrive::db::open(&config.db_path()).unwrap();
     let old = tidydrive::db::now() - 40 * 86_400;
     for (id, part) in [(901, None), (902, Some(b".tidydrive-part-d902-1".to_vec()))] {
@@ -100,7 +103,6 @@ fn old_drive_records_go_only_from_the_drives_page_and_never_a_noted_part_file() 
             .collect::<Result<_, _>>()
             .unwrap()
     };
-    let owner = server.login();
     let viewer = server.person(&owner, "Tara", "viewer", &[]);
     // Design review 2b #13: each person looks for themselves; a viewer is refused drives.
     for (cookie, code) in [(&owner, 200), (&viewer, 403)] {

@@ -150,9 +150,11 @@ impl<'a> Archive<'a> {
             |r| r.get(0),
         )?;
         let mut sizes: HashMap<i64, Vec<i64>> = HashMap::new();
+        // A file that is not checked yet ("added") counts too: equal is only said after a read.
         {
             let mut stmt = conn.prepare(
-                "SELECT id,size FROM files WHERE +status='ok' AND generation>=?1 AND size>0",
+                "SELECT id,size FROM files
+                  WHERE +status IN ('ok','added') AND generation>=?1 AND size>0",
             )?;
             let mut rows = stmt.query([done_gen])?;
             while let Some(r) = rows.next()? {
@@ -196,7 +198,7 @@ impl<'a> Archive<'a> {
             .conn
             .prepare_cached(
                 "SELECT dir_id,name,partial_hash,full_hash,mtime_ns,ctime_ns,ino FROM files
-                  WHERE id=?1 AND status='ok'",
+                  WHERE id=?1 AND status IN ('ok','added')",
             )?
             .query_row([id], |r| {
                 Ok(Row {
@@ -305,6 +307,12 @@ impl<'a> Archive<'a> {
                 }
             }
         }
+        // This job's own copies first: with one of them there is no need to look at every
+        // Archive file of the size (a drive that holds the same small files many times).
+        if let Some(at) = self.proved_one(root, look, full, gate)? {
+            return Ok(Some(at));
+        }
+        let mut look: Vec<(u8, Vec<u8>)> = Vec::new();
         let ids: Vec<i64> = match among {
             Some(a) => a.ids.clone(),
             None => self.sizes.get(&size).cloned().unwrap_or_default(),
@@ -333,7 +341,23 @@ impl<'a> Archive<'a> {
                 },
             };
             look.push((rank, at));
+            // Nothing beats a mark that says it: the rest need no look.
+            if rank == 0 {
+                break;
+            }
         }
+        self.proved_one(root, look, full, gate)
+    }
+
+    /// The first of these files, best first, that a read or a mark that holds proves to be
+    /// `full`; what another one held is written down.
+    fn proved_one(
+        &mut self,
+        root: &Folder,
+        mut look: Vec<(u8, Vec<u8>)>,
+        full: &[u8],
+        gate: &Gate,
+    ) -> Result<Option<Vec<u8>>> {
         look.sort_by_key(|(rank, _)| *rank);
         for (_, at) in look {
             let Some(proof) = proved::prove(self.conn, root, &at, gate, self.watch)? else {

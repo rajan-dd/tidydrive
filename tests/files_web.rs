@@ -1,6 +1,6 @@
 //! The routes of the file actions of Stage 3a (04 E, 06 tests 7 to 10): owner only in this
 //! version, against every role, table-driven; the page's two calls (Plan, then run) and Undo
-//! from History with `undo: {seq, can, why}`; and the settling scan 60 seconds after the last
+//! from History with `undo: {seq, can, why}`; and the pass 10 seconds after the last
 //! instant change of the Archive. Made-up names only (file 13).
 
 mod common;
@@ -175,15 +175,21 @@ fn the_file_actions_are_the_owners_and_undo_is_offered_in_history() {
             .all(|l| l.get("undo").is_none())
     );
 
-    // The settling scan: not at once, but 60 seconds after the last instant change.
+    // The pass over the changed folders: not at once, but 10 seconds after the last instant
+    // change, and it is no scan (backlog 18, ruling CO a).
+    let owed = || {
+        let conn = tidydrive::db::open(&config.db_path()).unwrap();
+        tidydrive::safe::reindex::scan_wanted(&conn).unwrap()
+    };
     std::thread::sleep(Duration::from_millis(1500));
-    assert_eq!(runs(&config), before, "no scan before the minute is over");
-    std::fs::write(&now_file, (t0 + 61).to_string()).unwrap();
+    assert!(owed(), "no pass before the ten seconds are over");
+    std::fs::write(&now_file, (t0 + 11).to_string()).unwrap();
     let end = Instant::now() + Duration::from_secs(30);
-    while runs(&config).1 <= before.1 {
-        assert!(Instant::now() < end, "the settling scan did not come");
+    while owed() {
+        assert!(Instant::now() < end, "the pass did not come");
         std::thread::sleep(Duration::from_millis(100));
     }
+    assert_eq!(runs(&config), before, "no scan for an own action");
     // Undo, then the line says so.
     let undo = server.post("/api/files/undo", &owner, &json!({"seq": seq}).to_string());
     assert_eq!(undo.code, 200, "{}", String::from_utf8_lossy(&undo.body));

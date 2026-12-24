@@ -393,8 +393,6 @@ fn a_part_file_left_on_a_drive_goes_at_the_next_mount() {
     };
     assert_eq!(parts(&b).len(), 1, "the part-file waits for the drive");
     assert!(b.drive.join("Cam/Trip/0.jpg").exists());
-    let r = b.allow_changes();
-    assert_eq!(r.code, 200, "{}", text(&r));
     let jobs = b.server.get("/api/files/jobs", &b.owner).json();
     let id = jobs["jobs"]
         .as_array()
@@ -404,6 +402,10 @@ fn a_part_file_left_on_a_drive_goes_at_the_next_mount() {
         .unwrap()["id"]
         .as_i64()
         .unwrap();
+    // The worker finds the job at the start, and then that its drive is away.
+    b.wait_job(id, |j| j["state"] == "waiting");
+    let r = b.allow_changes();
+    assert_eq!(r.code, 200, "{}", text(&r));
     let job = b.wait_end(id);
     assert_eq!(job["state"], "done", "{job}");
     assert!(parts(&b).is_empty(), "{:?}", parts(&b));
@@ -741,17 +743,9 @@ fn a_drive_pulled_mid_move_waits_and_goes_on() {
         r.json()["ask"],
         "A move from this drive is waiting. Eject anyway? The job keeps waiting."
     );
-    // Plugged in and open for changes again (the fake helper answers so at once, so the
-    // worker's look may have let the job go on before the press: then Allow changes waits for
-    // it, rightly).
+    // Plugged in and open for changes again.
     let r = b.allow_changes();
-    assert!(
-        r.code == 200
-            || (text(&r).contains("A move from this drive is") && b.job(id)["state"] != "waiting"),
-        "{} {}",
-        text(&r),
-        b.job(id)
-    );
+    assert_eq!(r.code, 200, "{} {}", text(&r), b.job(id));
     let job = b.wait_end(id);
     assert_eq!(job["state"], "done", "{job}");
     assert!(!b.drive.join("Cam/x.jpg").exists());
@@ -1106,18 +1100,9 @@ fn waits_as_a_plan_past_its_hour(b: &Bench, id: i64) {
         "{}",
         text(&r)
     );
-    // The drive back: the job goes on and ends done. (The fake helper answers "mounted for
-    // changes" at once, so the worker's look may let the job go on before the press: then
-    // Allow changes waits for it, rightly.)
+    // The drive back: the job goes on and ends done.
     let r = b.allow_changes();
-    assert!(
-        r.code == 200
-            || (text(&r).contains("from this drive is") || text(&r).contains("on this drive is"))
-                && b.job(id)["state"] != "waiting",
-        "{} {}",
-        text(&r),
-        b.job(id)
-    );
+    assert_eq!(r.code, 200, "{} {}", text(&r), b.job(id));
     let job = b.wait_end(id);
     assert_eq!(job["state"], "done", "{job}");
 }
@@ -1544,6 +1529,40 @@ fn a_hidden_folder_going_to_a_drive_is_said_or_refused() {
     );
 }
 
+/// The drive is open for changes again without a press here (allowed on another page, say): the
+/// worker's own look finds it and the job goes on. While it runs, Allow changes waits for it.
+#[test]
+fn a_waiting_job_goes_on_by_the_workers_own_look_and_a_press_then_waits() {
+    let b = bench(&[("TIDYDRIVE_SLOW", "across_bin:6000".into())], |d| {
+        put_on(d, "Cam/x.jpg", &noise(70, 5000));
+    });
+    let id = b.start(
+        json!({"action": "move", "things": [on_drive("Cam/x.jpg")], "to": in_archive("Photos")}),
+    );
+    b.wait_job(id, |j| j["step"] == "bin");
+    b.helper.set("state", json!("mounted-ro"));
+    b.wait_job(id, |j| j["state"] == "waiting");
+    b.helper.set("state", json!("mounted-rw"));
+    b.wait_job(id, |j| j["state"] == "running" && j["step"] == "bin");
+    let r = b.allow_changes();
+    assert_eq!(r.code, 409, "{} {}", text(&r), b.job(id));
+    assert!(
+        text(&r).contains("A move from this drive is"),
+        "{}",
+        text(&r)
+    );
+    let job = b.wait_end(id);
+    assert_eq!(job["state"], "done", "{job}");
+    assert!(!b.drive.join("Cam/x.jpg").exists());
+    assert_eq!(
+        moved_across(&b)["detail"]["binned"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
 /// Safety review round 1 MUST 1 (M7): a move from a drive never sends to its Safe Bin an
 /// original that changed while the drive was away: after the wait each original left is
 /// checked against its copy again; one that changed stays on the drive, and the words say so.
@@ -1562,7 +1581,7 @@ fn an_original_changed_while_the_drive_was_away_stays_on_the_drive() {
     // Rewritten on another computer while it was away: other bytes, the same size.
     std::fs::write(b.drive.join("Cam/m2.jpg"), noise(99, 4000)).unwrap();
     let r = b.allow_changes();
-    assert!(r.code == 200 || r.code == 409, "{}", text(&r));
+    assert_eq!(r.code, 200, "{}", text(&r));
     let job = b.wait_end(id);
     assert_eq!(job["state"], "done", "{job}");
     assert_eq!(
@@ -1596,7 +1615,7 @@ fn a_file_changed_while_a_delete_waited_stays_on_the_drive() {
     b.wait_job(id, |j| j["state"] == "waiting");
     std::fs::write(b.drive.join("Cam/b.jpg"), b"bbbbbbbb").unwrap();
     let r = b.allow_changes();
-    assert!(r.code == 200 || r.code == 409, "{}", text(&r));
+    assert_eq!(r.code, 200, "{}", text(&r));
     let job = b.wait_end(id);
     assert_eq!(job["state"], "done", "{job}");
     assert_eq!(
@@ -1946,4 +1965,82 @@ fn a_move_from_a_drive_cut_in_its_bin_step_says_what_went_and_undo_puts_it_back_
         put["seq"].as_i64() < copies["seq"].as_i64(),
         "the original goes back before the copies go: {after:?}"
     );
+}
+
+/// Coordinator's ruling CQ 3: a folder goes to the drive's Safe Bin only as its Plan showed it.
+/// A file put in it after the Plan, or in the moment before the folder moves, keeps the whole
+/// folder where it is, and the words name the file.
+#[test]
+fn a_file_put_in_a_drives_folder_after_the_plan_keeps_the_folder() {
+    for fstype in ["exfat", "ntfs3", "ext4"] {
+        let b = bench_as(
+            fstype,
+            &[("TIDYDRIVE_SLOW", "drive_bin_move:2500".into())],
+            |d| {
+                put_on(d, "Trip/a.jpg", b"aaaa");
+                put_on(d, "Trip/Day/b.jpg", b"bbbb");
+                put_on(d, "Walk/c.jpg", b"cccc");
+                put_on(d, "Quiet/Day/d.jpg", b"dddd");
+            },
+        );
+        // While the first one waits just before its rename, a file comes into it; the second
+        // one gets its file before the run looks at it at all; the third one stays as it was.
+        let id = b.drive_delete(&["Trip", "Walk", "Quiet"]);
+        b.wait_job(id, |j| j["step"] == "bin");
+        std::thread::sleep(Duration::from_millis(900));
+        assert!(b.drive.join("Trip/a.jpg").exists(), "too late: {fstype}");
+        put_on(&b.drive, "Trip/Day/late.jpg", b"late");
+        put_on(&b.drive, "Walk/new.jpg", b"new");
+        let job = b.wait_end(id);
+        assert_eq!(job["state"], "done", "{fstype}: {job}");
+        for kept in [
+            "Trip/a.jpg",
+            "Trip/Day/late.jpg",
+            "Walk/c.jpg",
+            "Walk/new.jpg",
+        ] {
+            assert!(b.drive.join(kept).exists(), "{fstype}: {kept}");
+        }
+        assert!(!b.drive.join("Quiet").exists(), "{fstype}");
+        let said = b.journal(id);
+        assert!(
+            said.contains("Trip > Day > late.jpg turned up in it"),
+            "{fstype}: {said}"
+        );
+        assert!(
+            said.contains("Walk > new.jpg turned up in it"),
+            "{fstype}: {said}"
+        );
+        let t = b.lines_of_job("moved", id)[0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(t.contains("2 things stayed"), "{fstype}: {t}");
+    }
+}
+
+/// The same for a file of the folder that changed after the Plan, also with its size kept; and a
+/// folder that is as it was goes, after the drive was away in between.
+#[test]
+fn a_drives_folder_goes_only_as_the_plan_showed_it_also_after_the_drive_was_away() {
+    let b = bench(&[("TIDYDRIVE_SLOW", "drive_bin_move:3000".into())], |d| {
+        put_on(d, "First/a.jpg", b"aaaa");
+        put_on(d, "Same/Day/b.jpg", b"bbbb");
+        put_on(d, "Other/c.jpg", b"cccc");
+    });
+    let id = b.drive_delete(&["First", "Same", "Other"]);
+    b.wait_job(id, |j| j["step"] == "bin");
+    std::thread::sleep(Duration::from_millis(700));
+    b.helper.set("state", json!("mounted-ro"));
+    b.wait_job(id, |j| j["state"] == "waiting");
+    std::thread::sleep(Duration::from_millis(2100));
+    std::fs::write(b.drive.join("Other/c.jpg"), b"CCCC").unwrap();
+    let r = b.allow_changes();
+    assert_eq!(r.code, 200, "{}", text(&r));
+    let job = b.wait_end(id);
+    assert_eq!(job["state"], "done", "{job}");
+    assert!(!b.drive.join("First").exists() && !b.drive.join("Same").exists());
+    assert_eq!(std::fs::read(b.drive.join("Other/c.jpg")).unwrap(), b"CCCC");
+    let said = b.journal(id);
+    assert!(said.contains("changed since the Plan was made"), "{said}");
 }

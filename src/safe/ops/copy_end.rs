@@ -17,6 +17,15 @@ fn refused(text: impl Into<String>) -> anyhow::Error {
     Refusal::new(text).into()
 }
 
+/// How many new rows are written in one go.
+const ROWS_AT_ONCE: usize = 500;
+
+/// A block waits for its turn to write before it reads: it never ends for what somebody else
+/// wrote in between.
+fn block(conn: &Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+}
+
 impl Engine {
     /// The check step: every copy made is there, the very file, as it was made.
     pub(super) fn copy_check(&self, job: &FileJob) -> Result<()> {
@@ -81,7 +90,7 @@ impl Engine {
             return Ok(());
         }
         let done = self.copy_index_rows(conn, job);
-        // The rows are one transaction: a failure is written down here, after it is undone.
+        // A failure is written down here, after the block of rows it was in is undone.
         reindex::heard(conn, "copy", b"", done.map(|()| true))?;
         self.changed_now();
         Ok(())
@@ -90,7 +99,20 @@ impl Engine {
     fn copy_index_rows(&self, conn: &Connection, job: &FileJob) -> Result<()> {
         let r = Replay::of(&self.files_journal().lines(job.id));
         let root = self.root()?;
-        let tx = conn.unchecked_transaction()?;
+        // The quick fingerprint of each big copy, read before the index is locked: without it
+        // the next scan reads every file of its size whole.
+        let quick: Vec<Option<Vec<u8>>> = r
+            .made
+            .iter()
+            .map(|m| {
+                let f = crate::safe::verify::find(&root, &m.to).ok()?;
+                let fd = f.parent.open_file(&f.name).ok()?;
+                let print = crate::drive_match::quick_print(&fd, m.size).ok()??;
+                let is = crate::safe::disk::stat_fd(&fd).ok()?;
+                ((is.dev, is.ino) == (m.dev, m.ino) && m.is_as_made(&is)).then_some(print)
+            })
+            .collect();
+        let mut tx = block(conn)?;
         let mut folders: Vec<(&usize, &FolderDone)> =
             r.folders.iter().filter(|(_, f)| f.made).collect();
         folders.sort_by_key(|(n, _)| **n);
@@ -104,7 +126,12 @@ impl Engine {
                 }
             }
         }
-        for m in &r.made {
+        for (i, (m, quick)) in r.made.iter().zip(&quick).enumerate() {
+            // In blocks, so that the index is never locked for long: a person can act meanwhile.
+            if i > 0 && i % ROWS_AT_ONCE == 0 {
+                tx.commit()?;
+                tx = block(conn)?;
+            }
             let Ok(hash) = hex::decode(&m.hash) else {
                 continue;
             };
@@ -120,7 +147,7 @@ impl Engine {
                     &found.name,
                     &found.stat,
                     proved,
-                    None,
+                    proved.and(quick.as_deref()),
                 )? {
                     reindex::heard(conn, "copied file", &m.to, Ok(false))?;
                 }

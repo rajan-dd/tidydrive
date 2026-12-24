@@ -762,7 +762,7 @@ impl Engine {
                 [&plan.id],
             )
         };
-        reindex::want_scan(conn)?;
+        reindex::want_parents(conn, list.iter().map(|i| i.to.as_slice()))?;
         let out = match self.run_undo_locked(lock, conn, who, &plan.id, &button, of) {
             Ok(out) => out,
             Err(e) => {

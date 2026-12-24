@@ -1,7 +1,7 @@
 <script lang="ts">
   import { key } from "../keytable";
-  import { get, problemText, send, type TrustRule } from "../api";
-  import { plural, when } from "../words";
+  import { get, problemText, send, type RestsOn, type TrustRule } from "../api";
+  import { fromWords, plural, when } from "../words";
   import Chip from "./Chip.svelte";
   import Empty from "./Empty.svelte";
   import Icon, { type IconName } from "./Icon.svelte";
@@ -10,6 +10,7 @@
   import Sureness from "./Sureness.svelte";
 
   let rows = $state<TrustRule[] | null>(null);
+  let from = $state<RestsOn | null>(null);
   let problem = $state("");
 
   const STATES: Record<TrustRule["state"], { icon: IconName; tone: string; text: string }> = {
@@ -22,7 +23,8 @@
 
   async function load() {
     try {
-      rows = (await get<{ rows: TrustRule[] }>("/api/trust")).rows;
+      const answer = await get<{ rows: TrustRule[]; from: RestsOn | null }>("/api/trust");
+      [rows, from] = [answer.rows, answer.from];
       problem = "";
     } catch (e) {
       problem = problemText(e);
@@ -58,6 +60,7 @@
   TidyDrive hides its suggestion and you pick which copy stays, 20 times for one rule. 20 of 20 the same make the rule
   trusted. One miss locks it. You are asked once for each rule, not for each scan. Nothing is unlocked by it in this version.
 </p>
+{#if from}<p class="muted">{fromWords(from)}</p>{/if}
 {#if problem}<Notice text={problem} again={load} />{/if}
 {#if rows}
   {#if rows.length === 0}

@@ -178,7 +178,7 @@ fn plain() -> (Files, Files) {
 #[test]
 fn d_e10_files_the_archive_has_become_second_names_and_the_next_scan_reads_none() {
     let (archive, drive) = plain();
-    let b = bench("", &archive, &drive, &[]);
+    let mut b = bench("", &archive, &drive, &[]);
     // Without the choice the Plan says what it would be by default, and changes nothing.
     let plan = b.plan(&b.owner, json!({}));
     assert_eq!(plan["names"], false, "{plan}");
@@ -187,6 +187,9 @@ fn d_e10_files_the_archive_has_become_second_names_and_the_next_scan_reads_none(
         "a folder the copy makes: {plan}"
     );
     let (job, into) = b.copy(&b.owner, json!({}));
+    // The program is stopped before its pass, which is run here, where its reads are counted.
+    b.server.child.kill().unwrap();
+    b.server.child.wait().unwrap();
     assert_eq!(job["state"], "done", "{job}");
     assert_eq!(job["linked"], 1, "{job}");
     let msg = job["message"].as_str().unwrap();
@@ -214,7 +217,25 @@ fn d_e10_files_the_archive_has_become_second_names_and_the_next_scan_reads_none(
     );
     let skipped = std::fs::read_to_string(into.join("skipped.csv")).unwrap();
     assert_eq!(skipped.lines().count(), 1, "only the header: {skipped}");
-    // E10: the scan after the copy read none of the named files.
+    // E10: the pass after the copy reads none of the named files, and no scan after it does.
+    let conn = b.index();
+    assert!(
+        tidydrive::scan::owed::pass_due(&conn).unwrap(),
+        "the pass after the copy is still to come"
+    );
+    let gate = b.place.gate(&b.config);
+    let upto = tidydrive::scan::owed::newest(&conn).unwrap();
+    let never = std::sync::Arc::new(|| false);
+    let how = tidydrive::scan::pass::run(&conn, &b.config, &gate, upto, never).unwrap();
+    assert_eq!(how, tidydrive::scan::pass::Ended::Done);
+    assert_eq!(
+        gate.bytes_read.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "the pass read files again"
+    );
+    drop(conn);
+    b.restart();
+    b.server.scan_when_free(&b.owner);
     let read: i64 = b
         .index()
         .query_row(
@@ -223,7 +244,7 @@ fn d_e10_files_the_archive_has_become_second_names_and_the_next_scan_reads_none(
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(read, 0, "the settling scan read files again");
+    assert_eq!(read, 0, "the whole scan read files again");
     // The drive is never changed.
     assert_eq!(
         std::fs::read(b.drive.join("DCIM/a.jpg")).unwrap(),
@@ -1364,4 +1385,162 @@ fn g_r3_the_folder_proof_reads_at_most_20_files() {
         String::from_utf8_lossy(&r.body)
     );
     assert!(!into.join("DCIM/a.jpg").exists());
+}
+
+// ---- Backlog 19: the left-out files of an old copy, shown later ----
+
+/// The reasons and counts the page gets for the drive's last copy.
+fn not_shown(b: &Bench, id: i64) -> Vec<(String, i64)> {
+    let copy = tidydrive::drives::copy_by_id(&b.index(), &tidydrive::safe::Who::Owner, id)
+        .unwrap()
+        .unwrap();
+    copy["notShown"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no counts per reason: {copy}"))
+        .iter()
+        .map(|r| {
+            (
+                r["why"].as_str().unwrap().to_string(),
+                r["count"].as_i64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// An old copy with three folders: DCIM and Trip/Day got a file each, Only got none (all its
+/// files were left out). `before_3a`: made before folders were written down.
+fn old_copy_with_folders(before_3a: bool) -> (Bench, i64, PathBuf) {
+    let same = |n: u64| noise(n, 4000);
+    let b = bench(
+        "",
+        &[
+            ("Photos/a.jpg", same(81)),
+            ("Photos/b.jpg", same(82)),
+            ("Photos/c.jpg", same(83)),
+            ("Photos/d.jpg", same(84)),
+        ],
+        &[
+            ("DCIM/a.jpg", same(81)),
+            ("DCIM/b.jpg", same(82)),
+            ("DCIM/new.jpg", noise(85, 4100)),
+            ("Trip/Day/c.jpg", same(83)),
+            ("Trip/Day/new.jpg", noise(86, 4200)),
+            ("Only/d.jpg", same(84)),
+        ],
+        &[],
+    );
+    let (id, into) = old_copy(&b, &b.owner, json!({}));
+    assert!(into.join("DCIM/new.jpg").is_file() && into.join("Trip/Day/new.jpg").is_file());
+    assert!(!into.join("Only").exists());
+    if before_3a {
+        b.index()
+            .execute("DELETE FROM drive_copy_folders WHERE copy=?1", [id])
+            .unwrap();
+    }
+    (b, id, into)
+}
+
+fn names_done(b: &Bench, id: i64) -> Value {
+    let r = ask_names(b, &b.owner, id);
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    let done = wait_copy(&b.server, &b.owner, r.json()["id"].as_i64().unwrap());
+    assert_eq!(done["state"], "done", "{done}");
+    done
+}
+
+/// 19 a: a folder of the copy that a person took away is not made again; one the copy never had
+/// (it held only left-out files) is made. The page counts the files per reason (19 c).
+#[test]
+fn b19_a_folder_taken_away_from_an_old_copy_is_not_made_again() {
+    for before_3a in [false, true] {
+        let (b, id, into) = old_copy_with_folders(before_3a);
+        let away = b.place.dir.path().join("away");
+        std::fs::rename(into.join("DCIM"), &away).unwrap();
+        names_done(&b, id);
+        assert!(!into.join("DCIM").exists(), "before 3a: {before_3a}");
+        for (name, archive) in [("Trip/Day/c.jpg", "c.jpg"), ("Only/d.jpg", "d.jpg")] {
+            assert_eq!(
+                meta(&into.join(name)).ino(),
+                meta(&b.place.root().join("Photos").join(archive)).ino(),
+                "{name}"
+            );
+        }
+        let left = std::fs::read_to_string(into.join("left-out.csv")).unwrap();
+        for name in ["DCIM/a.jpg", "DCIM/b.jpg"] {
+            assert!(
+                left.lines().any(|l| l.contains(name)
+                    && l.contains("this folder of the copy was moved or removed since")),
+                "{left}"
+            );
+        }
+        assert_eq!(
+            not_shown(&b, id),
+            [(
+                "their folder of the copy was moved or removed since".to_string(),
+                2
+            )]
+        );
+        // A folder the job itself made and a person then took away stays away too.
+        std::fs::remove_dir_all(into.join("Only")).unwrap();
+        b.index()
+            .execute(
+                "UPDATE drive_copy_links SET state='left' WHERE copy=?1 AND path LIKE '%/Only/%'",
+                [id],
+            )
+            .unwrap();
+        names_done(&b, id);
+        assert!(!into.join("Only").exists() && !into.join("DCIM").exists());
+    }
+}
+
+/// 19 a: another folder stands at the place of one the copy made: nothing is put into it.
+#[test]
+fn b19_another_folder_at_the_place_of_one_the_copy_made_gets_nothing() {
+    let (b, id, into) = old_copy_with_folders(false);
+    std::fs::rename(into.join("DCIM"), b.place.dir.path().join("away")).unwrap();
+    std::fs::create_dir(into.join("DCIM")).unwrap();
+    names_done(&b, id);
+    assert_eq!(std::fs::read_dir(into.join("DCIM")).unwrap().count(), 0);
+}
+
+/// 19 b: a finished copy that can still show left-out files is not forgotten after a month
+/// while its folder is there, with its list; once they are shown, or its folder is gone, it is.
+#[test]
+fn b19_a_copy_that_can_still_show_files_is_not_forgotten() {
+    let (b, id, into) = old_copy_with_folders(false);
+    let conn = b.index();
+    let long_ago = tidydrive::db::now() - 60 * 86_400;
+    conn.execute(
+        "UPDATE drive_copies SET created=?1, finished=?1",
+        [long_ago],
+    )
+    .unwrap();
+    conn.execute("UPDATE drive_scans SET created=?1, finished=?1", [long_ago])
+        .unwrap();
+    let there = || -> (bool, i64) {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM drive_copies WHERE id=?1),(SELECT count(*) FROM drive_files)",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    let (_, files) = there();
+    assert!(files > 0);
+    tidydrive::drives::forget_now(&conn, &b.config).unwrap();
+    assert_eq!(there(), (true, files), "kept with its list");
+    std::fs::rename(&into, b.place.dir.path().join("away")).unwrap();
+    tidydrive::drives::forget_now(&conn, &b.config).unwrap();
+    assert_eq!(there(), (false, 0), "its folder is gone");
+}
+
+/// 19 b: when the list is gone all the same (an earlier version forgot it), the page says so.
+#[test]
+fn b19_the_page_says_when_the_list_of_an_old_copy_is_gone() {
+    let (b, id, _) = old_copy_with_folders(false);
+    let copy = |conn| tidydrive::drives::copy_by_id(conn, &tidydrive::safe::Who::Owner, id);
+    let conn = b.index();
+    assert_eq!(copy(&conn).unwrap().unwrap()["listGone"], false);
+    conn.execute("DELETE FROM drive_files", []).unwrap();
+    assert_eq!(copy(&conn).unwrap().unwrap()["listGone"], true);
 }

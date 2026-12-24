@@ -76,9 +76,21 @@ pub fn disagreements(conn: &Connection, batch: &Batch) -> Result<Vec<(u32, Strin
     Ok(out)
 }
 
-/// Writes the index copy of one batch from its manifest.
+/// Writes the index copy of one batch from its manifest. What was removed for good since the
+/// last time is gone from the index too: from here on nothing else would leave it out.
 pub fn write(conn: &Connection, batch: &Batch) -> Result<()> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let known: Vec<(u32, Vec<u8>)> = tx
+        .prepare("SELECT n,path FROM bin_items WHERE batch=?1 AND state<>?2")?
+        .query_map(params![batch.id, State::Purged.word()], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    let purged: Vec<&[u8]> = known
+        .iter()
+        .filter(|(n, _)| batch.items.get(n).is_some_and(|s| s.state == State::Purged))
+        .map(|(_, path)| path.as_slice())
+        .collect();
     tx.execute(
         "INSERT INTO bin_batches(id,created,by_who,plan) VALUES(?1,?2,?3,?4)
          ON CONFLICT(id) DO NOTHING",
@@ -87,6 +99,23 @@ pub fn write(conn: &Connection, batch: &Batch) -> Result<()> {
     tx.execute("DELETE FROM bin_items WHERE batch=?1", [&batch.id])?;
     for s in batch.items.values() {
         insert(&tx, &batch.id, &batch.by, s)?;
+    }
+    if !purged.is_empty() {
+        let roots: Vec<(i64, String)> = tx
+            .prepare("SELECT id,path FROM roots")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for (root_id, root) in roots {
+            let mut disk = Standing::new(Path::new(&root));
+            if disk.top.is_none() {
+                continue;
+            }
+            // Something new at that path has the row now, or gets one from the next scan.
+            for path in purged.iter().filter(|p| !disk.stands(p)) {
+                super::reindex::want_parents(&tx, [*path])?;
+                super::reindex::purged(&tx, root_id, path)?;
+            }
+        }
     }
     tx.commit()?;
     Ok(())
@@ -258,7 +287,8 @@ pub fn in_bin_paths(conn: &Connection, root: &Path) -> Result<HashSet<Vec<u8>>> 
     Ok(listed.into_iter().filter(|p| !disk.stands(p)).collect())
 }
 
-/// The folders that went to the Safe Bin since the last whole scan began. The index still has the
+/// The folders that went to the Safe Bin since the last whole scan, or the last pass that listed
+/// all changed folders, began. The index still has the
 /// row of each, but a folder that stands at such a path now is another one (`ops::held`).
 pub(crate) fn folders_binned_since_scan(
     conn: &Connection,
@@ -266,10 +296,12 @@ pub(crate) fn folders_binned_since_scan(
 ) -> Result<HashSet<Vec<u8>>> {
     Ok(conn
         .prepare(&format!(
-            "SELECT path FROM bin_items WHERE kind='folder' AND state IN ('{}','{}') AND coalesce(moved_at,0)>=
-               (SELECT coalesce(max(started),0) FROM runs WHERE state='done' AND scope IS NULL AND root_id=?1)",
+            "SELECT path FROM bin_items WHERE kind='folder' AND state IN ('{}','{}') AND coalesce(moved_at,0)>=max(
+               (SELECT coalesce(max(started),0) FROM runs WHERE state='done' AND scope IS NULL AND root_id=?1),
+               coalesce((SELECT CAST(value AS INTEGER) FROM settings WHERE key='{}'),0))",
             State::Moved.word(),
             State::Moving.word(),
+            crate::scan::owed::LISTED_AT,
         ))?
         .query_map([root_id], |r| r.get(0))?
         .collect::<Result<_, _>>()?)

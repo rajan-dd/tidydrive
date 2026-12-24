@@ -120,6 +120,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/advanced/skipped", get(skipped))
         .route("/api/advanced/hashes/{id}", get(hashes))
         .route("/api/scan/start", post(start_scan))
+        .route("/api/scan/nightly", post(set_nightly))
         .route("/api/pause", post(pause))
         .route("/api/resume", post(resume))
         .route("/api/exports", get(exports))
@@ -391,6 +392,10 @@ async fn progress(State(app): Shared) -> Answer {
             "pausedUntil": app.gate.paused_until().map(|t| t.format("%H:%M").to_string()),
             "waiting": app.gate.is_waiting(), "mbPerS": app.gate.mb_per_s(),
             "limitMbPerS": app.gate.rate_now() / 1e6, "incomplete": false,
+            "checking": app.engine.checking.load(std::sync::atomic::Ordering::SeqCst),
+            "nightly": scan::owed::nightly(conn)?.map(|t| t.format("%H:%M").to_string()),
+            "nightlyKept": scan::owed::nightly_kept(conn)?.format("%H:%M").to_string(),
+            "from": rests_on(conn)?,
         });
         if let Some((phase, state, message, bytes, total, started, generation, cursor, some)) = run
         {
@@ -407,7 +412,16 @@ async fn progress(State(app): Shared) -> Answer {
             }
             out["phase"] = json!(phase);
             // Only the newest scan counts: after a failed one the findings may be old.
-            out["incomplete"] = json!(state != "done");
+            // While a scan runs they are the ones of the scan before it.
+            out["incomplete"] = json!(match state.as_str() {
+                "done" => false,
+                "running" => !conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM runs WHERE state='done')",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )?,
+                _ => true,
+            });
             out["state"] = json!(state);
             out["message"] = json!(message);
             out["bytesRead"] = json!(bytes);
@@ -417,6 +431,14 @@ async fn progress(State(app): Shared) -> Answer {
         Ok(Json(out))
     })
     .await
+}
+
+/// What the findings rest on, for the pages: when, and by a scan or by a pass.
+pub(crate) fn rests_on(conn: &rusqlite::Connection) -> anyhow::Result<Value> {
+    Ok(match scan::owed::findings_from(conn)? {
+        Some((at, by)) => json!({"at": at, "by": by}),
+        None => Value::Null,
+    })
 }
 
 async fn home(State(app): Shared) -> Answer {
@@ -591,9 +613,9 @@ async fn unprotect(State(app): Shared, Path(id): Path<i64>, Json(u): Json<Unprot
 
 async fn spot_checks(State(app): Shared) -> Answer {
     with_db(&app, |conn, app| {
-        Ok(Json(
-            View::new(conn, &app.config.root, app.root_id)?.spot_checks()?,
-        ))
+        let mut out = View::new(conn, &app.config.root, app.root_id)?.spot_checks()?;
+        out["from"] = rests_on(conn)?;
+        Ok(Json(out))
     })
     .await
 }
@@ -681,6 +703,40 @@ async fn start_scan(State(app): Shared) -> Answer {
     .await
 }
 
+#[derive(Deserialize)]
+struct Nightly {
+    /// "HH:MM"; none: off.
+    at: Option<String>,
+}
+
+/// The owner sets the time of the nightly whole scan, or switches it off.
+async fn set_nightly(State(app): Shared, Json(n): Json<Nightly>) -> Answer {
+    with_db(&app, move |conn, app| {
+        let at = match n.at.as_deref() {
+            None => None,
+            Some(text) => Some(
+                chrono::NaiveTime::parse_from_str(text, "%H:%M")
+                    .map_err(|_| problem(StatusCode::BAD_REQUEST, "Give a time like 03:00."))?,
+            ),
+        };
+        scan::owed::set_nightly(conn, at)?;
+        let text = match at {
+            Some(t) => format!("The nightly scan runs at {}.", t.format("%H:%M")),
+            None => "The nightly scan is switched off.".into(),
+        };
+        app.engine.log(
+            Some(conn),
+            &app.config.safety.owner_name,
+            "setting",
+            "",
+            &text,
+            json!({"nightly": n.at}),
+        )?;
+        Ok(Json(json!({"ok": true})))
+    })
+    .await
+}
+
 async fn set_paused(app: Arc<App>, paused: bool) -> Answer {
     app.gate.set_user_paused(paused);
     with_db(&app, move |conn, _| {
@@ -706,7 +762,7 @@ async fn exports(State(app): Shared) -> Answer {
         let now = marks::version(conn)?;
         let rows: Vec<Value> = conn
             .prepare(
-                "SELECT id,created,finished,state,done,total,dropped,groups_out,message,shield FROM export_jobs
+                "SELECT id,created,finished,state,done,total,dropped,groups_out,message,shield,rests_on FROM export_jobs
                   ORDER BY id DESC LIMIT 10",
             )?
             .query_map([], |r| {
@@ -717,6 +773,7 @@ async fn exports(State(app): Shared) -> Answer {
                     "done": r.get::<_, i64>(4)?, "total": r.get::<_, i64>(5)?,
                     "dropped": r.get::<_, i64>(6)?, "groups": r.get::<_, i64>(7)?,
                     "message": r.get::<_, Option<String>>(8)?,
+                    "from": serde_json::from_str::<Value>(&r.get::<_, String>(10)?).unwrap_or_default(),
                 }))
             })?
             .collect::<Result<_, _>>()?;
@@ -747,8 +804,8 @@ async fn new_export(State(app): Shared) -> Answer {
             ));
         }
         tx.execute(
-            "INSERT INTO export_jobs(created,state) VALUES(?1,'waiting')",
-            [db::now()],
+            "INSERT INTO export_jobs(created,state,rests_on) VALUES(?1,'waiting',?2)",
+            rusqlite::params![db::now(), rests_on(&tx)?.to_string()],
         )?;
         let id = tx.last_insert_rowid();
         tx.commit()?;

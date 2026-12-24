@@ -25,7 +25,7 @@ libc = "0.2.191"
 ipnet = { version = "2.12.3", features = ["serde"] }
 rand = "0.10.4"
 rpassword = "7.5.5"
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.43.0", features = ["bundled", "hooks"] }
 rust-embed = "8.14.0"
 rustix = { version = "1.1.6", features = ["fs", "process", "thread"] }
 serde = { version = "1.0.229", features = ["derive"] }

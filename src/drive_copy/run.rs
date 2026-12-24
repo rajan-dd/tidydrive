@@ -386,6 +386,8 @@ pub(super) fn copy_steps(
     if row.picked {
         landing = landing.picked(&target_path);
     }
+    // Written down before the first file; the pass lists the target again (`scan::owed`).
+    crate::safe::reindex::want(conn, &[(&target_path, true)])?;
     landing.target(&target_path, !row.picked)?;
     if row.picked {
         super::plan::set_target(conn, id, &target_path)?;
@@ -402,6 +404,7 @@ pub(super) fn copy_steps(
         job: id,
         root: &root,
         top: None,
+        had: None,
     };
     let parts = Parts { conn, job: id };
     let mut lists = Lists {

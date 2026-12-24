@@ -67,7 +67,7 @@ impl Engine {
             .first()
             .is_some_and(|t| t.place == crate::places::Place::Archive)
         {
-            reindex::want_scan(conn)?;
+            reindex::want(conn, &[(&above, false)])?;
         }
         let mut stopped: Option<String> = None;
         for &i in &order {
@@ -84,6 +84,7 @@ impl Engine {
             }
             crate::safe::failpoint::slow("files_next_thing");
             rec.doing(step_of(&thing.path, &to, &tc.stat))?;
+            let hidden = self.hide_first(conn, &thing.place, &thing.path, &to)?;
             let before = just_before(tc);
             if let Err(e) = disk::rename_new_known(
                 &tc.parent,
@@ -93,6 +94,8 @@ impl Engine {
                 "files_rename_many",
                 (tc.stat.dev, tc.stat.ino),
             ) {
+                let still = tc.parent.holds(&tc.name, (tc.stat.dev, tc.stat.ino));
+                reindex::hide_undone(conn, hidden, still);
                 stopped = Some(format!(
                     "{} could not be renamed: {}",
                     quoted(&tc.name),

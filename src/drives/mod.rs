@@ -31,8 +31,9 @@ pub(crate) use browse::ArchivePaths;
 pub use browse::browse;
 pub(crate) use helper::folder_name;
 pub use helper::{
-    Away, ask, busy_on, busy_on_now, call, copy_by_id, find_part, forget_list, fresh_list,
-    fresh_list_to_look, last_copy, last_copy_by, list, listed_part, part_key, shown_name,
+    Away, ask, busy_on, busy_on_now, call, copy_by_id, find_part, forget_list, forget_now,
+    fresh_list, fresh_list_to_look, last_copy, last_copy_by, list, listed_part, part_key,
+    shown_name,
 };
 pub(crate) use scan::{list_into, list_share_into};
 pub use scan::{new_scan, run_scan, stop, unfinished, unfinished_and_shares};

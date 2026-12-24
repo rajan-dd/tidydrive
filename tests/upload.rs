@@ -1069,8 +1069,14 @@ fn an_upload_stopped_while_a_file_is_still_coming_leaves_no_part_file_after_a_ki
     s.write_all(head.as_bytes()).unwrap();
     s.write_all(&data[..150_000]).unwrap();
     let end = Instant::now() + Duration::from_secs(10);
-    while w.part_files().is_empty() {
-        assert!(Instant::now() < end, "the part-file was never made");
+    // All that was sent is in the part-file: a writer that still takes bytes in sees the stop
+    // and takes the part-file away itself.
+    let sent = |w: &World| {
+        let parts = w.part_files();
+        parts.len() == 1 && std::fs::metadata(&parts[0]).is_ok_and(|m| m.len() == 150_000)
+    };
+    while !sent(&w) {
+        assert!(Instant::now() < end, "the bytes sent never arrived");
         std::thread::sleep(Duration::from_millis(20));
     }
     // Stop: the job ends; the writer still waits on the body that stands still.
@@ -1176,4 +1182,81 @@ fn a_file_named_just_before_a_kill_is_in_history_and_undo() {
     );
     assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
     assert!(!w.place.root().join("Photos/fresh.jpg").exists());
+}
+
+/// Safety review round 2: "Scan now" pressed while the bytes of an upload come. The scan takes
+/// the upload's folder off the list and passes it before the file has its name; whether the
+/// upload ends during the scan or after it, the file is in the index and in its finding soon,
+/// without another whole scan.
+#[test]
+fn a_whole_scan_during_an_upload_does_not_lose_the_file() {
+    // The walk is about 12 seconds in the first case and 4 in the second, so a busy machine
+    // does not turn the order round.
+    for (naming, stats, ends_first) in [(2000, 4, true), (15000, 12, false)] {
+        let place = Place::new();
+        let data = noise(50, 3000);
+        place.put("Aim/twin.bin", &data);
+        for i in 0..40u64 {
+            place.put(&format!("Other/f{i}.bin"), &noise(100 + i, 600));
+        }
+        let port = free_port();
+        let (path, config) = config_file(&place, "data", port, "", &safety_extra(""));
+        let env = vec![("TIDYDRIVE_SLOW", format!("upload_naming:{naming}"))];
+        let server = launch(&path, port, &env);
+        wait_up(&server, port);
+        let owner = server.login();
+        server.scan(&owner);
+        drop(server);
+        // The same again with a slow walk.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let slow = text.replace("stats_per_s=10000000", &format!("stats_per_s={stats}"));
+        assert_ne!(slow, text);
+        std::fs::write(&path, slow).unwrap();
+        let server = launch(&path, port, &env);
+        wait_up(&server, port);
+        let owner = server.login();
+        let w = World {
+            now_file: place.dir.path().join("now"),
+            place,
+            server,
+            config,
+            path,
+            port,
+            owner,
+            env,
+        };
+        let job = w.start(json!([file("u.bin", data.len(), None)]), "Aim");
+        let sent = send_later(&w, job, 0, data.clone());
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(w.server.post("/api/scan/start", &w.owner, "{}").code, 200);
+        let reply = sent.join().unwrap().expect("an answer");
+        assert_eq!(reply.code, 200);
+        let state = w.server.get("/api/progress", &w.owner).json()["state"].clone();
+        assert_eq!(
+            state == "running",
+            ends_first,
+            "the order of this case: {state}"
+        );
+        let conn = tidydrive::db::open(&w.config.db_path()).unwrap();
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            let there: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM group_members m JOIN files f ON f.id=m.item_id
+                      WHERE f.name=CAST('u.bin' AS BLOB) AND f.status='ok'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if there == 1 {
+                break;
+            }
+            assert!(Instant::now() < end, "u.bin was forgotten ({naming} ms)");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let runs: i64 = conn
+            .query_row("SELECT count(*) FROM runs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(runs, 2, "no scan but the two that were asked for");
+    }
 }

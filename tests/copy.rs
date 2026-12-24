@@ -42,20 +42,18 @@ fn wait_job(server: &Server, cookie: &str, id: i64) -> Value {
     panic!("the copy did not end");
 }
 
-/// Waits, at most 30 s, until no settling scan is wanted and no scan runs.
+/// Waits, at most 30 s, until the pass over the changed folders is done and no scan runs. A
+/// whole scan that is owed for the night is not waited for (ruling CO e).
 fn settled(config: &tidydrive::config::Config) {
     let end = Instant::now() + Duration::from_secs(30);
     loop {
         let conn = tidydrive::db::open(&config.db_path()).unwrap();
-        if !tidydrive::safe::reindex::scan_wanted(&conn).unwrap()
+        if !tidydrive::scan::owed::pass_due(&conn).unwrap()
             && tidydrive::scan::unfinished(&conn).unwrap().is_none()
         {
             return;
         }
-        assert!(
-            Instant::now() < end,
-            "the settling scan did not end in 30 s"
-        );
+        assert!(Instant::now() < end, "the pass did not end in 30 s");
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -1477,10 +1475,11 @@ fn a_half_made_copy_of_an_older_program_is_named_and_never_removed() {
     }
 }
 
-/// The scan inside a merge lists its two folders only, and a whole scan follows when the
-/// merge is over.
+/// The scan inside a merge lists its two folders only, and no whole scan follows when the merge
+/// is over: a pass puts right what the merge changed (backlog 18). What another program made
+/// elsewhere waits for the next whole scan.
 #[test]
-fn a_merge_scans_its_two_folders_only_and_a_whole_scan_follows() {
+fn a_merge_scans_its_two_folders_only_and_no_whole_scan_follows() {
     let place = Place::new();
     for i in 0..4u64 {
         place.put(&format!("Phones/Old/{i}.jpg"), &noise(60 + i, 4000));
@@ -1519,36 +1518,32 @@ fn a_merge_scans_its_two_folders_only_and_a_whole_scan_follows() {
     assert!(!place.root().join("Phones/New").exists());
 
     let conn = tidydrive::db::open(&config.db_path()).unwrap();
-    let mut whole_after = false;
-    for _ in 0..600 {
-        let runs: Vec<(i64, Option<String>, String)> = conn
-            .prepare("SELECT id,scope,state FROM runs ORDER BY id")
-            .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        assert!(runs.len() >= 2, "{runs:?}");
-        let want =
-            serde_json::to_string(&[hex::encode("Phones/New"), hex::encode("Phones/Old")]).unwrap();
-        assert_eq!(runs[1].1.as_deref(), Some(want.as_str()), "{runs:?}");
-        assert_eq!(runs[1].2, "done");
-        if runs.len() == 3 && runs[2].2 == "done" {
-            assert_eq!(runs[2].1, None, "a whole scan");
-            whole_after = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    assert!(whole_after, "no whole scan followed the merge");
-    let late: i64 = conn
-        .query_row(
-            "SELECT count(*) FROM files WHERE name=CAST('late.txt' AS BLOB) AND status='ok'",
-            [],
+    settled(&config);
+    let runs: Vec<(Option<String>, String)> = conn
+        .prepare("SELECT scope,state FROM runs ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let want =
+        serde_json::to_string(&[hex::encode("Phones/New"), hex::encode("Phones/Old")]).unwrap();
+    assert_eq!(
+        runs,
+        [(None, "done".to_string()), (Some(want), "done".to_string())]
+    );
+    assert!(!tidydrive::safe::reindex::scan_wanted(&conn).unwrap());
+    let count = |name: &str| -> i64 {
+        conn.query_row(
+            "SELECT count(*) FROM files WHERE name=CAST(?1 AS BLOB) AND status='ok'",
+            [name],
             |r| r.get(0),
         )
-        .unwrap();
-    assert_eq!(late, 1);
+        .unwrap()
+    };
+    assert_eq!((count("own.jpg"), count("late.txt")), (1, 0));
+    server.scan(&owner);
+    assert_eq!((count("own.jpg"), count("late.txt")), (1, 1));
 }
 
 /// Every place that reads the record of scans, where a scan of some folders must not count as
@@ -1590,7 +1585,9 @@ fn a_scan_of_some_folders_is_never_taken_for_a_whole_scan_by_the_pages_or_the_li
     assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));
     let merge = plan["id"].as_i64().unwrap();
     assert_eq!(wait_job(&server, &owner, merge)["state"], "done");
-    // The whole scan after the merge.
+    // A whole scan after the merge.
+    settled(&config);
+    server.scan(&owner);
     server.wait_for(&owner, "/api/advanced/runs", |j| {
         j.as_array().is_some_and(|a| a.len() == 3) && j[0]["state"] == "done"
     });
@@ -1668,6 +1665,14 @@ fn a_scan_of_some_folders_is_never_taken_for_a_whole_scan_by_the_pages_or_the_li
     assert_eq!(undo.code, 200, "{}", String::from_utf8_lossy(&undo.body));
     assert!(place.root().join("Phones/New/own.jpg").exists());
     assert!(tidydrive::safe::reindex::scan_wanted(&conn).unwrap());
+    let owed = conn
+        .query_row(
+            "SELECT count(*) FROM whole_owed WHERE why=?1",
+            [tidydrive::scan::owed::DURING_SCAN],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap();
+    assert_eq!(owed, 1, "a whole scan, not only the pass");
     conn.execute("UPDATE runs SET state='failed' WHERE id=?1", [going])
         .unwrap();
 }
@@ -1767,6 +1772,23 @@ fn a5_a_merge_rename_the_index_could_not_follow_is_written_down() {
 
 /// A merge of two folders that is done, with the scans after it: Keep (a Main folder) is Both now.
 fn merge_done(root: &str) -> (Place, Server, tidydrive::config::Config, String, i64) {
+    merge_done_env(root, &[])
+}
+
+fn merge_done_env(
+    root: &str,
+    env: &[(&'static str, String)],
+) -> (Place, Server, tidydrive::config::Config, String, i64) {
+    let (place, server, config, owner, id, job) = merge_ended(root, env);
+    assert_eq!(job["renamed"], "Both", "{job}");
+    settled(&config);
+    (place, server, config, owner, id)
+}
+
+fn merge_ended(
+    root: &str,
+    env: &[(&'static str, String)],
+) -> (Place, Server, tidydrive::config::Config, String, i64, Value) {
     let place = Place::new();
     place.put("Keep/x.txt", &noise(1, 1000));
     place.put("Keep/Secret/s.txt", &noise(2, 1500));
@@ -1777,7 +1799,7 @@ fn merge_done(root: &str) -> (Place, Server, tidydrive::config::Config, String, 
         &place,
         root,
         "[safety]\nsnapshots='off'\nowner_name='Sam'\n",
-        &[],
+        env,
     );
     let owner = server.login();
     server.scan(&owner);
@@ -1802,9 +1824,7 @@ fn merge_done(root: &str) -> (Place, Server, tidydrive::config::Config, String, 
     assert_eq!(go.code, 200, "{}", String::from_utf8_lossy(&go.body));
     let id = plan["id"].as_i64().unwrap();
     let job = wait_job(&server, &owner, id);
-    assert_eq!(job["renamed"], "Both", "{job}");
-    settled(&config);
-    (place, server, config, owner, id)
+    (place, server, config, owner, id, job)
 }
 
 /// Undo merge while the index still has a row of the old name (a scan that began before the
@@ -1866,6 +1886,14 @@ fn a5_undo_merge_goes_on_when_the_index_edit_fails_and_says_so() {
     for i in 0..3u64 {
         assert!(root.join(format!("Other/f{i}.bin")).exists());
     }
+    let owed: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM whole_owed WHERE why=?1",
+            [tidydrive::scan::owed::NOT_FOLLOWED],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(owed, 1, "a whole scan, not only the pass");
     settled(&config);
 }
 
@@ -1925,12 +1953,11 @@ fn a5_undo_merge_keeps_a_hidden_folder_hidden_until_the_scan_has_ended() {
             .collect()
     };
     assert_eq!(sees("Both"), Vec::<String>::new(), "after the merge");
-    // An old row of the name Keep: a folder made and taken away again by another computer.
+    // A row of the name Keep: a folder made by another computer, and taken away after the scan.
     std::fs::create_dir(place.root().join("Keep")).unwrap();
     server.scan(&owner);
-    std::fs::remove_dir(place.root().join("Keep")).unwrap();
-    server.scan(&owner);
     settled(&config);
+    std::fs::remove_dir(place.root().join("Keep")).unwrap();
     // The scan after the Undo waits, so that the rows of before are what the pages show.
     assert_eq!(server.post("/api/pause", &owner, "{}").code, 200);
     let undo = server.post("/api/copy/undo", &owner, &json!({"id": id}).to_string());
@@ -1940,7 +1967,9 @@ fn a5_undo_merge_keeps_a_hidden_folder_hidden_until_the_scan_has_ended() {
     assert_eq!(server.post("/api/resume", &owner, "{}").code, 200);
     settled(&config);
     assert_eq!(sees(""), ["Keep", "Other"]);
-    assert_eq!(sees("Keep"), Vec::<String>::new(), "after the scan");
+    assert_eq!(sees("Keep"), Vec::<String>::new(), "after the pass");
+    // What was kept hidden besides the settings file goes with the next whole scan.
+    server.scan_when_free(&owner);
     let conn = tidydrive::db::open(&config.db_path()).unwrap();
     let list: String = conn
         .query_row("SELECT hidden_prefixes FROM roots", [], |r| r.get(0))
@@ -1956,9 +1985,8 @@ fn a5_a_rename_the_index_could_not_follow_keeps_the_old_hidden_place() {
     let (place, server, config, owner, _) = merge_done("hidden_prefixes=['Keep/Secret']");
     std::fs::create_dir(place.root().join("Third")).unwrap();
     server.scan(&owner);
-    std::fs::remove_dir(place.root().join("Third")).unwrap();
-    server.scan(&owner);
     settled(&config);
+    std::fs::remove_dir(place.root().join("Third")).unwrap();
     let conn = tidydrive::db::open(&config.db_path()).unwrap();
     let hidden = || tidydrive::db::hidden_now(&conn, &config.root.hidden_prefixes).unwrap();
     assert_eq!(hidden(), ["Keep/Secret", "Both/Secret"]);
@@ -1966,7 +1994,7 @@ fn a5_a_rename_the_index_could_not_follow_keeps_the_old_hidden_place() {
         let (from, to) = (from.as_bytes(), to.as_bytes());
         tidydrive::safe::reindex::renamed(&conn, &config, from, to, None, None).unwrap()
     };
-    // A row left from an older scan holds the new name.
+    // A row of the last scan holds the new name.
     assert!(!renamed("Both", "Third"));
     let now = hidden();
     assert!(now.contains(&"Third/Secret".to_string()), "{now:?}");
@@ -1975,4 +2003,76 @@ fn a5_a_rename_the_index_could_not_follow_keeps_the_old_hidden_place() {
     assert!(renamed("Both", "Fourth"));
     let now = hidden();
     assert!(now.contains(&"Fourth/Secret".to_string()), "{now:?}");
+}
+
+/// Two disk errors in a row at the rename at the end of a merge: it was done, the disk did not
+/// confirm it, and then does not answer where the folder is. The hidden folder inside stays
+/// hidden under the name it has (security review of the no-rescan work, round 3; ruling CT).
+#[test]
+fn a_merge_rename_the_disk_says_nothing_of_keeps_hidden_folders_hidden() {
+    let fail = "merge_rename_sync:1,look_after:1+".to_string();
+    let env = [("TIDYDRIVE_FAILSTEP", fail)];
+    let (place, server, config, owner, _, job) =
+        merge_ended("hidden_prefixes=['Keep/Secret']", &env);
+    assert!(
+        place.root().join("Both/Secret/s.txt").exists(),
+        "the rename was done: {job}"
+    );
+    settled(&config);
+    let viewer = server.person(&owner, "Tara", "viewer", &[]);
+    for after in ["the pass", "a whole scan"] {
+        let got = server.get("/api/search?q=s.txt", &viewer);
+        assert_eq!(got.code, 200);
+        assert!(
+            !String::from_utf8_lossy(&got.body).contains("s.txt"),
+            "shown after {after}"
+        );
+        server.scan_when_free(&owner);
+    }
+    let conn = tidydrive::db::open(&config.db_path()).unwrap();
+    let hidden = tidydrive::db::hidden_now(&conn, &config.root.hidden_prefixes).unwrap();
+    assert!(hidden.contains(&"Both/Secret".to_string()), "{hidden:?}");
+}
+
+/// The rename at the end of a merge, or of its Undo, was done, but the disk did not confirm it
+/// (a folder sync failed after it): it is said and followed as done, and a hidden folder inside
+/// stays hidden under the name it has now (security review of the no-rescan work, round 2).
+#[test]
+fn a_merge_rename_whose_sync_failed_is_done_and_keeps_hidden_folders_hidden() {
+    for step in ["merge_rename_sync", "merge_undo_rename_sync"] {
+        let undo = step == "merge_undo_rename_sync";
+        // `merge_done` asserts that the job says "renamed".
+        let (place, server, config, owner, id) = merge_done_env(
+            "hidden_prefixes=['Keep/Secret']",
+            &[("TIDYDRIVE_FAILSTEP", format!("{step}:1"))],
+        );
+        let viewer = server.person(&owner, "Tara", "viewer", &[]);
+        let now = if undo {
+            let r = server.post("/api/copy/undo", &owner, &json!({"id": id}).to_string());
+            assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+            settled(&config);
+            "Keep"
+        } else {
+            "Both"
+        };
+        assert!(
+            place.root().join(now).join("Secret/s.txt").exists(),
+            "{step}"
+        );
+        for after in ["the pass", "a whole scan"] {
+            let got = server.get("/api/search?q=s.txt", &viewer);
+            assert_eq!(got.code, 200);
+            assert!(
+                !String::from_utf8_lossy(&got.body).contains("s.txt"),
+                "{step}: shown after {after}"
+            );
+            server.scan_when_free(&owner);
+        }
+        let conn = tidydrive::db::open(&config.db_path()).unwrap();
+        let hidden = tidydrive::db::hidden_now(&conn, &config.root.hidden_prefixes).unwrap();
+        assert!(
+            hidden.contains(&format!("{now}/Secret")),
+            "{step}: {hidden:?}"
+        );
+    }
 }

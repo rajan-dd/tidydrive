@@ -5,11 +5,11 @@ use super::{Scan, set_phase};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 
-struct Outcome {
-    dir_id: i64,
-    fingerprint: Option<Vec<u8>>,
-    total_size: i64,
-    file_count: i64,
+pub(super) struct Outcome {
+    pub(super) dir_id: i64,
+    pub(super) fingerprint: Option<Vec<u8>>,
+    pub(super) total_size: i64,
+    pub(super) file_count: i64,
 }
 
 /// The cursor is the last finished folder in the order (deepest first, then id), kept as
@@ -61,7 +61,7 @@ fn field(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
-fn one(conn: &Connection, generation: i64, dir_id: i64, whole: bool) -> Result<Outcome> {
+pub(super) fn one(conn: &Connection, generation: i64, dir_id: i64, whole: bool) -> Result<Outcome> {
     let mut out = Outcome {
         dir_id,
         fingerprint: None,

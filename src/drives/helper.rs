@@ -384,8 +384,50 @@ pub(super) fn copy_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
 pub(super) const COPY_COLS: &str = "id,state,created,finished,target,files,bytes,done_files,done_bytes,copied,skipped,failed,message,scan,step,copied_bytes,by_size,by_quick,by_full,picked,lists_kept,names,
   (SELECT count(*) FROM drive_copy_links l WHERE l.copy=drive_copies.id AND l.state='linked'),unread,not_copied,proof_bytes";
 
+/// What the page says of a copy's second names: how many files were not shown and why, one
+/// line per reason (backlog 19 c), and whether its list of files is gone, so that no more can
+/// be shown (19 b).
+fn with_names(conn: &Connection, copy: Option<Value>) -> Result<Option<Value>> {
+    let Some(mut copy) = copy else {
+        return Ok(None);
+    };
+    let id = copy["id"].as_i64().unwrap_or(0);
+    let rows: Vec<(String, i64)> = conn
+        .prepare_cached(
+            "SELECT coalesce(why,''),count(*) FROM drive_copy_links WHERE copy=?1 AND state='left'
+              GROUP BY 1",
+        )?
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut why: std::collections::BTreeMap<String, i64> = Default::default();
+    for (words, n) in rows {
+        *why.entry(crate::drive_copy::why_of_many(&words))
+            .or_default() += n;
+    }
+    let mut why: Vec<(String, i64)> = why.into_iter().collect();
+    why.sort_by_key(|(_, n)| -n);
+    let gone: bool = conn.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM drive_copies c JOIN drive_files f ON f.scan=c.own_scan WHERE c.id=?1)",
+        [id],
+        |r| r.get(0),
+    )?;
+    let left_out = copy["skipped"].as_i64() > copy["linked"].as_i64();
+    if let Some(o) = copy.as_object_mut() {
+        o.insert(
+            "notShown".into(),
+            json!(
+                why.iter()
+                    .map(|(w, n)| json!({"why": w, "count": n}))
+                    .collect::<Vec<_>>()
+            ),
+        );
+        o.insert("listGone".into(), json!(left_out && gone));
+    }
+    Ok(Some(copy))
+}
+
 pub fn last_copy(conn: &Connection, key: &str) -> Result<Option<Value>> {
-    Ok(conn
+    with_names(conn, conn
         .query_row(
             &format!(
                 "SELECT {COPY_COLS} FROM drive_copies WHERE drive=?1 AND state<>'planned' AND names_of IS NULL ORDER BY id DESC LIMIT 1"
@@ -398,7 +440,7 @@ pub fn last_copy(conn: &Connection, key: &str) -> Result<Option<Value>> {
 
 /// The newest Copy to Archive of a drive made by one person (design review 2b round 3, NIT B).
 pub fn last_copy_by(conn: &Connection, key: &str, who_key: &str) -> Result<Option<Value>> {
-    Ok(conn
+    with_names(conn, conn
         .query_row(
             &format!(
                 "SELECT {COPY_COLS} FROM drive_copies WHERE drive=?1 AND who_key=?2 AND state<>'planned' AND names_of IS NULL
@@ -424,13 +466,20 @@ pub fn copy_by_id(conn: &Connection, who: &Who, id: i64) -> Result<Option<Value>
         }
         Some(_) => {}
     }
-    Ok(conn
-        .query_row(
+    with_names(
+        conn,
+        conn.query_row(
             &format!("SELECT {COPY_COLS} FROM drive_copies WHERE id=?1"),
             [id],
             copy_json,
         )
-        .optional()?)
+        .optional()?,
+    )
+}
+
+/// `forget_old` now, with no drive connected.
+pub fn forget_now(conn: &Connection, config: &Config) -> Result<()> {
+    forget_old(conn, config, &[])
 }
 
 /// Lets go of what is known about drives that have not been seen for a month.
@@ -442,6 +491,19 @@ pub(super) fn forget_old(conn: &Connection, config: &Config, here: &[String]) ->
         .collect::<Result<_, _>>()?;
     for (id, drive) in old {
         if here.contains(&drive) {
+            continue;
+        }
+        // The list of a copy that can still show its left-out files stays with it.
+        let copy: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM drive_copies WHERE own_scan=?1 AND names_of IS NULL",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(copy) = copy
+            && crate::drive_copy::may_show_later(conn, config, copy)?
+        {
             continue;
         }
         conn.execute("DELETE FROM drive_files WHERE scan=?1", [id])?;
@@ -460,6 +522,10 @@ pub(super) fn forget_old(conn: &Connection, config: &Config, here: &[String]) ->
         .query_map([before], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     for id in gone {
+        // Its left-out files can still be shown as second names (backlog 19 b).
+        if crate::drive_copy::may_show_later(conn, config, id)? {
+            continue;
+        }
         conn.execute("DELETE FROM drive_copies WHERE id=?1", [id])?;
         // The record of the folders it made goes with it (design review 3a #5).
         conn.execute("DELETE FROM drive_copy_folders WHERE copy=?1", [id])?;

@@ -537,7 +537,10 @@ async fn switch(app: Arc<App>, key: String, op: &'static str) -> Answer {
                     Some(r) if r.text == drives::change::UNSAFE => format!(
                         "Changes were allowed on {name}, but its format cannot be changed safely, so TidyDrive will not change it. You can still copy from it."
                     ),
-                    _ => format!("Changes were allowed on {name}."),
+                    _ => {
+                        tracing::warn!(problem = %format!("{e:#}"), drive = %keys[0], "the drive could not be checked after Allow changes");
+                        format!("Changes were allowed on {name}.")
+                    }
                 },
             }
         } else {

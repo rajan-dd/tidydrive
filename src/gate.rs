@@ -3,8 +3,9 @@
 
 use crate::config::Schedule;
 use chrono::{DateTime, Local};
-use std::sync::Mutex;
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The program is closing down; the work stops at this point and resumes next start.
@@ -31,6 +32,34 @@ struct Pace {
     meter_start: Instant,
     meter_bytes: u64,
     mb_per_s: f64,
+}
+
+thread_local! {
+    static GIVE_WAY: RefCell<Option<Arc<dyn Fn() -> bool + Send + Sync>>> = const { RefCell::new(None) };
+}
+
+/// While it lives, the reads and looks of this thread end as if the program stopped as soon as
+/// `ask` answers true, or while a pause is on: the pass after an own action (`scan::pass`) never
+/// makes anything wait and never waits itself. Only this thread; other work goes on.
+pub struct GiveWay(());
+
+impl GiveWay {
+    pub fn new(ask: Arc<dyn Fn() -> bool + Send + Sync>) -> GiveWay {
+        GIVE_WAY.with(|g| *g.borrow_mut() = Some(ask));
+        GiveWay(())
+    }
+}
+
+impl Drop for GiveWay {
+    fn drop(&mut self) {
+        GIVE_WAY.with(|g| *g.borrow_mut() = None);
+    }
+}
+
+/// None when this thread never gives way; else whether it has to now.
+fn asked_to_give_way() -> Option<bool> {
+    let ask = GIVE_WAY.with(|g| g.borrow().clone())?;
+    Some(ask())
 }
 
 pub struct Gate {
@@ -183,7 +212,7 @@ impl Gate {
 
     fn sleep_until(&self, until: Instant) -> Result<(), Stopped> {
         loop {
-            if self.stopping() {
+            if self.stopping() || asked_to_give_way() == Some(true) {
                 return Err(Stopped);
             }
             let left = until.saturating_duration_since(Instant::now());
@@ -203,6 +232,9 @@ impl Gate {
                 self.waiting_in_pause.store(false, Ordering::SeqCst);
                 return Ok(());
             }
+            if asked_to_give_way().is_some() {
+                return Err(Stopped);
+            }
             self.waiting_in_pause.store(true, Ordering::SeqCst);
             std::thread::sleep(NAP);
         }
@@ -218,7 +250,6 @@ impl Gate {
 mod tests {
     use super::*;
     use chrono::{NaiveTime, TimeZone, Weekday};
-    use std::sync::Arc;
     use std::sync::atomic::AtomicI64;
 
     fn schedule(mb: f64) -> Schedule {

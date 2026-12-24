@@ -59,6 +59,9 @@ pub fn is_inside_one_place(job: &FileJob) -> bool {
     job.place_from == job.place_to && job.place_from == "archive"
 }
 
+/// In a `moved` line: the index could not follow this one at once.
+const DOUBT: &str = "doubt";
+
 /// What the journal says so far: the things moved (by their number in the Plan), with the
 /// path each arrived at, and those left where they were, with why.
 #[derive(Default)]
@@ -67,6 +70,8 @@ struct Sofar {
     left: Vec<(usize, String)>,
     /// A move begun and not written as done: the number and the path it was to get.
     pending: Vec<(usize, Vec<u8>)>,
+    /// Things moved whose place in the index could not be put right at once.
+    doubts: i64,
 }
 
 fn sofar(lines: &[Value]) -> Sofar {
@@ -89,6 +94,7 @@ fn sofar(lines: &[Value]) -> Sofar {
                 .unwrap_or_default();
             moving.remove(&(n as usize));
             s.moved.insert(n as usize, to);
+            s.doubts += i64::from(l.get(DOUBT).is_some());
         }
         if let Some(n) = l.get("left").and_then(Value::as_u64) {
             moving.remove(&(n as usize));
@@ -232,12 +238,29 @@ impl Engine {
                 && let Ok(f) = crate::safe::verify::find(root, &at)
                 && (f.stat.dev, f.stat.ino) == (t.dev, t.ino)
             {
-                self.follows(conn, &from, &at, None, None)?;
-                self.move_note(id, json!({"moved": n, "to": hex::encode(&at)}))?;
+                let followed = self.record_rename(conn, &from, &at, None, None);
+                self.moved_note(id, n, &at, &followed)?;
+                s.doubts += i64::from(matches!(followed, Ok(Some(_))));
                 s.moved.insert(n, at);
+                followed?;
             }
         }
         Ok(())
+    }
+
+    /// The `moved` line of one thing, with the doubt when the index could not follow it.
+    fn moved_note(
+        &self,
+        id: i64,
+        n: usize,
+        at: &[u8],
+        followed: &Result<Option<anyhow::Error>>,
+    ) -> Result<()> {
+        let mut line = json!({"moved": n, "to": hex::encode(at)});
+        if matches!(followed, Ok(Some(_))) {
+            line[DOUBT] = json!(true);
+        }
+        self.move_note(id, line)
     }
 
     pub(super) fn move_job_step(
@@ -337,7 +360,9 @@ impl Engine {
                     said(&to_path)
                 ))
             })?;
-        reindex::want_scan(conn)?;
+        let from: Vec<Vec<u8>> = plan.things.iter().map(|t| t.path_bytes()).collect();
+        reindex::want_parents(conn, from.iter().map(Vec::as_slice))?;
+        reindex::want(conn, &[(&to_path, false)])?;
         let mut s = sofar(&self.files_journal().lines(job.id));
         // A move begun before a restart: done when the thing is at its new name, by device and
         // inode; else it was not done and is done now.
@@ -493,14 +518,24 @@ impl Engine {
                     json!({"moving": n, "to": hex::encode(join(dest_path, &name))}),
                 )?;
                 crate::safe::failpoint::slow("move_job");
-                match crate::safe::disk::rename_new_known(
+                let to_there = join(dest_path, &name);
+                let hidden = match reindex::hide_first(conn, &self.config, &from, &to_there) {
+                    Ok(h) => h,
+                    Err(e) => break Err(format!("{e}").trim_end_matches('.').to_string()),
+                };
+                let step = crate::safe::disk::rename_new_known(
                     &found.parent,
                     &found.name,
                     target,
                     &name,
                     "files_move",
                     (found.stat.dev, found.stat.ino),
-                ) {
+                );
+                if step.is_err() {
+                    let is = (found.stat.dev, found.stat.ino);
+                    reindex::hide_undone(conn, hidden, found.parent.holds(&found.name, is));
+                }
+                match step {
                     Ok(()) => break Ok(()),
                     Err(rustix::io::Errno::EXIST) if old.is_some() => {
                         break Err(old_taken(&name));
@@ -525,15 +560,17 @@ impl Engine {
             // A test build can stop the program here: renamed, not yet written as done.
             crate::safe::failpoint::hit("move_job_renamed");
             let (_, ctime) = after_rename(target, &name, &found.stat);
-            self.follows(conn, &from, &at, Some(&found.stat), ctime)?;
+            let followed = self.record_rename(conn, &from, &at, Some(&found.stat), ctime);
             // A test build can play the `moved` line failing to be written.
             if crate::safe::failpoint::fails("move_job_moved_write") {
                 return Err(anyhow!(
                     "the journal could not be written: a test made it fail"
                 ));
             }
-            self.move_note(job.id, json!({"moved": n, "to": hex::encode(&at)}))?;
+            // The thing moved: its record comes before anything that did not follow is heard.
+            self.moved_note(job.id, n, &at, &followed)?;
             s.moved.insert(n, at);
+            followed?;
             keys.insert(name_key(&name));
             names.push(name);
             if last_count.elapsed() >= std::time::Duration::from_millis(500) {
@@ -711,6 +748,8 @@ impl Engine {
                     let _heard = reindex::heard(conn, "folder of a move", &path, got);
                 }
             }
+            // Things go into it: the pass lists it again.
+            reindex::want(conn, &[(&path, false)]).map_err(|e| format!("{e:#}"))?;
             let dir = up.dir.open(comp).map_err(plain)?;
             let d = Dest::of(dir, path).map_err(|e| format!("{e:#}"))?;
             dests.insert(at_rel.clone(), d);
@@ -824,6 +863,12 @@ impl Engine {
         }
         if plan.undo_of.is_some() && stayed > 0 {
             text.push_str(" The rest can still be undone from the line of the move.");
+        }
+        if s.doubts > 0 {
+            text.push_str(&format!(
+                " The list of files could not follow {} of them yet; the next scan puts that right. Check the marks set on them (Protected, Main folders, Leave alone).",
+                s.doubts
+            ));
         }
         for (n, why) in s.left.iter().take(20) {
             if let Some(t) = plan.things.get(*n) {

@@ -19,6 +19,7 @@ pub mod fsread;
 pub mod gate;
 pub mod homes;
 pub mod immich;
+pub mod index_seen;
 pub mod keeper;
 pub mod leave;
 pub mod marks;

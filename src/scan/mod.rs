@@ -5,6 +5,8 @@
 pub mod folders;
 pub mod groups;
 pub mod hash;
+pub mod owed;
+pub mod pass;
 pub mod plan;
 pub mod sets;
 pub mod walk;
@@ -75,12 +77,17 @@ pub fn unfinished(conn: &Connection) -> Result<Option<i64>> {
         .optional()?)
 }
 
-/// Records a new scan. It does nothing until `run` is called.
+/// Records a new whole scan. It does nothing until `run` is called.
 pub fn begin(conn: &Connection, config: &Config) -> Result<i64> {
+    begin_as(conn, config, "whole")
+}
+
+/// `begin`, with why it runs (`runs.kind`).
+pub fn begin_as(conn: &Connection, config: &Config, kind: &str) -> Result<i64> {
     let root = root_id(conn, config)?;
     conn.execute(
-        "INSERT INTO runs(root_id,started,phase,state) VALUES(?1,?2,'walk','running')",
-        params![root, db::now()],
+        "INSERT INTO runs(root_id,started,phase,state,kind) VALUES(?1,?2,'walk','running',?3)",
+        params![root, db::now(), kind],
     )?;
     let id = conn.last_insert_rowid();
     conn.execute("UPDATE runs SET generation=id WHERE id=?1", [id])?;
@@ -165,7 +172,7 @@ pub fn begin_scoped(
     }
     let text = serde_json::to_string(&scope.iter().map(hex::encode).collect::<Vec<_>>())?;
     conn.execute(
-        "INSERT INTO runs(root_id,started,phase,state,scope) VALUES(?1,?2,'walk','running',?3)",
+        "INSERT INTO runs(root_id,started,phase,state,scope,kind) VALUES(?1,?2,'walk','running',?3,'part')",
         params![root, db::now(), text],
     )?;
     let id = conn.last_insert_rowid();
@@ -185,6 +192,9 @@ pub fn run(conn: Connection, config: &Config, gate: &Gate, run_id: i64) -> Resul
     // step first; running it again would write a finished scan down as failed.
     if state != "running" {
         return Ok(());
+    }
+    if scope_of(&conn, run_id)?.is_none() {
+        owed::whole_begins(&conn, config, run_id)?;
     }
     let result = prepare(&conn, config, gate, run_id, root, generation, root_dev);
     let tree = match result {
@@ -214,7 +224,11 @@ pub fn run(conn: Connection, config: &Config, gate: &Gate, run_id: i64) -> Resul
             if scope_of(&scan.conn, run_id)?.is_some() {
                 return Ok(());
             }
-            crate::safe::reindex::scan_finished(&scan.conn, run_id)
+            crate::safe::reindex::in_one(&scan.conn, || {
+                crate::safe::reindex::scan_finished(&scan.conn, run_id)?;
+                pass::fresh_later(&scan.conn, generation, scan.settings.fresh_minutes)
+            })?;
+            crate::index_seen::keep(&scan.conn, config)
         }
         Err(e) => {
             let stopped =

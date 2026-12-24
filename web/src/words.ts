@@ -1,4 +1,4 @@
-import type { BadgeWord, Copy, Finding, Label, LeaveRule, Mark, MarkKind, Progress, Stay } from "./api";
+import type { BadgeWord, Copy, Finding, Label, LeaveRule, Mark, MarkKind, Progress, RestsOn, Stay } from "./api";
 import type { IconName } from "./pages/Icon.svelte";
 import type { MarkWord, TreeNode } from "./api";
 import type { MarkName } from "./pages/Mark.svelte";
@@ -155,10 +155,24 @@ export function scanHead(phase: string, pausedUntil: string | null | undefined):
   return pausedUntil ? `Paused for the night until ${pausedUntil}` : phaseWords(phase);
 }
 
+/** "From the scan of 23 Dec, 03:04." or "From the check of changed folders at …". */
+export function fromWords(from: RestsOn | null | undefined): string {
+  if (!from) return "";
+  return from.by === "scan" ? `From the scan that ended ${when(from.at)}.` : `From the check of changed folders that ended ${when(from.at)}.`;
+}
+
+/** The line about the nightly whole scan. */
+export function nightWords(at: string | null | undefined): string {
+  return at
+    ? `Every night at ${at} TidyDrive scans the whole Archive, to see what was changed outside TidyDrive.`
+    : "The nightly scan is off. Changes made outside TidyDrive show only after Scan now. When TidyDrive itself is not sure of something, it still scans once by itself, mostly at 03:00.";
+}
+
 /** What the scan is doing, in words. */
 export function scanWords(p: Progress): string {
+  if (p.state === "done" && p.checking) return "Checking changed folders in the background.";
   if (p.state === "never") return "No scan has run yet.";
-  if (p.state === "failed") return `The last scan stopped with a problem: ${p.message ?? "unknown"}.`;
+  if (p.state === "failed") return `The last scan stopped with a problem: ${(p.message ?? "unknown").replace(/[.?!]$/, "")}.`;
   if (p.state === "done") return "No scan is running.";
   if (p.userPaused) return "The scan is paused by you.";
   if (p.pausedUntil) return `The scan is paused for the night until ${p.pausedUntil}.`;

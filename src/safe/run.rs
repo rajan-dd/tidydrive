@@ -331,6 +331,13 @@ impl Engine {
             "UPDATE cleanup_plans SET state='running' WHERE id=?1 AND state IN ('open','pressed')",
             [plan_id],
         )?;
+        let paths: Vec<Vec<u8>> = body
+            .groups
+            .iter()
+            .flat_map(|g| g.extras.iter().map(|t| t.path_bytes()))
+            .collect();
+        super::reindex::want_parents(conn, paths.iter().map(Vec::as_slice))?;
+        self.changed_now();
         let restore_point = match self.ensure_restore_point(conn) {
             Ok(p) => p,
             Err(e) => {

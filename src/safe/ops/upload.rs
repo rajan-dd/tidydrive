@@ -497,9 +497,10 @@ impl Engine {
             [id],
             |r| r.get(0),
         )?;
+        let to = plan.to.as_ref().map(|t| t.path_bytes()).unwrap_or_default();
         let point = if drive.is_none() {
             let p = self.ensure_restore_point(conn)?;
-            reindex::want_scan(conn)?;
+            reindex::want(conn, &[(&to, false)])?;
             Some(p)
         } else {
             None
@@ -518,7 +519,6 @@ impl Engine {
         }
         self.copy_note(id, json!({"counted": up.counted()}))?;
         let now = self.now();
-        let to = plan.to.as_ref().map(|t| t.path_bytes()).unwrap_or_default();
         let files = up.work.iter().filter(|w| !w.folder).count();
         self.uploads.with(|m| {
             m.insert(
@@ -642,7 +642,7 @@ impl Engine {
         // Asked for before each change on the disk (03 section 8); a scan that runs now may
         // or may not see the file; the one asked for follows.
         if drive.is_none() {
-            reindex::want_scan(conn)?;
+            reindex::want(conn, &[(to_path, false)])?;
         }
         let mut dirs = super::copy::Dirs::of(top);
         let into = {
@@ -1041,6 +1041,18 @@ impl Engine {
         // written down now, so History and Undo have it (group 3 safety SHOULD 2, BR).
         if let Err(e) = self.settle_named_copies(&job) {
             tracing::warn!(problem = %format!("{e:#}"), job = id, "the files named before the end could not be settled");
+        }
+        // Its folders again: a whole scan that began while the bytes came took them off the
+        // list, and may have passed them before the files had their names.
+        let r = Replay::of(&self.files_journal().lines(id));
+        let paths: Vec<&[u8]> = (r.made.iter().map(|m| &m.to[..]))
+            .chain(r.folders.values().filter(|f| f.made).map(|f| &f.to[..]))
+            .collect();
+        if job.place_to == "archive"
+            && !paths.is_empty()
+            && let Err(e) = reindex::want_parents(conn, paths)
+        {
+            tracing::warn!(problem = %format!("{e:#}"), job = id, "the folders of the upload could not be written down");
         }
         if let Err(e) = self.copy_index(conn, &job) {
             tracing::warn!(problem = %format!("{e:#}"), job = id, "the index did not learn of the upload");

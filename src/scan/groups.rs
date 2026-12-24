@@ -14,32 +14,38 @@ pub fn file_groups(scan: &mut Scan) -> Result<()> {
     let (run_id, generation, root_id) = (scan.run_id, scan.generation, scan.root_id);
     let hidden = stored_hidden(&scan.conn, root_id)?;
     scan.commit(|tx| {
-        clear(tx, "file")?;
-        let mut stmt = tx.prepare(
-            "SELECT full_hash,id,size FROM files
-              WHERE generation=?1 AND status='ok' AND size>0 AND full_hash IN
-                (SELECT full_hash FROM (SELECT DISTINCT full_hash,dev,ino FROM files
-                   WHERE generation=?1 AND status='ok' AND size>0 AND full_hash IS NOT NULL)
-                 GROUP BY full_hash HAVING count(*)>1)
-              ORDER BY full_hash,id",
-        )?;
-        let mut rows = stmt.query([generation])?;
-        let mut hash: Vec<u8> = Vec::new();
-        let (mut members, mut size): (Vec<i64>, i64) = (Vec::new(), 0);
-        while let Some(r) = rows.next()? {
-            let this: Vec<u8> = r.get(0)?;
-            if this != hash {
-                add_group(tx, "file", &hash, &members, size, 1)?;
-                members.clear();
-                hash = this;
-            }
-            members.push(r.get(1)?);
-            size = r.get(2)?;
-        }
-        add_group(tx, "file", &hash, &members, size, 1)?;
+        find_files(tx, generation)?;
         apply_hidden(tx, root_id, &hidden)?;
         set_phase(tx, run_id, "folders")
     })
+}
+
+/// The file findings of this generation, made again from the hashes.
+pub(super) fn find_files(tx: &Connection, generation: i64) -> Result<()> {
+    clear(tx, "file")?;
+    let mut stmt = tx.prepare(
+        "SELECT full_hash,id,size FROM files
+          WHERE generation=?1 AND status='ok' AND size>0 AND full_hash IN
+            (SELECT full_hash FROM (SELECT DISTINCT full_hash,dev,ino FROM files
+               WHERE generation=?1 AND status='ok' AND size>0 AND full_hash IS NOT NULL)
+             GROUP BY full_hash HAVING count(*)>1)
+          ORDER BY full_hash,id",
+    )?;
+    let mut rows = stmt.query([generation])?;
+    let mut hash: Vec<u8> = Vec::new();
+    let (mut members, mut size): (Vec<i64>, i64) = (Vec::new(), 0);
+    while let Some(r) = rows.next()? {
+        let this: Vec<u8> = r.get(0)?;
+        if this != hash {
+            add_group(tx, "file", &hash, &members, size, 1)?;
+            members.clear();
+            hash = this;
+        }
+        members.push(r.get(1)?);
+        size = r.get(2)?;
+    }
+    add_group(tx, "file", &hash, &members, size, 1)?;
+    Ok(())
 }
 
 fn clear(tx: &Connection, kind: &str) -> Result<()> {
@@ -98,30 +104,7 @@ pub fn folder_groups(scan: &mut Scan, root: &RootConfig) -> Result<()> {
             tracing::error!(problem = words, "hidden folders at the scan");
         }
         let hidden = &hidden;
-        clear(tx, "folder")?;
-        let mut stmt = tx.prepare(
-            "SELECT fingerprint,id,total_size,file_count FROM dirs
-              WHERE generation=?1 AND fingerprint IN (SELECT fingerprint FROM dirs
-                WHERE generation=?1 AND fingerprint IS NOT NULL AND total_size>0
-                GROUP BY fingerprint HAVING count(*)>1)
-              ORDER BY fingerprint,id",
-        )?;
-        let mut rows = stmt.query([generation])?;
-        let mut print: Vec<u8> = Vec::new();
-        let (mut members, mut size, mut files): (Vec<i64>, i64, i64) = (Vec::new(), 0, 0);
-        while let Some(r) = rows.next()? {
-            let this: Vec<u8> = r.get(0)?;
-            if this != print {
-                add_group(tx, "folder", &print, &members, size, files)?;
-                members.clear();
-                print = this;
-            }
-            members.push(r.get(1)?);
-            (size, files) = (r.get(2)?, r.get(3)?);
-        }
-        add_group(tx, "folder", &print, &members, size, files)?;
-        drop(rows);
-        drop(stmt);
+        find_folders(tx, generation)?;
         settle(tx, root, root_id, generation, Scope::All)?;
         tx.execute(
             "UPDATE roots SET hidden_prefixes=?2 WHERE id=?1",
@@ -143,6 +126,33 @@ pub fn folder_groups(scan: &mut Scan, root: &RootConfig) -> Result<()> {
             Err(e)
         }
     })
+}
+
+/// The folder findings of this generation, made again from the fingerprints.
+pub(super) fn find_folders(tx: &Connection, generation: i64) -> Result<()> {
+    clear(tx, "folder")?;
+    let mut stmt = tx.prepare(
+        "SELECT fingerprint,id,total_size,file_count FROM dirs
+          WHERE generation=?1 AND fingerprint IN (SELECT fingerprint FROM dirs
+            WHERE generation=?1 AND fingerprint IS NOT NULL AND total_size>0
+            GROUP BY fingerprint HAVING count(*)>1)
+          ORDER BY fingerprint,id",
+    )?;
+    let mut rows = stmt.query([generation])?;
+    let mut print: Vec<u8> = Vec::new();
+    let (mut members, mut size, mut files): (Vec<i64>, i64, i64) = (Vec::new(), 0, 0);
+    while let Some(r) = rows.next()? {
+        let this: Vec<u8> = r.get(0)?;
+        if this != print {
+            add_group(tx, "folder", &print, &members, size, files)?;
+            members.clear();
+            print = this;
+        }
+        members.push(r.get(1)?);
+        (size, files) = (r.get(2)?, r.get(3)?);
+    }
+    add_group(tx, "folder", &print, &members, size, files)?;
+    Ok(())
 }
 
 /// Which findings to work out again.
@@ -539,6 +549,49 @@ pub fn find_hidden(conn: &Connection, root_id: i64, hidden: &[String]) -> Result
     Ok(())
 }
 
+/// The things of the temporary tables `left_files` and `left_dirs` are gone for good: they leave
+/// their findings. A finding with one copy left is no finding and goes; the others count their
+/// copies and space again. What the folder findings settled is worked out again by the next
+/// pass. Inside a transaction the caller holds.
+pub fn leave(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS touched(id INTEGER PRIMARY KEY); DELETE FROM touched;
+         INSERT OR IGNORE INTO touched SELECT m.group_id FROM left_files l
+           CROSS JOIN group_members m ON m.item_id=l.id CROSS JOIN groups g ON g.id=m.group_id
+           WHERE g.kind='file';
+         INSERT OR IGNORE INTO touched SELECT m.group_id FROM left_dirs l
+           CROSS JOIN group_members m ON m.item_id=l.id CROSS JOIN groups g ON g.id=m.group_id
+           WHERE g.kind='folder';",
+    )?;
+    // Most things are in no finding, and this runs once for each file that comes back.
+    if !conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM touched)")?
+        .query_row([], |r| r.get::<_, bool>(0))?
+    {
+        return Ok(());
+    }
+    // CROSS JOIN: from the few touched findings, never through all findings.
+    conn.execute_batch(
+        "DELETE FROM group_members WHERE item_id IN (SELECT id FROM left_files)
+           AND group_id IN (SELECT t.id FROM touched t CROSS JOIN groups g ON g.id=t.id WHERE g.kind='file');
+         DELETE FROM group_members WHERE item_id IN (SELECT id FROM left_dirs)
+           AND group_id IN (SELECT t.id FROM touched t CROSS JOIN groups g ON g.id=t.id WHERE g.kind='folder');",
+    )?;
+    add_file_space(conn)?;
+    conn.execute_batch(
+        "UPDATE groups SET members=(SELECT count(*) FROM group_members m WHERE m.group_id=groups.id)
+           WHERE kind='folder' AND id IN (SELECT id FROM touched);
+         UPDATE groups SET reclaimable=min(reclaimable,unit_size*max(0,members-1)),
+           waiting=min(waiting,unit_size*max(0,members-1))
+           WHERE kind='folder' AND id IN (SELECT id FROM touched);
+         DELETE FROM group_members WHERE group_id IN
+           (SELECT t.id FROM touched t CROSS JOIN groups g ON g.id=t.id WHERE g.members<2);
+         DELETE FROM groups WHERE members<2 AND id IN (SELECT id FROM touched);
+         DELETE FROM touched WHERE id NOT IN (SELECT id FROM groups);",
+    )?;
+    mark_guarded(conn)
+}
+
 /// The hidden folders now, kept and marked inside a transaction the caller holds (a rename or a
 /// move that took a hidden folder with it, T1b-2).
 pub fn hidden_moved(conn: &Connection, root_id: i64, hidden: &[String]) -> Result<()> {
@@ -549,7 +602,7 @@ pub fn hidden_moved(conn: &Connection, root_id: i64, hidden: &[String]) -> Resul
     apply_hidden(conn, root_id, hidden)
 }
 
-fn apply_hidden(conn: &Connection, root_id: i64, hidden: &[String]) -> Result<()> {
+pub(super) fn apply_hidden(conn: &Connection, root_id: i64, hidden: &[String]) -> Result<()> {
     find_hidden(conn, root_id, hidden)?;
     conn.execute_batch(
         "UPDATE groups SET hidden=EXISTS(SELECT 1 FROM group_members m JOIN files f ON f.id=m.item_id

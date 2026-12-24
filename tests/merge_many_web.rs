@@ -13,6 +13,17 @@ use fix::*;
 use running::*;
 use serde_json::{Value, json};
 
+/// Waits until the pass over the folders that the actions changed is over.
+fn pass_over(conn: &rusqlite::Connection) {
+    for _ in 0..600 {
+        if !tidydrive::scan::owed::pass_due(conn).unwrap() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    panic!("the pass did not end");
+}
+
 fn id_of(server: &Server, cookie: &str, path: &str) -> i64 {
     let mut tree = server.get("/api/tree/0", cookie).json();
     let mut id = 0;
@@ -124,13 +135,14 @@ fn scope_names(scope: &Option<String>) -> Option<std::collections::BTreeSet<Stri
 /// (the folder that goes and the folder that stays) and no others: two merges into one folder
 /// never share a scan (`may_share`: they hold the same folder). No merge moves anything to the
 /// Safe Bin before a scan that began after its copies and listed both its folders has finished.
-/// The last merge gives the new name. Once no merge is left, the whole scan follows, and finds
-/// a file made outside the merges' folders after the first scan.
+/// The last merge gives the new name. Once no merge is left, the pass over the changed
+/// folders follows, and no whole scan (ruling CO): a file made by another program outside the
+/// merges' folders after the first scan waits for the nightly one.
 /// Group 3 panel: a merge that waited its turn first scans its own two folders again (code
 /// MUST 1), and every order here is checked by run ids, the job's own journal order and a
 /// watcher of the queue, not by times in whole seconds (code SHOULD 3).
 #[test]
-fn a_set_of_three_merges_scans_each_merges_two_folders_and_the_whole_scan_follows() {
+fn a_set_of_three_merges_scans_each_merges_two_folders_and_no_whole_scan_follows() {
     let place = Place::new();
     for (p, seed, len) in [
         ("K/k1.jpg", 1u64, 1500usize),
@@ -150,7 +162,7 @@ fn a_set_of_three_merges_scans_each_merges_two_folders_and_the_whole_scan_follow
     let (server, config) = serve(&place, "data", "", &safety_extra(""));
     let owner = server.login();
     server.scan(&owner);
-    // Made after the first scan, outside every merge's folders: only a whole scan finds it.
+    // Made by hand after the first scan, outside every merge's folders: only a whole scan finds it.
     place.put("Elsewhere/late.txt", &noise(41, 3000));
     let conn = tidydrive::db::open(&config.db_path()).unwrap();
     let root: i64 = conn
@@ -224,22 +236,16 @@ fn a_set_of_three_merges_scans_each_merges_two_folders_and_the_whole_scan_follow
             .is_some_and(|w| w.contains("3 done"))
     });
 
-    // The whole scan that follows once no merge is left.
+    // The pass that follows once no merge is left.
     type Run = (i64, Option<String>, String);
-    let mut runs: Vec<Run> = Vec::new();
-    for _ in 0..600 {
-        runs = conn
-            .prepare("SELECT id,scope,state FROM runs WHERE id>?1 ORDER BY id")
-            .unwrap()
-            .query_map([first_scan], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        if runs.last().is_some_and(|r| r.1.is_none() && r.2 == "done") {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+    pass_over(&conn);
+    let runs: Vec<Run> = conn
+        .prepare("SELECT id,scope,state FROM runs WHERE id>?1 ORDER BY id")
+        .unwrap()
+        .query_map([first_scan], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let faults = watcher.join().unwrap();
     assert!(faults.is_empty(), "{faults:?} {runs:?}");
@@ -248,14 +254,13 @@ fn a_set_of_three_merges_scans_each_merges_two_folders_and_the_whole_scan_follow
     }
     let names = |a: &str, b: &str| Some([a, b].map(String::from).into());
     // Merge 1's scan after its copies; for merges 2 and 3, a scan of their own two folders
-    // before their turn and one after their copies; then one whole scan. Never shared.
+    // before their turn and one after their copies; no whole scan. Never shared.
     let want = [
         names("A", "K"),
         names("B", "K"),
         names("B", "K"),
         names("C", "K"),
         names("C", "K"),
-        None,
     ];
     assert_eq!(
         runs.iter().map(|r| scope_names(&r.1)).collect::<Vec<_>>(),
@@ -326,8 +331,15 @@ fn a_set_of_three_merges_scans_each_merges_two_folders_and_the_whole_scan_follow
     assert!(renamed(jobs[2]).is_string());
     assert!(place.root().join("Album").is_dir());
     assert!(!place.root().join("K").exists());
-    // The whole scan came last, and found the file made outside.
-    assert!(ids[5] > after[2]);
+    // What the merges did is in the index; the file made outside is not yet.
+    let checked: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM files WHERE name=CAST('c1.jpg' AS BLOB) AND status='ok'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(checked, 1, "the pass checked what the last merge brought");
     let late: i64 = conn
         .query_row(
             "SELECT count(*) FROM files WHERE name=CAST('late.txt' AS BLOB) AND status='ok'",
@@ -335,13 +347,13 @@ fn a_set_of_three_merges_scans_each_merges_two_folders_and_the_whole_scan_follow
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(late, 1, "the whole scan found Elsewhere/late.txt");
+    assert_eq!(late, 0, "no whole scan ran");
 }
 
 /// Group 3 panel round 2, code SHOULD: when the scan of a waiting merge's folders before its
 /// turn fails (here a test step makes it fail), that merge is skipped with words and nothing
 /// of it is done; it does not stay in the queue holding its folders; the set's card says so,
-/// and the whole scan after the queue still comes.
+/// and the pass after the queue still comes, with no whole scan.
 #[test]
 fn a_merge_whose_scan_before_its_turn_fails_is_skipped_with_words() {
     let place = Place::new();
@@ -411,22 +423,12 @@ fn a_merge_whose_scan_before_its_turn_fails_is_skipped_with_words() {
     );
     assert!(place.root().join("B/b1.jpg").exists());
     assert!(!place.root().join("K/b1.jpg").exists());
-    // The queue is empty: the whole scan after it comes.
-    let whole = server.wait_for(&owner, "/api/progress", |p| p["state"] == "done");
-    let _ = whole;
-    let mut found = false;
-    for _ in 0..300 {
-        found = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM runs WHERE scope IS NULL AND state='done' AND id>1)",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        if found {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    assert!(found, "the whole scan after the queue");
+    // The queue is empty: the pass after it comes, and no whole scan.
+    pass_over(&conn);
+    let whole: i64 = conn
+        .query_row("SELECT count(*) FROM runs WHERE scope IS NULL", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(whole, 1, "only the first scan");
 }

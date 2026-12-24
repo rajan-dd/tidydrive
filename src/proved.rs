@@ -221,7 +221,7 @@ pub fn prove(
 }
 
 /// A stored fingerprint of this very file (the same five facts) that is not what was read is
-/// put right, and a whole scan is owed, as the findings rest on it.
+/// put right, it leaves the findings that rest on it, and a pass and a whole scan are owed.
 fn put_right(conn: &Connection, fd: &OwnedFd, st: &Stat, hash: &[u8]) -> Result<()> {
     let wrong: bool = conn
         .prepare_cached(
@@ -236,22 +236,38 @@ fn put_right(conn: &Connection, fd: &OwnedFd, st: &Stat, hash: &[u8]) -> Result<
         return Ok(());
     }
     let quick = crate::drive_match::quick_print(fd, st.size).ok().flatten();
-    conn.execute(
-        "UPDATE files SET full_hash=?6, partial_hash=?7, hashed_at=?8 WHERE dev=?1 AND ino=?2
-            AND size=?3 AND mtime_ns=?4 AND ctime_ns=?5",
-        params![
-            st.dev,
-            st.ino,
-            st.size,
-            st.mtime_ns,
-            st.ctime_ns,
-            hash,
-            quick,
-            db::now()
-        ],
-    )?;
-    tracing::warn!(
-        "a stored fingerprint was not what its file holds; put right, a whole scan is owed"
-    );
-    crate::safe::reindex::want_scan(conn)
+    crate::safe::reindex::in_one(conn, || {
+        let rows: Vec<(i64, i64)> = conn
+            .prepare_cached(
+                "SELECT id,dir_id FROM files WHERE dev=?1 AND ino=?2 AND size=?3 AND mtime_ns=?4
+                    AND ctime_ns=?5 AND status<>'gone'",
+            )?
+            .query_map(
+                params![st.dev, st.ino, st.size, st.mtime_ns, st.ctime_ns],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+            .collect::<Result<_, _>>()?;
+        conn.execute(
+            "UPDATE files SET full_hash=?6, partial_hash=?7, hashed_at=?8,
+                    status=CASE status WHEN 'ok' THEN 'added' ELSE status END
+              WHERE dev=?1 AND ino=?2 AND size=?3 AND mtime_ns=?4 AND ctime_ns=?5",
+            params![
+                st.dev,
+                st.ino,
+                st.size,
+                st.mtime_ns,
+                st.ctime_ns,
+                hash,
+                quick,
+                db::now()
+            ],
+        )?;
+        // The findings that said it is a copy, its folders' too, go now; the pass over its
+        // folder works out what is true.
+        crate::safe::reindex::not_as_thought(conn, &rows)?;
+        tracing::warn!(
+            "a stored fingerprint was not what its file holds; put right, its findings went"
+        );
+        crate::safe::reindex::want_scan(conn)
+    })
 }

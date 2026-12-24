@@ -34,7 +34,12 @@ pub fn free_port() -> u16 {
     // port between the look and the server's own bind.
     use std::sync::atomic::{AtomicU16, Ordering};
     static NEXT: AtomicU16 = AtomicU16::new(0);
-    let base = 20_000 + (std::process::id() % 50) as u16 * 200;
+    // Test programs that run side by side can still meet (a process id differs by 50): whoever
+    // runs them so gives each running one a slot of its own, 0 to 4.
+    let base = match std::env::var("TIDYDRIVE_TEST_SLOT") {
+        Ok(slot) => 20_000 + slot.parse::<u16>().unwrap() % 5 * 2_000,
+        Err(_) => 20_000 + (std::process::id() % 50) as u16 * 200,
+    };
     loop {
         let n = NEXT.fetch_add(1, Ordering::SeqCst);
         let port = base + n % 2_900;

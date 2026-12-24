@@ -243,16 +243,8 @@ async fn undo(
     with_db(&app, move |conn, app| {
         let who = who(conn, caller)?;
         let text = app.engine.undo_merge(conn, &who, form.id).map_err(answer)?;
-        // The index learns of the name and the files that came back: by a whole scan now, or,
-        // when a scan is going on (it can be a merge's scan of its own folders only, or be
-        // past these folders already), by the whole scan asked for here, which follows it.
-        if crate::scan::unfinished(conn)?.is_none() {
-            let run = crate::scan::begin(conn, &app.config)?;
-            app.worker.add(Job::Scan(run));
-        } else {
-            crate::safe::reindex::want_scan(conn)?;
-            app.engine.changed_now();
-        }
+        // The Undo wrote its folders down first; the pass lists them again.
+        app.engine.changed_now();
         Ok(Json(json!({"ok": true, "text": text})))
     })
     .await

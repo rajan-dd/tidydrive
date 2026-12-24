@@ -255,8 +255,24 @@ impl Engine {
                         id,
                         json!({"renaming": hex::encode(&keep), "to": hex::encode(&new_path), "dev": st.dev, "ino": st.ino}),
                     )?;
-                    disk::rename_new(&parent, &old, &parent, new_name.as_bytes(), "merge_rename")
-                        .map_err(|e| format!(" ({e})"))
+                    crate::safe::reindex::want(conn, &[(&above.join(&b'/'), false)])?;
+                    match crate::safe::reindex::hide_first(conn, &self.config, &keep, &new_path) {
+                        Err(e) => Err(format!(": {e}")),
+                        Ok(hidden) => {
+                            let new = new_name.as_bytes();
+                            // A rename done whose folder sync failed is done: its hidden places
+                            // stay written down, and the marks follow.
+                            let is = (st.dev, st.ino);
+                            let step = "merge_rename";
+                            disk::rename_new_known(&parent, &old, &parent, new, step, is).map_err(
+                                |e| {
+                                    let still = parent.holds(&old, is);
+                                    crate::safe::reindex::hide_undone(conn, hidden, still);
+                                    format!(" ({e})")
+                                },
+                            )
+                        }
+                    }
                 }
             }
         };
@@ -282,8 +298,9 @@ impl Engine {
                         shown(&keep)
                     ),
                     Err(e) => format!(
-                        "{name} renamed {} to {new_name}, but the marks could not all follow ({e:#}). {CHECK_MARKS}",
-                        shown(&keep)
+                        "{name} renamed {} to {new_name}, but the marks could not all follow ({e:#}). {}",
+                        shown(&keep),
+                        check_marks(saved.key == Who::Owner.key(), self.owner(), &keep)
                     ),
                 }
             }
@@ -372,7 +389,7 @@ impl Engine {
             ))
             .into());
         }
-        let mut marks_behind = false;
+        let mut marks_behind: Option<String> = None;
         if let Some(now) = result
             .get("renamed")
             .and_then(|v| v.as_str())
@@ -396,7 +413,17 @@ impl Engine {
             let (above, cur) = split(&now);
             let (_, old) = split(&keep);
             let parent = root.open_names(&above).map_err(|e| anyhow!("{e}"))?;
-            disk::rename_new(&parent, &cur, &parent, &old, "merge_undo_rename").map_err(|e| {
+            let is = parent.stat(&cur).map_err(|e| {
+                Refusal::new(format!(
+                    "{} could not be renamed back ({e}). Nothing was changed.",
+                    shown(&now)
+                ))
+            })?;
+            crate::safe::reindex::want(conn, &[(&above.join(&b'/'), false)])?;
+            let hidden = crate::safe::reindex::hide_first(conn, &self.config, &now, &keep)?;
+            let (step, is) = ("merge_undo_rename", (is.dev, is.ino));
+            disk::rename_new_known(&parent, &cur, &parent, &old, step, is).map_err(|e| {
+                crate::safe::reindex::hide_undone(conn, hidden, parent.holds(&cur, is));
                 Refusal::new(format!(
                     "{} could not be renamed back ({e}). Nothing was changed.",
                     shown(&now)
@@ -405,23 +432,23 @@ impl Engine {
             self.note_rename(&now, &keep)?;
             // The folder has its old name on the disk now: whatever the index says, the other
             // folder still comes back. What did not follow is written down (`heard`) and said.
-            marks_behind = crate::safe::reindex::heard(
+            let followed = crate::safe::reindex::heard(
                 conn,
                 "merge_undo_rename",
                 &keep,
                 rename_everywhere(conn, &self.config, &now, &keep),
-            )
-            .is_err();
+            );
+            if followed.is_err() {
+                marks_behind = Some(check_marks(who.is_owner(), self.owner(), &now));
+            }
         }
         let mut text = format!(
             "{who_name} undid the merge of {} into {}.",
             shown(&plan.source_bytes()),
             shown(&keep)
         );
-        if marks_behind {
-            text.push_str(&format!(
-                " The marks could not all follow the old name back. {CHECK_MARKS}"
-            ));
+        if let Some(marks) = &marks_behind {
+            text.push_str(&format!(" {marks}"));
         }
         // The counters, and the batch itself: a stop after some leftovers moved but before
         // their count was written leaves them in the batch only.
@@ -450,14 +477,11 @@ impl Engine {
             let out = self
                 .put_back(who, crate::safe::back::Target::Batch(batch))
                 .map_err(|e| {
-                    if !marks_behind {
+                    let Some(marks) = &marks_behind else {
                         return e;
-                    }
+                    };
                     // Said now: the name is back already, and a second press is refused.
-                    let more = format!(
-                        " {} has its old name again, but the marks could not all follow. {CHECK_MARKS}",
-                        shown(&keep)
-                    );
+                    let more = format!(" {} has its old name again. {marks}", shown(&keep));
                     match e.downcast::<Refusal>() {
                         Ok(mut r) => {
                             r.text.push_str(&more);
@@ -546,8 +570,18 @@ impl Engine {
     }
 }
 
-/// What to look at when the records kept by path did not follow a merge's rename.
-const CHECK_MARKS: &str = "Check Protected, Main folders, Leave alone and People.";
+/// What to look at when the records kept by path did not follow a merge's rename from `old`.
+/// The pages are the owner's, so anyone else is told whom to ask, and nothing of hidden folders.
+fn check_marks(is_owner: bool, owner: &str, old: &[u8]) -> String {
+    let some = format!("Some marks may still be set on the name {}.", shown(old));
+    if is_owner {
+        format!(
+            "{some} Check Protected, Main folders, Leave alone and People. Check the hidden folders in the settings file too."
+        )
+    } else {
+        format!("{some} Ask {owner} to check Protected, Main folders, Leave alone and People.")
+    }
+}
 
 /// After a rename: the index, Main folders, protection, leave-alone marks and people's folders
 /// follow the new name, in one transaction. False when the index has no row of the folder to

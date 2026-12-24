@@ -1,7 +1,7 @@
 <script lang="ts">
   import { key, keyWords } from "../keytable";
-  import { get, problemText, send, type SpotCheck } from "../api";
-  import { plural, size } from "../words";
+  import { get, problemText, send, type RestsOn, type SpotCheck } from "../api";
+  import { fromWords, plural, size } from "../words";
   import CopyButton from "./CopyButton.svelte";
   import Empty from "./Empty.svelte";
   import Icon from "./Icon.svelte";
@@ -9,6 +9,7 @@
   import Notice from "./Notice.svelte";
 
   let rows = $state<SpotCheck[] | null>(null);
+  let from = $state<RestsOn | null>(null);
   let problem = $state("");
 
   const marked = $derived((rows ?? []).filter((r) => r.mark !== null).length);
@@ -16,7 +17,8 @@
 
   async function load() {
     try {
-      rows = (await get<{ rows: SpotCheck[] }>("/api/spotcheck")).rows;
+      const answer = await get<{ rows: SpotCheck[]; from: RestsOn | null }>("/api/spotcheck");
+      [rows, from] = [answer.rows, answer.from];
       problem = "";
     } catch (e) {
       problem = problemText(e);
@@ -52,6 +54,7 @@
   50 random file findings and 10 random folder findings. Check each on the server with the command
   shown, then mark it OK or Wrong. On the row you are on, {keyWords("spot-ok")} marks OK and {keyWords("spot-wrong")} marks Wrong.
 </p>
+{#if from}<p class="muted">{fromWords(from)}</p>{/if}
 {#if problem}<Notice text={problem} again={load} />{/if}
 <section class="card stack fill">
   <div class="toolbar">
@@ -71,7 +74,7 @@
             {#if row.size !== undefined}
               <span class="muted">{row.kind === "folder" ? `${plural(row.files ?? 0, "file", "files")}, ` : ""}{size(row.size)}</span>
             {/if}
-            {#if !row.list}<span class="muted">No longer a finding after the latest scan.</span>{/if}
+            {#if !row.list}<span class="muted">No longer a finding.</span>{/if}
             {#if row.list}
               <span class="tools text">
                 {#if row.command}<CopyButton text={row.command} label="Copy command" />{/if}

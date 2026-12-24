@@ -291,7 +291,12 @@ pub(crate) fn why_it_stays(was: Option<&Held>, now: &Held) -> Option<String> {
         .filter(|u| !was.unknown.contains(u))
         .map(Unknown::said)
         .collect();
-    Some(match new.as_slice() {
+    Some(why_words(&new))
+}
+
+/// The words for a folder that is not as its Plan showed it; `new`: what turned up in it.
+pub(super) fn why_words(new: &[String]) -> String {
+    match new {
         [] => "what is in it changed since the Plan was made; make a new Plan".into(),
         _ => format!(
             "{} turned up in it, or changed, since the Plan was made{}; make a new Plan",
@@ -302,5 +307,5 @@ pub(crate) fn why_it_stays(was: Option<&Held>, now: &Held) -> Option<String> {
                 String::new()
             }
         ),
-    })
+    }
 }

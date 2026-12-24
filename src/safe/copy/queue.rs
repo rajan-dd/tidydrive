@@ -423,7 +423,6 @@ impl Engine {
         if folders.is_empty() || !folders.iter().all(|f| on_disk(&root, f)) {
             return Ok(());
         }
-        crate::safe::reindex::want_scan(conn)?;
         let run = match crate::scan::begin_scoped(conn, &self.config, &folders)? {
             Ok(run) => run,
             Err(why) => {

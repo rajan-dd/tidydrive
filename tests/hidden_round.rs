@@ -346,3 +346,434 @@ fn the_proof_and_put_back_by_folder_tell_nothing_of_a_hidden_folder() {
         "nothing of the hidden folder put back by family"
     );
 }
+
+/// Each way the owner can take a hidden folder to a new place, with an index that refuses the
+/// edit that follows: what it is, the folders there, and where the hidden folder is after it.
+fn taken_places() -> Vec<(Value, &'static str)> {
+    vec![
+        (
+            json!({"action": "rename", "things": [rel("Work/Private")], "name": hex_of(b"Foo")}),
+            "Work/Foo",
+        ),
+        (
+            json!({"action": "rename", "things": [rel("Work")], "name": hex_of(b"Job")}),
+            "Job/Private",
+        ),
+        (
+            json!({"action": "move", "things": [rel("Work/Private")], "to": rel("Fun")}),
+            "Fun/Private",
+        ),
+    ]
+}
+
+/// Security review of the safety update, round 4: a hidden folder is renamed or moved and the
+/// index edit that follows fails. The next whole scan lists it under its new name, so it must be
+/// hidden there too.
+#[test]
+fn a_hidden_folder_stays_hidden_when_the_index_could_not_follow_its_new_place() {
+    for (body, new) in taken_places() {
+        let place = Place::new();
+        place.put("Work/Private/s.txt", &noise(1, 3000));
+        place.put("Work/open.txt", &noise(2, 3000));
+        place.put("Fun/f.txt", &noise(3, 3000));
+        let (server, config) = serve_root(
+            &place,
+            "hidden_prefixes=['Work/Private']",
+            &safety_extra(""),
+            &[],
+        );
+        let owner = server.login();
+        server.scan(&owner);
+        let conn = tidydrive::db::open(&config.db_path()).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER no_edit BEFORE UPDATE OF name,parent_id ON dirs
+             BEGIN SELECT RAISE(ABORT, 'a test made the index edit fail'); END;",
+        )
+        .unwrap();
+        let (code, r) = act(&server, &owner, body);
+        assert_ne!(code, 200, "the index edit failed: {r}");
+        assert!(place.root().join(new).join("s.txt").exists(), "{r}");
+        conn.execute_batch("DROP TRIGGER no_edit").unwrap();
+        server.scan_when_free(&owner);
+        let now = tidydrive::db::hidden_now(&conn, &config.root.hidden_prefixes).unwrap();
+        assert!(now.iter().any(|h| h == new), "{new}: {now:?}");
+        // The index has it, and a viewer of everything finds nothing of it.
+        let there: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM files WHERE name=CAST('s.txt' AS BLOB) AND status='ok'
+                    AND generation=(SELECT max(generation) FROM runs)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(there, 1, "{new}");
+        let tara = server.person(&owner, "Tara", "viewer", &[]);
+        let find = |who: &str| {
+            let got = server.get("/api/search?q=s.txt", who);
+            String::from_utf8_lossy(&got.body).into_owned()
+        };
+        assert!(!find(&tara).contains("s.txt"), "{new}: {}", find(&tara));
+    }
+}
+
+/// The same while the pass that repairs the index is at work: it lists the new place long before
+/// it writes the findings, and a viewer sees nothing of it at any moment.
+#[test]
+fn a_hidden_folder_stays_hidden_while_a_pass_lists_its_new_place() {
+    for (body, new) in taken_places() {
+        let place = Place::new();
+        place.put("Work/Private/s.txt", &noise(1, 3000));
+        place.put("Work/open.txt", &noise(2, 3000));
+        place.put("Fun/f.txt", &noise(3, 3000));
+        let (server, config) = serve_root(
+            &place,
+            "hidden_prefixes=['Work/Private']",
+            &safety_extra(""),
+            &[("TIDYDRIVE_SLOW", "pass_findings:4000".into())],
+        );
+        let owner = server.login();
+        server.scan(&owner);
+        let tara = server.person(&owner, "Tara", "viewer", &[]);
+        let conn = tidydrive::db::open(&config.db_path()).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER no_edit BEFORE UPDATE OF name,parent_id ON dirs
+             BEGIN SELECT RAISE(ABORT, 'a test made the index edit fail'); END;",
+        )
+        .unwrap();
+        let (code, r) = act(&server, &owner, body);
+        assert_ne!(code, 200, "the index edit failed: {r}");
+        conn.execute_batch("DROP TRIGGER no_edit").unwrap();
+        // Until the pass has ended, and at least one look after it listed the new place.
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        let mut listed = 0;
+        loop {
+            let ended = tidydrive::db::setting(&conn, "pass_ended")
+                .unwrap()
+                .is_some();
+            let in_index: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM files WHERE name=CAST('s.txt' AS BLOB) AND status='added'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            listed += in_index;
+            let got = server.get("/api/search?q=s.txt", &tara);
+            assert_eq!(got.code, 200);
+            assert!(
+                !String::from_utf8_lossy(&got.body).contains("s.txt"),
+                "{new} shows during the pass"
+            );
+            if ended {
+                break;
+            }
+            assert!(std::time::Instant::now() < end, "{new}: no pass ended");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(listed > 0, "{new}: the test never saw the row in the index");
+    }
+}
+
+/// Two disk errors in a row: the rename or move of a hidden folder was done, the disk did not
+/// confirm it, and then does not answer where the folder is. It is said as not done, but the
+/// new place stays hidden: a pass and a whole scan list the folder there (security review of
+/// the no-rescan work, round 3; ruling CT).
+#[test]
+fn a_hidden_folder_stays_hidden_when_the_disk_does_not_say_where_it_is() {
+    let mut ways = taken_places();
+    ways.push((
+        json!({"action": "rename_many", "things": [rel("Work/Private"), rel("Work/open.txt")],
+               "names": [hex_of(b"Foo"), hex_of(b"opened.txt")]}),
+        "Work/Foo",
+    ));
+    // So many things that a job moves them.
+    let mut many: Vec<Value> = (0..201).map(|i| rel(&format!("Work/{i:03}.txt"))).collect();
+    many.push(rel("Work/Private"));
+    ways.push((
+        json!({"action": "move", "things": many, "to": rel("Fun")}),
+        "Fun/Private",
+    ));
+    for (body, new) in ways {
+        let action = format!("{} to {new}", body["action"]);
+        let place = Place::new();
+        place.put("Work/Private/s.txt", &noise(1, 3000));
+        place.put("Work/open.txt", &noise(2, 3000));
+        place.put("Fun/f.txt", &noise(3, 3000));
+        for i in 0..201u64 {
+            place.put(&format!("Work/{i:03}.txt"), &noise(10 + i, 150));
+        }
+        let steps = ["files_rename", "files_rename_many", "files_move"];
+        let fail = steps.map(|s| format!("{s}_sync:1+")).join(",") + ",look_after:1+";
+        let (server, config) = serve_root(
+            &place,
+            "hidden_prefixes=['Work/Private']",
+            &safety_extra(""),
+            &[("TIDYDRIVE_FAILSTEP", fail)],
+        );
+        let owner = server.login();
+        server.scan(&owner);
+        let tara = server.person(&owner, "Tara", "viewer", &[]);
+        let conn = tidydrive::db::open(&config.db_path()).unwrap();
+        let (_, r) = act(&server, &owner, body);
+        if let Some(id) = r["job"].as_i64() {
+            server.wait_for(&owner, &format!("/api/files/jobs/{id}"), |j| {
+                matches!(j["state"].as_str(), Some("done" | "failed" | "stopped"))
+            });
+        }
+        assert!(
+            place.root().join(new).join("s.txt").exists(),
+            "{action}: {r}"
+        );
+        // The pass, and then a whole scan, have the folder at its new place in the index.
+        let there = || -> i64 {
+            conn.query_row(
+                "SELECT count(*) FROM files f JOIN dirs d ON d.id=f.dir_id JOIN dirs up ON up.id=d.parent_id
+                  WHERE f.name=CAST('s.txt' AS BLOB)
+                    AND CASE WHEN up.name=CAST('' AS BLOB) THEN '' ELSE CAST(up.name AS TEXT)||'/' END
+                        ||CAST(d.name AS TEXT)=?1",
+                [new],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        while there() == 0 {
+            assert!(std::time::Instant::now() < end, "{action}: no pass came");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        for after in ["the pass", "a whole scan"] {
+            let got = server.get("/api/search?q=s.txt", &tara);
+            assert_eq!(got.code, 200);
+            assert!(
+                !String::from_utf8_lossy(&got.body).contains("s.txt"),
+                "{action}: shown after {after}"
+            );
+            server.scan_when_free(&owner);
+        }
+        assert_eq!(there(), 1, "{action}");
+        let now = tidydrive::db::hidden_now(&conn, &config.root.hidden_prefixes).unwrap();
+        assert!(now.iter().any(|h| h == new), "{action}: {now:?}");
+    }
+}
+
+/// A power cut at any moment of a rename or move of a hidden folder leaves it hidden wherever it
+/// is then (ruling CT). The disk keeps the folder's new name, the journal and the History; of
+/// the index it keeps what was synced last, and nothing after it: that is put in its place here
+/// before the next start.
+#[test]
+fn a_power_cut_in_a_rename_or_move_never_shows_a_hidden_folder() {
+    for (body, new) in taken_places() {
+        let step = match body["action"].as_str() {
+            Some("move") => "files_move",
+            _ => "files_rename",
+        };
+        for (cut, moved) in [
+            ("its new place is written", false),
+            ("the rename", true),
+            ("the answer", true),
+        ] {
+            let what = format!("{} to {new}, cut after {cut}", body["action"]);
+            let place = Place::new();
+            place.put("Work/Private/s.txt", &noise(1, 3000));
+            place.put("Work/open.txt", &noise(2, 3000));
+            place.put("Fun/f.txt", &noise(3, 3000));
+            let port = free_port();
+            let top = "hidden_prefixes=['Work/Private']";
+            let (path, _) = config_file(&place, "data", port, "", &safety_extra(""));
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, text.replace("[root]\n", &format!("[root]\n{top}\n"))).unwrap();
+            let config = tidydrive::config::Config::load(&path).unwrap();
+            let kept = place.dir.path().join("on-the-disk");
+            std::fs::create_dir(&kept).unwrap();
+            let point = match cut {
+                "its new place is written" => format!("{step}:1"),
+                "the rename" => format!("{step}_done:1"),
+                _ => "none:1".into(),
+            };
+            let env = [
+                ("TIDYDRIVE_POWER_COPY", kept.to_str().unwrap().to_string()),
+                ("TIDYDRIVE_FAILPOINT", point),
+            ];
+            let up = |env: &[(&str, String)]| {
+                let server = launch(&path, port, env);
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+                    assert!(std::time::Instant::now() < end, "{what}: no start");
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                server
+            };
+            let server = up(&env);
+            let owner = server.login();
+            server.scan(&owner);
+            let tara = server.person(&owner, "Tara", "viewer", &[]);
+            let answered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                act(&server, &owner, body.clone()).0
+            }));
+            assert_eq!(answered.is_ok(), cut == "the answer", "{what}");
+            drop(server);
+            assert_eq!(place.root().join(new).exists(), moved, "{what}");
+            // The power is back: the index is what was on the disk.
+            let db = config.db_path();
+            let _ = std::fs::remove_file(format!("{}-shm", db.display()));
+            for end in ["", "-wal"] {
+                std::fs::copy(
+                    kept.join(format!("index{end}")),
+                    format!("{}{end}", db.display()),
+                )
+                .unwrap();
+            }
+            let server = up(&[]);
+            let owner = server.login();
+            let find = |who: &str| {
+                let got = server.get("/api/search?q=s.txt", who);
+                assert_eq!(got.code, 200, "{what}");
+                String::from_utf8_lossy(&got.body).contains("s.txt")
+            };
+            assert!(!find(&tara), "{what}: shown at the start");
+            // The pass, or the whole scan that comes by itself, and one more whole scan.
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(90);
+            let conn = tidydrive::db::open(&db).unwrap();
+            while tidydrive::safe::reindex::scan_wanted(&conn).unwrap() {
+                assert!(!find(&tara), "{what}: shown while the index is put right");
+                assert!(std::time::Instant::now() < end, "{what}: not put right");
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            assert!(!find(&tara), "{what}: shown after the pass");
+            server.scan_when_free(&owner);
+            assert!(!find(&tara), "{what}: shown after a whole scan");
+            let there: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM files WHERE name=CAST('s.txt' AS BLOB) AND status='ok'
+                        AND generation=(SELECT max(generation) FROM runs WHERE state='done')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(there, 1, "{what}: it is in the index");
+            let now = tidydrive::db::hidden_now(&conn, &config.root.hidden_prefixes).unwrap();
+            let at = if moved { new } else { "Work/Private" };
+            assert!(now.iter().any(|h| h == at), "{what}: {now:?}");
+        }
+    }
+}
+
+/// Ruling CT: an action at a hidden folder that the index did not follow asks for a whole scan
+/// soon, which comes by itself; at any other folder the night is soon enough.
+#[test]
+fn an_action_at_a_hidden_folder_the_index_did_not_follow_asks_for_a_whole_scan_soon() {
+    let mut ways: Vec<(Value, bool)> = taken_places().into_iter().map(|(b, _)| (b, true)).collect();
+    ways.push((
+        json!({"action": "rename", "things": [rel("Fun")], "name": hex_of(b"Play")}),
+        false,
+    ));
+    for (body, hidden) in ways {
+        let place = Place::new();
+        place.put("Work/Private/s.txt", &noise(1, 3000));
+        place.put("Fun/f.txt", &noise(3, 3000));
+        let (server, config) = serve_root(
+            &place,
+            "hidden_prefixes=['Work/Private']",
+            &safety_extra(""),
+            &[("TIDYDRIVE_FAILSTEP", "index_follow:1".into())],
+        );
+        let owner = server.login();
+        server.scan(&owner);
+        let conn = tidydrive::db::open(&config.db_path()).unwrap();
+        // The reason goes when the scan has ended: kept here to be read.
+        conn.execute_batch(
+            "CREATE TABLE seen_owed(soon INTEGER);
+             CREATE TRIGGER keep_owed AFTER INSERT ON whole_owed
+             BEGIN INSERT INTO seen_owed VALUES(new.soon); END;",
+        )
+        .unwrap();
+        let what = body.to_string();
+        act(&server, &owner, body);
+        let soon: i64 = conn
+            .query_row("SELECT coalesce(max(soon),-1) FROM seen_owed", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(soon, i64::from(hidden), "{what}");
+        if hidden {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(90);
+            let scans = || -> i64 {
+                conn.query_row(
+                    "SELECT count(*) FROM runs WHERE state='done' AND scope IS NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            };
+            while scans() < 2 {
+                assert!(std::time::Instant::now() < end, "{what}: no whole scan");
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+/// When the new place cannot be written down as hidden, nothing is renamed or moved; and a
+/// rename the disk refuses leaves no place hidden that no hidden folder went to.
+#[test]
+fn a_hidden_folder_is_not_renamed_when_its_new_place_cannot_be_written_down() {
+    for (body, new) in taken_places() {
+        let place = Place::new();
+        place.put("Work/Private/s.txt", &noise(1, 3000));
+        place.put("Fun/f.txt", &noise(3, 3000));
+        let (server, config) = serve_root(
+            &place,
+            "hidden_prefixes=['Work/Private']",
+            &safety_extra(""),
+            &[("TIDYDRIVE_FAILSTEP", "hide_first:1".into())],
+        );
+        let owner = server.login();
+        server.scan(&owner);
+        let (code, r) = act(&server, &owner, body);
+        assert_ne!(code, 200, "{r}");
+        assert!(r.to_string().contains("could not write down"), "{new}: {r}");
+        assert!(place.root().join("Work/Private/s.txt").exists());
+        assert!(!place.root().join(new).exists());
+        let conn = tidydrive::db::open(&config.db_path()).unwrap();
+        let now = tidydrive::db::hidden_now(&conn, &config.root.hidden_prefixes).unwrap();
+        assert_eq!(now, ["Work/Private"]);
+    }
+}
+
+/// `hide_first` and `hide_undone` alone: the place comes and goes, an Undo to the folder's own
+/// name adds nothing, and a place left behind is not written twice for one scan.
+#[test]
+fn a_place_written_first_is_taken_out_when_the_disk_step_did_not_happen() {
+    let place = Place::new();
+    place.put("Work/Private/s.txt", &noise(1, 3000));
+    let mut config = place.config("");
+    config.root.hidden_prefixes = vec!["Work/Private".into()];
+    let conn = place.scan(&config);
+    let now = || tidydrive::db::hidden_now(&conn, &config.root.hidden_prefixes).unwrap();
+    use tidydrive::safe::reindex::{hide_first, hide_undone};
+    let first = hide_first(&conn, &config, b"Work", b"Job").unwrap();
+    assert_eq!(now(), ["Work/Private", "Job/Private"]);
+    hide_undone(&conn, first, true);
+    assert_eq!(now(), ["Work/Private"]);
+    // Seen at its old name: the very folder, not another one of that name, nor a link to it.
+    let root = tidydrive::safe::disk::Folder::open_path(&place.root()).unwrap();
+    let is = root.stat(b"Work").map(|st| (st.dev, st.ino)).unwrap();
+    assert!(root.holds(b"Work", is));
+    std::fs::rename(place.root().join("Work"), place.root().join("Gone")).unwrap();
+    assert!(!root.holds(b"Work", is), "nothing there");
+    std::os::unix::fs::symlink("Gone", place.root().join("Work")).unwrap();
+    assert!(!root.holds(b"Work", is), "a link to it");
+    std::fs::remove_file(place.root().join("Work")).unwrap();
+    std::fs::create_dir(place.root().join("Work")).unwrap();
+    assert!(!root.holds(b"Work", is), "another folder");
+    // Nothing of a hidden folder in it.
+    hide_first(&conn, &config, b"Fun", b"Play").unwrap();
+    assert_eq!(now(), ["Work/Private"]);
+    hide_first(&conn, &config, b"Work", b"Job").unwrap();
+    hide_first(&conn, &config, b"Job", b"Work").unwrap();
+    assert_eq!(now(), ["Work/Private", "Job/Private"]);
+    for _ in 0..3 {
+        tidydrive::db::leave_hidden(&conn, "Old/Private").unwrap();
+    }
+    assert_eq!(tidydrive::db::hidden_left(&conn).unwrap(), ["Old/Private"]);
+}

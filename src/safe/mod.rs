@@ -171,9 +171,13 @@ pub struct Engine {
     pub config: Config,
     pub clock: Arc<dyn Clock>,
     pub history: History,
-    /// When the settling scan is due after the last instant change of the Archive (03 section
-    /// 8, 04 E): 60 seconds after it, in the engine's clock; 0 when none is due.
-    settle_at: std::sync::atomic::AtomicI64,
+    /// When the pass after the last actions is due, and when the first of them was (ruling
+    /// CO a), in the engine's clock; zeros when none is due.
+    settle_at: std::sync::Mutex<(i64, i64)>,
+    /// The pass runs now (the Overview says so).
+    pub checking: std::sync::atomic::AtomicBool,
+    /// Counts the actions, so that a pass sees at once that one came.
+    acts: Arc<std::sync::atomic::AtomicU64>,
     /// What holds the lock in this program now, for the words of a refusal (security review
     /// 3a NIT 5): "the change", "the Undo"; none for a Safe Bin run.
     holder: std::sync::Mutex<Option<&'static str>>,
@@ -190,12 +194,33 @@ impl Drop for Holding<'_> {
     }
 }
 
-/// The settling scan follows the last instant change of the Archive after this many seconds.
-pub const SETTLE_AFTER: i64 = 60;
+/// The pass follows the last change of the Archive after this many seconds.
+pub const SETTLE_AFTER: i64 = 10;
+/// More changes move it on, but never further than this many seconds after the first of them.
+pub const SETTLE_LATEST: i64 = 60;
 
 /// Held while anything in the Safe Bin changes, by this program or another on the same index.
 pub struct Lock {
     _file: std::fs::File,
+}
+
+fn lock_file(config: &Config) -> Result<std::fs::File> {
+    let path: PathBuf = config.data_dir.join("safebin.lock");
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .context("cannot open the Safe Bin lock")
+}
+
+/// Whether an action holds the Safe Bin lock at this moment.
+pub fn action_at_work(config: &Config) -> Result<bool> {
+    let file = lock_file(config)?;
+    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(false),
+        Err(rustix::io::Errno::WOULDBLOCK) => Ok(true),
+        Err(e) => Err(e.into()),
+    }
 }
 
 impl Engine {
@@ -204,7 +229,9 @@ impl Engine {
             history: History::new(&config.data_dir),
             config: config.clone(),
             clock,
-            settle_at: std::sync::atomic::AtomicI64::new(0),
+            settle_at: std::sync::Mutex::new((0, 0)),
+            checking: std::sync::atomic::AtomicBool::new(false),
+            acts: Default::default(),
             holder: std::sync::Mutex::new(None),
             uploads: Default::default(),
         }
@@ -226,26 +253,40 @@ impl Engine {
         }
     }
 
-    /// An instant action changed the Archive: the settling scan is due `SETTLE_AFTER` seconds
-    /// from now, unless another action comes first and moves it on.
+    /// An action changes the Archive: the pass is due `SETTLE_AFTER` seconds from now, and
+    /// later when more actions come, but at most `SETTLE_LATEST` after the first.
     pub fn changed_now(&self) {
-        self.settle_at.store(
-            self.now() + SETTLE_AFTER,
-            std::sync::atomic::Ordering::SeqCst,
-        );
+        self.acts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let now = self.now();
+        let mut at = self.settle_at.lock().unwrap_or_else(|e| e.into_inner());
+        if at.1 == 0 {
+            at.1 = now;
+        }
+        at.0 = (now + SETTLE_AFTER).min(at.1 + SETTLE_LATEST);
     }
 
-    /// Whether the settling scan of instant actions is due now; it is then no longer due (the
-    /// caller queues it). A later action makes it due again.
+    /// Whether the pass is due now; it is then no longer due (the caller runs it). A later
+    /// action makes it due again.
     pub fn settle_due(&self) -> bool {
-        use std::sync::atomic::Ordering;
-        let at = self.settle_at.load(Ordering::SeqCst);
-        at > 0
-            && self.now() >= at
-            && self
-                .settle_at
-                .compare_exchange(at, 0, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
+        let mut at = self.settle_at.lock().unwrap_or_else(|e| e.into_inner());
+        let due = at.0 > 0 && self.now() >= at.0;
+        if due {
+            *at = (0, 0);
+        }
+        due
+    }
+
+    /// Whether actions wait for their pass.
+    pub fn settle_waits(&self) -> bool {
+        self.settle_at.lock().unwrap_or_else(|e| e.into_inner()).0 > 0
+    }
+
+    pub fn acts_counter(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        self.acts.clone()
+    }
+
+    pub fn acts(&self) -> u64 {
+        self.acts.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn now(&self) -> i64 {
@@ -267,12 +308,7 @@ impl Engine {
     }
 
     fn lock_file(&self) -> Result<std::fs::File> {
-        let path: PathBuf = self.config.data_dir.join("safebin.lock");
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .context("cannot open the Safe Bin lock")
+        lock_file(&self.config)
     }
 
     pub fn lock(&self) -> Result<Lock> {

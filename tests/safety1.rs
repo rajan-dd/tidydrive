@@ -348,8 +348,8 @@ fn a5_a_rename_the_index_could_not_follow_is_written_down() {
         p.put("Old/a.jpg", &noise(1, 3000));
         p.put("Old/b.jpg", &noise(2, 3000));
     });
+    // Taken away by hand and no scan since: the index still has a file of that name.
     std::fs::remove_file(w.at("Old/b.jpg")).unwrap();
-    w.place.scan(&w.config);
     w.rename("Old/a.jpg", "b.jpg");
     assert!(w.at("Old/b.jpg").is_file() && !w.at("Old/a.jpg").exists());
     let said = missed(&w.conn);
@@ -606,7 +606,7 @@ fn b3_a_file_put_in_a_folder_after_the_plan_keeps_the_folder() {
         ),
         (
             "Spare/Album",
-            "Something changed since this was asked. Nothing was changed.",
+            "Something changed since this was asked. Nothing was changed. Spare > Album stays, as Spare > Album > late.jpg turned up in it",
         ),
     ] {
         let ask: Ask =

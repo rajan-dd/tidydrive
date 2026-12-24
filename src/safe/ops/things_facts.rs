@@ -47,6 +47,13 @@ pub struct ChosenFact {
     /// A file's change time: it stands for the content the Plan did not read, as a write in
     /// place moves it whatever is done to the size and the modified time (ruling CK, B2).
     /// None in a Plan of an earlier version.
+    ///
+    /// It is proof only where the kernel keeps change times itself. Not on FAT and exFAT: they
+    /// keep none, and an inode number there can be another file's after the next mount; the
+    /// delete on a drive does not rest on it. And a program that writes through a memory map
+    /// moves the time only when the page is first written or flushed, so a write in the very
+    /// moment of the look can be missed; the file is then in the Safe Bin, not lost
+    /// (ruling CQ 1; both are for T11).
     #[serde(default)]
     pub ctime_ns: Option<i64>,
     /// "extra", "only", or "whole" (a folder that is a whole copy).
@@ -289,6 +296,7 @@ pub(crate) fn delete_plan(cx: &Ctx, chosen: &[Vec<u8>]) -> OpsPlan {
             ino: 0,
             size: None,
             mtime_ns: None,
+            held: None,
         })
         .collect();
     OpsPlan {

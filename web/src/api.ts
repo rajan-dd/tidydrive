@@ -1,4 +1,10 @@
 import { acted, noteProblem, watched } from "./live";
+/** What the findings rest on: the last whole scan, or a pass over changed folders after it. */
+export interface RestsOn {
+  at: number;
+  by: "scan" | "pass";
+}
+
 export interface Progress {
   state: "never" | "running" | "done" | "failed";
   phase: string | null;
@@ -9,6 +15,13 @@ export interface Progress {
   mbPerS: number;
   limitMbPerS: number;
   incomplete: boolean;
+  /** The pass over the folders own actions changed runs now. */
+  checking?: boolean;
+  /** The time of the nightly whole scan, "03:00"; null when it is off. */
+  nightly?: string | null;
+  /** The time it goes back to when it is switched on again. */
+  nightlyKept?: string;
+  from?: RestsOn | null;
   /** The scan lists some folders only (those of a merge); the counts are then not shown. */
   some?: boolean;
   files?: number;
@@ -415,6 +428,7 @@ export interface ExportJob {
   groups: number;
   /** Something was protected after it was made, so it can no longer be downloaded. */
   outdated: boolean;
+  from?: RestsOn | null;
   message: string | null;
 }
 

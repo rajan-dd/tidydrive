@@ -459,6 +459,8 @@ fn part_files_not_of_this_job_are_never_indexed_and_never_removed() {
         .query_row("SELECT count(*) FROM files", [], |r| r.get(0))
         .unwrap();
     assert_eq!(total, 2, "only the two real files are indexed");
+    // A new file beside a part-file: it is in the index once the pass has listed that folder.
+    b.place.put("Drives/seen.txt", &noise(6, 2700));
     let (job, _) = b.copy();
     assert_eq!(job["state"], "done", "{job}");
     let root = b.place.root();
@@ -472,7 +474,21 @@ fn part_files_not_of_this_job_are_never_indexed_and_never_removed() {
     );
     assert!(root.join("Drives/Old/2026-01-01/kept.jpg").exists());
     assert!(root.join("Photos/.tidydrive-part-x").exists());
-    assert_eq!(part_rows(&b.index()), 0);
+    let end = Instant::now() + Duration::from_secs(60);
+    while tidydrive::scan::owed::pass_due(&b.index()).unwrap() {
+        assert!(Instant::now() < end, "the pass after the copy did not end");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let seen: i64 = b
+        .index()
+        .query_row(
+            "SELECT count(*) FROM files WHERE name=CAST('seen.txt' AS BLOB)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(seen, 1, "the pass listed the folder of a part-file");
+    assert_eq!(part_rows(&b.index()), 0, "a pass goes past part-files too");
 }
 
 #[test]

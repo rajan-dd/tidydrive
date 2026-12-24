@@ -1,7 +1,7 @@
 <script lang="ts">
   import { key } from "../keytable";
   import { get, problemText, send, type ExportJob, type Home, type Progress } from "../api";
-  import { count, plural, scanWords, size, when } from "../words";
+  import { count, fromWords, nightWords, plural, scanWords, size, when } from "../words";
   import Chip from "./Chip.svelte";
   import Empty from "./Empty.svelte";
   import FindingRow from "./FindingRow.svelte";
@@ -38,6 +38,7 @@
   // Once at the start, and again when a scan starts or ends.
   $effect(() => {
     void progress?.state;
+    void progress?.from?.at;
     void load();
   });
 
@@ -49,10 +50,16 @@
     return () => clearInterval(timer);
   });
 
-  async function act(path: string) {
+  /** The time is sent when the person is done with the field, never half typed. */
+  function nightAt(field: HTMLInputElement) {
+    if (!field.value) field.value = progress?.nightlyKept ?? "03:00";
+    else if (field.value !== progress?.nightlyKept) void act("/api/scan/nightly", { at: field.value });
+  }
+
+  async function act(path: string, body?: unknown) {
     let failed = "";
     try {
-      await send(path);
+      await send(path, body);
     } catch (e) {
       failed = problemText(e);
     }
@@ -147,7 +154,7 @@
           {plural(progress.filesLeft ?? 0, "file", "files")} left
         </p>
       {:else if progress.some}
-        <p class="muted">Only the folders of a merge or copy are listed. A scan of the whole Archive follows.</p>
+        <p class="muted">Only the folders of a merge are listed.</p>
       {:else}
         <p class="muted">
           {plural(progress.files ?? 0, "file", "files")} in
@@ -167,6 +174,26 @@
         <button class="quiet" data-key={key("scan-pause")} onclick={() => act("/api/pause")}><Icon name="pause" />Pause now</button>
       {/if}
     </div>
+    <p class="muted">Changed files outside TidyDrive? Scan now to see them.</p>
+    <p class="night">
+      <label>
+        <input
+          type="checkbox"
+          checked={progress.nightly != null}
+          onchange={(e) => act("/api/scan/nightly", { at: e.currentTarget.checked ? (progress?.nightlyKept ?? "03:00") : null })}
+        />
+        Scan every night at
+      </label>
+      <input
+        type="time"
+        aria-label="Time of the nightly scan"
+        value={progress.nightlyKept ?? "03:00"}
+        disabled={progress.nightly == null}
+        onblur={(e) => nightAt(e.currentTarget)}
+        onkeydown={(e) => e.key === "Enter" && nightAt(e.currentTarget)}
+      />
+    </p>
+    <p class="muted">{nightWords(progress.nightly)}{#if progress.nightly && (progress.userPaused || progress.pausedUntil)}{" "}A pause holds it back until the pause ends.{/if}</p>
     {#if progress.userPaused && !running}<p class="muted">Pause is on: no scan or export reads anything.</p>{/if}
   </section>
 {/if}
@@ -192,6 +219,7 @@
           {:else if j.state === "done"}
             <a href={`/api/exports/${j.id}/csv`} download>CSV</a>
             <a href={`/api/exports/${j.id}/json`} download>JSON</a>
+            {#if j.from}<span class="muted">{fromWords(j.from)}</span>{/if}
           {/if}
         </li>
       {/each}

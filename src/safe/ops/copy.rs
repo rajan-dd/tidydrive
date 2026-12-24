@@ -295,7 +295,7 @@ impl Engine {
         }
         // Asked for before the first change on the disk (03 section 8).
         if sides.to_archive() {
-            reindex::want_scan(conn)?;
+            reindex::want(conn, &[(&to_path, false)])?;
         }
         let (mut done_files, mut done_bytes, mut skipped) = r.done_counts();
         let mut dirs = Dirs {

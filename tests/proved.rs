@@ -116,6 +116,15 @@ fn a_wrong_stored_fingerprint_is_not_believed_and_is_put_right() {
             .is_some(),
         "the findings rest on it: a whole scan is owed"
     );
+    let owed = w
+        .conn
+        .query_row(
+            "SELECT count(*) FROM whole_owed WHERE why=?1",
+            [tidydrive::scan::owed::NOT_AS_THOUGHT],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap();
+    assert_eq!(owed, 1, "a whole scan, not only the pass");
 }
 
 #[test]
@@ -168,6 +177,42 @@ fn a_whole_scan_marks_what_it_reads_and_lets_old_marks_go() {
         )
         .unwrap();
     assert_eq!(other, 0);
+}
+
+/// A file this job copied in answers for its next sighting: the Archive's many other files of
+/// that size are not looked at first (they cost 2,000 looks for each sighting, review of
+/// b2d25e3). It is still read before it is believed, and when it changed the others are asked.
+#[test]
+fn a_file_this_job_copied_is_asked_before_the_others_of_its_size() {
+    let a = noise(1, 3000);
+    let w = bare(&[
+        ("Copy/a.jpg", a.clone()),
+        ("Old/a.jpg", a.clone()),
+        ("Old/b.jpg", noise(2, 3000)),
+    ]);
+    std::thread::sleep(SETTLE);
+    let root = Folder::open_path(&w.place.root()).unwrap();
+    // The index's own answer first: Copy/a.jpg is unknown to it, as a job's new copy is.
+    w.conn
+        .execute(
+            "DELETE FROM files WHERE dir_id=(SELECT id FROM dirs WHERE CAST(name AS TEXT)='Copy')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(w.has(&a).0, Some("Old/a.jpg".into()));
+    let ask = || {
+        let gate = w.place.gate(&w.config);
+        let mut archive = Archive::new(&w.conn, Some(&root)).unwrap();
+        archive.add(3000, hash(&a), b"Copy/a.jpg".to_vec());
+        let at = archive.find(3000, &hash(&a), None, &gate).unwrap();
+        (
+            at.map(|p| String::from_utf8_lossy(&p).into_owned()),
+            gate.bytes_read.load(Ordering::Relaxed),
+        )
+    };
+    assert_eq!(ask(), (Some("Copy/a.jpg".into()), 3000));
+    change_inside(&w.place.root().join("Copy/a.jpg"), &noise(3, 3000));
+    assert_eq!(ask().0, Some("Old/a.jpg".into()));
 }
 
 // ---- A real server with a drive ----
@@ -291,6 +336,49 @@ fn a_drive_scan_does_not_match_by_a_wrong_stored_fingerprint() {
         "{scan}"
     );
     assert_eq!(scan["proofBytes"], 3000, "{scan}");
+}
+
+/// Safety review of deploy 1, S-3: a finding that rested on the wrong fingerprint goes at once,
+/// and the pass over the folder puts right what is left, with no wait for the night.
+#[test]
+fn a_finding_goes_when_a_read_shows_that_it_is_none() {
+    let mine = noise(1, 3000);
+    let b = bench(
+        &[("X/a.jpg", mine.clone()), ("Y/b.jpg", mine.clone())],
+        &[("mine.jpg", mine.clone())],
+        &[],
+    );
+    let conn = b.index();
+    let n = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+    let held = "SELECT count(*) FROM group_members m JOIN groups g ON g.id=m.group_id
+                  JOIN files f ON f.id=m.item_id WHERE g.kind='file' AND f.name=x'612e6a7067'";
+    assert_eq!(n(held), 1);
+    change_inside(&b.at("X/a.jpg"), &noise(2, 3000));
+    let now = std::fs::metadata(b.at("X/a.jpg")).unwrap();
+    conn.execute(
+        "UPDATE files SET mtime_ns=?1, ctime_ns=?2 WHERE name=x'612e6a7067'",
+        [
+            now.mtime() * 1_000_000_000 + now.mtime_nsec(),
+            now.ctime() * 1_000_000_000 + now.ctime_nsec(),
+        ],
+    )
+    .unwrap();
+    conn.execute("DELETE FROM proved", []).unwrap();
+    assert_eq!(b.scan()["haveFiles"], 1, "Y/b.jpg is that content");
+    if n("SELECT count(DISTINCT full_hash) FROM files WHERE size=3000 AND status<>'gone'") == 1 {
+        // Y/b.jpg was read first and answered: X/a.jpg is asked for by its new content.
+        put_on(&b.drive, "other.jpg", &noise(2, 3000));
+        b.scan();
+    }
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(40);
+    while n(held) > 0 || tidydrive::scan::owed::pass_due(&conn).unwrap() {
+        assert!(std::time::Instant::now() < end, "the wrong finding stays");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(
+        n("SELECT count(*) FROM files WHERE size=3000 AND status='ok'"),
+        2
+    );
 }
 
 /// Route b: Copy to Archive, with and without a scan before it.

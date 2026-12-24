@@ -90,6 +90,10 @@ impl World {
     }
     /// The run is refused with the words of section Z, and nothing went to the Safe Bin.
     fn refused_whole(&self, plan: &PlanAnswer) {
+        assert_eq!(self.refused_words(plan), CHANGED);
+    }
+    /// The words of a run that is refused with nothing moved.
+    fn refused_words(&self, plan: &PlanAnswer) -> String {
         let before: i64 = self
             .conn
             .query_row("SELECT count(*) FROM bin_items", [], |r| r.get(0))
@@ -99,12 +103,12 @@ impl World {
                 .run(&self.conn, &Who::Owner, &plan.id, &plan.body.button)
                 .unwrap_err(),
         );
-        assert_eq!(r.text, CHANGED);
         let after: i64 = self
             .conn
             .query_row("SELECT count(*) FROM bin_items", [], |r| r.get(0))
             .unwrap();
         assert_eq!(before, after, "nothing went to the Safe Bin");
+        r.text
     }
 }
 
@@ -166,7 +170,16 @@ fn s1_a_folder_that_grew_past_a_line_refuses_the_run() {
         w.place
             .put(&format!("Single/new {i}.txt"), &noise(70 + i, 100));
     }
-    w.refused_whole(&plan);
+    // The words name the folder and what is new in it (ruling CQ 6).
+    let said = w.refused_words(&plan);
+    assert!(
+        said.starts_with(&format!("{CHANGED} Single stays, as ")),
+        "{said}"
+    );
+    assert!(
+        said.contains("new 0.txt") || said.contains("new 1.txt"),
+        "{said}"
+    );
     assert!(w.at("Single/one.txt").is_file());
 }
 

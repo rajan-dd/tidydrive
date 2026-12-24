@@ -12,6 +12,7 @@ mod safe_kit;
 use common::*;
 use running::*;
 use safe_kit::*;
+use serde_json::json;
 
 #[test]
 fn the_kept_copy_is_named_only_where_the_person_may_see_it() {
@@ -138,5 +139,61 @@ fn the_moved_and_gone_states_name_no_path_outside_the_persons_folders() {
             .as_str()
             .unwrap()
             .contains("Photos/g.jpg")
+    );
+}
+
+/// Coordinator's ruling CQ 4: the place is where the records say the kept copy is now, which can
+/// be newer than the last scan (it was renamed since). So the page names no scan for it, says
+/// that a file is there, and says that it did not read it.
+#[test]
+fn the_kept_copys_words_name_no_scan_that_did_not_see_it() {
+    let place = Place::new();
+    place.put("Old/k.jpg", &noise(1, 900));
+    place.put("Photos/k.jpg", &noise(1, 900));
+    place.put("Old/m.jpg", &noise(2, 900));
+    place.put("Photos/m.jpg", &noise(2, 900));
+    let planted = plant_binned(
+        &place,
+        &[b"Old/k.jpg", b"Old/m.jpg"],
+        &[Some(b"Photos/k.jpg"), Some(b"Photos/m.jpg")],
+        30,
+        T0,
+    );
+    let (server, _config) = serve_root(&place, "", &safety_extra(""), &[]);
+    let owner = server.login();
+    server.scan(&owner);
+    let ask = json!({"action": "rename", "things": [{"place": "archive", "rel": hex_of(b"Photos/k.jpg")}],
+        "name": hex_of(b"k2.jpg")});
+    let plan = server
+        .post("/api/files/plan", &owner, &ask.to_string())
+        .json();
+    let ran = server.post(
+        "/api/files/run",
+        &owner,
+        &json!({"id": plan["id"], "confirm": plan["button"], "shown": true}).to_string(),
+    );
+    assert_eq!(ran.code, 200, "{}", String::from_utf8_lossy(&ran.body));
+    // By hand: the kept copy of the second one is not where the records say; a copy is found.
+    std::fs::rename(
+        place.root().join("Photos/m.jpg"),
+        place.root().join("Photos/m2.jpg"),
+    )
+    .unwrap();
+    server.scan_when_free(&owner);
+    let said = |n: u32| {
+        server
+            .get(&format!("/api/history/kept/{}/{n}", planted.batch), &owner)
+            .json()["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(
+        said(0),
+        "The kept copy should be at Photos/k2.jpg. A file is there; its content was not read for this page."
+    );
+    assert_eq!(
+        said(1),
+        "A copy should be at Photos/m2.jpg. A file is there; its content was not read for this page."
     );
 }

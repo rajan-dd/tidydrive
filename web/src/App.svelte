@@ -86,13 +86,18 @@
   );
   const name = $derived(MORE[parts[0] ?? ""] ?? tabs.find((t) => t.at === tab)?.name ?? "Folders");
   const pill = $derived.by(() => {
-    if (progress?.state !== "running") return progress?.userPaused ? "Paused" : "";
+    if (progress?.state !== "running" || progress.some) return progress?.userPaused ? "Paused" : "";
     return progress.userPaused || progress.pausedUntil ? "Scan paused" : "Scanning";
   });
 
   async function refresh() {
     try {
-      progress = await get<Progress>("/api/progress", true);
+      const now = await get<Progress>("/api/progress", true);
+      // Compared with what is on show when the answer comes: two of these can be on the way.
+      const was = progress?.from?.at;
+      progress = now;
+      // The open lists read their marks again (Folders, Two panels).
+      if (was !== undefined && now.from?.at !== was) window.dispatchEvent(new CustomEvent("td:marks"));
       offline = "";
     } catch (e) {
       // A server that is away is said by the line of its own, not twice.
@@ -277,7 +282,7 @@
   {/if}
   {#if offline}<Notice text={offline} again={refresh} />{/if}
   {#if progress?.incomplete}
-    <Notice text="Findings may be incomplete: a scan has not finished." />
+    <Notice text={progress.state === "failed" ? "Findings may be incomplete: the last scan did not finish." : "Findings may be incomplete: the first scan has not finished."} />
   {/if}
   {#key parts[0] === "finding" || parts[0] === "trust" || parts[0] === "by-folder" ? parts.join("/") : parts[0] === "folders" ? "" : parts[0]}
     <div class="page">

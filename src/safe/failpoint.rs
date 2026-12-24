@@ -95,3 +95,18 @@ pub fn slow(step: &str) {
 #[cfg(not(feature = "testing"))]
 #[inline(always)]
 pub fn slow(_step: &str) {}
+
+/// In a test build, TIDYDRIVE_POWER_COPY=<folder> keeps there what of the index is on the disk
+/// for sure after a synced commit: all that a power cut leaves of it. Nothing in a release build.
+#[cfg(feature = "testing")]
+pub fn on_disk_now(conn: &rusqlite::Connection) {
+    let (Ok(dir), Some(db)) = (std::env::var("TIDYDRIVE_POWER_COPY"), conn.path()) else {
+        return;
+    };
+    for end in ["", "-wal"] {
+        let _ = std::fs::copy(format!("{db}{end}"), format!("{dir}/index{end}"));
+    }
+}
+#[cfg(not(feature = "testing"))]
+#[inline(always)]
+pub fn on_disk_now(_conn: &rusqlite::Connection) {}

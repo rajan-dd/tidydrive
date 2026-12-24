@@ -202,6 +202,22 @@ impl Engine {
         let mut out = PutBackOutcome::default();
         // Items of a batch outside the person's folders are counted, never named.
         let mut not_theirs: Vec<u32> = Vec::new();
+        // The folders are written down once for all things, as each note is synced to the disk.
+        // The way back never waits for the index: a note that cannot be written is logged (S-4),
+        // and the follow below hears it.
+        let paths: Vec<Vec<u8>> = wanted
+            .iter()
+            .map(|n| &bd.batch.items[n])
+            .filter(|s| s.state == State::Moved)
+            .map(|s| s.item.path_bytes())
+            .filter(|path| who.may_touch(path))
+            .collect();
+        if let Some(conn) = &conn
+            && !paths.is_empty()
+            && let Err(e) = super::reindex::want_parents(conn, paths.iter().map(Vec::as_slice))
+        {
+            tracing::error!(problem = %format!("{e:#}"), "the folders to list again were not written down before a put back");
+        }
         for n in wanted {
             let s = bd.batch.items[&n].clone();
             let path = s.item.path_bytes();
@@ -245,6 +261,7 @@ impl Engine {
                 ));
                 continue;
             }
+            self.changed_now();
             match self.put_back_one(&root, &mut bd, n, who)? {
                 Ok(r) => {
                     out.files += s.item.files;
@@ -314,6 +331,19 @@ impl Engine {
         }
         if let Some(conn) = &conn {
             mirror::write(conn, &bd.batch)?;
+            for r in &out.back {
+                let Some(to) = bd.batch.items[&r.n]
+                    .put_back_to
+                    .as_ref()
+                    .and_then(|t| hex::decode(t).ok())
+                else {
+                    continue;
+                };
+                // The thing is back whatever the index says; what did not follow is written
+                // down there (A5).
+                let got = super::reindex::came_back(conn, &self.config, &root, &to);
+                let _heard = super::reindex::heard(conn, "put back", &to, got);
+            }
         }
         Ok(out)
     }
@@ -699,7 +729,8 @@ impl Engine {
                 text: if proved {
                     format!("The kept copy is {at}{words}.")
                 } else {
-                    format!("At the last scan, the kept copy was {at}{words}.")
+                    // Where the records say it is now, which can be newer than any scan.
+                    format!("The kept copy should be {at}{words}. {}", not_read(want))
                 },
                 path,
             });
@@ -734,9 +765,9 @@ impl Engine {
                     return Ok(KeptOne {
                         state: "moved".into(),
                         text: if path.is_some() {
-                            format!("At the last scan, a copy was at {words}.")
+                            format!("A copy should be at {words}. {}", not_read(Kind::File))
                         } else {
-                            format!("At the last scan, a copy was {words}.")
+                            format!("A copy should be {words}. {}", not_read(Kind::File))
                         },
                         path,
                     });
@@ -766,5 +797,15 @@ impl Engine {
                 (None, _) => "The kept copy is gone. This item may now be the last copy.".into(),
             },
         })
+    }
+}
+
+/// What the page did see of a copy it did not read (ruling CQ 4): no scan is named, as the place
+/// can be newer than the last one.
+fn not_read(kind: Kind) -> &'static str {
+    if kind == Kind::Folder {
+        "A folder is there; what is in it was not read for this page."
+    } else {
+        "A file is there; its content was not read for this page."
     }
 }

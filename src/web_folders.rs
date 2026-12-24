@@ -739,8 +739,9 @@ async fn proof(
             Mark::InMain => "This folder is inside a Main folder: what is in it is kept.".into(),
             Mark::HoldsMain => "This folder holds a Main folder, so it is never marked as a copy.".into(),
             Mark::Unchecked => format!(
-                "{} were not checked yet, so nothing here is offered for a move. The next scan reads them.",
-                count(count_here.unchecked, "file", "files")
+                "{} not checked yet, so nothing here is offered for a move. TidyDrive checks {} in the background.",
+                count(count_here.unchecked, "file was", "files were"),
+                if count_here.unchecked == 1 { "it" } else { "them" }
             ),
             Mark::Binned => format!(
                 "Everything that was here waits in the Safe Bin ({}).",

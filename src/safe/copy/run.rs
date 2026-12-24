@@ -306,12 +306,20 @@ impl Engine {
                     self.set_step(conn, id, "copy")?;
                 }
                 "copy" => {
+                    // Written down before the first file (`scan::owed`).
+                    let folders = super::queue::scanned_folders(plan);
+                    let folders: Vec<(&[u8], bool)> =
+                        folders.iter().map(|f| (f.as_slice(), true)).collect();
+                    crate::safe::reindex::want(conn, &folders)?;
                     self.copy_items(conn, gate, id, plan)?;
                     self.set_step(conn, id, "check")?;
                 }
                 "check" => {
                     self.check_items(plan)?;
-                    self.set_step(conn, id, "scan")?;
+                    // Only the Safe Bin step of a merge rests on a listing of its folders; a
+                    // copy leaves that to the pass that follows it.
+                    let next = if plan.kind == "merge" { "scan" } else { "end" };
+                    self.set_step(conn, id, next)?;
                 }
                 "scan" => {
                     // Only a scan that began after this job's own copies counts (16 B.2). One
@@ -804,8 +812,8 @@ impl Engine {
     /// (`scan::begin_scoped`): a job changes nothing outside its folders, and the step that
     /// follows trusts the index inside them alone (`plan_folder_into` counts only copies in the
     /// folder that stays, and its run reads each file and the copy that stays on the disk
-    /// again). A whole scan is asked for first (`reindex::want_scan`), for when the queue is
-    /// empty (`worker`). Whenever a scan of some folders cannot be begun rightly
+    /// again). The folders were written down before the copies (`scan::owed`), so what a stop
+    /// leaves undone here is done by the pass. Whenever a scan of some folders cannot be begun rightly
     /// (`scan::NotScoped`) or becomes a whole scan on its way, it is a whole scan. A scan cut
     /// short is finished first; when that one does not count for this job (it began earlier,
     /// or listed other folders), one more is made, and the one after that is a whole scan.
@@ -823,7 +831,6 @@ impl Engine {
                 Some(r) => r,
                 None => {
                     made += 1;
-                    crate::safe::reindex::want_scan(conn)?;
                     let folders = self.scan_folders(conn, id, plan)?;
                     let some = match made {
                         1 => crate::scan::begin_scoped(conn, &self.config, &folders)?,

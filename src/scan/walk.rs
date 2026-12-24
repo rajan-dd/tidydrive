@@ -14,7 +14,7 @@ pub const LEFT_OUT: [&[u8]; 2] = [b".zfs", SAFE_BIN];
 /// is not a real file yet, so it is never listed.
 pub const PART_FILE: &[u8] = b".tidydrive-part-";
 
-enum Found {
+pub(super) enum Found {
     Folder {
         dir_id: i64,
         depth: i64,
@@ -226,6 +226,9 @@ fn carry(scan: &mut Scan, scope: &[Vec<u8>]) -> Result<Option<i64>> {
             return Ok(());
         };
         fill_scope_dirs(tx, &tops)?;
+        // What a pass had still to list outside them stays its work: this scan would list those
+        // folders without seeing what is gone from them (safety review of deploy 1, S-1).
+        super::owed::give_back(tx, root_id, done)?;
         // Files first, while their folders still tell the rows to carry from the rest. A row
         // outside that is another name of a file with a name inside is not carried: what is
         // done to the file inside changes it too, so `relink` looks at it on the disk.
@@ -369,6 +372,53 @@ fn add_root(scan: &mut Scan) -> Result<i64> {
     )?)
 }
 
+/// What one name in a folder is; None for a file TidyDrive is in the middle of making.
+pub(super) fn entry(
+    folder: &crate::fsread::Folder,
+    gate: &crate::gate::Gate,
+    dev: i64,
+    dir_id: i64,
+    depth: i64,
+    name: Vec<u8>,
+) -> Result<Option<Found>, ReadError> {
+    if name.starts_with(PART_FILE) {
+        return Ok(None);
+    }
+    let skipped = |name, reason| {
+        Ok(Some(Found::Skipped {
+            dir_id,
+            name,
+            reason,
+        }))
+    };
+    if LEFT_OUT.contains(&name.as_slice()) {
+        return skipped(name, "left_out");
+    }
+    gate.before_stat()?;
+    let facts = match folder.stat(&name) {
+        Ok(facts) => facts,
+        Err(ReadError::Stopped) => return Err(ReadError::Stopped),
+        Err(ReadError::Denied) => return skipped(name, "no_permission"),
+        Err(_) => return skipped(name, "error"),
+    };
+    match facts.kind {
+        Kind::Folder if facts.dev != dev => skipped(name, "other_file_system"),
+        Kind::Folder => Ok(Some(Found::Folder {
+            dir_id,
+            depth: depth + 1,
+            name,
+            facts,
+        })),
+        Kind::File => Ok(Some(Found::File {
+            dir_id,
+            name,
+            facts,
+        })),
+        Kind::Symlink => skipped(name, "symlink"),
+        Kind::Special => skipped(name, "special"),
+    }
+}
+
 /// Entries of a huge folder are written part by part; only `Walked` closes the folder.
 fn read_folder(
     scan: &mut Scan,
@@ -386,66 +436,10 @@ fn read_folder(
     }
     let names = folder.names()?;
     for name in names {
-        if name.starts_with(PART_FILE) {
+        let Some(entry) = entry(&folder, scan.gate, scan.tree.dev, dir_id, depth, name)? else {
             continue;
-        }
-        if LEFT_OUT.contains(&name.as_slice()) {
-            found.push(Found::Skipped {
-                dir_id,
-                name,
-                reason: "left_out",
-            });
-            continue;
-        }
-        scan.gate.before_stat()?;
-        let facts = match folder.stat(&name) {
-            Ok(facts) => facts,
-            Err(ReadError::Stopped) => return Err(ReadError::Stopped.into()),
-            Err(ReadError::Denied) => {
-                found.push(Found::Skipped {
-                    dir_id,
-                    name,
-                    reason: "no_permission",
-                });
-                continue;
-            }
-            Err(_) => {
-                found.push(Found::Skipped {
-                    dir_id,
-                    name,
-                    reason: "error",
-                });
-                continue;
-            }
         };
-        found.push(match facts.kind {
-            Kind::Folder if facts.dev != scan.tree.dev => Found::Skipped {
-                dir_id,
-                name,
-                reason: "other_file_system",
-            },
-            Kind::Folder => Found::Folder {
-                dir_id,
-                depth: depth + 1,
-                name,
-                facts,
-            },
-            Kind::File => Found::File {
-                dir_id,
-                name,
-                facts,
-            },
-            Kind::Symlink => Found::Skipped {
-                dir_id,
-                name,
-                reason: "symlink",
-            },
-            Kind::Special => Found::Skipped {
-                dir_id,
-                name,
-                reason: "special",
-            },
-        });
+        found.push(entry);
         if scan.batch_due(found.len()) {
             write(scan, found)?;
         }
@@ -484,7 +478,7 @@ fn write(scan: &mut Scan, found: &mut Vec<Found>) -> Result<()> {
     })
 }
 
-fn write_one(
+pub(super) fn write_one(
     tx: &Connection,
     root_id: i64,
     generation: i64,

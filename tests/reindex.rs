@@ -279,7 +279,9 @@ fn what_the_index_cannot_follow_is_left_to_the_settling_scan() {
         [old],
     )
     .unwrap();
-    assert!(!reindex::renamed(&conn, &config, b"Old/a.jpg", b"Old/1.jpg", None, None).unwrap());
+    // It steps aside: a row of a file that is gone keeps no name (backlog 18).
+    assert!(reindex::renamed(&conn, &config, b"Old/a.jpg", b"Old/1.jpg", None, None).unwrap());
+    assert!(row(&conn, "Old/1.jpg").is_some() && row(&conn, "Old/a.jpg").is_none());
     // A folder into itself.
     assert!(
         !reindex::renamed(
@@ -326,10 +328,10 @@ fn wait(what: &str, done: impl Fn() -> bool) {
     }
 }
 
-/// The worker runs the settling scan after a file job, and at start when the program stopped
-/// between an action and its scan.
+/// The worker runs the pass over the changed folders after a file job, and at start when the
+/// program stopped between an action and its pass. It is no scan (backlog 18, ruling CO).
 #[test]
-fn the_worker_runs_the_settling_scan_after_a_file_job_and_at_start() {
+fn the_worker_runs_the_pass_after_a_file_job_and_at_start() {
     for with_job in [true, false] {
         let place = Place::new();
         place.put("Keep/notes.txt", b"notes");
@@ -343,7 +345,8 @@ fn the_worker_runs_the_settling_scan_after_a_file_job_and_at_start() {
             .unwrap()
         };
         assert_eq!(scans(&conn), 1);
-        reindex::want_scan(&conn).unwrap();
+        place.put("Keep/new.txt", b"new");
+        reindex::want(&conn, &[(b"Keep", false)]).unwrap();
         if with_job {
             let (engine, _clock) = engine(&config);
             let body = serde_json::json!({"things": []});
@@ -367,8 +370,15 @@ fn the_worker_runs_the_settling_scan_after_a_file_job_and_at_start() {
                 .unwrap();
         }
         let _server = server::launch(&path, port, &[]);
-        wait("the settling scan", || {
-            scans(&conn) == 2 && !reindex::scan_wanted(&conn).unwrap()
-        });
+        wait("the pass", || !reindex::scan_wanted(&conn).unwrap());
+        assert_eq!(scans(&conn), 1);
+        let new: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM files WHERE name=CAST('new.txt' AS BLOB)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(new, 1);
     }
 }

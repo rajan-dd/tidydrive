@@ -441,3 +441,103 @@ fn the_jobs_poll_answers_a_big_moves_undo_state_without_the_whole_plan() {
         "{row}"
     );
 }
+
+/// Coordinator's ruling CQ 5: the index does not follow one rename of a move job. That is a
+/// doubt, never a lost record: the job goes on to its end, every thing has its record, the
+/// History line is written and says what is in doubt, and its Undo brings everything back.
+#[test]
+fn a_move_the_index_could_not_follow_still_ends_with_its_line_and_its_undo() {
+    let place = place();
+    let (server, config) = serve_env(
+        &place,
+        "data",
+        "",
+        &safety_extra(""),
+        &[("TIDYDRIVE_FAILSTEP", "index_follow:10".into())],
+    );
+    let owner = server.login();
+    server.scan(&owner);
+    let id = press_web(&server, &owner);
+    let j = wait_web(&server, &owner, id, ended);
+    assert_eq!(j["state"], "done", "{j}");
+    assert_eq!(count_in(&place, "New"), MANY);
+    let (seq, text, items) = moved_line(&config);
+    assert_eq!(items, MANY, "{text}");
+    assert!(text.contains("moved 201 files"), "{text}");
+    assert!(
+        text.contains("The list of files could not follow 1 of them yet"),
+        "{text}"
+    );
+    let conn = tidydrive::db::open(&config.db_path()).unwrap();
+    let missed: i64 = conn
+        .query_row("SELECT count(*) FROM index_missed", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(missed, 1);
+    let undo = server.post("/api/files/undo", &owner, &json!({"seq": seq}).to_string());
+    assert_eq!(undo.code, 200, "{}", String::from_utf8_lossy(&undo.body));
+    let back = undo.json()["job"].as_i64().expect("the Undo is a job");
+    let j = wait_web(&server, &owner, back, ended);
+    assert_eq!(j["state"], "done", "{j}");
+    assert_eq!(count_in(&place, "Old"), MANY);
+}
+
+/// A mark that still names the place a folder comes to (of a folder that was there before) does
+/// not stop the moved folder's own marks: what is kept by path is the moved folder's.
+#[test]
+fn an_old_mark_at_the_new_place_does_not_stop_the_marks_of_what_comes_there() {
+    let place = Place::new();
+    place.put("Old/Trip/a.jpg", &noise(1, 900));
+    place.put("New/keep.txt", &noise(2, 900));
+    let (server, config) = serve_env(&place, "data", "", &safety_extra(""), &[]);
+    let owner = server.login();
+    server.scan(&owner);
+    let conn = tidydrive::db::open(&config.db_path()).unwrap();
+    for (path, label) in [("Old/Trip", "Trips"), ("New/Trip", "Long gone")] {
+        conn.execute(
+            "INSERT INTO folder_labels(path,label,set_by,created) VALUES(?1,?2,'Sam',1)",
+            rusqlite::params![path.as_bytes(), label],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO leave_marks(mark_key,path,label,set_by,created) VALUES(?1,?2,?3,'Sam',1)",
+            rusqlite::params![label, path.as_bytes(), label],
+        )
+        .unwrap();
+    }
+    conn.execute("DELETE FROM leave_marks WHERE label='Trips'", [])
+        .unwrap();
+    let ask = json!({"action": "move", "things": [rel("Old/Trip")], "to": rel("New")});
+    let plan = server
+        .post("/api/files/plan", &owner, &ask.to_string())
+        .json();
+    let ran = server.post(
+        "/api/files/run",
+        &owner,
+        &json!({"id": plan["id"], "confirm": plan["button"], "shown": true}).to_string(),
+    );
+    assert_eq!(ran.code, 200, "{}", String::from_utf8_lossy(&ran.body));
+    if let Some(job) = ran.json()["job"].as_i64() {
+        wait_web(&server, &owner, job, ended);
+    }
+    let labels: Vec<(Vec<u8>, String)> = conn
+        .prepare("SELECT path,label FROM folder_labels")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(labels, [(b"New/Trip".to_vec(), "Trips".to_string())]);
+    // A folder left alone stays so: that mark is never dropped by a folder without one.
+    let left: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM leave_marks WHERE path=CAST('New/Trip' AS BLOB)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, 1);
+    let missed: i64 = conn
+        .query_row("SELECT count(*) FROM index_missed", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(missed, 0);
+}

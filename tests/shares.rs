@@ -1171,18 +1171,22 @@ fn a_share_copy_cut_by_a_restart_ends_stopped_and_reads_nothing() {
         b"whole"
     );
     // And History ends the copy's line (code round 1, SHOULD 5).
-    let lines: String = conn
-        .prepare("SELECT text FROM history")
-        .unwrap()
-        .query_map([], |r| r.get::<_, String>(0))
-        .unwrap()
-        .map(|t| t.unwrap())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        lines.contains("Copy to Archive stopped: TidyDrive restarted."),
-        "{lines}"
-    );
+    // The start writes the line just after the state read above.
+    loop {
+        let lines: String = conn
+            .prepare("SELECT text FROM history")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|t| t.unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if lines.contains("Copy to Archive stopped: TidyDrive restarted.") {
+            break;
+        }
+        assert!(Instant::now() < end, "{lines}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     // The line names its share, as the program-stop line does (code round 2, NIT R2-1).
     let detail: String = conn
         .query_row(

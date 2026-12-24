@@ -72,7 +72,9 @@
   /** A sentence that stays a while: a drive that was pulled out. */
   let note = $state("");
   let total = $state(0);
+  /** The current row; -1 when its file is gone, until the person goes to another row. */
   let cursor = $state(0);
+  let goneAt = 0;
   let problem = $state("");
   let top = $state(0);
   let height = $state(600);
@@ -136,6 +138,12 @@
     };
   }
 
+  async function archiveSlice(start: number, find = ""): Promise<PanelSlice> {
+    const got = await get<PanelSlice>(url(start, find));
+    for (const r of got.rows) if (r.kind === "file") r.view = { place: "archive", id: `f${r.id}` };
+    return got;
+  }
+
   async function slice(offset: number, find = "") {
     const start = Math.floor(offset / SLICE) * SLICE;
     if (asked.has(start)) return;
@@ -144,8 +152,7 @@
     try {
       let got: PanelSlice;
       if (archive) {
-        got = await get<PanelSlice>(url(start, find));
-        for (const r of got.rows) if (r.kind === "file") r.view = { place: "archive", id: `f${r.id}` };
+        got = await archiveSlice(start, find);
       } else {
         const l = await get<PlaceList>(url(start, find));
         if (mine !== version) return;
@@ -184,6 +191,72 @@
     void slice(0, me.find);
   });
 
+  /** The marks can be other ones now (a scan or the check of the changed folders ended): the
+   *  list is read again behind the one on show, and takes its place in one step. The current row
+   *  stays the same file, wherever it stands now, and stays where it is on the screen: a key
+   *  pressed afterwards never means another file. When that file is gone, no row is current. */
+  async function marksAgain() {
+    if (!archive || me.mode !== "list" || !head) return;
+    const mine = version;
+    const same = (a: PanelRow | undefined, b: PanelRow | undefined) => !!a && !!b && a.kind === b.kind && a.id === b.id;
+    try {
+      for (let tries = 0; tries < 5; tries += 1) {
+        const row = rows[cursor];
+        const was = cursor;
+        if (!row && was >= 0 && total > 0) {
+          // The current row is still on its way: which file it is must be known first.
+          await archiveSlice(Math.floor(was / SLICE) * SLICE).then((s) => {
+            if (mine === version) s.rows.forEach((r, n) => (rows[s.offset + n] ??= r));
+          });
+          if (mine !== version) return;
+          if (was === cursor) follow();
+          continue;
+        }
+        const start = await archiveSlice(0, row ? `${row.kind === "file" ? "f" : "d"}${row.id}` : "");
+        const at = start.found ?? -1;
+        // What is in view then, and the current row.
+        const view = (list?.scrollTop ?? 0) + (row && at >= 0 ? (at - was) * ROW : 0);
+        const seen = Math.max(0, Math.floor(view / ROW) - 8);
+        const need = [at, seen, seen + SLICE, Math.floor((view + height) / ROW) + 8]
+          .filter((n) => n >= 0 && n < start.total)
+          .map((n) => Math.floor(n / SLICE) * SLICE);
+        const got = await Promise.all([...new Set(need)].filter((n) => n > 0).map((n) => archiveSlice(n)));
+        if (mine !== version) return;
+        // The person went to another row meanwhile: once more, for that one.
+        if (was !== cursor || (row && !same(row, rows[cursor]))) continue;
+        const now: Record<number, PanelRow> = {};
+        for (const s of [start, ...got]) s.rows.forEach((r, n) => (now[s.offset + n] = r));
+        // The list changed again between the answers: once more.
+        if (got.some((s) => s.total !== start.total) || (at >= 0 && !same(row, now[at]))) continue;
+        version += 1;
+        asked = new Set([start, ...got].map((s) => s.offset));
+        rows = now;
+        head = start;
+        total = start.total;
+        if (row && at < 0) goneAt = was;
+        // With no current row (its file was gone before) there is none now either; an empty
+        // list that got its first rows begins at the first one.
+        cursor = row ? at : was < 0 ? -1 : 0;
+        problem = "";
+        follow();
+        await tick();
+        if (list && row && at >= 0 && at !== was) list.scrollTop += (at - was) * ROW;
+        // What came into view while this was read.
+        await tick();
+        for (let n = first; n < last; n += SLICE) void slice(n);
+        if (last > 0) void slice(last - 1);
+        return;
+      }
+    } catch {
+      // What is on show stays; the next change reads it again.
+    }
+  }
+  $effect(() => {
+    const marks = () => void marksAgain();
+    window.addEventListener("td:marks", marks);
+    return () => window.removeEventListener("td:marks", marks);
+  });
+
   // The rows in view, and a few around them; slices come as they are needed.
   const first = $derived(Math.max(0, Math.floor(top / ROW) - 8));
   const last = $derived(Math.min(total, first + Math.ceil(height / ROW) + 16));
@@ -208,6 +281,11 @@
     void slice(cursor);
     follow();
     void tick().then(reveal);
+  }
+
+  /** Some rows on or back; from a row that is gone, to what stands in its place. */
+  function step(by: number) {
+    move(cursor < 0 ? goneAt : cursor + by);
   }
 
   function up() {
@@ -434,16 +512,16 @@
     switch (match(event, "list")) {
       case "list-next":
         done();
-        return move(cursor + 1);
+        return step(1);
       case "list-prev":
         done();
-        return move(cursor - 1);
+        return step(-1);
       case "list-page-down":
         done();
-        return move(cursor + page);
+        return step(page);
       case "list-page-up":
         done();
-        return move(cursor - page);
+        return step(-page);
       case "list-first":
         done();
         return move(0);
@@ -461,7 +539,7 @@
       case "list-mark":
         done();
         if (rows[cursor]) toggle(rows[cursor]!);
-        return move(cursor + 1);
+        return step(1);
       case "list-side": {
         done();
         const o = p.other(i);
@@ -643,7 +721,7 @@
           {@const row = rows[at]}
           <div
             id={`p${i}-${at}`}
-            class={["prow", row && archive && isCut(clip.value, `${row.kind === "file" ? "f" : "d"}${row.id}`) && "cut", at === cursor && "cursor", row && tickState(row) !== "none" && "marked", row && archive && me.find === `${row.kind[0]}${row.id}` && "lit"]}
+            class={["prow", row && archive && isCut(clip.value, `${row.kind === "file" ? "f" : "d"}${row.id}`) && "cut", at === cursor && "cursor", row && tickState(row) !== "none" && "marked", row && archive && me.find === `${row.kind === "file" ? "f" : "d"}${row.id}` && "lit"]}
             style:top={`${at * ROW}px`}
             role="option"
             aria-selected={row ? tickState(row) !== "none" : false}
