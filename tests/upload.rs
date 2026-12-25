@@ -229,6 +229,42 @@ fn send(w: &World, job: i64, n: usize, body: &[u8]) -> Reply {
     send_as(w, &w.owner, job, n, body.len(), body.len(), body, false).expect("an answer")
 }
 
+/// Backlog 18, deploy 2, Part D: an uploaded file that is a copy of one in the Archive is a
+/// finding when the last file has arrived, and no pass was needed for it.
+#[test]
+fn the_marks_of_an_upload_are_right_when_it_is_over() {
+    let w = world(&[]);
+    // Two of one content, so that the scan read them: a file that is the only one of its size
+    // is read first when a second one comes, by the pass.
+    w.place.put("Other/y.txt", &noise(4, 600));
+    scan_free(&w);
+    let (a, b) = (noise(4, 600), noise(77, 4000));
+    let job = w.start(
+        json!([
+            file("same.txt", a.len(), None),
+            file("b.txt", b.len(), None)
+        ]),
+        "Photos",
+    );
+    assert_eq!(send(&w, job, 0, &a).code, 200);
+    let r = send(&w, job, 1, &b);
+    assert_eq!(r.json()["ended"], true, "the last file ends the job");
+    let conn = tidydrive::db::open(&w.config.db_path()).unwrap();
+    let n = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(
+        n(
+            "SELECT count(*) FROM group_members m JOIN shown_groups g ON g.id=m.group_id
+             JOIN files f ON f.id=m.item_id
+            WHERE g.kind='file' AND f.name IN (CAST('same.txt' AS BLOB),CAST('x.txt' AS BLOB))"
+        ),
+        2
+    );
+    assert_eq!(n("SELECT count(*) FROM files WHERE status='added'"), 0);
+    assert_eq!(n("SELECT count(*) FROM settings WHERE key='pass_ended'"), 0);
+    let progress = w.server.get("/api/progress", &w.owner).json();
+    assert_eq!(progress["late"], false, "{progress}");
+}
+
 /// BL.2 plan test 1 and BL.2 f: every file arrives byte for byte under its name, or "name (2)"
 /// where the name is taken in any capitals; a dropped folder whose name is taken arrives as
 /// "Trip (2)" and is never mixed into the folder there; nothing is replaced; the last file ends
@@ -1182,6 +1218,41 @@ fn a_file_named_just_before_a_kill_is_in_history_and_undo() {
     );
     assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
     assert!(!w.place.root().join("Photos/fresh.jpg").exists());
+}
+
+/// The same stop, but somebody wrote into the file before the next start, at the same length:
+/// it is their work now. It stays where it is, and the upload does not count it as finished.
+#[test]
+fn an_upload_changed_after_a_kill_at_its_naming_stays_as_it_is() {
+    let mut w = world(&[("TIDYDRIVE_FAILPOINT", "upload_named_file:1".into())]);
+    let a = noise(10, 3000);
+    let job = w.start(json!([file("fresh.jpg", a.len(), None)]), "Photos");
+    let _ = send_as(&w, &w.owner, job, 0, a.len(), a.len(), &a, false);
+    let end = Instant::now() + Duration::from_secs(20);
+    while w.server.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end, "the failpoint was not reached");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let at = w.place.root().join("Photos/fresh.jpg");
+    let theirs = noise(11, 3000);
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().write(true).open(&at).unwrap();
+        f.write_all(&theirs).unwrap();
+    }
+    w.env.retain(|(k, _)| *k != "TIDYDRIVE_FAILPOINT");
+    w.restart();
+    w.wait_state(job, "stopped");
+    assert_eq!(std::fs::read(&at).unwrap(), theirs);
+    let line = w.server.get("/api/history", &w.owner).json()["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["kind"] == "uploaded")
+        .cloned()
+        .expect("an upload line");
+    assert_eq!(line["detail"]["files"], 0, "{line}");
+    assert_eq!(line["detail"]["unsaved"], 1, "{line}");
 }
 
 /// Safety review round 2: "Scan now" pressed while the bytes of an upload come. The scan takes

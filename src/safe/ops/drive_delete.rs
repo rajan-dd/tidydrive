@@ -567,6 +567,14 @@ impl Engine {
         Ok(())
     }
 
+    /// The name of a place's disk, for the words of what may not be saved on it.
+    pub(crate) fn disk_name(&self, place: &str) -> String {
+        match crate::places::Place::parse(place) {
+            Some(crate::places::Place::Drive(key)) => self.drive_name(&key),
+            _ => self.config.root.name.clone(),
+        }
+    }
+
     /// A drive's name as the helper says it, for words. When it is away: the name it was last
     /// listed with, else the one its last scan kept; "the drive" only when none is known
     /// (code review round 1 MUST 3). Never called with a drive's lock held.
@@ -620,7 +628,8 @@ impl Engine {
         out
     }
 
-    /// Put back of one item of a drive's Safe Bin, with its History line.
+    /// Put back of one item of a drive's Safe Bin, with its History line. Gives its words, and
+    /// whether what is back may not be saved on the drive.
     pub fn drive_put_back(
         &self,
         conn: &Connection,
@@ -628,11 +637,10 @@ impl Engine {
         key: &str,
         batch: &str,
         n: u32,
-    ) -> Result<String> {
+    ) -> Result<(String, bool)> {
         let by = who.key();
-        let words = self.on_drive_bin(who, key, |top| {
-            let words = bin::put_back(top, batch, n, &by, self.now())?;
-            Ok(words)
+        let (words, unsaved) = self.on_drive_bin(who, key, |top| {
+            bin::put_back(conn, top, key, batch, n, &by, self.now())
         })?;
         let name = self.drive_name(key);
         self.history.add(
@@ -645,7 +653,7 @@ impl Engine {
             json!({"place": format!("bin:{key}"), "n": n}),
         )?;
         crate::drives::note_changed(conn, &Place::Drive(key.to_string()), b"")?;
-        Ok(words)
+        Ok((words, unsaved))
     }
 
     /// The words to type for Delete now of an item of a drive's Safe Bin, and the warning.

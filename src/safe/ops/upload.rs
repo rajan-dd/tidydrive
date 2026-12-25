@@ -644,7 +644,14 @@ impl Engine {
         if drive.is_none() {
             reindex::want(conn, &[(to_path, false)])?;
         }
-        let mut dirs = super::copy::Dirs::of(top);
+        let place = match drive {
+            Some((key, _)) => crate::places::Place::Drive(key.clone()),
+            None => crate::places::Place::Archive,
+        };
+        if let Some(up) = crate::safe::unsaved::on_the_way(conn, &place, &top, to_path)? {
+            return Err(super::copy::folder_unsaved(&up));
+        }
+        let mut dirs = super::copy::Dirs::of(top, place.clone());
         let into = {
             let _one = self
                 .uploads
@@ -678,7 +685,7 @@ impl Engine {
                     file: Default::default(),
                     folder: FolderTaken::Number,
                 };
-                let done = self.place_folder(id, &mut dirs, &r, w, &into, taken)?;
+                let done = self.place_folder(conn, id, &mut dirs, &r, w, &into, taken)?;
                 made.insert(f, done.clone());
                 self.uploads.with(|m| {
                     if let Some(l) = m.get_mut(&id) {
@@ -695,15 +702,10 @@ impl Engine {
             }
         };
         let dir = dirs.at(&into)?.open_self().map_err(|e| anyhow!("{e}"))?;
-        let place = match drive {
-            Some((key, _)) => {
-                let place = crate::places::Place::Drive(key.clone());
-                // The folder written into loses its scan word (brief 18 m).
-                crate::drives::note_changed(conn, &place, &into)?;
-                place
-            }
-            None => crate::places::Place::Archive,
-        };
+        if drive.is_some() {
+            // The folder written into loses its scan word (brief 18 m).
+            crate::drives::note_changed(conn, &place, &into)?;
+        }
         let free = crate::drives::free_space(&dir)?;
         if free < work.size.saturating_add(keep) {
             return Err(refused(format!(
@@ -801,7 +803,17 @@ impl Engine {
         // Read back: what is on the disk is what came.
         let back = rec.part.open(&rec.dir).and_then(|fd| disk::hash_open(&fd));
         match back {
-            Ok((got, st)) if rec.part.read_back_as(&got, Some(st.ino), &hash) => {}
+            Ok((got, st)) if rec.part.read_back_as(&got, Some(st.ino), &hash) => {
+                // Its work has no modified time (the browser gives it last), so what came is
+                // written down before it gets its name: a stop in that instant can then tell
+                // the file as it came from one changed since (`settle_named_copies`).
+                let came = json!({"came": {"n": rec.n, "size": st.size, "mtime": st.mtime_ns}});
+                if let Err(e) = self.copy_note(id, came) {
+                    let words = format!("it could not be written down: {e:#}");
+                    self.upload_cut(conn, rec, &words);
+                    return Err(refused(format!("The file was not kept: {words}.")));
+                }
+            }
             _ => {
                 let words = "what was read back from the disk was not what came";
                 self.upload_cut(conn, rec, words);
@@ -834,7 +846,21 @@ impl Engine {
         });
         self.uploads.named.notify_all();
         match named {
-            Ok(to_name) => {
+            Ok((to_name, disk::Renamed::Unsaved)) => {
+                rec.over = true;
+                self.changed_now();
+                let on_drive = rec.drive.is_some();
+                if !(on_drive
+                    && (self.upload_drive_gone(conn, id) || self.upload_io_stop(conn, id)))
+                {
+                    self.upload_maybe_end(conn, id)?;
+                }
+                Err(refused(format!(
+                    "{} came, but it may not be saved on the disk. Keep the original, and check the disk.",
+                    super::instant::quoted(&to_name)
+                )))
+            }
+            Ok((to_name, disk::Renamed::Saved)) => {
                 rec.over = true;
                 self.changed_now();
                 self.upload_maybe_end(conn, id)?;
@@ -848,18 +874,18 @@ impl Engine {
     }
 
     /// Names a file that came whole and writes it down (`made`, the job's counters). Gives the
-    /// words when it could not be named.
+    /// words when it could not be named, and whether its name was saved on the disk.
     fn upload_name(
         &self,
         conn: &Connection,
         rec: &mut Receiving,
         hash: &[u8],
         mtime: Option<i64>,
-    ) -> std::result::Result<Vec<u8>, String> {
+    ) -> std::result::Result<(Vec<u8>, disk::Renamed), String> {
         let id = rec.job;
         let name = hex::decode(&rec.work.name).map_err(|e| e.to_string())?;
         let mut to_name = name.clone();
-        let mut named = false;
+        let mut named = None;
         crate::safe::failpoint::slow("upload_naming");
         // On a drive: its lock, and the same drive, open for changes, on the Plan's device.
         let _lock = match &rec.drive {
@@ -893,11 +919,11 @@ impl Engine {
                 .part
                 .name_as(&rec.dir, &rec.dir, &to_name, "files_upload_name")
             {
-                Ok(()) => {
+                Ok(how) => {
                     // Test builds: a stop dead right after the name was given, before it is
                     // written down (group 3 safety SHOULD 2).
                     crate::safe::failpoint::hit("upload_named_file");
-                    named = true;
+                    named = Some(how);
                     break;
                 }
                 Err(rustix::io::Errno::EXIST) => continue,
@@ -909,9 +935,10 @@ impl Engine {
                 }
             }
         }
-        if !named {
+        let Some(how) = named else {
             return Err("its name kept being taken".into());
-        }
+        };
+        let saved = how == disk::Renamed::Saved;
         let st = rec.dir.stat(&to_name).unwrap_or(Stat {
             kind: Kind::File,
             size: rec.work.size,
@@ -922,22 +949,39 @@ impl Engine {
         });
         // Named: from here the file is in the Archive, so it is written down whatever happens.
         rec.over = true;
-        let line = json!({"made": {
-            "part": hex::encode(&rec.part.name), "n": rec.n,
-            "to": hex::encode(join(&rec.into, &to_name)),
-            "dev": st.dev, "ino": st.ino, "size": st.size, "mtime": st.mtime_ns,
-            "ctime": super::copy_list::ctime_of_made(
-                &st, (rec.part.dev, rec.part.ino), rec.work.size, mtime),
-            "hash": hex::encode(hash),
-        }});
+        if !saved {
+            let place = match &rec.drive {
+                Some((key, _)) => crate::places::Place::Drive(key.clone()),
+                None => crate::places::Place::Archive,
+            };
+            let path = join(&rec.into, &to_name);
+            if let Err(e) = crate::safe::unsaved::note(conn, &place, &rec.dir, &path, &st) {
+                tracing::warn!(problem = %format!("{e:#}"), job = id, "a file that may not be saved could not be written down");
+            }
+        }
+        let line = super::copy_list::named_line(
+            saved,
+            json!({
+                "part": hex::encode(&rec.part.name), "n": rec.n,
+                "to": hex::encode(join(&rec.into, &to_name)),
+                "dev": st.dev, "ino": st.ino, "size": st.size, "mtime": st.mtime_ns,
+                "ctime": super::copy_list::ctime_of_made(
+                    &st, (rec.part.dev, rec.part.ino), rec.work.size, mtime),
+                "hash": hex::encode(hash),
+            }),
+        );
         if let Err(e) = self.copy_note(id, line) {
             tracing::warn!(problem = %format!("{e:#}"), job = id, "an uploaded file was named but not written down");
         }
-        let _ = conn.execute(
-            "UPDATE file_jobs SET done_files=done_files+1, done_bytes=done_bytes+?2 WHERE id=?1",
-            params![id, rec.work.size],
-        );
-        Ok(to_name)
+        let _ = if saved {
+            conn.execute(
+                "UPDATE file_jobs SET done_files=done_files+1, done_bytes=done_bytes+?2 WHERE id=?1",
+                params![id, rec.work.size],
+            )
+        } else {
+            conn.execute("UPDATE file_jobs SET skipped=skipped+1 WHERE id=?1", [id])
+        };
+        Ok((to_name, how))
     }
 
     /// A file that did not arrive whole (a short body, a client gone, a write error, a stop):
@@ -1039,7 +1083,7 @@ impl Engine {
         // A file named just before a stop of the program (or a kill) and not yet written down
         // as made is its own when its name holds the very part-file (device and inode): it is
         // written down now, so History and Undo have it (group 3 safety SHOULD 2, BR).
-        if let Err(e) = self.settle_named_copies(&job) {
+        if let Err(e) = self.settle_named_copies(conn, &job) {
             tracing::warn!(problem = %format!("{e:#}"), job = id, "the files named before the end could not be settled");
         }
         // Its folders again: a whole scan that began while the bytes came took them off the
@@ -1067,6 +1111,7 @@ impl Engine {
               WHERE id=?1",
             params![id, seq, made, made_bytes, skipped],
         )?;
+        self.say_unsaved(conn, id, r.unsaved.len())?;
         conn.execute(
             "UPDATE file_jobs SET state=?2, step='end', finished=?3, message=?4
               WHERE id=?1 AND state='receiving'",
@@ -1191,7 +1236,13 @@ impl Engine {
             Some(crate::places::Place::Drive(key)) => format!(" on {}", self.drive_name(&key)),
             _ => String::new(),
         };
-        let mut text = format!("{who} uploaded {what} to {}{on}.", said(&to));
+        // It came, but it may not be on the disk: "no file" would say more than is known.
+        let did = if made == 0 && !r.unsaved.is_empty() {
+            "started an upload".to_string()
+        } else {
+            format!("uploaded {what}")
+        };
+        let mut text = format!("{who} {did} to {}{on}.", said(&to));
         let left = r.left.len() as i64;
         if left > 0 {
             text.push_str(&format!(
@@ -1200,6 +1251,7 @@ impl Engine {
                 if left == 1 { "was" } else { "were" }
             ));
         }
+        text.push_str(&r.unsaved_words(&self.disk_name(&job.place_to)));
         match ended {
             State::Done => {}
             _ => text.push_str(&format!(
@@ -1234,6 +1286,9 @@ impl Engine {
             detail["items"] = Value::Array(items);
         }
         detail["left"] = json!(left);
+        if !r.unsaved.is_empty() {
+            detail["unsaved"] = json!(r.unsaved.len());
+        }
         if ended != State::Done {
             detail["partly"] = json!(true);
         }

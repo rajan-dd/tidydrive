@@ -11,6 +11,7 @@ impl Engine {
     /// Reads the copies that may stay, best first, until one matches the finding.
     pub(super) fn check_keepers(
         &self,
+        conn: &rusqlite::Connection,
         root: &Folder,
         g: &PlanGroup,
         cache: &mut HashMap<Vec<u8>, Result<(Content, disk::Stat), String>>,
@@ -36,9 +37,11 @@ impl Engine {
                     shield: None,
                     dev: None,
                 };
-                verify::content(&found.parent, &found.name, &found.stat, &look)
-                    .map(|c| (c, found.stat))
-                    .map_err(|why| format!("the copy that stays cannot be trusted: {why}"))
+                let c = verify::content(&found.parent, &found.name, &found.stat, &look)
+                    .map_err(|why| format!("the copy that stays cannot be trusted: {why}"))?;
+                super::unsaved::may_keep(Some(conn), root, &path, want == Kind::Folder, &c)
+                    .map_err(|why| format!("the copy that stays {why}"))?;
+                Ok((c, found.stat))
             });
             match result {
                 Ok((c, st)) if g.kind == "folder" || hex::encode(&c.hash) == g.hash => {

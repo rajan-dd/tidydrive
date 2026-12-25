@@ -58,24 +58,6 @@ pub fn stop(conn: &Connection, key: &str, who: &Who) -> Result<bool> {
 
 /// Scans and copies that were cut short by a restart: they start again.
 pub fn unfinished(conn: &Connection) -> Result<(Vec<i64>, Vec<i64>)> {
-    Ok(unfinished_and_shares(conn)?.0)
-}
-
-/// `unfinished`, and the share copies it ended as stopped (id, who), for their History lines.
-#[allow(clippy::type_complexity)]
-pub fn unfinished_and_shares(
-    conn: &Connection,
-) -> Result<((Vec<i64>, Vec<i64>), Vec<(i64, String)>)> {
-    let ended: Vec<(i64, String)> = conn
-        .prepare(
-            "SELECT id,who FROM drive_copies WHERE drive LIKE 'share:%' AND state IN ('waiting','running')",
-        )?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<Result<_, _>>()?;
-    Ok((unfinished_inner(conn)?, ended))
-}
-
-fn unfinished_inner(conn: &Connection) -> Result<(Vec<i64>, Vec<i64>)> {
     conn.execute(
         "UPDATE drive_scans SET state='stopped', finished=?1, message='Stopped.' WHERE state='stopping'",
         [db::now()],

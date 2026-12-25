@@ -136,6 +136,7 @@ fn something_new(
 ///
 /// `fp` is given the fingerprint (hex) a chosen file was checked against, for its bin step.
 fn why_it_stays(
+    conn: &Connection,
     sides: &Sides,
     r: &Replay,
     c: &Counted,
@@ -165,13 +166,27 @@ fn why_it_stays(
         if w.folder {
             continue;
         }
-        let want = if let Some(m) = r.made.iter().find(|m| m.n == w.n) {
-            Some(m.hash.clone())
+        // Its folder could not be saved after the naming (ruling CY 2): no copy to rely on.
+        if r.unsaved.iter().any(|m| m.n == w.n) {
+            return Ok(Some(format!(
+                "the copy of {} may not be saved",
+                said(&from)
+            )));
+        }
+        let (to, want) = if let Some(m) = r.made.iter().find(|m| m.n == w.n) {
+            (&m.to, Some(m.hash.clone()))
         } else if let Some((_, to)) = r.there.iter().find(|(n, _)| *n == w.n) {
-            hash_at(&sides.dst, to)?
+            (to, hash_at(&sides.dst, to)?)
         } else {
             return Ok(Some("not all of it was copied".into()));
         };
+        // Asked again now: it can have gone and come back since. Nobody to ask is no yes.
+        if crate::safe::unsaved::doubt(conn, &sides.to, &sides.dst, to).unwrap_or(true) {
+            return Ok(Some(format!(
+                "the copy of {} may not be saved",
+                said(&from)
+            )));
+        }
         let now = hash_at(&sides.src, &from)?;
         if want.is_none() || now != want {
             return Ok(Some(format!("{} changed after it was copied", said(&from))));
@@ -325,7 +340,7 @@ impl Engine {
                     let asked = if crate::safe::failpoint::fails("across_check_eio") {
                         Err(rustix::io::Errno::IO)
                     } else {
-                        why_it_stays(&sides, &r, counted, &t.path_bytes(), &mut fp)
+                        why_it_stays(conn, &sides, &r, counted, &t.path_bytes(), &mut fp)
                     };
                     match asked {
                         Ok(None) => {
@@ -441,7 +456,7 @@ impl Engine {
             for &i in &left {
                 let t = &plan.things[i];
                 let mut fp = None;
-                match why_it_stays(&sides, &r, counted, &t.path_bytes(), &mut fp) {
+                match why_it_stays(conn, &sides, &r, counted, &t.path_bytes(), &mut fp) {
                     Ok(None) => {
                         if let Some(fp) = fp {
                             fps.insert(i, fp);
@@ -789,8 +804,14 @@ impl Engine {
         };
         let went = binned["binned"].as_array().map_or(0, Vec::len) as i64;
         let bin_bytes = binned["bytes"].as_i64().unwrap_or(0);
+        // Copied, but not for sure on the disk: "no file" would say more than is known.
+        let did = if made == 0 && !r.unsaved.is_empty() {
+            "started a move".to_string()
+        } else {
+            format!("moved {what}")
+        };
         let mut text = format!(
-            "{who} moved {what} from {from_words}{} to {}{}.",
+            "{who} {did} from {from_words}{} to {}{}.",
             on(&job.place_from),
             said(&to),
             on(&job.place_to)
@@ -838,6 +859,7 @@ impl Engine {
                 if left == 1 { "was" } else { "were" }
             ));
         }
+        text.push_str(&r.unsaved_words(&self.disk_name(&job.place_to)));
         match ended {
             State::Done => {}
             State::Stopped if why == super::copy_sides::FULL => text.push_str(&format!(
@@ -919,6 +941,9 @@ impl Engine {
             Value::Null
         };
         detail["stayed"] = json!(stays);
+        if !r.unsaved.is_empty() {
+            detail["unsaved"] = json!(r.unsaved.len());
+        }
         detail["left"] = json!(left);
         if ended != State::Done {
             detail["partly"] = json!(true);
@@ -1031,13 +1056,8 @@ impl Engine {
         }
     }
 
-    /// Whether every original the move sent to a Safe Bin stands at its own path again (a
-    /// first Undo put them back, and its second half could not run then).
-    fn across_back_already(&self, line: &crate::safe::history::Line) -> bool {
-        let binned = str_list(&line.detail["binned"]);
-        if binned.is_empty() {
-            return false;
-        }
+    /// The top the originals of the move came from, when it can be opened now.
+    fn across_from_root(&self, line: &crate::safe::history::Line) -> (Place, Option<Folder>) {
         let from = Place::parse(&place_word(line, "fromPlace")).unwrap_or(Place::Archive);
         let root = match &from {
             Place::Drive(key) => match change::begin(&self.config, key, change::FRESH, None) {
@@ -1046,7 +1066,38 @@ impl Engine {
             },
             _ => self.root().ok().and_then(|r| r.open_self().ok()),
         };
-        let Some(root) = root else {
+        (from, root)
+    }
+
+    /// The originals that stand at their own paths again and may not be saved on the disk there.
+    fn across_back_unsaved(
+        &self,
+        conn: &Connection,
+        line: &crate::safe::history::Line,
+    ) -> Result<Vec<Vec<u8>>> {
+        let (from, Some(root)) = self.across_from_root(line) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for h in str_list(&line.detail["binned"]) {
+            let path = hex::decode(h)?;
+            if crate::safe::verify::find(&root, &path).is_ok()
+                && crate::safe::unsaved::at_risk(conn, &from, &root, &path)?
+            {
+                out.push(path);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether every original the move sent to a Safe Bin stands at its own path again (a
+    /// first Undo put them back, and its second half could not run then).
+    fn across_back_already(&self, line: &crate::safe::history::Line) -> bool {
+        let binned = str_list(&line.detail["binned"]);
+        if binned.is_empty() {
+            return false;
+        }
+        let (_, Some(root)) = self.across_from_root(line) else {
             return false;
         };
         binned
@@ -1072,6 +1123,18 @@ impl Engine {
         if !batch.is_empty() {
             let in_bin = self.across_in_bin(conn, line)?;
             if in_bin.is_empty() {
+                let unsaved = self.across_back_unsaved(conn, line)?;
+                if !unsaved.is_empty() {
+                    let paths: Vec<&[u8]> = unsaved.iter().map(Vec::as_slice).collect();
+                    return Err(refused(format!(
+                        "The originals were put back.{} The copies stay where they are.",
+                        crate::safe::unsaved::words(
+                            &paths,
+                            &self.disk_name(&from),
+                            crate::safe::unsaved::Keep::Copy
+                        )
+                    )));
+                }
                 if !self.across_back_already(line) {
                     return Err(refused(
                         "The originals are not in the Safe Bin any more (put back or deleted), so Undo cannot bring them back. Nothing was changed.",
@@ -1086,7 +1149,12 @@ impl Engine {
                         let (mut back, mut stays) = (0usize, Vec::new());
                         for n in in_bin {
                             match self.drive_put_back(conn, who, &key, &batch, n) {
-                                Ok(_) => back += 1,
+                                Ok((words, unsaved)) => {
+                                    back += 1;
+                                    if unsaved {
+                                        stays.push(words);
+                                    }
+                                }
                                 Err(e) => match e.downcast_ref::<Refusal>() {
                                     Some(r) => stays.push(
                                         r.text
@@ -1117,7 +1185,7 @@ impl Engine {
                     }
                     _ => {
                         let out = self.put_back(who, crate::safe::back::Target::Batch(&batch))?;
-                        if !out.not_back.is_empty() {
+                        if !out.not_back.is_empty() || out.back.iter().any(|r| r.unsaved) {
                             return Ok((
                                 format!(
                                     "Undone in part: {} The copies stay where they are; Undo can be pressed again.",

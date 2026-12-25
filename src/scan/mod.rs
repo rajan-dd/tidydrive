@@ -6,6 +6,7 @@ pub mod folders;
 pub mod groups;
 pub mod hash;
 pub mod owed;
+pub mod part;
 pub mod pass;
 pub mod plan;
 pub mod sets;
@@ -59,6 +60,14 @@ fn test_abort_after() -> Option<u64> {
 
 pub fn root_id(conn: &Connection, config: &Config) -> Result<i64> {
     let path = config.root.path.to_string_lossy();
+    // Asked for each row of a large action: written only when it is not there as it should be.
+    let known: Option<i64> = conn
+        .prepare_cached("SELECT id FROM roots WHERE path=?1 AND name=?2")?
+        .query_row(params![path, config.root.name], |r| r.get(0))
+        .optional()?;
+    if let Some(id) = known {
+        return Ok(id);
+    }
     conn.execute(
         "INSERT INTO roots(path,name) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET name=?2",
         params![path, config.root.name],
@@ -195,6 +204,9 @@ pub fn run(conn: Connection, config: &Config, gate: &Gate, run_id: i64) -> Resul
     }
     if scope_of(&conn, run_id)?.is_none() {
         owed::whole_begins(&conn, config, run_id)?;
+        if let Err(e) = crate::safe::reindex::settle_doubts(&conn, config, false) {
+            tracing::warn!("hidden places written for a rename that was not done: {e:#}");
+        }
     }
     let result = prepare(&conn, config, gate, run_id, root, generation, root_dev);
     let tree = match result {

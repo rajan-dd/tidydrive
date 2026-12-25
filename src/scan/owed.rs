@@ -13,6 +13,7 @@ use crate::safe::reindex::{WANTED, in_one};
 use anyhow::Result;
 use chrono::{DateTime, Duration, Local, NaiveTime, TimeZone};
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashMap;
 
 // The reasons, as they are kept and logged.
 pub const NEW_DISK: &str = "the file system has another device number";
@@ -26,10 +27,21 @@ pub const HIDDEN_NOT_FOLLOWED: &str = "the index did not follow an action at a h
 pub const NOT_AS_THOUGHT: &str = "a file was not what the index said";
 pub const NOT_LISTED: &str = "a changed folder could not be listed whole";
 pub const MANY: &str = "many folders changed";
+pub const NOT_SOUND: &str = "the index did not pass its check";
+pub const RULES: &str = "the settings changed what is hidden, removable or left alone";
 
-/// Findings are to be worked out again: rows changed and no pass has ended since.
+/// Findings are to be worked out again: rows changed and no pass has ended since. `PART`: what
+/// changed is in `changed_rows`, and only that has to be worked out again. Any other value (an
+/// older program writes "1") is everything. An older program takes both for everything.
 const FINDINGS: &str = "findings_owed";
+const PART: &str = "part";
 const PASS_ENDED: &str = "pass_ended";
+/// Set when the rows of a large own action are all edited: its findings can come before the
+/// listing of its folders.
+const ROWS_FIRST: &str = "rows_first";
+/// Set when they did: what is still owed is the listing. An older program knows neither, and
+/// works everything out.
+const MARKS_RIGHT: &str = "marks_right";
 /// The nightly whole scan: "off", or its time as "HH:MM"; not set: `NIGHT`.
 const NIGHTLY: &str = "nightly_scan";
 const NIGHT: (u32, u32) = (3, 0);
@@ -39,6 +51,7 @@ const NIGHTLY_SET: &str = "nightly_set";
 /// Set while the program runs; found at a start, the last stop was not a clean one.
 const RUNNING: &str = "program_running";
 const LISTED_BY: &str = "listed_by";
+const RULED_BY: &str = "ruled_by";
 pub const LISTED_AT: &str = "pass_listed_at";
 /// The last line of the History that a start of this program has looked at.
 const HISTORY_SEEN: &str = "history_seen";
@@ -59,11 +72,11 @@ fn root(conn: &Connection) -> Result<Option<i64>> {
 }
 
 fn set_wanted(conn: &Connection) -> Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO settings(key,value) VALUES(?1,(SELECT coalesce(max(id),0) FROM runs))
          ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        [WANTED],
-    )?;
+    )?
+    .execute([WANTED])?;
     Ok(())
 }
 
@@ -95,6 +108,8 @@ pub(crate) fn on_disk<T>(conn: &Connection, edit: impl FnOnce() -> Result<T>) ->
 pub fn changed(conn: &Connection, folders: &[(&[u8], bool)]) -> Result<()> {
     on_disk(conn, || {
         let root = root(conn)?;
+        conn.prepare_cached("DELETE FROM settings WHERE key IN (?1,?2)")?
+            .execute([ROWS_FIRST, MARKS_RIGHT])?;
         for (path, deep) in folders {
             let dir = match root {
                 Some(root) => db::dir_at(conn, root, path)?,
@@ -114,6 +129,50 @@ pub fn changed(conn: &Connection, folders: &[(&[u8], bool)]) -> Result<()> {
             owe_row(conn, DURING_SCAN, false)?;
         }
         set_wanted(conn)
+    })
+}
+
+/// What came of asking for a look at some folders.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Asked {
+    /// Nothing is written while a scan runs: a change during a scan owes another one, and this
+    /// never asks for that.
+    Scan,
+    /// They were on the list already.
+    Already,
+    Now,
+    /// This person asked for too many just now; nothing is written.
+    TooOften,
+}
+
+/// A person asked to look at these folders again. `may`: whether they can ask for more now; asked
+/// only when something is to be written.
+pub fn check(
+    conn: &Connection,
+    folders: &[(&[u8], bool)],
+    may: impl FnOnce() -> bool,
+) -> Result<Asked> {
+    in_one(conn, || {
+        if super::unfinished(conn)?.is_some() {
+            return Ok(Asked::Scan);
+        }
+        let mut waits = conn.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM changed_dirs WHERE path=?1 AND deep>=?2 AND not_before=0)",
+        )?;
+        let mut new = Vec::new();
+        for f in folders {
+            if !waits.query_row(params![f.0, f.1], |r| r.get(0))? {
+                new.push(*f);
+            }
+        }
+        if new.is_empty() {
+            return Ok(Asked::Already);
+        }
+        if !may() {
+            return Ok(Asked::TooOften);
+        }
+        changed(conn, &new)?;
+        Ok(Asked::Now)
     })
 }
 
@@ -208,13 +267,209 @@ pub fn due(conn: &Connection, upto: i64, now: i64) -> Result<Vec<Entry>> {
 /// The pass has marked these folders in the index as not listed; from here that mark and the
 /// findings owed say what is left to do. In the transaction that sets the marks.
 pub fn taken(conn: &Connection, upto: i64, now: i64) -> Result<()> {
+    // The marks can be right already: then only the listing is owed.
+    let right: bool = conn.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM settings WHERE key=?1)
+            AND NOT EXISTS(SELECT 1 FROM changed_rows) AND NOT EXISTS(SELECT 1 FROM changed_keys)",
+        [FINDINGS],
+        |r| r.get(0),
+    )?;
+    if right {
+        db::set_setting(conn, MARKS_RIGHT, "1")?;
+    }
     conn.execute(
         "DELETE FROM changed_dirs
           WHERE (not_before=0 AND seq<=?1) OR (not_before>0 AND not_before<=?2)",
         params![upto, now],
     )?;
-    db::set_setting(conn, FINDINGS, "1")?;
+    part_findings(conn)
+}
+
+/// The findings are owed for what `changed_rows` says; for everything when that was so already.
+pub fn part_findings(conn: &Connection) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO NOTHING",
+    )?
+    .execute([FINDINGS, PART])?;
     set_wanted(conn)
+}
+
+/// The findings are owed for everything.
+pub fn all_findings(conn: &Connection) -> Result<()> {
+    db::set_setting(conn, FINDINGS, "1")?;
+    conn.execute("DELETE FROM settings WHERE key=?1", [MARKS_RIGHT])?;
+    set_wanted(conn)
+}
+
+/// Whether everything has to be worked out again, not only what `changed_rows` says.
+pub fn all_owed(conn: &Connection) -> Result<bool> {
+    Ok(db::setting(conn, FINDINGS)?.is_some_and(|v| v != PART))
+}
+
+/// The findings are right again and no new file waits to be read. When a pass gave way, the
+/// folders it had not listed yet (of the scan `done`) are still owed: only this note says so.
+pub fn part_done(conn: &Connection, done: i64) -> Result<()> {
+    let to_list: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM dirs WHERE generation=?1 AND walked=0)",
+        [done],
+        |r| r.get(0),
+    )?;
+    if to_list {
+        db::set_setting(conn, MARKS_RIGHT, "1")?;
+        return Ok(());
+    }
+    conn.execute("DELETE FROM settings WHERE key=?1", [FINDINGS])?;
+    clear_wanted(conn)
+}
+
+/// The findings know every row as it is now. In the transaction that wrote the last of them.
+pub fn rows_known(conn: &Connection) -> Result<()> {
+    // The roll-up (`rollup.rs`) has its own list of folders to count again.
+    conn.execute_batch(
+        "UPDATE mark_seq SET n=n+1;
+         UPDATE mark_seq SET whole=n WHERE EXISTS(SELECT 1 FROM groups_off);
+         INSERT INTO mark_log(dir,at) SELECT dir,(SELECT n FROM mark_seq) FROM changed_rows WHERE true
+           ON CONFLICT(dir) DO UPDATE SET at=excluded.at;
+         DELETE FROM changed_rows; DELETE FROM changed_keys; DELETE FROM groups_off;",
+    )?;
+    Ok(())
+}
+
+/// A whole scan makes the file findings again: `work` does it, and nothing is noted one by one.
+/// A roll-up counted before this is counted again from everything.
+pub fn all_marks(conn: &Connection, work: impl FnOnce() -> Result<()>) -> Result<()> {
+    conn.execute_batch("UPDATE mark_seq SET quiet=1; DELETE FROM mark_log;")?;
+    work()?;
+    conn.execute_batch("UPDATE mark_seq SET quiet=0, n=n+1; UPDATE mark_seq SET whole=n;")?;
+    Ok(())
+}
+
+/// These findings lost a copy, and are written later: no page shows them until then, and of
+/// their files each person reads what their own view holds (`off_known`). The next roll-up counts everything.
+pub fn groups_off(conn: &Connection, ids: &[i64]) -> Result<()> {
+    let mut add = conn.prepare_cached("INSERT OR IGNORE INTO groups_off(id) VALUES(?1)")?;
+    for id in ids {
+        add.execute([id])?;
+    }
+    conn.execute_batch("UPDATE mark_seq SET n=n+1; UPDATE mark_seq SET whole=n;")?;
+    Ok(())
+}
+
+/// What a person knows of the findings that are off the pages, by the rows as they are now: the
+/// files in their view (`in_view`, of a file and its folder) that still have the content of the
+/// finding. The number of the finding stands with each that has another such file in view, which
+/// is its copy whatever the finding will say; without one it is the only one they see. So nothing
+/// says meanwhile that a copy went which they never saw (ruling CX 5), and none is named that is
+/// not there any more (CX 4). Of the findings of folder `only`, or of all.
+pub fn off_known(
+    conn: &Connection,
+    done: i64,
+    only: Option<i64>,
+    mut in_view: impl FnMut(i64, i64) -> Result<bool>,
+) -> Result<HashMap<i64, Option<i64>>> {
+    let mut known = HashMap::new();
+    let mut stmt = conn.prepare_cached(
+        "SELECT m.group_id,f.id,f.dir_id,f.dev,f.ino FROM groups_off o CROSS JOIN groups g ON g.id=o.id AND g.kind='file'
+           CROSS JOIN group_members m ON m.group_id=g.id CROSS JOIN files f ON f.id=m.item_id
+          WHERE f.status='ok' AND f.full_hash=g.key_hash AND f.generation>=?1 AND (?2 IS NULL OR o.id IN
+            (SELECT n.group_id FROM files h CROSS JOIN group_members n ON n.item_id=h.id WHERE h.dir_id=?2))
+          ORDER BY o.id",
+    )?;
+    let mut rows = stmt.query(params![done, only])?;
+    let mut group = 0;
+    // The files in view of the finding at hand, and whether they are one and the same file.
+    let (mut seen, mut file, mut one): (Vec<i64>, (i64, i64), bool) = (Vec::new(), (0, 0), true);
+    while let Some(r) = rows.next()? {
+        let (g, id, dir, is): (i64, i64, i64, _) =
+            (r.get(0)?, r.get(1)?, r.get(2)?, (r.get(3)?, r.get(4)?));
+        if g != group {
+            known.extend(seen.drain(..).map(|f| (f, (!one).then_some(group))));
+            (group, one) = (g, true);
+        }
+        if in_view(id, dir)? {
+            one &= seen.is_empty() || file == is;
+            file = is;
+            seen.push(id);
+        }
+    }
+    known.extend(seen.into_iter().map(|f| (f, (!one).then_some(group))));
+    Ok(known)
+}
+
+/// An action made its rows right and left the findings to the pass, as they were too many: those
+/// that lost a copy in the folders it changed, and the folder findings of these and of all above
+/// them, go off the pages with it (ruling CX 4).
+pub fn lost_off(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "INSERT OR IGNORE INTO groups_off SELECT m.group_id FROM changed_rows c
+           CROSS JOIN files f ON f.dir_id=c.dir AND f.status<>'ok'
+           CROSS JOIN group_members m ON m.item_id=f.id CROSS JOIN groups g ON g.id=m.group_id WHERE g.kind='file';
+         INSERT OR IGNORE INTO groups_off SELECT m.group_id FROM
+           (WITH RECURSIVE up(id) AS (SELECT dir FROM changed_rows
+              UNION SELECT d.parent_id FROM up CROSS JOIN dirs d ON d.id=up.id WHERE d.parent_id IS NOT NULL)
+            SELECT id FROM up) u
+           CROSS JOIN group_members m ON m.item_id=u.id CROSS JOIN groups g ON g.id=m.group_id WHERE g.kind='folder';",
+    )?;
+    Ok(())
+}
+
+/// These findings, which are off the pages, are none any more. All at once, and without a note of
+/// each copy for the roll-up: the next one counts everything.
+pub fn groups_gone(conn: &Connection, ids: &[i64]) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS gone_now(id INTEGER PRIMARY KEY);
+         DELETE FROM temp.gone_now;",
+    )?;
+    let mut add = conn.prepare_cached("INSERT INTO temp.gone_now(id) VALUES(?1)")?;
+    for id in ids {
+        add.execute([id])?;
+    }
+    not_one_by_one(conn, || {
+        conn.execute_batch(
+            "DELETE FROM group_members WHERE group_id IN (SELECT id FROM temp.gone_now);
+             DELETE FROM groups WHERE id IN (SELECT id FROM temp.gone_now);
+             DELETE FROM groups_off WHERE id IN (SELECT id FROM temp.gone_now);
+             DELETE FROM temp.gone_now;",
+        )?;
+        Ok(())
+    })
+}
+
+/// A large change to the findings, inside a transaction: SQLite notes nothing of it copy by copy
+/// for the roll-up, and the next one counts everything.
+pub fn not_one_by_one(conn: &Connection, work: impl FnOnce() -> Result<()>) -> Result<()> {
+    let quiet: i64 = conn.query_row("SELECT quiet FROM mark_seq", [], |r| r.get(0))?;
+    conn.execute_batch("UPDATE mark_seq SET quiet=1")?;
+    work()?;
+    conn.execute("UPDATE mark_seq SET quiet=?1, n=n+1, whole=n+1", [quiet])?;
+    Ok(())
+}
+
+/// This finding is written now: it is on the pages again, and its files' folders are counted.
+pub fn group_on(conn: &Connection, id: i64) -> Result<()> {
+    if conn
+        .prepare_cached("DELETE FROM groups_off WHERE id=?1")?
+        .execute([id])?
+        > 0
+    {
+        conn.prepare_cached("UPDATE mark_seq SET n=n+1")?
+            .execute([])?;
+        conn.prepare_cached(
+            "INSERT INTO mark_log(dir,at) SELECT f.dir_id,(SELECT n FROM mark_seq) FROM groups g
+               CROSS JOIN group_members m ON m.group_id=g.id CROSS JOIN files f ON f.id=m.item_id
+              WHERE g.id=?1 AND g.kind='file' ON CONFLICT(dir) DO UPDATE SET at=excluded.at",
+        )?
+        .execute([id])?;
+    }
+    Ok(())
+}
+
+/// Something of folder `dir` that no row holds changed for the findings (what could not be
+/// listed in it).
+pub fn row_changed(conn: &Connection, dir: i64) -> Result<()> {
+    conn.prepare_cached("INSERT INTO changed_rows(dir) VALUES(?1) ON CONFLICT(dir) DO NOTHING")?
+        .execute([dir])?;
+    Ok(())
 }
 
 /// The folders a pass had taken and not listed when it had to end go back on the list, for a
@@ -280,10 +535,59 @@ pub fn listed_at(conn: &Connection, at: i64) -> Result<()> {
     db::set_setting(conn, LISTED_AT, &at.to_string())
 }
 
+/// The marks of an own action were made right from its rows, before its folders were listed:
+/// the listing stays owed.
+pub fn findings_as_rows(conn: &Connection) -> Result<()> {
+    db::set_setting(conn, MARKS_RIGHT, "1")?;
+    db::set_setting(conn, PASS_ENDED, &db::now().to_string())
+}
+
+/// An own action of many files has edited every row it touched, all directly in the folders
+/// `own`. When nothing else waits to be listed, its marks can be made right from the rows alone,
+/// before the listing. Any later action takes that back (`changed`).
+pub fn rows_known_of(conn: &Connection, own: &[&[u8]]) -> Result<()> {
+    let waits: Vec<(Vec<u8>, bool)> = conn
+        .prepare("SELECT path,deep FROM changed_dirs WHERE not_before=0")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    if waits
+        .iter()
+        .all(|(path, deep)| !deep && own.contains(&path.as_slice()))
+    {
+        db::set_setting(conn, ROWS_FIRST, "1")?;
+    }
+    Ok(())
+}
+
+/// Whether the findings can be worked out before the folders are listed (`rows_known_of`).
+pub fn rows_first(conn: &Connection) -> Result<bool> {
+    Ok(!all_owed(conn)? && db::setting(conn, ROWS_FIRST)?.is_some())
+}
+
+/// The folders are listed: from here on the rows are what the disk says.
+pub fn rows_listed(conn: &Connection) -> Result<()> {
+    conn.execute("DELETE FROM settings WHERE key=?1", [ROWS_FIRST])?;
+    Ok(())
+}
+
 pub fn findings_done(conn: &Connection) -> Result<()> {
     db::set_setting(conn, PASS_ENDED, &db::now().to_string())?;
-    conn.execute("DELETE FROM settings WHERE key=?1", [FINDINGS])?;
+    conn.execute(
+        "DELETE FROM settings WHERE key IN (?1,?2)",
+        [FINDINGS, MARKS_RIGHT],
+    )?;
     clear_wanted(conn)
+}
+
+/// Whether the marks do not show yet what the last actions did.
+pub fn marks_late(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM settings WHERE key=?1)
+            AND NOT (EXISTS(SELECT 1 FROM settings WHERE key=?2)
+              AND NOT EXISTS(SELECT 1 FROM changed_rows) AND NOT EXISTS(SELECT 1 FROM changed_keys))",
+        [FINDINGS, MARKS_RIGHT],
+        |r| r.get(0),
+    )?)
 }
 
 /// Whether a pass has something to do now.
@@ -439,6 +743,19 @@ fn list_stamp(config: &Config) -> String {
     )
 }
 
+/// The settings that change the findings and not what is listed. They are followed at the start
+/// (`marks::start`); that is made sure of by the next whole scan.
+fn rules_stamp(config: &Config) -> String {
+    let root = &config.root;
+    format!(
+        "{:?} {:?} {} {:?}",
+        root.hidden_prefixes,
+        root.leave_rules(),
+        root.removable,
+        root.removable_prefixes
+    )
+}
+
 /// At a start, before any job goes on: the reasons for a whole scan soon that only a start can
 /// see. `jobs`: a job was cut short by the last stop.
 pub fn at_start(conn: &Connection, config: &Config, jobs: bool) -> Result<()> {
@@ -454,8 +771,14 @@ pub fn at_start(conn: &Connection, config: &Config, jobs: bool) -> Result<()> {
     let stamp = list_stamp(config);
     let listed_by = db::setting(conn, LISTED_BY)?;
     let Some((_, kind, dev)) = last else {
+        db::set_setting(conn, RULED_BY, &rules_stamp(config))?;
         return db::set_setting(conn, LISTED_BY, &stamp);
     };
+    // A stop left findings off the pages. A program before this table can have run since: it
+    // wrote some of them, owes nothing more and left them off. Which ones nobody can tell.
+    if conn.query_row("SELECT EXISTS(SELECT 1 FROM groups_off)", [], |r| r.get(0))? {
+        all_findings(conn)?;
+    }
     let wish_alone: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM settings WHERE key=?1)
             AND NOT EXISTS(SELECT 1 FROM changed_dirs WHERE not_before=0) AND NOT EXISTS(SELECT 1 FROM whole_owed)
@@ -478,8 +801,16 @@ pub fn at_start(conn: &Connection, config: &Config, jobs: bool) -> Result<()> {
     }
     // After its reason: a stop between the two must not lose it.
     db::set_setting(conn, LISTED_BY, &stamp)?;
+    let (rules, ruled_by) = (rules_stamp(config), db::setting(conn, RULED_BY)?);
+    if ruled_by.is_some_and(|was| was != rules) {
+        owe(conn, RULES, false)?;
+    }
+    db::set_setting(conn, RULED_BY, &rules)?;
     if !clean && jobs {
         owe(conn, UNCLEAN, true)?;
+    }
+    if !clean && !sound(conn) {
+        owe(conn, NOT_SOUND, true)?;
     }
     let now_dev = crate::fsread::Tree::open(&config.root.path)
         .map(|tree| tree.dev)
@@ -491,6 +822,16 @@ pub fn at_start(conn: &Connection, config: &Config, jobs: bool) -> Result<()> {
         owe(conn, RESTORED, true)?;
     }
     Ok(())
+}
+
+/// Whether the index passes the database's own check.
+fn sound(conn: &Connection) -> bool {
+    let said: rusqlite::Result<String> = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0));
+    let good = said.as_ref().is_ok_and(|s| s == "ok");
+    if !good {
+        tracing::error!(?said, "the index does not pass its check");
+    }
+    good
 }
 
 /// At a clean stop.

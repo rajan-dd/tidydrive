@@ -184,6 +184,14 @@ fn kc03_two_plans_at_once_for_two_copies_of_one_file() {
 
 #[test]
 fn kc04_a_keeper_in_the_safe_bin_does_not_count() {
+    // The rows stay until the pass, as after a very big delete; and as after any other one,
+    // whose rows go with it.
+    for normal in [false, true] {
+        kc04(normal);
+    }
+}
+
+fn kc04(normal: bool) {
     let (place, config) = setup("");
     place.put("a/x.bin", &noise(6, 3000));
     place.put("b/x.bin", &noise(6, 3000));
@@ -192,15 +200,22 @@ fn kc04_a_keeper_in_the_safe_bin_does_not_count() {
     let (engine, _) = engine(&config);
     let a = member(&conn, &config, "file", "a/x.bin");
     let b = member(&conn, &config, "file", "b/x.bin");
-    let out = clean(&engine, &conn, &Who::Owner, members(&[b]), 30);
+    let go = || clean(&engine, &conn, &Who::Owner, members(&[b]), 30);
+    let out = if normal { go() } else { rows_stay(&conn, go) };
     assert_eq!(out.moved_items, 1);
-    // The index still lists b; it is in the Safe Bin now and must not count as the kept copy.
+    // Also while the index still lists b: it is in the Safe Bin and must not count as the kept
+    // copy.
     let r = refusal(
         engine
             .plan(&conn, &Who::Owner, &members(&[a]), 30)
             .unwrap_err(),
     );
-    assert!(r.text.contains("would keep no copy"), "{}", r.text);
+    let words = if normal {
+        "is not in the list any more"
+    } else {
+        "would keep no copy"
+    };
+    assert!(r.text.contains(words), "{}", r.text);
     tree_check(&place, &before, &[]);
 }
 
@@ -1109,6 +1124,70 @@ fn rt08_rt09_delete_now() {
     assert!(last_history(&config).contains("last copy"));
 }
 
+/// Writes down that what is at `path` may not be saved on the disk, as an action whose folder
+/// save failed does.
+fn unsaved(place: &Place, conn: &Connection, path: &str) {
+    use tidydrive::safe::disk::Folder;
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let dir = Folder::open_path(&place.root().join(dir)).unwrap();
+    let st = dir.stat(name.as_bytes()).unwrap();
+    let archive = tidydrive::places::Place::Archive;
+    tidydrive::safe::unsaved::note(conn, &archive, &dir, path.as_bytes(), &st).unwrap();
+}
+
+/// Ruling CY 2: a kept copy that may not be on the disk, itself or by a folder on its way, is no
+/// kept copy: nothing is removed for good on its strength, by the clock or by "Delete now".
+#[test]
+fn rt10_a_kept_copy_that_may_not_be_saved_lets_nothing_go_for_good() {
+    for what in ["keep/x.bin", "keep"] {
+        let (place, config, engine, clock, batch, _) = binned(30);
+        let conn = tidydrive::db::open(&config.db_path()).unwrap();
+        assert_eq!(engine.delete_words(&batch, 0).unwrap().0, "delete for good");
+        unsaved(&place, &conn, what);
+        let (words, warning) = engine.delete_words(&batch, 0).unwrap();
+        assert_eq!(words, "delete the last copy", "{what}: {warning}");
+        assert!(
+            warning.contains("may not be saved on the disk"),
+            "{what}: {warning}"
+        );
+        refusal(
+            engine
+                .delete_now(&Who::Owner, &batch, 0, "delete for good")
+                .unwrap_err(),
+        );
+        days(&engine, &clock, 28, 33);
+        assert_eq!(in_bin(&engine), 1, "{what}: held, not removed");
+    }
+}
+
+/// The same for a Plan that was open when its kept copy came to be in doubt.
+#[test]
+fn kc_an_open_plan_moves_nothing_for_a_kept_copy_that_may_not_be_saved() {
+    for what in ["keep/x.bin", "keep"] {
+        let (place, config) = setup("");
+        place.put("keep/x.bin", &noise(700, 4000));
+        place.put("extra/x.bin", &noise(700, 4000));
+        let conn = place.scan(&config);
+        let (engine, _) = engine(&config);
+        let extra = member(&conn, &config, "file", "extra/x.bin");
+        let plan = engine
+            .plan(&conn, &Who::Owner, &members(&[extra]), 30)
+            .unwrap();
+        unsaved(&place, &conn, what);
+        let out = engine
+            .run(&conn, &Who::Owner, &plan.id, &plan.body.button)
+            .unwrap();
+        assert!(place.root().join("extra/x.bin").exists(), "{what}");
+        assert!(
+            out.skipped
+                .iter()
+                .any(|s| s.contains("may not be saved on the disk")),
+            "{what}: {:?}",
+            out.skipped
+        );
+    }
+}
+
 // ---------------------------------------------------------------- HI
 
 #[test]
@@ -1445,6 +1524,14 @@ fn a_clean_up_that_cannot_begin_is_a_plain_refusal() {
 /// Plan, by the engine and by the Plan page, not moved again or offered again.
 #[test]
 fn a_folder_partly_in_the_safe_bin_is_left_out_of_a_new_plan() {
+    // The rows stay until the pass, as after a very big delete; and as after any other one,
+    // whose rows go with it.
+    for normal in [false, true] {
+        partly_in_the_safe_bin(normal);
+    }
+}
+
+fn partly_in_the_safe_bin(normal: bool) {
     let (place, config) = setup("");
     for i in 0..3u64 {
         place.put(&format!("Photos/{i}.jpg"), &noise(7000 + i, 3000));
@@ -1474,24 +1561,44 @@ fn a_folder_partly_in_the_safe_bin_is_left_out_of_a_new_plan() {
 
     // One file of the extra folder goes on its own.
     let one = member(&conn, &config, "file", "Photos copy/0.jpg");
-    let out = clean(&engine, &conn, &Who::Owner, members(&[one]), 30);
+    let go = || clean(&engine, &conn, &Who::Owner, members(&[one]), 30);
+    let out = if normal { go() } else { rows_stay(&conn, go) };
     assert_eq!(out.moved_items, 1);
     assert!(folder_rows(&conn).is_empty(), "{:?}", folder_rows(&conn));
     let plan = engine.plan(&conn, &Who::Owner, &Ask::Probably, 30).unwrap();
     let left = plan.body.left_out.join("\n");
-    assert!(
+    // With its row gone the folder is no whole copy any more, so there is nothing to leave out.
+    assert_eq!(
         left.contains("Part of Photos copy is in the Safe Bin already."),
+        !normal,
         "{left}"
     );
+    // Its other files are copies of their own then, one by one.
     assert!(
-        plan.body.groups.iter().all(|g| g
-            .extras
+        plan.body
+            .groups
             .iter()
-            .all(|t| !t.path_bytes().starts_with(b"Photos copy"))),
+            .all(|g| g.extras.iter().all(
+                |t| (normal && t.kind == "file") || !t.path_bytes().starts_with(b"Photos copy")
+            )),
         "{:?}",
         plan.body.groups
     );
     tree_check(&place, &before, &[]);
+}
+
+/// The index does not follow a delete while this runs, as after a very big one (backlog 18,
+/// deploy 2: a small one takes its rows out at once): the rows stay until the pass, and what is
+/// asked meanwhile must not count them.
+fn rows_stay<T>(conn: &Connection, act: impl FnOnce() -> T) -> T {
+    conn.execute_batch(
+        "CREATE TRIGGER rows_stay BEFORE UPDATE OF status ON files WHEN new.status='gone'
+           BEGIN SELECT RAISE(ABORT,'a test keeps the rows'); END;",
+    )
+    .unwrap();
+    let out = act();
+    conn.execute_batch("DROP TRIGGER rows_stay").unwrap();
+    out
 }
 
 /// Stage 1 ruling: the empty folders a merge leaves go into its Safe Bin batch with no kept

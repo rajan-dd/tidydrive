@@ -423,7 +423,15 @@ impl Engine {
             // "copying", not the old "making": a program from before part-files took a line
             // "making" as leave to remove what stood at the copy's name.
             self.journal(id, json!({"copying": i}))?;
-            let made = self.copy_one(&root, plan, id, i, item, old_half_made == Some(i as i64))?;
+            let made = self.copy_one(
+                conn,
+                &root,
+                plan,
+                id,
+                i,
+                item,
+                old_half_made == Some(i as i64),
+            )?;
             if made == Some(Made::Cloned) {
                 cloned += item.size;
             }
@@ -441,7 +449,13 @@ impl Engine {
     /// stands for in the source. Only folders below the destination are made, and the
     /// destination itself only for a gather ("From …"): a Main folder or a folder that stays
     /// that is gone (moved or renamed since the Plan) stops the job instead of being made again.
-    pub(super) fn folders_for(&self, root: &Folder, plan: &CopyPlan, to: &[u8]) -> Result<Folder> {
+    pub(super) fn folders_for(
+        &self,
+        conn: &Connection,
+        root: &Folder,
+        plan: &CopyPlan,
+        to: &[u8],
+    ) -> Result<Folder> {
         let source = plan.source_bytes();
         let dest = plan.dest_bytes();
         let (above, _) = split(to);
@@ -455,11 +469,21 @@ impl Engine {
             .open_self()
             .map_err(|e| anyhow!("cannot open the root: {e}"))?;
         for (k, name) in above.iter().enumerate() {
-            if at
+            let path = above[..=k].join(&b'/');
+            let may_be_gone = || {
+                refuse(format!(
+                    "the folder {} may not be saved on the disk. Check the disk.",
+                    shown(&path)
+                ))
+            };
+            let there = at
                 .stat_maybe(name)
-                .map_err(|e| anyhow!("cannot look at {}: {e}", lossy(name)))?
-                .is_none()
-            {
+                .map_err(|e| anyhow!("cannot look at {}: {e}", lossy(name)))?;
+            if let Some(st) = &there {
+                if unsaved::is(conn, &Place::Archive, &at, &path, st)? {
+                    return may_be_gone();
+                }
+            } else {
                 if k < first_made {
                     return refuse(format!(
                         "{} is not there any more. Make a new Plan.",
@@ -488,6 +512,11 @@ impl Engine {
                     at.set_folder_owner_mode(name, mode, uid, gid)
                         .map_err(|e| anyhow!("cannot set up the folder {}: {e}", lossy(name)))?;
                 }
+                // What goes into it is no copy to rely on before its own name is saved.
+                if crate::safe::failpoint::fails("merge_folder_sync") || at.sync().is_err() {
+                    unsaved::folder_made(conn, &Place::Archive, &at, &path)?;
+                    return may_be_gone();
+                }
             }
             at = at
                 .open(name)
@@ -506,10 +535,10 @@ impl Engine {
     /// journal) is counted, in order (planning BH).
     fn settle_named(&self, conn: &Connection, id: i64, plan: &CopyPlan) -> Result<()> {
         let root = self.root()?;
-        let parts: std::collections::HashMap<usize, (i64, i64)> = self
+        let parts: std::collections::HashMap<usize, (i64, i64, Vec<u8>)> = self
             .parts_made(id)
             .into_iter()
-            .map(|(n, _, dev, ino)| (n, (dev, ino)))
+            .map(|(n, name, dev, ino)| (n, (dev, ino, name)))
             .collect();
         let clones: std::collections::HashSet<usize> = Journal::copies(&self.config.data_dir)
             .lines(id)
@@ -522,13 +551,29 @@ impl Engine {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         while let Some(item) = plan.items.get(done.max(0) as usize) {
-            let Some(&(dev, ino)) = parts.get(&(done as usize)) else {
+            let Some(&(dev, ino, _)) = parts.get(&(done as usize)) else {
                 break;
             };
             let at = crate::safe::verify::find(&root, &item.dest_path()).ok();
-            if !at.is_some_and(|f| {
-                f.stat.kind == Kind::File && (f.stat.dev, f.stat.ino) == (dev, ino)
-            }) {
+            let Some(f) =
+                at.filter(|f| f.stat.kind == Kind::File && (f.stat.dev, f.stat.ino) == (dev, ino))
+            else {
+                break;
+            };
+            // Nobody knows whether its name was saved: it is named once more, or made again.
+            let (path, part) = (item.dest_path(), &parts[&(done as usize)].2);
+            if !matches!(
+                unsaved::name_again(
+                    conn,
+                    &Place::Archive,
+                    &f.parent,
+                    &path,
+                    part,
+                    &f.stat,
+                    (item.size, item.mtime_ns)
+                )?,
+                Again::Saved
+            ) {
                 break;
             }
             let was_cloned = clones.contains(&(done as usize));
@@ -640,8 +685,10 @@ impl Engine {
     /// its name, without ever replacing anything. None: the copy was there already from an
     /// earlier try, with the same content. `old_half_made`: an older program was making this
     /// copy at its own name when it stopped.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn copy_one(
         &self,
+        conn: &Connection,
         root: &Folder,
         plan: &CopyPlan,
         id: i64,
@@ -671,7 +718,7 @@ impl Engine {
                 "{fshown} is open in another program. Close it and go on."
             ));
         }
-        let parent = self.folders_for(root, plan, &to)?;
+        let parent = self.folders_for(conn, root, plan, &to)?;
         let (_, name) = split(&to);
         let (want, read_st) =
             disk::hash_open(&src).map_err(|e| anyhow!("cannot read {fshown}: {e}"))?;
@@ -693,6 +740,12 @@ impl Engine {
             let Some(there) = parent.stat_maybe(&name).map_err(|e| anyhow!("{e}"))? else {
                 return Ok(None);
             };
+            if unsaved::is(conn, &Place::Archive, parent, &to, &there)? {
+                return refuse(format!(
+                    "the copy {} may not be saved on the disk. Check the disk, then take that copy away.",
+                    lossy(&to)
+                ));
+            }
             if there.kind == Kind::File && there.size == item.size {
                 let fd = parent.open_file(&name).map_err(|e| anyhow!("{e}"))?;
                 if disk::hash_open(&fd)
@@ -773,7 +826,15 @@ impl Engine {
             ));
         }
         match part.name_as(&parent, &parent, &name, "copy_rename") {
-            Ok(()) => {
+            Ok(disk::Renamed::Unsaved) => {
+                let st = parent.stat(&name).map_err(|e| anyhow!("{e}"))?;
+                unsaved::note(conn, &Place::Archive, &parent, &to, &st)?;
+                refuse(format!(
+                    "the copy {} may not be saved on the disk. Check the disk.",
+                    lossy(&to)
+                ))
+            }
+            Ok(disk::Renamed::Saved) => {
                 // Test builds only: a stop right after the copy is named, before it is counted.
                 crate::safe::failpoint::hit("copy_named");
                 Ok(Some(made))

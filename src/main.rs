@@ -112,6 +112,9 @@ fn serve(config: Config) -> Result<()> {
         bail!("no password is set yet; run: tidydrive set-password");
     }
     let root_id = scan::root_id(&conn, &config)?;
+    if let Err(e) = safe::reindex::settle_doubts(&conn, &config, true) {
+        tracing::warn!("hidden places written for a rename that was not done: {e:#}");
+    }
     let (hidden, problem) = db::hidden_or_kept(&conn, &config.root.hidden_prefixes)?;
     if let Some(words) = problem {
         tracing::error!(problem = words, "hidden folders at start");

@@ -126,6 +126,21 @@ CREATE TABLE IF NOT EXISTS copy_jobs(
 /// in the same transaction as the rows, so an old read snapshot sees the count that goes with
 /// its own rows. `made` is a random stamp of this index file, set at its first change. The
 /// statements run at every start, so an index made by an earlier version gets them too.
+///
+/// `changed_rows` says what the findings do not know yet: every folder with a row directly in it
+/// that is another one now, and (`moved`) the folders that got another name or place, with all
+/// below them. SQLite writes it in the very step that changes the row, whoever does it, also an
+/// older program; so an edit can never be on the disk without the note that findings are owed.
+/// `changed_keys` keeps the fingerprints a file or a folder had before: the other copies of that
+/// content are looked at again even when the row is in no finding any more.
+/// A new file that is still `added` is the same to the findings as one that is `ok`.
+///
+/// `groups_off` holds the findings that lost a copy in a change too large to be written at once
+/// (ruling CY 3): from that one short write until their own block no page shows them, and their
+/// files have the status `off` in `shown_files`: what each person reads of them follows from the
+/// other files in their own view (`owed::off_known`). Pages read `shown_groups` and
+/// `shown_files`; what works out the findings reads the tables. An older program knows nothing of it;
+/// what it leaves off is worked out at the next start (`owed::at_start`).
 const COUNTED: &str = "
 CREATE TABLE IF NOT EXISTS index_changes(
   id INTEGER PRIMARY KEY CHECK(id = 1), n INTEGER NOT NULL, made BLOB NOT NULL);
@@ -142,6 +157,78 @@ CREATE TABLE IF NOT EXISTS whole_owed(
   why TEXT PRIMARY KEY, soon INTEGER NOT NULL, run INTEGER NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS hidden_left(
   id INTEGER PRIMARY KEY AUTOINCREMENT, run INTEGER NOT NULL, place TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS changed_rows(dir INTEGER PRIMARY KEY, moved INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS changed_keys(key BLOB PRIMARY KEY) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS mark_seq(
+  id INTEGER PRIMARY KEY CHECK(id = 1), n INTEGER NOT NULL, whole INTEGER NOT NULL, quiet INTEGER NOT NULL);
+INSERT OR IGNORE INTO mark_seq(id,n,whole,quiet) VALUES(1,1,1,0);
+CREATE TABLE IF NOT EXISTS mark_log(dir INTEGER PRIMARY KEY, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS groups_off(id INTEGER PRIMARY KEY);
+CREATE VIEW IF NOT EXISTS shown_groups AS SELECT * FROM groups WHERE id NOT IN (SELECT id FROM groups_off);
+CREATE VIEW IF NOT EXISTS shown_files AS SELECT id,dir_id,name,ext,size,mtime_ns,ctime_ns,dev,ino,nlink,
+  partial_hash,full_hash,hashed_at,generation,
+  CASE WHEN status='ok' AND EXISTS(SELECT 1 FROM groups_off) AND EXISTS(SELECT 1 FROM group_members m
+      CROSS JOIN groups_off o ON o.id=m.group_id CROSS JOIN groups g ON g.id=o.id
+      WHERE m.item_id=files.id AND g.kind='file') THEN 'off' ELSE status END AS status FROM files;
+CREATE TRIGGER IF NOT EXISTS members_in AFTER INSERT ON group_members
+  WHEN (SELECT quiet FROM mark_seq)=0 BEGIN
+  UPDATE mark_seq SET n=n+1;
+  INSERT INTO mark_log(dir,at) SELECT f.dir_id,(SELECT n FROM mark_seq) FROM groups g CROSS JOIN files f
+    WHERE g.id=new.group_id AND g.kind='file' AND f.id=new.item_id
+    ON CONFLICT(dir) DO UPDATE SET at=excluded.at; END;
+CREATE TRIGGER IF NOT EXISTS members_out AFTER DELETE ON group_members
+  WHEN (SELECT quiet FROM mark_seq)=0 BEGIN
+  UPDATE mark_seq SET n=n+1;
+  INSERT INTO mark_log(dir,at) SELECT f.dir_id,(SELECT n FROM mark_seq) FROM groups g CROSS JOIN files f
+    WHERE g.id=old.group_id AND g.kind='file' AND f.id IN (old.item_id,
+      (SELECT item_id FROM group_members WHERE group_id=old.group_id LIMIT 1))
+    ON CONFLICT(dir) DO UPDATE SET at=excluded.at; END;
+CREATE TRIGGER IF NOT EXISTS files_known AFTER UPDATE OF status ON files
+  WHEN old.status<>new.status AND 'added' IN (old.status,new.status) BEGIN
+  UPDATE mark_seq SET n=n+1;
+  INSERT INTO mark_log(dir,at) VALUES(new.dir_id,(SELECT n FROM mark_seq))
+    ON CONFLICT(dir) DO UPDATE SET at=excluded.at; END;
+CREATE TRIGGER IF NOT EXISTS names_out AFTER DELETE ON files WHEN old.nlink>1 BEGIN
+  UPDATE mark_seq SET n=n+1;
+  INSERT INTO mark_log(dir,at) SELECT f.dir_id,(SELECT n FROM mark_seq) FROM files f
+    WHERE f.dev=old.dev AND f.ino=old.ino ON CONFLICT(dir) DO UPDATE SET at=excluded.at; END;
+CREATE TRIGGER IF NOT EXISTS names_other AFTER UPDATE OF dev,ino ON files
+  WHEN old.nlink>1 AND (old.dev<>new.dev OR old.ino<>new.ino) BEGIN
+  UPDATE mark_seq SET n=n+1;
+  INSERT INTO mark_log(dir,at) SELECT f.dir_id,(SELECT n FROM mark_seq) FROM files f
+    WHERE f.dev=old.dev AND f.ino=old.ino ON CONFLICT(dir) DO UPDATE SET at=excluded.at; END;
+CREATE TRIGGER IF NOT EXISTS files_hash_gone AFTER UPDATE OF full_hash ON files
+  WHEN old.full_hash IS NOT NULL AND old.full_hash IS NOT new.full_hash BEGIN
+  INSERT INTO changed_keys(key) VALUES(old.full_hash) ON CONFLICT(key) DO NOTHING; END;
+CREATE TRIGGER IF NOT EXISTS dirs_print_gone AFTER UPDATE OF fingerprint ON dirs
+  WHEN old.fingerprint IS NOT NULL AND old.fingerprint IS NOT new.fingerprint BEGIN
+  INSERT INTO changed_keys(key) VALUES(old.fingerprint) ON CONFLICT(key) DO NOTHING; END;
+CREATE TRIGGER IF NOT EXISTS files_in AFTER INSERT ON files BEGIN
+  INSERT INTO changed_rows(dir) VALUES(new.dir_id) ON CONFLICT(dir) DO NOTHING; END;
+CREATE TRIGGER IF NOT EXISTS files_out AFTER DELETE ON files BEGIN
+  INSERT INTO changed_rows(dir) VALUES(old.dir_id) ON CONFLICT(dir) DO NOTHING; END;
+CREATE TRIGGER IF NOT EXISTS files_other AFTER UPDATE ON files
+  WHEN old.full_hash IS NOT new.full_hash OR old.generation<>new.generation OR old.size<>new.size
+    OR old.mtime_ns<>new.mtime_ns OR old.ino<>new.ino OR old.dev<>new.dev OR old.nlink<>new.nlink
+    OR old.dir_id<>new.dir_id OR old.name<>new.name
+    OR replace(old.status,'added','ok')<>replace(new.status,'added','ok') BEGIN
+  INSERT INTO changed_rows(dir) VALUES(old.dir_id) ON CONFLICT(dir) DO NOTHING;
+  INSERT INTO changed_rows(dir) VALUES(new.dir_id) ON CONFLICT(dir) DO NOTHING; END;
+CREATE TRIGGER IF NOT EXISTS dirs_in AFTER INSERT ON dirs BEGIN
+  INSERT INTO changed_rows(dir) VALUES(new.id) ON CONFLICT(dir) DO NOTHING;
+  INSERT INTO changed_rows(dir) VALUES(new.parent_id) ON CONFLICT(dir) DO NOTHING; END;
+CREATE TRIGGER IF NOT EXISTS dirs_out AFTER DELETE ON dirs BEGIN
+  INSERT INTO changed_rows(dir) VALUES(old.id) ON CONFLICT(dir) DO NOTHING;
+  INSERT INTO changed_rows(dir) VALUES(old.parent_id) ON CONFLICT(dir) DO NOTHING; END;
+CREATE TRIGGER IF NOT EXISTS dirs_other AFTER UPDATE ON dirs
+  WHEN old.generation<>new.generation OR old.listed_whole<>new.listed_whole OR old.mtime_ns<>new.mtime_ns BEGIN
+  INSERT INTO changed_rows(dir) VALUES(new.id) ON CONFLICT(dir) DO NOTHING;
+  INSERT INTO changed_rows(dir) VALUES(new.parent_id) ON CONFLICT(dir) DO NOTHING; END;
+CREATE TRIGGER IF NOT EXISTS dirs_moved AFTER UPDATE ON dirs
+  WHEN old.name<>new.name OR old.parent_id<>new.parent_id BEGIN
+  INSERT INTO changed_rows(dir,moved) VALUES(new.id,1) ON CONFLICT(dir) DO UPDATE SET moved=1;
+  INSERT INTO changed_rows(dir) VALUES(old.parent_id) ON CONFLICT(dir) DO NOTHING;
+  INSERT INTO changed_rows(dir) VALUES(new.parent_id) ON CONFLICT(dir) DO NOTHING; END;
 CREATE TRIGGER IF NOT EXISTS dirs_added AFTER INSERT ON dirs BEGIN
   INSERT INTO index_changes(id,n,made) VALUES(1,1,randomblob(8)) ON CONFLICT(id) DO UPDATE SET n=n+1; END;
 CREATE TRIGGER IF NOT EXISTS dirs_changed AFTER UPDATE ON dirs BEGIN
@@ -240,7 +327,7 @@ const ADDED: [(&str, &str, &str); 49] = [
 pub fn open(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path).context("cannot open the index")?;
     conn.busy_timeout(Duration::from_secs(30))?;
-    conn.set_prepared_statement_cache_capacity(64);
+    conn.set_prepared_statement_cache_capacity(128);
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "cache_size", -32_000)?;
@@ -253,9 +340,22 @@ pub fn create(path: &Path) -> Result<Connection> {
     let conn = open(path)?;
     conn.execute_batch(SCHEMA)
         .context("cannot set up the index")?;
+    let noted: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='changed_keys')
+             OR NOT EXISTS(SELECT 1 FROM runs)",
+        [],
+        |r| r.get(0),
+    )?;
+    if !noted {
+        // An older program made this index: what its last actions changed was not noted, so the
+        // findings are worked out once from everything.
+        crate::scan::owed::all_findings(&conn)?;
+    }
     conn.execute_batch(COUNTED)
         .context("cannot set up the index")?;
     conn.execute_batch(crate::drives::TABLES)
+        .context("cannot set up the index")?;
+    conn.execute_batch(crate::safe::unsaved::TABLE)
         .context("cannot set up the index")?;
     conn.execute_batch(crate::safe::ops::TABLES)
         .context("cannot set up the index")?;
@@ -279,28 +379,24 @@ pub fn now() -> i64 {
 
 pub fn setting(conn: &Connection, key: &str) -> Result<Option<String>> {
     Ok(conn
-        .query_row("SELECT value FROM settings WHERE key=?1", [key], |r| {
-            r.get(0)
-        })
+        .prepare_cached("SELECT value FROM settings WHERE key=?1")?
+        .query_row([key], |r| r.get(0))
         .optional()?)
 }
 
 pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=?2",
-        params![key, value],
-    )?;
+    )?
+    .execute(params![key, value])?;
     Ok(())
 }
 
 /// The id of the folder at a path below the root; the root itself for an empty path.
 pub fn dir_at(conn: &Connection, root_id: i64, path: &[u8]) -> Result<Option<i64>> {
     let mut at: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM dirs WHERE root_id=?1 AND parent_id=0",
-            [root_id],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT id FROM dirs WHERE root_id=?1 AND parent_id=0")?
+        .query_row([root_id], |r| r.get(0))
         .optional()?;
     for name in path.split(|b| *b == b'/').filter(|n| !n.is_empty()) {
         let Some(up) = at else { return Ok(None) };

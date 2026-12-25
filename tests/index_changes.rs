@@ -283,7 +283,8 @@ fn an_index_from_an_earlier_version_gets_the_count() {
     let conn = db::create(&config.db_path()).unwrap();
     let triggers: i64 = conn
         .query_row(
-            "SELECT count(*) FROM sqlite_master WHERE type='trigger' AND tbl_name IN ('dirs','files')",
+            "SELECT count(*) FROM sqlite_master WHERE type='trigger' AND tbl_name IN ('dirs','files')
+                AND sql LIKE '%index_changes%'",
             [],
             |r| r.get(0),
         )

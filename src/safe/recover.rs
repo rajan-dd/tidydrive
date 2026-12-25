@@ -12,6 +12,12 @@ use rusqlite::Connection;
 use rustix::io::Errno;
 use serde_json::json;
 
+/// Whether a put back in this batch was begun and is not settled.
+pub(super) fn putting_back(bd: &BatchDir) -> bool {
+    let mut items = bd.batch.items.values();
+    items.any(|s| s.state == State::PuttingBack)
+}
+
 impl Engine {
     /// When the index copy says something the manifest does not, the manifest wins, the
     /// difference goes to History, and the item is held for the owner.
@@ -35,6 +41,30 @@ impl Engine {
             }
         }
         mirror::write(conn, &bd.batch)
+    }
+
+    /// Finishes every put back that was left open, before anything goes because of a kept copy:
+    /// that copy can be the very thing put back, not saved on the disk, and only the program that
+    /// put it back knew (the command line has a memory of its own). After this it is saved,
+    /// written down as not saved, or known to this program as such (`unsaved`).
+    pub(super) fn settle_put_backs(
+        &self,
+        root: &Folder,
+        bin: &Folder,
+        conn: Option<&Connection>,
+    ) -> Result<()> {
+        for mut bd in all_batches(bin)? {
+            if !putting_back(&bd) {
+                continue;
+            }
+            for line in self.finish_batch(root, &mut bd, conn)? {
+                tracing::warn!(batch = bd.batch.id, "{line}");
+            }
+            if let Some(conn) = conn {
+                mirror::write(conn, &bd.batch)?;
+            }
+        }
+        Ok(())
     }
 
     /// Finishes or undoes what a stop left half done in one batch, from what is on the disk.
@@ -71,7 +101,14 @@ impl Engine {
                 None | Some(Err(Errno::NOENT)) => None,
                 Some(Ok(st)) => Some(st),
                 Some(Err(e)) => {
-                    said.push(format!("{shown} cannot be looked at in the Safe Bin now ({e}); it is left as it is until the next start."));
+                    // Nobody can say where it is: what stands at its place is no kept copy.
+                    if s.state == State::PuttingBack
+                        && let Some(to) = s.put_back_to.as_ref().and_then(|t| hex::decode(t).ok())
+                        && let Ok(f) = verify::find(root, &to)
+                    {
+                        super::unsaved::note_later(&Place::Archive, &f.parent, &to, &f.stat);
+                    }
+                    said.push(format!("{shown} cannot be looked at in the Safe Bin now ({e}); it is left as it is, and looked at again later."));
                     continue;
                 }
             };
@@ -94,6 +131,7 @@ impl Engine {
                             at,
                             ino: s.item.ino,
                             purge_after: purge_date(at, s.item.retention_days),
+                            ctime: None,
                         })?;
                         said.push(format!("{shown} had been moved to the Safe Bin when the program stopped; it is recorded as moved."));
                     } else if let Some(st) = in_bin {
@@ -105,6 +143,7 @@ impl Engine {
                             at,
                             ino: st.ino,
                             purge_after: None,
+                            ctime: None,
                         })?;
                         let why = "after a restart something other than what was planned was found in its place in the Safe Bin";
                         bd.add(Line::Held {
@@ -145,10 +184,72 @@ impl Engine {
                     if in_bin.is_some_and(|st| Some(st.ino) == s.bin_ino) {
                         self.back_to_bin(bd, &s)?;
                         said.push(format!("{shown} was about to be put back when the program stopped; it is still in the Safe Bin."));
-                    } else if verify::find(root, &to)
-                        .ok()
-                        .is_some_and(|f| Some(f.stat.ino) == s.bin_ino)
-                    {
+                        continue;
+                    }
+                    let mut there = None;
+                    let mut unread = None;
+                    let moved = s.putting_to.clone().filter(|m| *m != to);
+                    for at in moved.into_iter().chain([to]) {
+                        match verify::find(root, &at) {
+                            Ok(f) if Some(f.stat.ino) == s.bin_ino => {
+                                there = Some((at, f));
+                                break;
+                            }
+                            // Not there, or a place that no path can lead to any more.
+                            Ok(_)
+                            | Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::INVAL) => {}
+                            Err(e) => unread = Some(e),
+                        }
+                    }
+                    if let (None, Some(e)) = (&there, unread) {
+                        // Nobody can say where it is: it stays open, and is asked again.
+                        said.push(format!("{shown} was being put back when the program stopped, and its place cannot be read now ({e}). It is looked at again later."));
+                        continue;
+                    }
+                    if let Some((to, f)) = there {
+                        use super::unsaved::Out;
+                        let is = (f.stat.dev, f.stat.ino);
+                        // Another content than the books say is not moved about at the start.
+                        let same = s.item.is_folder()
+                            || (f.stat.size, f.stat.mtime_ns) == (s.item.size, s.item.mtime_ns);
+                        let out = match &items {
+                            Some(bin) if same => {
+                                super::unsaved::out_again(bin, &key, &f.parent, &f.name, is)
+                            }
+                            _ => Out::Unsaved,
+                        };
+                        if out == Out::InBin {
+                            self.back_to_bin(bd, &s)?;
+                            said.push(format!("{shown} was about to be put back when the program stopped; it is still in the Safe Bin."));
+                            continue;
+                        }
+                        let saved = out == Out::Saved;
+                        // Written down first. When that cannot be done, or the disk does not say
+                        // where it is, it is asked again later.
+                        let known = saved
+                            || match conn.filter(|_| out == Out::Unsaved) {
+                                Some(conn) => super::unsaved::note(
+                                    conn,
+                                    &Place::Archive,
+                                    &f.parent,
+                                    &to,
+                                    &f.stat,
+                                )
+                                .is_ok(),
+                                None => {
+                                    super::unsaved::note_later(
+                                        &Place::Archive,
+                                        &f.parent,
+                                        &to,
+                                        &f.stat,
+                                    );
+                                    false
+                                }
+                            };
+                        if !known {
+                            said.push(format!("{shown} was put back when the program stopped, but it may not be saved on the disk. It is looked at again later. Check the disk, and keep any other copy of it."));
+                            continue;
+                        }
                         bd.add(Line::PutBack {
                             n,
                             at: self.now(),
@@ -156,7 +257,7 @@ impl Engine {
                             by: "system".into(),
                             changed: false,
                         })?;
-                        said.push(format!("{shown} had been put back when the program stopped; it is recorded as put back."));
+                        said.push(format!("{shown} had been put back when the program stopped; it is recorded as put back.{}", if saved { "" } else { " But it may not be saved on the disk. Check the disk, and keep any other copy of it." }));
                     } else {
                         let why = "after a restart it was found neither in the Safe Bin nor at its old place";
                         self.back_to_bin(bd, &s)?;
@@ -169,8 +270,9 @@ impl Engine {
                     }
                 }
                 State::Purging => {
-                    // Still whole? Then the removal had not begun: check the kept copy again
-                    // before finishing it, and hold the item when that fails.
+                    // Whether the removal had begun or not (a folder that is not whole any more),
+                    // the kept copy is checked again before it is finished, and the item is held
+                    // when that fails: what is left of a folder can be the last copy of it.
                     if let (Some(f), Some(st)) = (&items, in_bin) {
                         let look = Look {
                             now: self.now(),
@@ -200,8 +302,18 @@ impl Engine {
                             said.push(format!("{shown} stays in the Safe Bin: {why}."));
                             continue;
                         }
-                        if whole && let Err(why) = self.check_keeper(root, &s, f, &key) {
+                        if let Err(why) = self.check_keeper(conn, root, &s, f, &key) {
+                            if why.later && !whole {
+                                // It stays a removal that was begun, and is finished later.
+                                said.push(format!("{shown}: its removal was stopped, and now {why}. What is left of it stays in the Safe Bin, and it is tried again later."));
+                                continue;
+                            }
                             self.back_to_bin(bd, &s)?;
+                            if why.later {
+                                // That says nothing about the item: the next round takes it.
+                                said.push(format!("{shown} stays in the Safe Bin: its removal was stopped, and now {why}. It is tried again later."));
+                                continue;
+                            }
                             let why = format!("its removal was stopped, and now {why}");
                             bd.add(Line::Held {
                                 n,
@@ -326,7 +438,17 @@ impl Engine {
     /// again from the manifests, and checks History. Returns plain sentences for the owner.
     pub fn recover(&self) -> Result<Vec<String>> {
         let lock = self.lock()?;
-        self.recover_locked(&lock)
+        let mut said = Vec::new();
+        // First, so that nothing is held for a doubt that is over.
+        if let Some(conn) = self.healthy_db()
+            && let Err(e) = super::unsaved::at_start(&conn)
+        {
+            said.push(format!(
+                "What may not be saved on the disk stays noted, it could not be looked at: {e:#}"
+            ));
+        }
+        said.extend(self.recover_locked(&lock)?);
+        Ok(said)
     }
 
     /// As `recover`, for a caller that holds the Safe Bin lock already. Ruling M1: the lock is
@@ -349,7 +471,10 @@ impl Engine {
         let writable = !root.is_read_only().unwrap_or(true);
         if let Some(bin) = self.bin(&root, false)? {
             said.extend(batch_problems(&bin));
-            for mut bd in all_batches(&bin)? {
+            let mut all = all_batches(&bin)?;
+            // First what was being put back: it can be the kept copy of a removal that was cut.
+            all.sort_by_key(|bd| !putting_back(bd));
+            for mut bd in all {
                 if writable {
                     said.extend(self.finish_batch(&root, &mut bd, conn.as_ref())?);
                 }

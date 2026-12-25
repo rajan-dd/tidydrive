@@ -1,8 +1,9 @@
 <script lang="ts">
+  import { tick, untrack } from "svelte";
   import { copyFromShare, onShare, shareChoice, shareHint } from "../sharecopy";
   import ShareCopyButton from "./ShareCopyButton.svelte";
   import { aria, key, match, tip, keyWords } from "../keytable";
-  import { get, placeQuery, problemText, send, type PlaceList, type PlaceRow, type PlaceTree, type CopyJob, type CopyPlanAnswer, type MainPreview, type MainSet, type MarkWord, type Me, type MoveOutcome, type PersonNote, type Proof, type Roll, type TreeAnswer, type TreeFile, type TreeNode, type TreeRow, type TreeRows } from "../api";
+  import { get, notThere, placeQuery, problemText, send, type PlaceList, type PlaceRow, type PlaceTree, type CopyJob, type CopyPlanAnswer, type MainPreview, type MainSet, type MarkWord, type Me, type MoveOutcome, type PersonNote, type Proof, type Roll, type TreeAnswer, type TreeFile, type TreeNode, type TreeRow, type TreeRows } from "../api";
   import { light, lightNames } from "../live";
   import { wasIn } from "../scanwords";
   import { count, dateWords, folderSaid, markName, place, plural, said as saidOf, size } from "../words";
@@ -33,7 +34,7 @@
   import { bringsFiles, fromDrop, uploads, type Picked } from "../upload.svelte";
   import { CLEARED, clearsTicks, hiddenWords, hidesNode, hideWhy, noteKey, readHide, splitRows, writeHide } from "../hidebin";
   import { useBar } from "../barctl.svelte";
-  import { statusIdle, statusSays } from "../foldstatus";
+  import { changedHere, checkedWords, LATE, statusIdle, statusSays } from "../foldstatus";
   import { paneShown, paneWhy, readPane, writePane } from "../topbar";
   import { MIN_PANEL, MIN_TREE, fit, keyWidths, readWidths, setWidth, writeWidths, type Which, type Widths } from "../widths";
 
@@ -41,7 +42,7 @@
   // in the middle, and the proof on the right. One line at the bottom says what just happened
   // and holds the one action of the moment.
   // `placeId` and `rel`: a drive and the hex of a folder's path on it, instead of an Archive folder.
-  let { dir, me, placeId = null, rel = "" }: { dir: number | null; me: Me; placeId?: string | null; rel?: string } = $props();
+  let { dir, me, late = false, placeId = null, rel = "" }: { dir: number | null; me: Me; /** The marks are behind the last actions. */ late?: boolean; placeId?: string | null; rel?: string } = $props();
 
   type Filter = "all" | "decide" | "copies" | "only";
   const FILTERS: { f: Filter; name: string }[] = [
@@ -123,14 +124,16 @@
     }
   }
 
-  async function load(id: number): Promise<TreeAnswer | null> {
+  /** `gone`: gets the id when the server says the folder is not there any more. */
+  async function load(id: number, gone?: Set<number>): Promise<TreeAnswer | null> {
     try {
       const t = await get<TreeAnswer>(`/api/tree/${id}`, true);
       trees[t.folder.id] = t;
       if (t.top) rootId = t.folder.id;
       return t;
     } catch (e) {
-      problem = problemText(e);
+      if (gone && notThere(e)) gone.add(id);
+      else problem = problemText(e);
       return null;
     }
   }
@@ -150,8 +153,16 @@
     file = null;
     let late = false;
     void (async () => {
-      const t = await load(want);
-      if (late || !t) return;
+      const gone = new Set<number>();
+      const known = untrack(() => trees[want]);
+      const t = await load(want, gone);
+      if (late) return;
+      // Back to a folder that is gone: the nearest one above it, with words.
+      if (!t && gone.has(want)) {
+        if (known) return goAbove(known, false);
+        problem = "This folder is not in the list any more.";
+      }
+      if (!t) return;
       for (const c of t.crumbs.slice(0, -1)) {
         if (!open.has(c.id)) {
           open.add(c.id);
@@ -209,22 +220,107 @@
     shownRows = [...shownRows, ...next.rows];
   }
 
-  /** After a change: every folder on screen is read again, and the ones that changed light up. */
-  async function again(changed: number[] = []) {
+  /** After a change: every folder on screen is read again, and the ones that changed light up.
+   *  `own`: the person did it here, and the bar says what. */
+  async function again(changed: number[] = [], own = true) {
+    const here = current;
+    // What was in the way of a merge can be gone now.
+    if (own) refused.n = 0;
     const ids = [...new Set([rootId ?? 0, ...open, ...(currentId !== null ? [currentId] : [])])];
-    await Promise.all(ids.map((id) => load(id)));
+    const gone = new Set<number>();
+    await Promise.all(ids.map((id) => load(id, gone)));
+    if (!alive) return;
+    if ([...gone].filter((id) => open.delete(id)).length) {
+      open = new Set(open);
+      save();
+    }
+    if (here && gone.has(here.folder.id) && here.folder.id === currentId) return goAbove(here, own);
     if (currentId !== null) await readFolder(currentId, true);
+    if (own) await focusRow();
     lit = new Set(changed);
     setTimeout(() => (lit = new Set()), 2600);
     for (const id of changed) light(`[data-node="${id}"]`);
   }
 
+  /** The open folder is not there any more: the nearest folder above it that is. When none can be
+   *  read, nothing on the page changes. */
+  async function goAbove(was: TreeAnswer, own: boolean) {
+    // No "This folder is checked." about a folder that is gone.
+    asked = null;
+    for (const c of was.crumbs.filter((c) => c.id !== was.folder.id).reverse()) {
+      const t = await load(c.id, new Set());
+      if (!alive) return;
+      if (!t) continue;
+      if (currentId !== was.folder.id) return;
+      file = null;
+      if (!own) say(`${was.folder.name} is not there any more. This is the folder above it.`);
+      // In the place of the address that leads nowhere now, so that Back does not come to it again.
+      location.replace(t.top ? "#/folders" : `#/folders/${t.folder.id}`);
+      return;
+    }
+  }
+
+  // The row in the list that had the focus last: when an action takes it away, the focus goes to
+  // the row now at its place, not to the page, where the arrow keys do nothing.
+  let list = $state<HTMLElement>();
+  let focusAt = -1;
+  function listFocus(e: FocusEvent) {
+    focusAt = [...(list?.querySelectorAll("[data-row]") ?? [])].findIndex((r) => r.contains(e.target as Node));
+  }
+  async function focusRow() {
+    await tick();
+    if (focusAt < 0 || document.activeElement !== document.body) return;
+    const all = list?.querySelectorAll<HTMLElement>("[data-row]") ?? [];
+    all[Math.min(focusAt, all.length - 1)]?.focus();
+  }
+
   // A scan or the check of the changed folders ended: the marks can be other ones now.
   $effect(() => {
-    const marks = () => void again();
+    const marks = () => {
+      const checked = asked;
+      // A refused merge had its files checked: it is asked once more.
+      pairAgain++;
+      void again([], false).then(() => {
+        if (!alive || checked === null || checked !== asked) return;
+        // The end of an older check: the one that was asked for is still to come.
+        if (checked === currentId && rows?.waits) return;
+        const focus = document.activeElement === checkLine;
+        asked = null;
+        if (checked !== currentId) return;
+        say(checkedWords(current?.folder.name ?? "", current?.folder.roll.unchecked ?? 0));
+        if (focus) void leaveLine();
+      });
+    };
     window.addEventListener("td:marks", marks);
     return () => window.removeEventListener("td:marks", marks);
   });
+
+  /** "Check this folder": the marks come with `td:marks` when the check has ended. Only a pressed
+   *  check has words of its own; the server says nothing of the ones after an action. */
+  let asked = $state<number | null>(null);
+  let checkLine = $state<HTMLElement>();
+  const check = $derived(asked !== null && asked === currentId ? "checking" : (rows?.check ?? ""));
+  async function checkFolder() {
+    const id = currentId;
+    if (id === null) return;
+    asked = id;
+    // The button goes; its line keeps the focus.
+    await tick();
+    checkLine?.focus();
+    try {
+      await send(`/api/tree/${id}/check`, {});
+    } catch (e) {
+      if (asked === id) asked = null;
+      say(problemText(e), true);
+    }
+  }
+
+  /** The line that had the focus is gone: the focus goes to the first row, else to the list. */
+  async function leaveLine() {
+    await tick();
+    if (document.activeElement !== document.body) return;
+    (list?.querySelector<HTMLElement>("[data-row]") ?? document.querySelector<HTMLElement>("main"))?.focus({ preventScroll: true });
+  }
 
   function go(id: number) {
     location.hash = `#/folders/${id}`;
@@ -488,10 +584,19 @@
     return b.roll.files > a.roll.files ? b : a;
   }
 
-  // The true result of merging the two, as the server would do it.
+  // The true result of merging the two, as the server would do it. A refusal has the files that
+  // are not checked looked at again, and the page is read again when that ended (`pairAgain`):
+  // so after a second refusal the same two are not asked about any more.
+  let pairAgain = $state(0);
+  let refused = { ids: "", n: 0, at: -1 };
   $effect(() => {
     const two = pair;
     const one = cur;
+    const ids = one && two ? `${one.id}|${two.id}` : "";
+    if (ids !== refused.ids) refused = { ids, n: 0, at: -1 };
+    // Refused before: only a check that ended asks once more, not each reading of the page.
+    if (refused.n > 1 || (refused.n === 1 && refused.at === pairAgain)) return;
+    const at = untrack(() => pairAgain);
     pairPlan = null;
     pairProblem = "";
     if (!two || !one || two.id === one.id) return;
@@ -502,7 +607,10 @@
         if (!late) pairPlan = p;
       },
       (e) => {
-        if (!late) pairProblem = problemText(e);
+        if (late) return;
+        pairProblem = problemText(e);
+        refused.n++;
+        refused.at = at;
       },
     );
     return () => {
@@ -1019,7 +1127,7 @@
     }),
   );
   const saidKey = $derived(JSON.stringify(said));
-  const idle = $derived(statusIdle(said, { next: !!summary?.next && !viewer && !onDrive, running: !!running && !copyFor, undo: !!undo, putBack: !!putBack, target: !!target }));
+  const idle = $derived(statusIdle(said, { late, next: !!summary?.next && !viewer && !onDrive, running: !!running && !copyFor, undo: !!undo, putBack: !!putBack, target: !!target }));
 
   /** Every file, as the other screens count them: the roll-up keeps the empty ones apart. */
   function filesOf(r: Roll): number {
@@ -1374,7 +1482,7 @@
       {:else if r.mark === "unchecked"}
         <div class="ban grey">
           <span class="big"><Mark name="unchecked" /></span>
-          <div><h2>{plural(r.unchecked, "file was", "files were")} not checked yet</h2><p>TidyDrive checks {r.unchecked === 1 ? "it" : "them"} in the background, usually within a few minutes. No move is offered here until then.</p></div>
+          <div><h2>{plural(r.unchecked, "file was", "files were")} not checked yet</h2><p>TidyDrive checks {r.unchecked === 1 ? "it" : "them"} in the background. No move is offered here until then.</p></div>
         </div>
       {:else if r.mark === "copies" && proof}
         <div class="ban grey">
@@ -1383,8 +1491,9 @@
         </div>
       {/if}
 
+      {#if check}<p class="muted fine changed-here" role="status" tabindex="-1" bind:this={checkLine}>{changedHere(check)}{#if check === "differs"} <button class="ib sm" onclick={checkFolder}>Check this folder</button>{/if}</p>{/if}
       {#if listHidden}<p class="muted fine bin-hidden" role="status">{listHidden}</p>{/if}
-      <div class="rows">
+      <div class="rows" bind:this={list} onfocusin={listFocus}>
         {#each folderRows as n (n.id)}
           {@const s = folderSaid(n, r.mark === "whole")}
           {@const t = tickBox("archive", hereKey === null ? null : archiveKey(hereKey, n.name), { kind: "folder", id: n.id, name: n.name })}
@@ -1469,7 +1578,7 @@
           <p class="muted fine">Press a file to see it here. To bring what the Archive lacks into it, use Copy to Archive on the <a href="#/drives">Drives and shares</a> page.</p>
         </div>
       </div>
-    {:else if pair && cur}
+    {:else if pair && cur && pair.id !== cur.id}
       <div class="ph"><b class="ell">Two folders</b><span class="sp"></span><button class="ib q sm" aria-label="Close" onclick={() => (pair = null)}><Icon name="close" /></button></div>
       <div class="pscroll">
         <div class="card pair-card">
@@ -1634,12 +1743,13 @@
   {#if summary?.next && !viewer && !onDrive}
     <button class="ib next" onclick={() => go(summary.next!.id)}>Next: decide {summary.next.name}{summary.next.bytes ? ` · up to ${size(summary.next.bytes)}` : ""}<Icon name="next" /></button>
   {/if}
-  <p title={said.kind === "message" || said.kind === "note" ? said.text : undefined} class={["msg", said.kind === "message" && said.bad && "bad", said.kind === "none" && "none"]} role="status" aria-live="polite">
+  <p title={said.kind === "message" || said.kind === "note" ? said.text : undefined} class={["msg", said.kind === "message" && said.bad && "bad", said.kind === "none" && !late && "none"]} role="status" aria-live="polite">
     {#key saidKey}
       <span class="pop-in">
         {#if said.kind === "note"}{said.text}{:else if said.kind === "drive"}<span class="muted">{said.text}</span>{:else if said.kind === "picking"}Press the folder to merge with <b>{said.name}</b>. Esc stops.{:else if said.kind === "message"}{said.text}{:else if said.kind === "whole-copy"}The whole copy starts at <b>{said.at}</b>. Handle it there, in one step.{:else if said.kind === "viewer"}{said.text}{/if}
       </span>
     {/key}
+    {#if late}<span class="muted">{LATE}</span>{/if}
   </p>
   {#if running && !copyFor}
     <button class="ib" onclick={() => (copyFor = { kind: running.kind === "gather" ? "gather" : "merge", dir: 0, other: null, job: running })}><span class="spin" aria-hidden="true"></span>{statusWords(running)}</button>
@@ -1692,7 +1802,7 @@
 {/if}
 
 <style>
-  .bin-hidden { margin: 0; padding: 0.25rem 0.75rem; }
+  .bin-hidden, .changed-here { margin: 0; padding: 0.25rem 0.75rem; }
   .person-note { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.75rem; margin: 0 0 0.6rem; padding: 0.55rem 0.8rem; border-radius: 12px; background: var(--keep-soft); color: var(--ink); border: 1px solid color-mix(in srgb, var(--keep) 35%, var(--line)); }
   .person-note > span { flex: 1 1 20rem; }
   .person-note :global(.icon) { color: var(--keep); }
@@ -1858,6 +1968,7 @@
     /* The bar stays small, so it covers little of the card behind it while it sticks: two
        lines of words at most (the whole sentence is its title), buttons side by side. */
     .st .msg { display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+    .changed-here button { min-height: 2.75rem; }
     .st .msg.none { display: none; }
     /* A bar with nothing in it is not drawn: no empty card over the page (screenshot thread). */
     .st:has(> .msg.none):not(:has(> button)) { display: none; }

@@ -122,7 +122,9 @@ impl World {
     fn n(&self, sql: &str) -> i64 {
         self.conn.query_row(sql, [], |r| r.get(0)).unwrap()
     }
-    /// What a pass left is what a whole scan leaves, which reads no byte for it.
+    /// What a pass left is what a whole scan leaves, which reads no byte for it. But for the Main
+    /// folder suggestions: they wait for the nightly scan (the plan of deploy 2, ruling CX), see
+    /// `main_folder_suggestions_come_with_the_whole_scan`.
     fn as_after_a_whole_scan(&self, what: &str) {
         let look = |conn: &Connection| {
             let mut out = all(conn);
@@ -131,7 +133,6 @@ impl World {
                 "SELECT 'plan '||hex(d.name)||d.depth||' '||p.state FROM plan_dirs p JOIN dirs d ON d.id=p.dir_id ORDER BY 1",
                 "SELECT 'group '||kind||hex(key_hash)||members||' '||reclaimable||' '||waiting||' '||nested||hidden||guard||rule||confidence FROM groups ORDER BY 1",
                 "SELECT 'mark '||hex(g.key_hash)||coalesce(m.leave_label,'-')||coalesce(m.mark_label,'-')||m.role||count(*) FROM group_members m JOIN groups g ON g.id=m.group_id GROUP BY g.key_hash,m.leave_label,m.mark_label,m.role ORDER BY 1",
-                "SELECT 'label '||hex(path)||label||why||files||' '||bytes FROM label_proposals ORDER BY 1",
             ] {
                 let mut stmt = conn.prepare(sql).unwrap();
                 for row in stmt.query_map([], |r| r.get::<_, String>(0)).unwrap() {
@@ -253,10 +254,17 @@ fn after_own_actions_a_pass_leaves_what_a_whole_scan_leaves() {
             let runs = w.n("SELECT count(*) FROM runs");
             assert_eq!(w.pass(), Ended::Done, "seed {seed}: {did:#?}");
             assert_eq!(w.n("SELECT count(*) FROM runs"), runs, "a pass is no scan");
-            assert_eq!(
-                w.n("SELECT count(*) FROM whole_owed"),
-                0,
-                "seed {seed}: a whole scan is owed after {did:#?}"
+            let why: Vec<String> = w
+                .conn
+                .prepare("SELECT why FROM whole_owed")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert!(
+                why.is_empty(),
+                "seed {seed}: a whole scan is owed ({why:?}) after {did:#?}"
             );
             assert!(!reindex::scan_wanted(&w.conn).unwrap());
             w.as_after_a_whole_scan(&format!("seed {seed} round {round}: {did:#?}"));
@@ -308,7 +316,17 @@ fn a_pass_that_gives_way_leaves_the_findings_and_goes_on_later() {
             p.put(&format!("C/{i}/f.jpg"), &noise(100 + i, 3000));
         }
     });
-    assert!(w.copied("C", "B"));
+    // A copy's own marks are right at once, so these forty come from another program, and are
+    // listed and not read yet.
+    for i in 0..40 {
+        w.place
+            .put(&format!("B/C/{i}/f.jpg"), &noise(100 + i, 3000));
+    }
+    owed::changed(&w.conn, &[(b"B", true)]).unwrap();
+    let upto = owed::newest(&w.conn).unwrap();
+    let gate = w.place.gate(&w.config);
+    let listed = pass::list_only(&w.conn, &w.config, &gate, upto, Arc::new(|| false)).unwrap();
+    assert_eq!(listed, Ended::Listed);
     let before = groups(&w.conn, "file", "1");
     // Something comes at the first question, at the second, and so on: at every place where the
     // pass can end.
@@ -354,6 +372,8 @@ fn an_action_during_a_pass_never_waits_and_the_pass_gives_way() {
         p.put("C/one.txt", b"one");
     });
     assert!(w.copied("A/1", "C"));
+    // The marks came with the copy; this the pass finds by itself, so it works them out.
+    w.place.put("C/found.jpg", &noise(5, 300));
     let upto = owed::newest(&w.conn).unwrap();
     let begun = Arc::new(AtomicBool::new(false));
     let seen = begun.clone();
@@ -651,6 +671,8 @@ fn stop_at(point: &str, in_job: bool) {
             &json!({"action": "move", "things": [rel("C/D")], "to": rel("A")}).to_string(),
         )
         .json();
+    // The marks come with the move; this the pass finds by itself, so it works them out.
+    place.put("A/found.jpg", &noise(2, 3000));
     // The answer may never come: the program stops in it.
     let run = json!({"id": plan["id"], "confirm": plan["button"], "shown": true}).to_string();
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -891,6 +913,43 @@ fn a_scan_of_some_folders_never_forgets_what_a_cut_pass_had_to_list() {
         0
     );
     w.as_after_a_whole_scan("a pass cut by a scan of some folders");
+}
+
+/// Code review of deploy 2, M1: an action that changes no row of the Archive (one on a drive)
+/// brings the marks up to date and must not take the note away that folders wait to be listed.
+#[test]
+fn an_action_on_a_drive_never_forgets_what_a_cut_pass_had_to_list() {
+    for late in [false, true] {
+        let w = world(|p| {
+            p.put("A/a.jpg", b"aaaa");
+            p.put("A/x.jpg", b"same content");
+            p.put("B/x2.jpg", b"same content");
+        });
+        std::fs::remove_file(w.place.root().join("A/x.jpg")).unwrap();
+        assert!(w.act(
+            json!({"action": "rename", "things": [rel("A/a.jpg")], "name": hex_of(b"b.jpg")})
+        ));
+        let n = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let busy = Arc::new(move || n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 2);
+        assert_eq!(w.pass_when(busy), Ended::GaveWay);
+        assert!(w.n("SELECT count(*) FROM dirs WHERE walked=0") > 0);
+        // The rename brought its marks with it, so only a listing is owed, and nobody waits.
+        assert!(!owed::marks_late(&w.conn).unwrap(), "the marks are right");
+        if late {
+            w.conn
+                .execute("INSERT INTO changed_rows(dir) SELECT id FROM dirs WHERE name=CAST('B' AS BLOB)", [])
+                .unwrap();
+        }
+        w.engine.marks_now(&w.conn);
+        assert!(!owed::marks_late(&w.conn).unwrap(), "late: {late}");
+        assert!(
+            owed::pass_due(&w.conn).unwrap(),
+            "the listing is still owed"
+        );
+        assert_eq!(w.pass(), Ended::Done);
+        assert_eq!(w.n("SELECT count(*) FROM dirs WHERE walked=0"), 0);
+        w.as_after_a_whole_scan("a pass cut by an action on a drive");
+    }
 }
 
 /// S-2: a whole scan that begins while an action is at work does not clear the folders that
@@ -1220,4 +1279,30 @@ fn every_file_of_a_big_copy_is_in_the_index() {
     assert_eq!(w.n(live), 2200);
     assert_eq!(w.pass(), Ended::Done);
     w.as_after_a_whole_scan("after the copy");
+}
+
+/// Deploy 2 (ruling CX): a pass that works out only what changed leaves the Main folder
+/// suggestions as they were; the next whole scan makes them again.
+#[test]
+fn main_folder_suggestions_come_with_the_whole_scan() {
+    let w = world(|p| {
+        p.put("A/x.jpg", &noise(1, 3000));
+        p.put("B/x.jpg", &noise(1, 3000));
+        p.put("C/y.jpg", &noise(2, 3000));
+        p.put("D/z.jpg", &noise(3, 3000));
+    });
+    let look = |conn: &Connection| -> Vec<String> {
+        conn.prepare("SELECT hex(path)||label||why||files FROM label_proposals ORDER BY 1")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    let before = look(&w.conn);
+    assert!(w.copied("C/y.jpg", "D"));
+    assert_eq!(w.pass(), Ended::Done);
+    assert_eq!(look(&w.conn), before, "after the pass");
+    let conn = w.place.scan_with(&w.config, &w.place.gate(&w.config));
+    assert_ne!(look(&conn), before, "after the whole scan");
 }

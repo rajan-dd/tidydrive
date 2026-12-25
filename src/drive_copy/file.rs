@@ -190,7 +190,12 @@ pub(super) fn one_file(
         match dir.stat_maybe(&final_name).map_err(|e| anyhow!("{e}"))? {
             None => break,
             Some(there) => {
-                if there.kind == Kind::File && there.size == st.size {
+                let there_at = rel_with(&dir_rel, &final_name);
+                let there_at = [target_path, b"/", there_at.as_slice()].concat();
+                if there.kind == Kind::File
+                    && there.size == st.size
+                    && !unsaved::is(maker.conn, &Place::Archive, &dir, &there_at, &there)?
+                {
                     let same = dir
                         .open_file(&final_name)
                         .ok()
@@ -198,6 +203,42 @@ pub(super) fn one_file(
                         .is_some_and(|h| h == written);
                     if same {
                         parts.drop(park, &part);
+                        // Named before a restart, perhaps, and nobody knows whether that name was
+                        // saved: in the job's own new folder it is named once more, and so is the
+                        // very file the job was making when it was cut. Another file of a folder
+                        // the person picked may be theirs, and is never renamed: there its folder
+                        // is saved.
+                        let cut = cut_files(maker.conn, maker.job)?;
+                        let saved = if picked && !cut.contains(&(there.dev, there.ino)) {
+                            let saved = dir.sync().is_ok();
+                            if !saved {
+                                unsaved::note(
+                                    maker.conn,
+                                    &Place::Archive,
+                                    &dir,
+                                    &there_at,
+                                    &there,
+                                )?;
+                            }
+                            saved
+                        } else {
+                            let as_copied = (there.size, there.mtime_ns);
+                            let how = unsaved::name_again(
+                                maker.conn,
+                                &Place::Archive,
+                                &dir,
+                                &there_at,
+                                &part.name,
+                                &there,
+                                as_copied,
+                            )?;
+                            matches!(how, unsaved::Again::Saved)
+                        };
+                        if !saved {
+                            return refuse(format!(
+                                "{shown}: its copy may not be saved on the Archive's disk. Check the disk, and keep the original"
+                            ));
+                        }
                         // In the job's own new folder it is this file, copied before a
                         // restart. In a folder the person picked it may be theirs: it is
                         // counted as there already, not as copied (safety review 2b NIT 5).
@@ -222,16 +263,28 @@ pub(super) fn one_file(
             }
         }
     }
-    if let Err(e) = part.name_as(park, &dir, &final_name, "drive_copy_rename") {
-        parts.drop(park, &part);
-        return Err(anyhow!("{shown}: cannot be named ({e})"));
-    }
     let at: Vec<u8> = [
         target_path,
         b"/",
         rel_with(&dir_rel, &final_name).as_slice(),
     ]
     .concat();
+    match part.name_as(park, &dir, &final_name, "drive_copy_rename") {
+        Ok(disk::Renamed::Saved) => {}
+        Ok(disk::Renamed::Unsaved) => {
+            // It stays, known as such; the list of files not copied has it, and the drive's file
+            // is not said to be in the Archive.
+            let st = dir.stat(&final_name).map_err(|e| anyhow!("{e}"))?;
+            unsaved::note(maker.conn, &Place::Archive, &dir, &at, &st)?;
+            return refuse(format!(
+                "{shown}: its copy may not be saved on the Archive's disk. Check the disk, and keep the original"
+            ));
+        }
+        Err(e) => {
+            parts.drop(park, &part);
+            return Err(anyhow!("{shown}: cannot be named ({e})"));
+        }
+    }
     // What the job made, written down as it is now (device, inode, size, both times) with the
     // fingerprint read back from it: a second equal file of the drive may become a second name
     // of it in this job, proved by this record (planning AG MUST 3). Only the very file that
@@ -275,6 +328,28 @@ pub(super) fn one_file(
     })
 }
 
+fn cut_key(id: i64) -> String {
+    format!("drive_copy_cut:{id}")
+}
+
+/// Device and inode of the files this job was making when it was cut, when their part-names were
+/// gone: each can have got its name, and nobody knows whether that was saved.
+fn cut_files(conn: &Connection, id: i64) -> Result<Vec<(i64, i64)>> {
+    let text = crate::db::setting(conn, &cut_key(id))?.unwrap_or_default();
+    Ok(text
+        .split(' ')
+        .filter_map(|t| {
+            let (dev, ino) = t.split_once(':')?;
+            Some((dev.parse().ok()?, ino.parse().ok()?))
+        })
+        .collect())
+}
+
+pub(super) fn forget_cut(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute("DELETE FROM settings WHERE key=?1", [cut_key(id)])?;
+    Ok(())
+}
+
 /// Takes away this job's part-file left by a cut: only the one written down with the job, at
 /// the top of its folder, and only while its name, device and inode all match. The note is
 /// let go only once the part-file is gone or is known not to be ours; when the folder cannot
@@ -297,9 +372,16 @@ pub(super) fn clean_parts(conn: &Connection, root: &Folder, id: i64, target: &[u
                 lossy(folder)
             )
         })?;
-        Part { name, dev, ino }
+        let removed = Part { name, dev, ino }
             .remove(&dir)
             .map_err(|e| anyhow!("a part-file of TidyDrive could not be taken away ({e})"))?;
+        if !removed {
+            // It has its name already, perhaps: `one_file` knows it by this.
+            // One more, as an earlier one may still wait for its turn.
+            let mut all = crate::db::setting(conn, &cut_key(id))?.unwrap_or_default();
+            all.push_str(&format!(" {dev}:{ino}"));
+            crate::db::set_setting(conn, &cut_key(id), all.trim_start())?;
+        }
     }
     conn.execute(
         "UPDATE drive_copies SET part_name=NULL, part_dev=NULL, part_ino=NULL WHERE id=?1",
@@ -432,7 +514,18 @@ impl Maker<'_> {
         };
         for name in split_all(&rest) {
             so_far = crate::paths::join(&so_far, &name);
-            if at.stat_maybe(&name).map_err(|e| anyhow!("{e}"))?.is_none() {
+            let may_be_gone = || {
+                refuse(format!(
+                    "the folder {} may not be saved on the Archive's disk. Check the disk",
+                    lossy(&so_far)
+                ))
+            };
+            let there = at.stat_maybe(&name).map_err(|e| anyhow!("{e}"))?;
+            if let Some(st) = &there {
+                if unsaved::is(self.conn, &Place::Archive, &at, &so_far, st)? {
+                    return may_be_gone();
+                }
+            } else {
                 let st = at.stat_self().map_err(|e| anyhow!("{e}"))?;
                 self.conn.execute(
                     "INSERT OR REPLACE INTO drive_copy_folders(copy,path,dev,ino) VALUES(?1,?2,NULL,NULL)",
@@ -449,6 +542,10 @@ impl Maker<'_> {
                     }
                     // Made by someone else just now: it is used, but it is not the copy's own.
                     Err(rustix::io::Errno::EXIST) => {}
+                    Err(_) if matches!(at.stat_maybe(&name), Ok(Some(_))) => {
+                        unsaved::folder_made(self.conn, &Place::Archive, &at, &so_far)?;
+                        return may_be_gone();
+                    }
                     Err(e) => {
                         return Err(anyhow!("cannot make the folder {}: {e}", lossy(&name)));
                     }

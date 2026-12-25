@@ -81,6 +81,7 @@ impl Engine {
             files: r
                 .made
                 .iter()
+                .chain(&r.unsaved)
                 .map(|m| (m.to.clone(), (m.dev, m.ino, m.size, m.mtime)))
                 .collect(),
             folders: r
@@ -140,6 +141,7 @@ impl Engine {
             files: r
                 .made
                 .iter()
+                .chain(&r.unsaved)
                 .map(|m| (m.to.clone(), (m.dev, m.ino, m.size, m.mtime)))
                 .collect(),
             folders: r

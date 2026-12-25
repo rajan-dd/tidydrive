@@ -10,8 +10,8 @@
 //!    left out while counting; the LAST `counted` line counts, as in `Replay::of` (a count run
 //!    again after a stop writes another).
 //!
-//! The lists are the same as `Replay::of` gives them (`made` in order; skipped: `there`, then
-//! `left`, then what counting left out). A line that cannot be read ends the stream: only the
+//! The lists are the same as `Replay::of` gives them (`made` in order; skipped: `there` and
+//! `unsaved` as they came, then `left`, then what counting left out). A line that cannot be read ends the stream: only the
 //! last line can be torn (each is fsynced before the next is written).
 
 use super::copy_list::{LeftOut, Work};
@@ -32,6 +32,8 @@ struct Lite {
     made: Option<Value>,
     #[serde(default)]
     there: Option<Value>,
+    #[serde(default)]
+    unsaved: Option<Value>,
     #[serde(default)]
     left: Option<Value>,
     #[serde(default)]
@@ -218,7 +220,7 @@ pub(super) fn page(open: &dyn Fn() -> Option<Box<dyn Read>>, page: ListPage) -> 
     let (mut made_total, mut there_total, mut left_total) = (0usize, 0usize, 0usize);
     let mut counted = 0usize;
     let mut made: Vec<(usize, Vec<u8>, i64, String)> = Vec::new();
-    let mut there: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut there: Vec<(usize, Vec<u8>, bool)> = Vec::new();
     stream::<Lite>(open, |l| {
         counted += usize::from(l.counted.is_some());
         if let Some(m) = &l.made
@@ -237,15 +239,19 @@ pub(super) fn page(open: &dyn Fn() -> Option<Box<dyn Read>>, page: ListPage) -> 
             }
             made_total += 1;
         }
-        if let Some(t) = &l.there
+        if let Some(t) = l.there.as_ref().or(l.unsaved.as_ref())
             && let Some(n) = n_of(t)
         {
             if there_total >= from && there_total < to {
-                there.push((n, hex_field(t, "to").unwrap_or_default()));
+                there.push((
+                    n,
+                    hex_field(t, "to").unwrap_or_default(),
+                    l.unsaved.is_some(),
+                ));
             }
             there_total += 1;
         }
-        if let Some(t) = &l.left
+        if let Some(t) = l.left.as_ref().filter(|_| l.unsaved.is_none())
             && n_of(t).is_some()
         {
             left_total += 1;
@@ -265,7 +271,7 @@ pub(super) fn page(open: &dyn Fn() -> Option<Box<dyn Read>>, page: ListPage) -> 
     if left_total > 0 && l_to > 0 && l_from < left_total {
         let mut i = 0usize;
         stream::<Lite>(open, |l| {
-            if let Some(t) = &l.left
+            if let Some(t) = l.left.as_ref().filter(|_| l.unsaved.is_none())
                 && let Some(n) = n_of(t)
             {
                 if i >= l_from && i < l_to {
@@ -320,10 +326,18 @@ pub(super) fn page(open: &dyn Fn() -> Option<Box<dyn Read>>, page: ListPage) -> 
         })
         .collect();
     let mut skipped: Vec<Value> = Vec::new();
-    for (n, to_path) in &there {
+    for (n, to_path, unsaved) in &there {
+        let (result, why) = if *unsaved {
+            (
+                "unsaved",
+                "it was copied, but it may not be saved on the disk",
+            )
+        } else {
+            ("there", "the same file is there already")
+        };
         skipped.push(json!({
-            "from": from_of(n), "to": said(to_path), "size": size_of(n), "result": "there",
-            "why": "the same file is there already",
+            "from": from_of(n), "to": said(to_path), "size": size_of(n), "result": result,
+            "why": why,
         }));
     }
     for (n, why) in &left {

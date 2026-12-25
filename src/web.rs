@@ -392,6 +392,7 @@ async fn progress(State(app): Shared) -> Answer {
             "pausedUntil": app.gate.paused_until().map(|t| t.format("%H:%M").to_string()),
             "waiting": app.gate.is_waiting(), "mbPerS": app.gate.mb_per_s(),
             "limitMbPerS": app.gate.rate_now() / 1e6, "incomplete": false,
+            "late": scan::owed::marks_late(conn)?,
             "checking": app.engine.checking.load(std::sync::atomic::Ordering::SeqCst),
             "nightly": scan::owed::nightly(conn)?.map(|t| t.format("%H:%M").to_string()),
             "nightlyKept": scan::owed::nightly_kept(conn)?.format("%H:%M").to_string(),

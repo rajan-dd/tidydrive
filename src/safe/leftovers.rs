@@ -56,6 +56,7 @@ impl Engine {
         let bin = self
             .bin(&root, false)?
             .ok_or_else(|| anyhow!("the Safe Bin is gone"))?;
+        self.settle_put_backs(&root, &bin, Some(conn))?;
         let mut bd =
             BatchDir::open(&bin, batch)?.ok_or_else(|| anyhow!("batch {batch} is gone"))?;
         if bd.batch.root_dev != root_dev {

@@ -132,7 +132,7 @@ impl<'a> View<'a> {
     fn summary(&mut self, id: i64, kind: &str) -> Result<Value> {
         let mut out = self.conn.query_row(
             "SELECT members,unit_size,file_count,reclaimable,keeper_reason,guard,rule,confidence,waiting
-               FROM groups WHERE id=?1",
+               FROM shown_groups WHERE id=?1",
             [id],
             |r| {
                 Ok(json!({
@@ -197,7 +197,7 @@ impl<'a> View<'a> {
                FROM (SELECT g.confidence, min(g.reclaimable, g.unit_size*count(DISTINCT f.dev||' '||f.ino)) AS binned
                        FROM binned_files b JOIN files f ON f.id=b.id
                        JOIN group_members m ON m.item_id=f.id AND m.role IN ('extra','in_extra')
-                       JOIN groups g ON g.id=m.group_id AND g.kind='file' AND g.hidden=0
+                       JOIN shown_groups g ON g.id=m.group_id AND g.kind='file' AND g.hidden=0
                       GROUP BY g.id)",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -205,31 +205,31 @@ impl<'a> View<'a> {
         let probably = totals.probably - probably_binned;
         let (space, waiting) = (totals.sure - sure_binned + probably, totals.waiting);
         let check: i64 = self.conn.query_row(
-            &format!("SELECT count(*) FROM groups g WHERE {SHOWN} AND g.guard='check'"),
+            &format!("SELECT count(*) FROM shown_groups g WHERE {SHOWN} AND g.guard='check'"),
             [],
             |r| r.get(0),
         )?;
         let count = |kind: &str| -> Result<i64> {
             Ok(self.conn.query_row(
                 &format!(
-                    "SELECT count(*) FROM groups g WHERE {SHOWN} AND g.reclaimable>0 AND kind=?1"
+                    "SELECT count(*) FROM shown_groups g WHERE {SHOWN} AND g.reclaimable>0 AND kind=?1"
                 ),
                 [kind],
                 |r| r.get(0),
             )?)
         };
         let (folders, files) = (count("folder")?, count("file")?);
-        let hidden: i64 =
-            self.conn
-                .query_row("SELECT count(*) FROM groups WHERE hidden=1", [], |r| {
-                    r.get(0)
-                })?;
+        let hidden: i64 = self.conn.query_row(
+            "SELECT count(*) FROM shown_groups WHERE hidden=1",
+            [],
+            |r| r.get(0),
+        )?;
         let top = self.summaries(
-            &format!("SELECT g.id,g.kind FROM groups g WHERE {SHOWN} AND g.reclaimable>0 ORDER BY g.reclaimable DESC,g.id LIMIT 5"),
+            &format!("SELECT g.id,g.kind FROM shown_groups g WHERE {SHOWN} AND g.reclaimable>0 ORDER BY g.reclaimable DESC,g.id LIMIT 5"),
             vec![],
         )?;
         let (protected, left): (i64, i64) = self.conn.query_row(
-            &format!("SELECT coalesce(sum(g.guard='protected'),0),coalesce(sum(g.guard='leave'),0) FROM groups g WHERE {SHOWN}"),
+            &format!("SELECT coalesce(sum(g.guard='protected'),0),coalesce(sum(g.guard='leave'),0) FROM shown_groups g WHERE {SHOWN}"),
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -323,7 +323,7 @@ impl<'a> View<'a> {
             );
         }
         let left: i64 = self.conn.query_row(
-            &format!("SELECT count(*) FROM groups g WHERE {filter} AND g.guard='leave'"),
+            &format!("SELECT count(*) FROM shown_groups g WHERE {filter} AND g.guard='leave'"),
             params_from_iter(values.clone()),
             |r| r.get(0),
         )?;
@@ -331,7 +331,9 @@ impl<'a> View<'a> {
             filter.push_str(" AND g.guard<>'leave'");
         }
         let (total, space): (i64, i64) = self.conn.query_row(
-            &format!("SELECT count(*),coalesce(sum(reclaimable),0) FROM groups g WHERE {filter}"),
+            &format!(
+                "SELECT count(*),coalesce(sum(reclaimable),0) FROM shown_groups g WHERE {filter}"
+            ),
             params_from_iter(values.clone()),
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -339,7 +341,7 @@ impl<'a> View<'a> {
         let page = page.clamp(0, (pages - 1).max(0));
         let rows = self.summaries(
             &format!(
-                "SELECT g.id,g.kind FROM groups g WHERE {filter}
+                "SELECT g.id,g.kind FROM shown_groups g WHERE {filter}
                   ORDER BY g.reclaimable=0, g.kind DESC, g.reclaimable DESC, g.waiting DESC, g.id LIMIT {PAGE} OFFSET {}",
                 page * PAGE
             ),
@@ -411,7 +413,7 @@ impl<'a> View<'a> {
     /// A finding by its row, nested or not; for the copies of a thing.
     pub fn one_any(&mut self, id: i64, kind: &str) -> Result<Option<Value>> {
         let there: bool = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM groups WHERE id=?1 AND kind=?2 AND hidden=0)",
+            "SELECT EXISTS(SELECT 1 FROM shown_groups WHERE id=?1 AND kind=?2 AND hidden=0)",
             params![id, kind],
             |r| r.get(0),
         )?;
@@ -428,7 +430,7 @@ impl<'a> View<'a> {
         let kind: Option<String> = self
             .conn
             .query_row(
-                "SELECT kind FROM groups g WHERE id=?1 AND hidden=0 AND (kind='file' OR nested=0)",
+                "SELECT kind FROM shown_groups g WHERE id=?1 AND hidden=0 AND (kind='file' OR nested=0)",
                 [id],
                 |r| r.get(0),
             )
@@ -453,7 +455,7 @@ impl<'a> View<'a> {
         let found: Option<(String, Vec<u8>)> = self
             .conn
             .query_row(
-                "SELECT g.kind,g.key_hash FROM groups g JOIN group_members m ON m.group_id=g.id
+                "SELECT g.kind,g.key_hash FROM shown_groups g JOIN group_members m ON m.group_id=g.id
                   WHERE g.id=?1 AND m.item_id=?2 AND g.hidden=0",
                 [group, item],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -609,7 +611,7 @@ impl<'a> View<'a> {
         let kind: Option<String> = self
             .conn
             .query_row(
-                "SELECT g.kind FROM groups g JOIN group_members m ON m.group_id=g.id
+                "SELECT g.kind FROM shown_groups g JOIN group_members m ON m.group_id=g.id
                   WHERE g.id=?1 AND m.item_id=?2 AND g.hidden=0",
                 [group, item],
                 |r| r.get(0),
@@ -641,7 +643,7 @@ impl<'a> View<'a> {
             self.conn.execute("DELETE FROM spot_checks", [])?;
             for (kind, count, nested) in [("file", 50, 1), ("folder", 10, 0)] {
                 self.conn.execute(
-                    "INSERT INTO spot_checks(kind,key_hash,picked) SELECT kind,key_hash,?2 FROM groups
+                    "INSERT INTO spot_checks(kind,key_hash,picked) SELECT kind,key_hash,?2 FROM shown_groups
                       WHERE kind=?1 AND hidden=0 AND nested<=?4 ORDER BY random() LIMIT ?3",
                     params![kind, now, count, nested],
                 )?;
@@ -666,7 +668,7 @@ impl<'a> View<'a> {
             let group: Option<(i64, i64, i64)> = self
                 .conn
                 .query_row(
-                    "SELECT id,unit_size,file_count FROM groups WHERE kind=?1 AND key_hash=?2 AND hidden=0",
+                    "SELECT id,unit_size,file_count FROM shown_groups WHERE kind=?1 AND key_hash=?2 AND hidden=0",
                     params![kind, hash],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
@@ -756,7 +758,7 @@ impl<'a> View<'a> {
         let found: Option<(String, Vec<u8>)> = self
             .conn
             .query_row(
-                "SELECT kind,key_hash FROM groups WHERE id=?1 AND hidden=0",
+                "SELECT kind,key_hash FROM shown_groups WHERE id=?1 AND hidden=0",
                 [id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )

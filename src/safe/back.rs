@@ -5,6 +5,7 @@
 use super::disk::{self, Folder, Kind};
 use super::manifest::{self, Batch, ItemState, Line, State};
 use super::spot::{Place, Spot};
+use super::unsaved;
 use super::verify::{self, DAY, Look};
 use super::{Engine, Lock, Who, count, date_words, lossy, mirror, refuse};
 use anyhow::{Result, anyhow};
@@ -132,6 +133,12 @@ pub struct Returned {
     /// Where it is now, when its old name was taken.
     pub now_at: Option<String>,
     pub changed_in_bin: bool,
+    /// It has its name again, but its folder could not be saved on the disk.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unsaved: bool,
+    /// A file that is as it was when its fingerprint was read, by all five facts (ruling CX 7).
+    #[serde(skip)]
+    pub kept: Option<super::reindex::Kept>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -172,6 +179,15 @@ impl Engine {
         let id = match target {
             Target::Batch(id) | Target::Item(id, _) | Target::Under(id, _) => id,
         };
+        // A removal that was cut in this batch is finished below: first what can be its kept copy.
+        // Only then: a put back needs nothing from another batch.
+        let cut = BatchDir::open(&bin, id)?.is_some_and(|bd| {
+            let mut items = bd.batch.items.values();
+            items.any(|s| s.state == State::Purging)
+        });
+        if cut {
+            self.settle_put_backs(&root, &bin, conn.as_ref())?;
+        }
         let Some(mut bd) = BatchDir::open(&bin, id)? else {
             return refuse("That batch is not in the Safe Bin.");
         };
@@ -262,7 +278,7 @@ impl Engine {
                 continue;
             }
             self.changed_now();
-            match self.put_back_one(&root, &mut bd, n, who)? {
+            match self.put_back_one(conn.as_ref(), &root, &mut bd, n, who)? {
                 Ok(r) => {
                     out.files += s.item.files;
                     out.back.push(r);
@@ -313,11 +329,19 @@ impl Engine {
             if out.back.iter().any(|r| r.changed_in_bin) {
                 t.push_str(" Something changed while in the Safe Bin; it is marked.");
             }
+            let unsaved: Vec<&[u8]> = (out.back.iter().filter(|r| r.unsaved))
+                .map(|r| r.now_at.as_ref().unwrap_or(&r.path).as_bytes())
+                .collect();
+            t.push_str(&unsaved::words(
+                &unsaved,
+                &self.config.root.name,
+                unsaved::Keep::Other,
+            ));
             t
         };
         if !out.back.is_empty() {
             let detail = json!({
-                "items": out.back.iter().map(|r| json!({"n": r.n, "path": r.path, "now_at": r.now_at, "changed": r.changed_in_bin})).collect::<Vec<_>>(),
+                "items": out.back.iter().map(|r| json!({"n": r.n, "path": r.path, "now_at": r.now_at, "changed": r.changed_in_bin, "unsaved": r.unsaved})).collect::<Vec<_>>(),
                 "batch_state": out.batch_state,
             });
             self.log(
@@ -341,9 +365,11 @@ impl Engine {
                 };
                 // The thing is back whatever the index says; what did not follow is written
                 // down there (A5).
-                let got = super::reindex::came_back(conn, &self.config, &root, &to);
+                let got =
+                    super::reindex::came_back(conn, &self.config, &root, &to, r.kept.as_ref());
                 let _heard = super::reindex::heard(conn, "put back", &to, got);
             }
+            self.marks_now(conn);
         }
         Ok(out)
     }
@@ -351,6 +377,7 @@ impl Engine {
     /// One item back to its old place. Err holds why it could not, and it stays in the bin.
     fn put_back_one(
         &self,
+        conn: Option<&Connection>,
         root: &Folder,
         bd: &mut BatchDir,
         n: u32,
@@ -392,6 +419,19 @@ impl Engine {
             .open_self()
             .map_err(|e| anyhow!("cannot open the root: {e}"))?;
         for (i, part) in above.iter().enumerate() {
+            let folder = above[..=i].join(&b'/');
+            let may_be_gone = || {
+                Ok(Err(format!(
+                    "its folder {} may not be saved on the disk",
+                    lossy(&folder)
+                )))
+            };
+            if let Some(conn) = conn
+                && let Ok(Some(st)) = at.stat_maybe(part)
+                && unsaved::is(conn, &Place::Archive, &at, &folder, &st)?
+            {
+                return may_be_gone();
+            }
             match at.open(part) {
                 Ok(next) => at = next,
                 Err(Errno::NOENT) => {
@@ -404,7 +444,12 @@ impl Engine {
                         return Ok(Err(format!("its folder could not be made again ({e})")));
                     }
                     at.set_folder_owner_mode(part, p.mode, p.uid, p.gid).ok();
-                    at.sync().ok();
+                    if super::failpoint::fails("put_back_folder_sync") || at.sync().is_err() {
+                        if let Some(conn) = conn {
+                            unsaved::folder_made(conn, &Place::Archive, &at, &folder)?;
+                        }
+                        return may_be_gone();
+                    }
                     at = match at.open(part) {
                         Ok(next) => next,
                         Err(e) => return Ok(Err(format!("its folder could not be opened ({e})"))),
@@ -444,17 +489,44 @@ impl Engine {
                 at: self.now(),
                 to: hex::encode(&to_path),
             })?;
-            match disk::rename_new(&items, &key, &at, &target, "put_back_rename") {
-                Ok(()) => {
+            let (step, is) = ("put_back_rename", (in_bin.dev, in_bin.ino));
+            match disk::rename_new_told(&items, &key, &at, &target, step, is) {
+                Ok(how) => {
                     super::failpoint::hit("after_put_back_rename");
-                    bd.add(Line::PutBack {
-                        n,
-                        at: self.now(),
-                        to: hex::encode(&to_path),
-                        by: who.key(),
-                        changed,
-                    })?;
+                    // The checks of a rename: the same five facts until just before it, and the
+                    // same thing just after it, whose change time is the new one.
+                    let kept = (at.stat(&target).ok())
+                        .filter(|now| now.kind == Kind::File && now.same_thing(&in_bin))
+                        .map(|now| super::reindex::Kept { in_bin, now });
+                    let unsaved = how == disk::Renamed::Unsaved;
+                    // That it may not be saved is written down first. When that cannot be done,
+                    // the books do not say "put back": the next start finds it as it is after a
+                    // stop here, and names it again (`recover`).
+                    let known = !unsaved
+                        || match conn {
+                            Some(conn) => unsaved::note(conn, &Place::Archive, &at, &to_path, &in_bin)
+                                .inspect_err(|e| {
+                                    tracing::warn!(problem = %format!("{e:#}"), "a thing put back that may not be saved could not be written down");
+                                })
+                                .is_ok(),
+                            None => {
+                                unsaved::note_later(&Place::Archive, &at, &to_path, &in_bin);
+                                false
+                            }
+                        };
+                    super::failpoint::hit("put_back_noted");
+                    if known {
+                        bd.add(Line::PutBack {
+                            n,
+                            at: self.now(),
+                            to: hex::encode(&to_path),
+                            by: who.key(),
+                            changed,
+                        })?;
+                    }
                     return Ok(Ok(Returned {
+                        kept: kept.filter(|_| !unsaved),
+                        unsaved,
                         n,
                         path: lossy(&path),
                         now_at: (k > 0).then(|| lossy(&to_path)),
@@ -480,6 +552,7 @@ impl Engine {
             at: s.moved_at.unwrap_or(self.now()),
             ino: s.bin_ino.unwrap_or(s.item.ino),
             purge_after: s.purge_after,
+            ctime: s.bin_ctime,
         })
     }
 

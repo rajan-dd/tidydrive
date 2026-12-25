@@ -259,6 +259,33 @@ impl Shield {
         why
     }
 
+    /// What `named_holders` says of one folder.
+    pub fn named_in(&self, conn: &Connection, dir: i64, generation: i64) -> Result<Option<String>> {
+        if self.rules.iter().all(|r| r.name.is_none()) {
+            return Ok(None);
+        }
+        for sql in [
+            "SELECT name FROM dirs WHERE parent_id=?1 AND generation>=?2 ORDER BY id",
+            "SELECT name FROM files WHERE dir_id=?1 AND generation>=?2 AND status<>'gone' ORDER BY id",
+        ] {
+            let mut stmt = conn.prepare_cached(sql)?;
+            let mut rows = stmt.query([dir, generation])?;
+            while let Some(r) = rows.next()? {
+                let name = small(r.get_ref(0)?.as_blob()?);
+                // The last rule of a name counts, as in `named_holders`.
+                if let Some(rule) = self
+                    .rules
+                    .iter()
+                    .rev()
+                    .find(|r| r.name.as_ref() == Some(&name))
+                {
+                    return Ok(Some(rule.label.clone()));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// The folders that directly hold something left alone by its name. Reads every name, so
     /// the answer is kept between changes that cannot alter it.
     pub fn named_holders(
@@ -275,8 +302,8 @@ impl Shield {
             .collect();
         if !names.is_empty() {
             for sql in [
-                "SELECT parent_id,name FROM dirs WHERE root_id=?2 AND generation>=?1 AND parent_id>0",
-                "SELECT dir_id,name FROM files WHERE generation>=?1 AND ?2=?2",
+                "SELECT parent_id,name FROM dirs WHERE root_id=?2 AND generation>=?1 AND parent_id>0 ORDER BY id",
+                "SELECT dir_id,name FROM files WHERE generation>=?1 AND ?2=?2 AND status<>'gone' ORDER BY id",
             ] {
                 let mut stmt = conn.prepare(sql)?;
                 let mut rows = stmt.query(params![generation, root_id])?;
@@ -344,7 +371,7 @@ impl Shield {
         for hash in self.same.clone() {
             let dirs: Vec<i64> = conn
                 .prepare_cached(
-                    "SELECT DISTINCT dir_id FROM files WHERE full_hash=?1 AND generation>=?2",
+                    "SELECT DISTINCT dir_id FROM files WHERE full_hash=?1 AND generation>=?2 AND status<>'gone'",
                 )?
                 .query_map(params![hash, generation], |r| r.get(0))?
                 .collect::<Result<_, _>>()?;

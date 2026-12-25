@@ -360,6 +360,7 @@ impl Engine {
                     said(&to_path)
                 ))
             })?;
+        super::copy::into_saved(conn, &crate::places::Place::Archive, &root, &to_path)?;
         let from: Vec<Vec<u8>> = plan.things.iter().map(|t| t.path_bytes()).collect();
         reindex::want_parents(conn, from.iter().map(Vec::as_slice))?;
         reindex::want(conn, &[(&to_path, false)])?;

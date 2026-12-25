@@ -283,10 +283,10 @@ fn a_folder_is_copied_through_part_files_and_the_index_has_it_at_once() {
         );
         assert_eq!(lines[made]["made"]["hash"], got.to_hex().as_str());
     }
-    // The index at once: the new rows read "not checked yet" until the scan.
+    // The index at once, and the new rows are checked: the copy was read back (deploy 2).
     let rows = index_rows(&w.conn);
     let row = &rows[&b"Keep/Trip 2019/Album/1.jpg".to_vec()];
-    assert_eq!(row.status, "added");
+    assert_eq!(row.status, "ok");
     assert!(rows.contains_key(b"Keep/Trip 2019/Album".as_slice()));
     assert_eq!(rows[&b"Keep".to_vec()].files, 4);
     // One History line, which says what was done and can be undone.

@@ -419,6 +419,10 @@ impl Engine {
                     shown(&now)
                 ))
             })?;
+            // Written down first, for a stop right after the rename (`recover_undo_merge`); the
+            // note of the changed folder puts both on the disk.
+            result["renamingBack"] = json!({"dev": is.dev, "ino": is.ino});
+            self.set_result(conn, id, &result)?;
             crate::safe::reindex::want(conn, &[(&above.join(&b'/'), false)])?;
             let hidden = crate::safe::reindex::hide_first(conn, &self.config, &now, &keep)?;
             let (step, is) = ("merge_undo_rename", (is.dev, is.ino));
@@ -534,6 +538,59 @@ impl Engine {
         Ok(text)
     }
 
+    /// At a start: an Undo merge that gave the folder its old name back and stopped before what
+    /// follows the rename. The marks go with the folder now, and the name is no longer something
+    /// to undo: a second press of Undo brings the other folder back.
+    pub fn recover_undo_merge(&self, conn: &Connection) -> Result<Vec<String>> {
+        let rows: Vec<(i64, String, String)> = conn
+            .prepare(
+                "SELECT id,plan,result FROM copy_jobs WHERE kind='merge'
+                    AND json_extract(result,'$.renamingBack') IS NOT NULL
+                    AND json_extract(result,'$.renamed') IS NOT NULL
+                    AND json_extract(result,'$.undone') IS NULL ORDER BY id",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut notes = Vec::new();
+        for (id, plan, result) in rows {
+            let keep = serde_json::from_str::<CopyPlan>(&plan)?.target_bytes();
+            let mut result: Value = serde_json::from_str(&result)?;
+            let Some(now) = result["renamed"].as_str().and_then(|h| hex::decode(h).ok()) else {
+                continue;
+            };
+            let is = (
+                result["renamingBack"]["dev"].as_i64(),
+                result["renamingBack"]["ino"].as_i64(),
+            );
+            let back = crate::safe::verify::find(&self.root()?, &keep)
+                .is_ok_and(|f| (Some(f.stat.dev), Some(f.stat.ino)) == is);
+            if back {
+                let root_id = crate::scan::root_id(conn, &self.config)?;
+                self.note_rename(&now, &keep)?;
+                // Not a second time for one that had followed already.
+                if db::dir_at(conn, root_id, &now)?.is_some() {
+                    let _ = crate::safe::reindex::heard(
+                        conn,
+                        "merge_undo_rename",
+                        &keep,
+                        rename_everywhere(conn, &self.config, &now, &keep),
+                    );
+                }
+                if let Some(r) = result.as_object_mut() {
+                    r.remove("renamed");
+                }
+                notes.push(format!(
+                    "merge {id}: its Undo stopped after the old name was back"
+                ));
+            }
+            if let Some(r) = result.as_object_mut() {
+                r.remove("renamingBack");
+            }
+            self.set_result(conn, id, &result)?;
+        }
+        Ok(notes)
+    }
+
     /// While Undo merge can still rename the folder back, a Put back of the merge's batch waits
     /// for it, so the two happen in order. Once the old name is taken again, Undo merge cannot,
     /// and Put back is the way back, unless the files would land in the renamed folder itself.
@@ -594,7 +651,8 @@ pub(super) fn rename_everywhere(
     to: &[u8],
 ) -> Result<bool> {
     let root_id = crate::scan::root_id(conn, config)?;
-    crate::safe::reindex::in_one(conn, || {
+    // On the disk before the merge writes its rename down as done (ruling CV 2).
+    crate::scan::owed::on_disk(conn, || {
         let row = db::dir_at(conn, root_id, from)?;
         let followed = match row {
             Some(dir) => crate::safe::reindex::rename_dir_row(conn, root_id, dir, last_name(to))?,

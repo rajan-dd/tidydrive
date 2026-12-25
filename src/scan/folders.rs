@@ -89,7 +89,8 @@ pub(super) fn one(conn: &Connection, generation: i64, dir_id: i64, whole: bool) 
     }
     let empty = blake3::hash(b"");
     let mut stmt = conn.prepare_cached(
-        "SELECT name,size,status,full_hash FROM files WHERE dir_id=?1 AND generation=?2 ORDER BY name",
+        "SELECT name,size,status,full_hash FROM files
+          WHERE dir_id=?1 AND generation=?2 AND status<>'gone' ORDER BY name",
     )?;
     let mut rows = stmt.query(params![dir_id, generation])?;
     while let Some(row) = rows.next()? {

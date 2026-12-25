@@ -70,6 +70,9 @@ pub struct MadeFile {
     /// Its change time when it was written down; None in a line of an earlier version.
     pub ctime: Option<i64>,
     pub hash: String,
+    /// The source's device, inode, size and both times, when they were the same before and
+    /// after it was read: the fingerprint is then the source's too.
+    pub source: Option<[i64; 5]>,
 }
 
 impl MadeFile {
@@ -112,6 +115,17 @@ pub(super) struct Making {
     pub(super) ino: i64,
 }
 
+/// The journal's line of a copy that has its name: `made`, or `unsaved` when it may not be on
+/// the disk. That one is `left` too, for an older program, which would else take the file up as
+/// one it was making, and let its original go.
+pub(super) fn named_line(saved: bool, fields: Value) -> Value {
+    if saved {
+        return json!({"made": fields});
+    }
+    let left = json!({"n": fields["n"], "why": "its copy may not be saved on the disk"});
+    json!({"unsaved": fields, "left": left})
+}
+
 /// What the journal says of a copy job so far.
 #[derive(Debug, Default)]
 pub struct Replay {
@@ -122,6 +136,9 @@ pub struct Replay {
     pub there: Vec<(usize, Vec<u8>)>,
     /// Left out while copying: (n, words).
     pub left: Vec<(usize, String)>,
+    /// Copies that have their name but may not be on the disk (`crate::safe::unsaved`): not
+    /// finished, their originals stay, and Undo takes them away as it does the others.
+    pub unsaved: Vec<MadeFile>,
     pub(super) making: HashMap<usize, Making>,
     pub(super) making_folder: HashMap<usize, MakingFolder>,
     pub(super) done: HashSet<usize>,
@@ -188,11 +205,17 @@ impl Replay {
             {
                 open.to_name = name;
             }
-            if let Some(m) = line.get("made")
+            let saved = line.get("made");
+            if let Some(m) = saved.or_else(|| line.get("unsaved"))
                 && let (Some(n), Some(to)) = (n_of(m), hex_field(m, "to"))
             {
                 let num = |k: &str| m.get(k).and_then(Value::as_i64).unwrap_or(0);
-                r.made.push(MadeFile {
+                let list = if saved.is_some() {
+                    &mut r.made
+                } else {
+                    &mut r.unsaved
+                };
+                list.push(MadeFile {
                     n,
                     to,
                     dev: num("dev"),
@@ -205,6 +228,9 @@ impl Replay {
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_string(),
+                    source: m
+                        .get("source")
+                        .and_then(|s| serde_json::from_value(s.clone()).ok()),
                 });
                 r.making.remove(&n);
                 r.done.insert(n);
@@ -216,7 +242,8 @@ impl Replay {
                 r.making.remove(&n);
                 r.done.insert(n);
             }
-            if let Some(t) = line.get("left")
+            // Beside `unsaved` it is there for an older program only.
+            if let Some(t) = line.get("left").filter(|_| line.get("unsaved").is_none())
                 && let Some(n) = n_of(t)
             {
                 let why = t.get("why").and_then(Value::as_str).unwrap_or_default();
@@ -228,7 +255,8 @@ impl Replay {
         r
     }
 
-    /// Files done (made, there or left) and their bytes, by the work list.
+    /// Files done (made, there or left) and their bytes, by the work list; one that may not be
+    /// saved is not done.
     pub(super) fn done_counts(&self) -> (i64, i64, i64) {
         let Some(c) = &self.counted else {
             return (0, 0, 0);
@@ -243,8 +271,17 @@ impl Replay {
             files += 1;
             bytes += w.size;
         }
-        let skipped = (self.there.len() + self.left.len() + c.left.len()) as i64;
+        files -= self.unsaved.len() as i64;
+        bytes -= self.unsaved.iter().map(|m| m.size).sum::<i64>();
+        let skipped =
+            (self.there.len() + self.left.len() + self.unsaved.len() + c.left.len()) as i64;
         (files, bytes, skipped)
+    }
+
+    /// The words of the copies that may not be on `place`; empty when there is none.
+    pub(super) fn unsaved_words(&self, place: &str) -> String {
+        let paths: Vec<&[u8]> = self.unsaved.iter().map(|m| m.to.as_slice()).collect();
+        crate::safe::unsaved::words(&paths, place, crate::safe::unsaved::Keep::Original)
     }
 
     /// The things the copy made whose folder it did not make: what Undo takes to the Safe
@@ -269,7 +306,7 @@ impl Replay {
                 }));
             }
         }
-        for m in &self.made {
+        for m in self.made.iter().chain(&self.unsaved) {
             if by_n.get(&m.n).is_some_and(|w| !made_up(w.up)) {
                 out.push(json!({
                     "to": hex::encode(&m.to), "kind": "file", "dev": m.dev, "ino": m.ino,

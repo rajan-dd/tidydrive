@@ -23,6 +23,7 @@
 use super::disk::{self, Folder, Kind, Made};
 use super::journal::Journal;
 use super::transfer::{self, Part};
+use super::unsaved::{self, Again};
 use super::verify::split;
 use super::{Engine, Refusal, Who, count, lossy, refuse, size_words};
 use crate::access::Seen;
@@ -31,6 +32,7 @@ use crate::gate::{Gate, Stopped};
 #[cfg(test)]
 use crate::paths::rename_path;
 use crate::paths::{join, with_tag, within};
+use crate::places::Place;
 use crate::rollup::{self, Scope};
 use crate::shield::Shield;
 use crate::web_safe::Access;
@@ -223,13 +225,23 @@ fn done_generation(conn: &Connection, root_id: i64) -> Result<i64> {
 }
 
 /// Every file in a folder, however deep, with the set of copies it belongs to.
-fn files_below(conn: &Connection, paths: &mut Paths, dir: i64, done: i64) -> Result<Vec<FileRow>> {
+fn files_below(
+    conn: &Connection,
+    paths: &mut Paths,
+    dir: i64,
+    done: i64,
+    seen: &crate::access::Seen,
+) -> Result<Vec<FileRow>> {
+    let off = crate::scan::owed::off_known(conn, done, None, |_, d| {
+        let path = paths.bytes(conn, d, None)?;
+        Ok(seen.inside(&path) && !seen.hidden_for_me(&path))
+    })?;
     let rows: Vec<(i64, i64, Vec<u8>, i64, i64, Option<Vec<u8>>, String, Option<i64>)> = conn
         .prepare(
             "WITH RECURSIVE b(id) AS (SELECT ?1 UNION ALL SELECT d.id FROM dirs d JOIN b ON d.parent_id=b.id WHERE d.generation>=?2)
              SELECT f.id,f.dir_id,f.name,f.size,f.mtime_ns,f.full_hash,f.status,
-                    (SELECT m.group_id FROM group_members m JOIN groups g ON g.id=m.group_id AND g.kind='file' WHERE m.item_id=f.id)
-               FROM b JOIN files f ON f.dir_id=b.id WHERE f.generation>=?2 AND f.status<>'gone' ORDER BY f.dir_id,f.name",
+                    (SELECT m.group_id FROM group_members m JOIN shown_groups g ON g.id=m.group_id AND g.kind='file' WHERE m.item_id=f.id)
+               FROM b JOIN shown_files f ON f.dir_id=b.id WHERE f.generation>=?2 AND f.status<>'gone' ORDER BY f.dir_id,f.name",
         )?
         .query_map(params![dir, done], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
@@ -243,8 +255,8 @@ fn files_below(conn: &Connection, paths: &mut Paths, dir: i64, done: i64) -> Res
             size,
             mtime_ns,
             hash,
-            ok: status == "ok",
-            group,
+            ok: status == "ok" || (status == "off" && off.contains_key(&id)),
+            group: group.or_else(|| off.get(&id).copied().flatten()),
         });
     }
     Ok(out)

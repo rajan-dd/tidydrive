@@ -188,11 +188,15 @@ pub fn safebin(config: &Config, args: &[String]) -> Result<ExitCode> {
             "purge-due" => {
                 let out = engine.purge_due()?;
                 println!(
-                    "announced {} removed {} ({}) held {}",
+                    "announced {} removed {} ({}) held {}{}",
                     out.announced,
                     out.purged,
                     size_words(out.bytes),
-                    out.held
+                    out.held,
+                    match out.later {
+                        0 => String::new(),
+                        n => format!(", {n} due that cannot be checked now"),
+                    }
                 );
             }
             _ => bail!("{USAGE}"),

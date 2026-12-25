@@ -112,14 +112,14 @@ impl View<'_> {
             .conn
             .prepare_cached(
                 "SELECT f.id,g.members FROM files f CROSS JOIN group_members m ON m.item_id=f.id
-                   CROSS JOIN groups g ON g.id=m.group_id
+                   CROSS JOIN shown_groups g ON g.id=m.group_id
                   WHERE f.dir_id=?1 AND f.generation>=?2 AND g.kind='file' AND g.hidden=0",
             )?
             .query_map([dir, done], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
         let mut files = Vec::new();
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id,name,size,mtime_ns,status,generation,full_hash FROM files
+            "SELECT id,name,size,mtime_ns,status,generation,full_hash FROM shown_files
               WHERE dir_id=?1 AND generation>=?2 AND status<>'gone' ORDER BY lower(CAST(name AS TEXT)),id",
         )?;
         let mut rows = stmt.query([dir, done])?;
@@ -147,7 +147,7 @@ impl View<'_> {
                 let whole: bool = self
                     .conn
                     .prepare_cached(
-                        "SELECT EXISTS(SELECT 1 FROM group_members m JOIN groups g ON g.id=m.group_id
+                        "SELECT EXISTS(SELECT 1 FROM group_members m JOIN shown_groups g ON g.id=m.group_id
                            WHERE m.item_id=?1 AND g.kind='folder' AND g.hidden=0)",
                     )?
                     .query_row([f.0], |r| r.get(0))?;
@@ -199,7 +199,7 @@ impl View<'_> {
                 let copies: Option<i64> = self
                     .conn
                     .prepare_cached(
-                        "SELECT g.members FROM group_members m JOIN groups g ON g.id=m.group_id
+                        "SELECT g.members FROM group_members m JOIN shown_groups g ON g.id=m.group_id
                           WHERE m.item_id=?1 AND g.kind='folder' AND g.hidden=0",
                     )?
                     .query_row([id], |r| r.get(0))
@@ -274,7 +274,7 @@ impl View<'_> {
         let group: Option<i64> = self
             .conn
             .query_row(
-                "SELECT g.id FROM group_members m JOIN groups g ON g.id=m.group_id
+                "SELECT g.id FROM group_members m JOIN shown_groups g ON g.id=m.group_id
                   WHERE m.item_id=?1 AND g.kind=?2 AND g.hidden=0",
                 params![item, kind],
                 |r| r.get(0),
@@ -315,7 +315,7 @@ impl View<'_> {
         let row: Option<(i64, Vec<u8>, i64, i64, i64, String, Option<Vec<u8>>, i64, i64)> = self
             .conn
             .query_row(
-                "SELECT dir_id,name,size,mtime_ns,ctime_ns,status,full_hash,nlink,generation FROM files WHERE id=?1",
+                "SELECT dir_id,name,size,mtime_ns,ctime_ns,status,full_hash,nlink,generation FROM shown_files WHERE id=?1",
                 [file],
                 |r| {
                     Ok((

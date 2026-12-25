@@ -513,7 +513,9 @@ pub(super) fn write_one(
             name,
             facts,
         } => {
-            // A clock-skewed future date is not "fresh"; only a near one is.
+            // A clock-skewed future date is not "fresh"; only a near one is. A file TidyDrive
+            // made and fingerprinted itself, and that is as it was then by all five facts, need
+            // not grow old first.
             let fresh = (now_ns - facts.mtime_ns).abs() < fresh_ns;
             let status = if fresh { "fresh" } else { "ok" };
             tx.prepare_cached(
@@ -523,7 +525,9 @@ pub(super) fn write_one(
                    partial_hash=CASE WHEN size=?4 AND mtime_ns=?5 AND ctime_ns=?6 AND ino=?8 THEN partial_hash END,
                    full_hash=CASE WHEN size=?4 AND mtime_ns=?5 AND ctime_ns=?6 AND ino=?8 THEN full_hash END,
                    hashed_at=CASE WHEN size=?4 AND mtime_ns=?5 AND ctime_ns=?6 AND ino=?8 THEN hashed_at END,
-                   size=?4, mtime_ns=?5, ctime_ns=?6, dev=?7, ino=?8, nlink=?9, generation=?10, status=?11",
+                   status=CASE WHEN ?11='fresh' AND status IN ('ok','added') AND full_hash IS NOT NULL
+                     AND size=?4 AND mtime_ns=?5 AND ctime_ns=?6 AND dev=?7 AND ino=?8 THEN 'ok' ELSE ?11 END,
+                   size=?4, mtime_ns=?5, ctime_ns=?6, dev=?7, ino=?8, nlink=?9, generation=?10",
             )?
             .execute(params![
                 dir_id, name, extension(&name), facts.size, facts.mtime_ns, facts.ctime_ns,

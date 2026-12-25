@@ -473,7 +473,7 @@ async fn put_back(
             let n = form.n.ok_or_else(|| {
                 problem(StatusCode::BAD_REQUEST, "Choose one item of the drive's Safe Bin.")
             })?;
-            let text = app
+            let (text, _) = app
                 .engine
                 .drive_put_back(conn, &who, &key, &form.batch, n)
                 .map_err(answer)?;

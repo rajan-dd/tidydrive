@@ -205,19 +205,33 @@ fn a_whole_copy_is_never_rounded_and_says_where_it_is_kept() {
     assert_eq!(mark(&top, "Backup"), "partly");
 }
 
+/// (Backlog 18, deploy 2: a delete takes its rows out of the index at once; here that step fails,
+/// as after a very big delete, so the rows stay until the pass and say where their files are.)
 #[test]
 fn a_whole_folder_goes_to_the_safe_bin_with_one_plan_and_comes_back() {
+    // The rows stay until the pass, as after a very big delete; and as after any other one,
+    // whose rows go with it.
+    for normal in [false, true] {
+        goes_and_comes_back(normal);
+    }
+}
+
+fn goes_and_comes_back(normal: bool) {
     let place = Place::new();
     for i in 0..4u64 {
         place.put(&format!("Photos/2019/{i}.jpg"), &noise(40 + i, 3000));
         place.put(&format!("Backup/Photos 2019/{i}.jpg"), &noise(40 + i, 3000));
     }
     place.put("Backup/Photos 2019/empty.txt", b"");
-    let (server, _config) = serve(
+    let (server, _config) = serve_env(
         &place,
         "data",
         "",
         "[safety]\nsnapshots='off'\nowner_name='Sam'\n",
+        &[(
+            "TIDYDRIVE_FAILSTEP",
+            if normal { "none:1" } else { "bin_rows:1+" }.into(),
+        )],
     );
     let owner = server.login();
     server.scan(&owner);
@@ -294,14 +308,24 @@ fn a_whole_folder_goes_to_the_safe_bin_with_one_plan_and_comes_back() {
         assert!(place.root().join(format!("Photos/2019/{i}.jpg")).exists());
     }
 
-    // The row stays, says where its files are, and offers Put back.
+    // The row stays, says where its files are, and offers Put back. When its rows went with the
+    // delete it holds only the empty file, and the Safe Bin page offers it.
     let top = server.get("/api/tree/0", &owner).json();
-    assert_eq!(mark(&top, "Backup"), "binned");
+    assert_eq!(
+        mark(&top, "Backup"),
+        if normal { "empty" } else { "binned" }
+    );
     let proof = server
         .get(&format!("/api/tree/{backup}/proof"), &owner)
         .json();
-    let batch = proof["bin"][0]["batch"].as_str().unwrap().to_string();
-    assert_eq!(proof["bin"][0]["files"], 4);
+    let bin = server.get("/api/safebin", &owner).json();
+    if normal {
+        assert!(proof["bin"].is_null(), "{proof}");
+    } else {
+        assert_eq!(proof["bin"][0]["files"], 4);
+        assert_eq!(proof["bin"][0]["batch"], bin["items"][0]["batch"]);
+    }
+    let batch = bin["items"][0]["batch"].as_str().unwrap().to_string();
     let back = server.post(
         "/api/safebin/put-back",
         &owner,
@@ -322,18 +346,32 @@ fn a_whole_folder_goes_to_the_safe_bin_with_one_plan_and_comes_back() {
 
 /// Panel round: a folder that the Sure Plan moves as one item offers to put back all of its
 /// files, not "1 file".
+/// (Backlog 18, deploy 2: a delete takes its rows out of the index at once; here that step fails,
+/// as after a very big delete, so the rows stay until the pass and say where their files are.)
 #[test]
 fn a_folder_binned_as_one_item_counts_its_files_for_put_back() {
+    // The rows stay until the pass, as after a very big delete; and as after any other one,
+    // whose rows go with it.
+    for normal in [false, true] {
+        binned_as_one(normal);
+    }
+}
+
+fn binned_as_one(normal: bool) {
     let place = Place::new();
     for i in 0..4u64 {
         place.put(&format!("Photos/2019/{i}.jpg"), &noise(60 + i, 3000));
         place.put(&format!("Backup/Photos 2019/{i}.jpg"), &noise(60 + i, 3000));
     }
-    let (server, _config) = serve(
+    let (server, _config) = serve_env(
         &place,
         "data",
         "",
         "[safety]\nsnapshots='off'\nowner_name='Sam'\n",
+        &[(
+            "TIDYDRIVE_FAILSTEP",
+            if normal { "none:1" } else { "bin_rows:1+" }.into(),
+        )],
     );
     let owner = server.login();
     server.scan(&owner);
@@ -365,7 +403,12 @@ fn a_folder_binned_as_one_item_counts_its_files_for_put_back() {
     let proof = server
         .get(&format!("/api/tree/{backup}/proof"), &owner)
         .json();
-    assert_eq!(proof["bin"][0]["files"], 4, "{proof}");
+    if normal {
+        assert!(proof["bin"].is_null(), "{proof}");
+        assert_eq!(bin["items"][0]["files"], 4, "{bin}");
+    } else {
+        assert_eq!(proof["bin"][0]["files"], 4, "{proof}");
+    }
 }
 
 /// Every route the server has, read from its own source, so that a new one is never missed.

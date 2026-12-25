@@ -36,7 +36,7 @@ pub use helper::{
     shown_name,
 };
 pub(crate) use scan::{list_into, list_share_into};
-pub use scan::{new_scan, run_scan, stop, unfinished, unfinished_and_shares};
+pub use scan::{new_scan, run_scan, stop, unfinished};
 
 /// Space the Archive keeps free, as for any other copy.
 pub(crate) const KEEP_FREE: i64 = 1 << 30;

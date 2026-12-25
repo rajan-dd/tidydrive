@@ -616,6 +616,32 @@ fn q1_a_keeper_swapped_for_another_file_between_plan_and_run_keeps_the_name() {
     assert!(place.root().join("Other/a.jpg").exists());
 }
 
+/// Ruling CY 2: the other name is what stays, so it must be on the disk for sure.
+#[test]
+fn q1_a_second_name_stays_when_its_other_name_may_not_be_saved() {
+    let (place, config) = setup();
+    unread_second_name(&place);
+    let conn = place.scan(&config);
+    let (engine, _) = engine(&config);
+    let dir = dir_of(&conn, &config, "Other");
+    let plan = engine
+        .plan_folder_into(&conn, &Who::Owner, dir, b"Keep", 30)
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    let top = tidydrive::safe::disk::Folder::open_path(&place.root()).unwrap();
+    let st = top.stat(b"Keep").unwrap();
+    let archive = tidydrive::places::Place::Archive;
+    tidydrive::safe::unsaved::note(&conn, &archive, &top, b"Keep", &st).unwrap();
+    let out = engine
+        .run(&conn, &Who::Owner, &plan.id, &plan.body.button)
+        .unwrap();
+    assert!(
+        out.skipped.iter().any(|s| s.contains("may not be saved")),
+        "{:?}",
+        out.skipped
+    );
+    assert!(place.root().join("Other/a.jpg").exists());
+}
+
 #[test]
 fn q1_a_file_never_read_is_not_checked_against_a_different_file() {
     let (place, config) = setup();

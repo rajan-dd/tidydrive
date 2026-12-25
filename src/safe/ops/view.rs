@@ -128,6 +128,9 @@ impl Engine {
             // of group 2, SHOULD 5).
             "undoOf": job.body.get("undo_of").and_then(serde_json::Value::as_i64),
         });
+        if let Some(n) = job.result.get("unsaved").and_then(Value::as_i64) {
+            out["unsaved"] = json!(n);
+        }
         // A job waiting for its drive says so in its message; it waits for no scan or job
         // (code review round 1 NIT 1).
         let away = job.result.get("away").is_some_and(|a| !a.is_null());

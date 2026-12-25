@@ -1015,3 +1015,111 @@ fn a_folder_of_the_drive_that_cannot_be_read_is_named_and_said() {
         "{not}"
     );
 }
+
+/// Ruling CY 2: a copy that has its name, but whose folder could not be saved on the disk, is not
+/// said to be in the Archive: the drive's file is on the list of files not copied, also when it
+/// is tried again.
+#[test]
+fn a_copy_that_may_not_be_saved_is_not_said_to_be_in_the_archive() {
+    let b = bench(
+        &[("Photos/a.jpg", noise(1, 1000))],
+        &[("x.jpg", noise(2, 5000)), ("y.jpg", noise(3, 5000))],
+        10_000,
+        &[("TIDYDRIVE_FAILSTEP", "drive_copy_rename_sync:1".into())],
+    );
+    let (job, into) = b.copy();
+    let rows: Vec<(Vec<u8>, String)> = b
+        .index()
+        .prepare(
+            "SELECT rel,state FROM drive_files WHERE state NOT IN ('copied','have') ORDER BY rel",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?} {job}");
+    let left = std::fs::read_to_string(into.join("not-copied.csv")).unwrap();
+    assert!(
+        left.contains("may not be saved on the Archive's disk"),
+        "{left}"
+    );
+    let (again, _) = b.copy();
+    assert_eq!(again["copied"], 1, "{again}");
+    assert_eq!(again["skipped"], 1, "{again}");
+}
+
+/// The same after a stop dead right after the naming: nobody knows whether the name was saved, and
+/// a folder saved later would prove nothing. It is named once more, and that must be saved.
+#[test]
+fn a_copy_cut_after_its_naming_is_named_again_before_it_counts() {
+    // `stopped`: a stop of TidyDrive as at an update comes between, before the file's turn.
+    for (fails, picked, stopped) in [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (false, true, false),
+        (true, true, true),
+    ] {
+        let mut b = bench(
+            &[("Photos/a.jpg", noise(1, 1000))],
+            &[("x.jpg", noise(2, 5000)), ("y.jpg", noise(3, 5000))],
+            10_000,
+            &[("TIDYDRIVE_FAILPOINT", "drive_copy_rename_done:1".into())],
+        );
+        // Into a new folder of its own, or into one the person picked, where only the very file
+        // the job was making is ever named again.
+        let id = if picked {
+            let photos = tidydrive::db::dir_at(&b.index(), 1, b"Photos").unwrap();
+            let ask = json!({"part": KEY, "into": {"dir": photos}}).to_string();
+            let plan = b.server.post("/api/drives/plan", &b.owner, &ask);
+            assert_eq!(plan.code, 200, "{}", String::from_utf8_lossy(&plan.body));
+            plan.json()["id"].as_i64().unwrap()
+        } else {
+            b.plan()["id"].as_i64().unwrap()
+        };
+        let body = json!({"id": id}).to_string();
+        assert_eq!(b.server.post("/api/drives/copy", &b.owner, &body).code, 200);
+        let end = Instant::now() + Duration::from_secs(20);
+        while b.server.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < end, "the failpoint was not reached");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if stopped {
+            let mut env = b.mount.to_vec();
+            env.push(("TIDYDRIVE_SLOW", "drive_copy_begins:4000".into()));
+            b.server = launch(&b.path, b.port, &env);
+            up(b.port);
+            std::thread::sleep(Duration::from_millis(1500));
+            let pid = rustix::process::Pid::from_raw(b.server.child.id() as i32).unwrap();
+            rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+            let status = b.server.child.wait().unwrap();
+            assert!(status.success(), "{status}");
+        }
+        let mut env = b.mount.to_vec();
+        let step = if fails { 1 } else { 1000 };
+        env.push((
+            "TIDYDRIVE_FAILSTEP",
+            format!("files_name_again_sync:{step}"),
+        ));
+        b.server = launch(&b.path, b.port, &env);
+        up(b.port);
+        b.owner = b.server.login();
+        let job = wait_copy(&b.server, &b.owner, id);
+        let not = b.index().query_row(
+            "SELECT count(*) FROM drive_files WHERE state NOT IN ('copied','have')",
+            [],
+            |r| r.get::<_, i64>(0),
+        );
+        assert_eq!(
+            not.unwrap(),
+            i64::from(fails),
+            "fails: {fails}, picked: {picked}: {job}"
+        );
+        let copied = 2 - i64::from(fails || picked);
+        assert_eq!(
+            job["copied"], copied,
+            "fails: {fails}, picked: {picked}: {job}"
+        );
+    }
+}

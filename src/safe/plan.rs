@@ -418,9 +418,9 @@ impl Engine {
         match ask {
             Ask::Sure | Ask::Probably => {
                 let sql = if matches!(ask, Ask::Sure) {
-                    "SELECT id FROM groups WHERE hidden=0 AND confidence='sure' ORDER BY id"
+                    "SELECT id FROM shown_groups WHERE hidden=0 AND confidence='sure' ORDER BY id"
                 } else {
-                    "SELECT id FROM groups WHERE hidden=0 AND confidence IN ('sure','probably') ORDER BY id"
+                    "SELECT id FROM shown_groups WHERE hidden=0 AND confidence IN ('sure','probably') ORDER BY id"
                 };
                 let ids: Vec<i64> = conn
                     .prepare(sql)?
@@ -448,12 +448,14 @@ impl Engine {
         let mut groups: Vec<(PlanGroup, Vec<Member>)> = Vec::new();
         for (g, picked) in wanted {
             let row: Option<(String, Vec<u8>, String, i64)> = conn
-                .prepare_cached("SELECT kind,key_hash,confidence,hidden FROM groups WHERE id=?1")?
+                .prepare_cached(
+                    "SELECT kind,key_hash,confidence,hidden FROM shown_groups WHERE id=?1",
+                )?
                 .query_row([g], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
                 .optional()?;
             let Some((kind, key, confidence, hidden)) = row else {
                 return refuse(format!(
-                    "Finding {g} is not in the index any more. Look again after the next scan."
+                    "Finding {g} is not in the list any more. Open the list again."
                 ));
             };
             if hidden != 0 {
@@ -628,6 +630,7 @@ impl Engine {
 
         // Keep at least one copy of everything.
         let mut no_copy: Vec<(i64, String)> = Vec::new();
+        let in_doubt = super::unsaved::folders(conn)?;
         for (g, members) in &mut groups {
             let extra_inodes: HashSet<(i64, i64)> = g
                 .extras
@@ -636,6 +639,7 @@ impl Engine {
                 .map(|t| (t.dev, t.ino))
                 .collect();
             let mut same_file = None;
+            let mut not_saved = None;
             for m in members.iter() {
                 let p = m.thing.path_bytes();
                 if going_set.contains(&p) {
@@ -656,6 +660,9 @@ impl Engine {
                 } else if g.kind == "file" && extra_inodes.contains(&(m.thing.dev, m.thing.ino)) {
                     same_file = Some(p.clone());
                     Some("the same file")
+                } else if super::unsaved::touches(&in_doubt, &p, g.kind == "folder") {
+                    not_saved = Some(p.clone());
+                    Some("it may not be saved on the disk")
                 } else {
                     None
                 };
@@ -665,12 +672,20 @@ impl Engine {
             }
             if g.keepers.is_empty() {
                 let first = lossy(&g.extras[0].path_bytes());
-                let text = match same_file {
-                    Some(other) => format!(
+                let text = match (same_file, not_saved) {
+                    (_, Some(other)) => format!(
+                        "{} may not be saved on the disk, so {first} stays",
+                        if who.may_touch(&other) {
+                            lossy(&other)
+                        } else {
+                            "the copy that stays".to_string()
+                        }
+                    ),
+                    (Some(other), None) => format!(
                         "{first} and {} are two names of the same file, not two copies",
                         name_for(who, &other)
                     ),
-                    None => format!("every copy of {first} would be in the Safe Bin"),
+                    (None, None) => format!("every copy of {first} would be in the Safe Bin"),
                 };
                 no_copy.push((g.group, text));
             }

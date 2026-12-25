@@ -32,6 +32,18 @@ export type Said =
   | { kind: "whole-copy"; at: string }
   | { kind: "viewer"; text: string };
 
+/** The line above the rows of a folder that something outside TidyDrive changed. */
+export function changedHere(check: "" | "differs" | "checking"): string {
+  if (check === "differs") return "This folder was changed outside TidyDrive.";
+  return check === "checking" ? "TidyDrive is checking this folder in the background." : "";
+}
+
+/** The end of a check a person asked for. A file changed minutes ago is read later. */
+export function checkedWords(name: string, unchecked: number): string {
+  if (!unchecked) return `${name} is checked.`;
+  return `TidyDrive looked at ${name}. ${unchecked.toLocaleString("en-GB")} ${unchecked === 1 ? "file is" : "files are"} not checked yet.`;
+}
+
 /** The note on a drive, as before. */
 export function driveWords(name: string, writable: boolean, fileShown: boolean): string {
   const first = writable ? `Changes are allowed on ${name}.` : `TidyDrive only reads ${name || "this drive"}.`;
@@ -54,9 +66,20 @@ export function statusSays(s: StatusIn): Said {
   return { kind: "none" };
 }
 
+/** While the marks do not show yet what the last actions did. */
+export const LATE = "The copy marks are being updated.";
+
+/** Whether to say it: only when it takes longer than two seconds. `since`: when the marks were
+ *  first seen to be behind (0: they are not). */
+export function lateSaid(since: number, now: number): boolean {
+  return since > 0 && now - since >= 2000;
+}
+
 /** The buttons the line can hold: Next: decide…, a copy or merge going on, Undo, Put back, and
  *  Move … to the Safe Bin…. */
 export interface StatusButtons {
+  /** The quiet words about the marks are there. */
+  late?: boolean;
   next: boolean;
   running: boolean;
   undo: boolean;
@@ -66,7 +89,7 @@ export interface StatusButtons {
 
 /** True when the line has nothing to say and no button: then it takes no room and no border. */
 export function statusIdle(said: Said, b: StatusButtons): boolean {
-  return said.kind === "none" && !b.next && !b.running && !b.undo && !b.putBack && !b.target;
+  return said.kind === "none" && !b.late && !b.next && !b.running && !b.undo && !b.putBack && !b.target;
 }
 
 /** Two panels: the Hide Safe Bin folders note before the sentence about the two sides, never

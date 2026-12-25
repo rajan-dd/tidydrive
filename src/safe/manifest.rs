@@ -140,6 +140,12 @@ pub enum Line {
         at: i64,
         ino: i64,
         purge_after: Option<i64>,
+        /// A file's change time in the Safe Bin just after its move, when all five facts were
+        /// the same from before its fingerprint was read until the move (ruling CX 7). The run
+        /// itself takes it to the index (`reindex::went`); read back from here it proves nothing,
+        /// as others can write in the tree. Older programs ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ctime: Option<i64>,
     },
     NotMoved {
         n: u32,
@@ -217,9 +223,13 @@ pub struct ItemState {
     pub state: State,
     pub moved_at: Option<i64>,
     pub bin_ino: Option<i64>,
+    pub bin_ctime: Option<i64>,
     pub purge_after: Option<i64>,
     pub announced_at: Option<i64>,
     pub put_back_at: Option<i64>,
+    /// Where its last put back was begun to, following the folders renamed since. A rename from
+    /// before that can lead it astray, so `put_back_to` itself is looked at too.
+    pub putting_to: Option<Vec<u8>>,
     pub put_back_to: Option<String>,
     pub purged_at: Option<i64>,
     pub held: Option<String>,
@@ -276,6 +286,11 @@ impl Batch {
                     && let Some(n) = rename_path(&t, &from, &to)
                 {
                     s.item.twins_at = Some(hex::encode(n));
+                }
+                if let Some(t) = &s.putting_to
+                    && let Some(n) = rename_path(t, &from, &to)
+                {
+                    s.putting_to = Some(n);
                 }
             }
         }
@@ -339,9 +354,11 @@ impl Batch {
                         state: State::Planned,
                         moved_at: None,
                         bin_ino: None,
+                        bin_ctime: None,
                         purge_after: None,
                         announced_at: None,
                         put_back_at: None,
+                        putting_to: None,
                         put_back_to: None,
                         purged_at: None,
                         held: None,
@@ -360,10 +377,12 @@ impl Batch {
                 at,
                 ino,
                 purge_after,
+                ctime,
             } => self.with(*n, |s| {
                 s.state = State::Moved;
                 s.moved_at = Some(*at);
                 s.bin_ino = Some(*ino);
+                s.bin_ctime = *ctime;
                 s.purge_after = *purge_after;
             }),
             Line::NotMoved { n, why, .. } => self.with(*n, |s| {
@@ -371,6 +390,7 @@ impl Batch {
                 s.not_moved_why = Some(why.clone());
             }),
             Line::PuttingBack { n, to, .. } => self.with(*n, |s| {
+                s.putting_to = hex::decode(to).ok();
                 s.state = State::PuttingBack;
                 s.put_back_to = Some(to.clone());
             }),
@@ -483,6 +503,7 @@ mod tests {
                 at: 6,
                 ino: 9,
                 purge_after: Some(100),
+                ctime: None,
             },
         ] {
             text.extend(encode(&line));

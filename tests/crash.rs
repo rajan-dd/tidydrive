@@ -251,7 +251,13 @@ fn cr03_put_back_and_purge_stopped_half_way() {
     }
     all_back(&s);
     tree_check(&s.place, &before, &[]);
-    // Purge: clean up again with 30 days, move the clock, stop while removing.
+    // Purge: clean up again with 30 days, move the clock, stop while removing. The findings are
+    // new ones since the put back (backlog 18, deploy 2), as many as before; what a stop left
+    // out of the index comes with the next scan.
+    let n = m.split(',').count();
+    s.place.scan(&s.config);
+    let m = members(&s);
+    assert_eq!(m.split(',').count(), n, "every finding is there again");
     let b = button(&s, &m);
     assert!(
         tidy(&s, &["clean-up", "members", &m, "--confirm", &b], None)

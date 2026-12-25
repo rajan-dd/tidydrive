@@ -78,7 +78,7 @@ fn cross_copies(
     )?;
     let rows: Vec<(i64, i64, i64)> = conn
         .prepare(
-            "SELECT m.group_id,f.dir_id,f.size FROM group_members m JOIN groups g ON g.id=m.group_id AND g.kind='file'
+            "SELECT m.group_id,f.dir_id,f.size FROM group_members m JOIN shown_groups g ON g.id=m.group_id AND g.kind='file'
                JOIN files f ON f.id=m.item_id WHERE +f.status='ok' AND f.generation>=?1 AND f.size>0",
         )?
         .query_map([done], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?

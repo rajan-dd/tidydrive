@@ -69,31 +69,10 @@ impl Worker {
         if let Err(e) = crate::drive_copy::clean_left_parts(&conn, &engine) {
             tracing::warn!("the part-files of copies were not looked at: {e}");
         }
-        let ((scans, copies), ended) = crate::drives::unfinished_and_shares(&conn)?;
-        // A share copy cut by the restart is never resumed: its History line ends here, and
-        // no share read is stuck in a new program (code round 1, SHOULD 5).
-        for (id, who) in ended {
-            // The line names its share, as the program-stop line does (code round 2, NIT R2-1).
-            let detail = match conn
-                .query_row("SELECT drive FROM drive_copies WHERE id=?1", [id], |r| {
-                    r.get::<_, String>(0)
-                })
-                .ok()
-                .as_deref()
-                .and_then(|d| d.strip_prefix("share:"))
-            {
-                Some(key) => serde_json::json!({"copy": id, "share": key}),
-                None => serde_json::json!({"copy": id}),
-            };
-            let _ = engine.log(
-                Some(&conn),
-                &who,
-                "drive",
-                "",
-                "Copy to Archive stopped: TidyDrive restarted. The files copied and checked so far stay in the Archive.",
-                detail,
-            );
-        }
+        // A share copy cut by the restart is never resumed: it ends here with its History line,
+        // and no share read is stuck in a new program (code round 1, SHOULD 5).
+        crate::drive_copy::ended_at_start(&conn, &engine)?;
+        let (scans, copies) = crate::drives::unfinished(&conn)?;
         db::set_setting(&conn, "shares_stuck", "0")?;
         for id in scans {
             sender.send(Job::DriveScan(id))?;

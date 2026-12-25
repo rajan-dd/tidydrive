@@ -229,7 +229,9 @@ pub(super) fn write_list(parts: &Parts, dir: &Folder, name: &str, text: &str) ->
         final_name = with_number(name.as_bytes(), k);
         k += 1;
     }
-    part.name_as(dir, dir, &final_name, "drive_list_rename")
+    // The lists say what became of the files; no original rests on one.
+    let _ = part
+        .name_as(dir, dir, &final_name, "drive_list_rename")
         .map_err(|e| {
             parts.drop(dir, &part);
             anyhow!("{e}")

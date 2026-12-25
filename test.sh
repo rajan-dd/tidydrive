@@ -45,7 +45,7 @@ say "tests"; cargo test --locked --features testing
 # re-probe test runs in both passes; its hook fails only the probe made again after an error.)
 say "drive tests without a unique mount id"; TIDYDRIVE_NO_MOUNT_ID=1 cargo test --locked --features testing --test drive_jobs --test drive_bin --test drive_change -- --skip the_mount_check_is_picked_at_run_time_and_shown
 say "a release build has no test clock and no failpoints"
-if grep -qa 'TIDYDRIVE_FAILPOINT\|TIDYDRIVE_FAKE_NOW_FILE\|TIDYDRIVE_FAKE_FREE\|TIDYDRIVE_FAKE_MOUNT\|TIDYDRIVE_TEST_ABORT\|TIDYDRIVE_NO_CLONE\|TIDYDRIVE_FAILSTEP\|TIDYDRIVE_SLOW\|TIDYDRIVE_UPLOAD_STALL_MS\|TIDYDRIVE_ZIP_MOST\|TIDYDRIVE_NO_MOUNT_ID\|TIDYDRIVE_FAKE_SIZE\|TIDYDRIVE_SHARE\|failpoint ' target/release/tidydrive; then echo "PROBLEM: test hooks in the release build"; exit 1; fi
+if grep -qa 'TIDYDRIVE_FAILPOINT\|TIDYDRIVE_FAKE_NOW_FILE\|TIDYDRIVE_FAKE_FREE\|TIDYDRIVE_FAKE_MOUNT\|TIDYDRIVE_TEST_ABORT\|TIDYDRIVE_NO_CLONE\|TIDYDRIVE_FAILSTEP\|TIDYDRIVE_BLOCK\|TIDYDRIVE_POWER_COPY\|TIDYDRIVE_SLOW\|TIDYDRIVE_UPLOAD_STALL_MS\|TIDYDRIVE_ZIP_MOST\|TIDYDRIVE_NO_MOUNT_ID\|TIDYDRIVE_FAKE_SIZE\|TIDYDRIVE_SHARE\|failpoint ' target/release/tidydrive; then echo "PROBLEM: test hooks in the release build"; exit 1; fi
 echo "release build: ok"
 say "snapshot helper"; sh scripts/test-snapshot-helper.sh deploy/tidydrive-snap
 say "read-only mount"; scripts/test-ro-mount.sh target/release/examples/plant target/release/tidydrive

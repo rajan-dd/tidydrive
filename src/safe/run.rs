@@ -373,6 +373,13 @@ impl Engine {
             );
         }
 
+        // A delete asks for no kept copy; a clean-up does.
+        if body.ask != plan::THINGS
+            && let Err(e) = self.settle_put_backs(&root, &bin, Some(conn))
+        {
+            return not_begun(e);
+        }
+
         // The batch and its manifest, on the disk before the first rename.
         let id = manifest::batch_name(self.now());
         let made = bin
@@ -541,7 +548,7 @@ impl Engine {
             let keeper = if body.only_copy || (g.group == 0 && !names_group) {
                 None
             } else if names_group {
-                match other_name_in(&root, g, &taken, &in_bin) {
+                match other_name_in(Some(conn), &root, g, &taken, &in_bin) {
                     Ok(k) => Some(k),
                     Err(why) => {
                         let first = lossy(&g.extras[0].path_bytes());
@@ -558,7 +565,7 @@ impl Engine {
                     }
                 }
             } else {
-                match self.check_keepers(&root, g, &mut keeper_cache) {
+                match self.check_keepers(conn, &root, g, &mut keeper_cache) {
                     Ok(k) => Some(k),
                     Err(why) => {
                         let first = lossy(&g.extras[0].path_bytes());
@@ -923,6 +930,7 @@ impl Engine {
         }
         mirror::write(conn, &bd.batch)?;
         super::failpoint::hit("db_commit");
+        self.went_to_bin(conn, root_id, &root, &bd.batch);
         if let Some(w) = watch.as_mut() {
             w.progress(conn, &out, true)?;
         }
@@ -1069,6 +1077,50 @@ impl Engine {
         Ok(out)
     }
 
+    /// What a run moved is out of the index at once, and the marks of what stays are right: a
+    /// person's own delete needs no pass for that. More files than one write takes are left to
+    /// the pass, which takes them out in small writes. A failure changes nothing: the folders
+    /// are on the pass's list since before the first move.
+    fn went_to_bin(&self, conn: &Connection, root_id: i64, root: &Folder, batch: &manifest::Batch) {
+        let moved: Vec<&Item> = (batch.items.values())
+            .filter(|s| s.state == manifest::State::Moved)
+            .map(|s| &s.item)
+            .collect();
+        if moved.is_empty() {
+            return;
+        }
+        let files: i64 = moved.iter().map(|i| i.files.max(1)).sum();
+        let at_once = super::failpoint::block(crate::scan::part::AT_ONCE as usize) as i64;
+        if files <= at_once {
+            let went: Vec<super::reindex::Went> = (batch.items.values())
+                .filter(|s| s.state == manifest::State::Moved)
+                .map(|s| super::reindex::Went {
+                    path: s.item.path_bytes(),
+                    hash: hex::decode(&s.item.hash).unwrap_or_default(),
+                    ctime: s.bin_ctime,
+                })
+                // Something new can have the name already; the pass sees what it is.
+                .filter(|w| matches!(verify::find(root, &w.path), Err(Errno::NOENT)))
+                .collect();
+            let done = if super::failpoint::fails("bin_rows") {
+                Err(anyhow::anyhow!("a test made it fail"))
+            } else {
+                super::reindex::went(conn, &self.config, root_id, &went)
+            };
+            if let Err(e) = done {
+                // The rows stay, and the pages say "in the Safe Bin" on them, until the pass.
+                tracing::warn!(problem = %format!("{e:#}"), "what went to the Safe Bin is taken out of the index by the pass");
+                self.changed_now();
+                return;
+            }
+        } else {
+            self.changed_now();
+            self.settle_soon();
+            return;
+        }
+        self.marks_now(conn);
+    }
+
     /// Announce, move, record: the one way a thing goes into the Safe Bin, after every check
     /// on it was made. A stop between any two steps is finished at the next start.
     pub(super) fn move_in(
@@ -1093,6 +1145,10 @@ impl Engine {
         }
         super::failpoint::hit("journal_write");
         let key = n.to_string().into_bytes();
+        // Looked at before its fingerprint was read, and again now: still the same five facts.
+        let as_read = found.stat.kind == Kind::File
+            && (found.parent.stat(&found.name))
+                .is_ok_and(|st| st.five_facts() == found.stat.five_facts());
         if let Err(e) = disk::rename_new(&found.parent, &found.name, items, &key, "rename") {
             let why = match e {
                 Errno::NOSPC | Errno::DQUOT => "the disk is full".to_string(),
@@ -1105,7 +1161,7 @@ impl Engine {
             };
             // Was it moved after all (the error came after the rename)?
             if items.stat(&key).is_ok_and(|st| st.ino == found.stat.ino) {
-                self.record_moved(bd, n, found.stat.ino, retention_days)?;
+                self.record_moved(bd, n, found.stat.ino, None, retention_days)?;
             } else {
                 bd.add(Line::NotMoved {
                     n,
@@ -1118,6 +1174,9 @@ impl Engine {
         }
         super::failpoint::hit("after_rename");
         let now_in_bin = items.stat(&key);
+        let ctime = (now_in_bin.as_ref().ok())
+            .filter(|st| as_read && st.same_thing(&found.stat))
+            .map(|st| st.ctime_ns);
         if !now_in_bin.is_ok_and(|st| st.ino == found.stat.ino) {
             // Something was swapped in at the last moment: it goes straight back.
             match disk::rename_new(items, &key, &found.parent, &found.name, "rename") {
@@ -1131,6 +1190,7 @@ impl Engine {
                         bd,
                         n,
                         now_in_bin.map(|s| s.ino).unwrap_or(0),
+                        None,
                         retention_days,
                     )?;
                     self.hold(
@@ -1142,7 +1202,7 @@ impl Engine {
             }
             return Ok(MoveIn::Stays("it was replaced at the last moment".into()));
         }
-        if let Err(e) = self.record_moved(bd, n, found.stat.ino, retention_days) {
+        if let Err(e) = self.record_moved(bd, n, found.stat.ino, ctime, retention_days) {
             // On the disk it is in the bin; the next start records it from the disk.
             return Ok(MoveIn::Stopped(format!(
                 "the manifest could not be written ({e})"
@@ -1152,7 +1212,14 @@ impl Engine {
         Ok(MoveIn::Moved)
     }
 
-    fn record_moved(&self, bd: &mut BatchDir, n: u32, ino: i64, retention_days: i64) -> Result<()> {
+    fn record_moved(
+        &self,
+        bd: &mut BatchDir,
+        n: u32,
+        ino: i64,
+        ctime: Option<i64>,
+        retention_days: i64,
+    ) -> Result<()> {
         let at = self.now();
         let days = if bd.batch.items.get(&n).is_some_and(|s| s.item.only_copy) {
             manifest::NEVER
@@ -1164,6 +1231,7 @@ impl Engine {
             at,
             ino,
             purge_after: purge_date(at, days),
+            ctime,
         })
     }
     /// Why a file with more than one name may not go: one of its names is neither in this
@@ -1210,11 +1278,13 @@ pub fn other_name_of(
     in_bin: &std::collections::HashSet<Vec<u8>>,
 ) -> Result<Kept, String> {
     let taken: std::collections::HashSet<Vec<u8>> = taken.iter().cloned().collect();
-    other_name_in(root, g, &taken, in_bin)
+    other_name_in(None, root, g, &taken, in_bin)
 }
 
-/// `other_name_of`, with what the run takes as a set (each keeper is one walk up its names).
+/// `other_name_of`, with what the run takes as a set (each keeper is one walk up its names), and
+/// the index of a run (`conn`), which knows the names that may not be saved.
 pub(crate) fn other_name_in(
+    conn: Option<&Connection>,
     root: &Folder,
     g: &PlanGroup,
     taken: &std::collections::HashSet<Vec<u8>>,
@@ -1242,6 +1312,16 @@ pub(crate) fn other_name_in(
         };
         if found.stat.kind != Kind::File || (found.stat.dev, found.stat.ino) != want {
             last = "its other name is not the same file any more".into();
+            continue;
+        }
+        let this = verify::Content {
+            inodes: [want].into(),
+            ..Default::default()
+        };
+        if conn.is_some()
+            && let Err(why) = super::unsaved::may_keep(conn, root, &path, false, &this)
+        {
+            last = format!("its other name {why}");
             continue;
         }
         return Ok(Kept {

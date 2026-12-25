@@ -17,6 +17,8 @@ export interface Progress {
   incomplete: boolean;
   /** The pass over the folders own actions changed runs now. */
   checking?: boolean;
+  /** The marks do not show yet what the last actions did. */
+  late?: boolean;
   /** The time of the nightly whole scan, "03:00"; null when it is off. */
   nightly?: string | null;
   /** The time it goes back to when it is switched on again. */
@@ -711,6 +713,8 @@ export interface FileJob {
   doneFiles: number;
   doneBytes: number;
   skipped: number;
+  /** Files that have their name but may not be saved on the disk (its folder gave an error). */
+  unsaved?: number;
   message: string;
   waitingFor?: string;
   seq: number | null;
@@ -725,7 +729,7 @@ export interface FileJob {
 
 export interface JobLists {
   copied: { from: string; to: string; size: number; hash: string }[];
-  skipped: { from: string; to: string; size: number; result: "there" | "left"; why: string }[];
+  skipped: { from: string; to: string; size: number; result: "there" | "left" | "unsaved"; why: string }[];
   /** The page: where it starts, how many lines of each the server used (at most 5000), and the
    *  full lengths of both lists. */
   offset: number;
@@ -763,7 +767,7 @@ async function answer<T>(response: Response): Promise<T> {
     throw new Error("Please log in.");
   }
   const body = await response.json().catch(() => null);
-  if (!response.ok) throw new Error(body?.error ?? "The server did not answer properly.");
+  if (!response.ok) throw Object.assign(new Error(body?.error ?? "The server did not answer properly."), { status: response.status });
   return body as T;
 }
 
@@ -796,6 +800,11 @@ async function reach(path: string, how?: RequestInit): Promise<Response> {
     window.dispatchEvent(new CustomEvent("td:reached", { detail: false }));
     throw new Error("The server did not answer. Nothing was changed.");
   }
+}
+
+/** The server answered, and what was asked for is not there (any more). */
+export function notThere(e: unknown): boolean {
+  return e instanceof Error && (e as Error & { status?: number }).status === 404;
 }
 
 export function problemText(e: unknown): string {
@@ -887,6 +896,10 @@ export interface TreeRows {
   pages: number;
   onlyHere: number;
   copiesHere: number;
+  /** The folder on the disk is not as the list has it ("differs"), or that is being checked. */
+  check?: "" | "differs" | "checking";
+  /** The folder waits for the background check. */
+  waits?: boolean;
 }
 
 export interface Proof {

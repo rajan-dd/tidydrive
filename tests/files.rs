@@ -142,9 +142,10 @@ fn a_new_folder_and_a_new_file_are_made_once_and_the_index_has_them_at_once() {
         &before,
         &[b"Photos/Day 1", b"Photos/Day 1/notes.txt"],
     );
-    // On the screen at once: rows with no scan, the new file "not checked yet".
+    // On the screen at once: rows with no scan, and the new file is checked (an empty file has
+    // nothing to read; backlog 18, deploy 2, Part D).
     assert!(w.row("Photos/Day 1").unwrap().folder);
-    assert_eq!(w.row("Photos/Day 1/notes.txt").unwrap().status, "added");
+    assert_eq!(w.row("Photos/Day 1/notes.txt").unwrap().status, "ok");
     // History lines of their own kind, with Undo offered.
     let line = history::one(&w.conn, seq).unwrap().unwrap();
     assert_eq!(line.kind, "made");

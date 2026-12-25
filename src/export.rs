@@ -115,7 +115,7 @@ fn export(conn: &Connection, config: &Config, gate: &Gate, job: i64) -> Result<(
     let tree = Tree::open(&config.root.path)
         .map_err(|e| anyhow::anyhow!("cannot open the root folder ({e}); is it mounted?"))?;
     let total: i64 = conn.query_row(
-        "SELECT coalesce(sum(unit_size*members),0) FROM groups WHERE kind='file' AND hidden=0",
+        "SELECT coalesce(sum(unit_size*members),0) FROM shown_groups WHERE kind='file' AND hidden=0",
         [],
         |r| r.get(0),
     )?;
@@ -131,7 +131,7 @@ fn export(conn: &Connection, config: &Config, gate: &Gate, job: i64) -> Result<(
         gate,
         job,
         generation,
-        plan: Plan::new(conn, &config.root, root, generation, None)?,
+        plan: Plan::new(conn, &config.root, root, generation, None, false)?,
         read: HashMap::new(),
         folders: HashMap::new(),
         dropped: 0,
@@ -269,7 +269,7 @@ impl Check<'_> {
         let conn = self.conn;
         let groups: Vec<(i64, Vec<u8>, i64, i64)> = conn
             .prepare(
-                "SELECT id,key_hash,unit_size,file_count FROM groups WHERE kind='folder' AND nested=0 AND hidden=0
+                "SELECT id,key_hash,unit_size,file_count FROM shown_groups WHERE kind='folder' AND nested=0 AND hidden=0
                   ORDER BY unit_size DESC, file_count DESC, key_hash",
             )?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
@@ -349,7 +349,7 @@ impl Check<'_> {
         let conn = self.conn;
         let groups: Vec<(i64, Vec<u8>, i64)> = conn
             .prepare(
-                "SELECT id,key_hash,unit_size FROM groups WHERE kind='file' AND hidden=0
+                "SELECT id,key_hash,unit_size FROM shown_groups WHERE kind='file' AND hidden=0
                   ORDER BY reclaimable DESC, key_hash",
             )?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?

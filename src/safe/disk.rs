@@ -286,6 +286,12 @@ pub fn rename_new(
     step: &str,
 ) -> Result<(), Errno> {
     failpoint::hit(step);
+    // A test build can play the disk failing before the rename is done
+    // (TIDYDRIVE_FAILSTEP=<step>_not:n).
+    #[cfg(feature = "testing")]
+    if failpoint::fails(&format!("{step}_not")) {
+        return Err(Errno::IO);
+    }
     rustix::fs::renameat_with(
         &from_dir.fd,
         &*c_name(from)?,
@@ -306,11 +312,19 @@ pub fn rename_new(
     Ok(())
 }
 
-/// `rename_new` for a thing known by its device and inode (`want`). When the rename answers an
-/// error but was done after all (a folder sync failed after it), the thing is at `to` and not
-/// at `from` any more: that is the rename done, and Ok, so what was done is never written down
-/// as not done (safety review of group 2, SHOULD 3(a); planning AX). EXIST is never a rename
-/// done: nothing was renamed, whatever holds the name.
+/// How a thing got its new name.
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Renamed {
+    /// The name is on the disk.
+    Saved,
+    /// The name is seen, but its folder could not be saved: it may be gone after a power cut or
+    /// an unplug. Never a reason to let an original go (ruling CY 2, `unsaved`).
+    Unsaved,
+}
+
+/// `rename_new` for a thing known by its device and inode (`want`), for a caller who does not
+/// ask whether the name was saved: the thing itself was renamed, so nothing else rests on it.
 pub fn rename_new_known(
     from_dir: &Folder,
     from: &[u8],
@@ -319,13 +333,29 @@ pub fn rename_new_known(
     step: &str,
     want: (i64, i64),
 ) -> Result<(), Errno> {
+    rename_new_told(from_dir, from, to_dir, to, step, want).map(|_| ())
+}
+
+/// `rename_new` for a thing known by its device and inode (`want`), and whether it was saved. When the rename answers an
+/// error but was done after all (a folder sync failed after it), the thing is at `to` and not
+/// at `from` any more: that is the rename done, and Ok, so what was done is never written down
+/// as not done (safety review of group 2, SHOULD 3(a); planning AX). EXIST is never a rename
+/// done: nothing was renamed, whatever holds the name.
+pub fn rename_new_told(
+    from_dir: &Folder,
+    from: &[u8],
+    to_dir: &Folder,
+    to: &[u8],
+    step: &str,
+    want: (i64, i64),
+) -> Result<Renamed, Errno> {
     match rename_new(from_dir, from, to_dir, to, step) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(Renamed::Saved),
         Err(Errno::EXIST) => Err(Errno::EXIST),
         Err(e) => {
             if to_dir.holds(to, want) && !from_dir.holds(from, want) {
                 tracing::warn!(problem = %e, step, "a rename was done, but a folder sync after it failed");
-                Ok(())
+                Ok(Renamed::Unsaved)
             } else {
                 Err(e)
             }
@@ -588,6 +618,13 @@ fn copy_written(
 
 /// BLAKE3 of a whole open file, and whether it stayed the same file while it was read.
 pub fn hash_open(fd: &OwnedFd) -> Result<(Vec<u8>, Stat), Errno> {
+    let (hash, _, after) = hash_between(fd)?;
+    Ok((hash, after))
+}
+
+/// `hash_open`, with the file's facts from before the read too: only when all five are the same
+/// after it can nobody have written into the file meanwhile and put its time back.
+pub fn hash_between(fd: &OwnedFd) -> Result<(Vec<u8>, Stat, Stat), Errno> {
     let before = stat_of(&rustix::fs::fstat(fd)?);
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; 1024 * 1024];
@@ -608,7 +645,47 @@ pub fn hash_open(fd: &OwnedFd) -> Result<(Vec<u8>, Stat), Errno> {
     if after.size != before.size || after.mtime_ns != before.mtime_ns || at as i64 != after.size {
         return Err(Errno::AGAIN);
     }
-    Ok((hasher.finalize().as_bytes().to_vec(), after))
+    Ok((hasher.finalize().as_bytes().to_vec(), before, after))
+}
+
+/// Nobody writes into a file while this is held, as far as the kernel can say it: a read lease,
+/// which whoever opens the file to write breaks (they wait until it is let go of, so it is held
+/// for moments only). It closes the instant between a file's naming, which changes its change
+/// time itself, and the look at that time.
+pub struct Unwritten {
+    fd: OwnedFd,
+    /// The kernel gave the lease; some file systems have none.
+    leased: bool,
+}
+
+impl Unwritten {
+    /// None when somebody has the file open to write already.
+    pub fn hold(fd: OwnedFd) -> Option<Unwritten> {
+        use std::os::fd::AsRawFd;
+        ignore_lease_breaks();
+        // SAFETY: a plain fcntl call on a descriptor we own; no memory is passed.
+        let got = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) };
+        let no = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if got != 0 && matches!(Errno::from_raw_os_error(no), Errno::AGAIN | Errno::BUSY) {
+            return None;
+        }
+        Some(Unwritten {
+            fd,
+            leased: got == 0,
+        })
+    }
+
+    pub fn fd(&self) -> &OwnedFd {
+        &self.fd
+    }
+
+    /// Whether nobody asked to write into it since.
+    pub fn still(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        // SAFETY: as above.
+        !self.leased
+            || unsafe { libc::fcntl(self.fd.as_raw_fd(), libc::F_GETLEASE) } == libc::F_RDLCK
+    }
 }
 
 /// Whether anybody has the file open for writing, asked of the kernel with a read lease,
@@ -967,6 +1044,10 @@ pub fn make_new_folder(dir: &Folder, name: &[u8], mode: u32) -> Result<(), Errno
     }
     failpoint::hit("make_new_folder");
     rustix::fs::mkdirat(&dir.fd, &*c_name(name)?, Mode::from_raw_mode(mode & 0o777))?;
+    // A test build can play the folder sync failing after it was made.
+    if failpoint::fails("make_new_folder_sync") {
+        return Err(Errno::IO);
+    }
     dir.sync()
 }
 

@@ -47,7 +47,9 @@ fn status_words(status: &str) -> &'static str {
     match status {
         "fresh" => "it changed minutes before the scan",
         "added" => "it was added after the last scan",
+        "off" => "TidyDrive looks at its copies now",
         "changed" => "it changed while it was read",
+        "unsaved" => "it may not be saved on the disk: check the disk",
         "no_permission" => "no permission to read it",
         "gone" => "the last scan did not find it any more",
         _ => "it could not be read",
@@ -132,7 +134,7 @@ impl View<'_> {
                 AND NOT EXISTS(SELECT 1 FROM b CROSS JOIN files f ON f.dir_id=b.id
                             WHERE f.generation>=?2 AND f.status<>'gone' AND f.size>0
                               AND (f.status<>'ok' OR f.generation>?2 OR EXISTS(
-                                SELECT 1 FROM group_members m JOIN groups g ON g.id=m.group_id
+                                SELECT 1 FROM group_members m JOIN shown_groups g ON g.id=m.group_id
                                  WHERE m.item_id=f.id AND g.kind='file')))",
             )?
             .query_row([dir, done], |r| r.get(0))?)
@@ -212,7 +214,7 @@ impl View<'_> {
         let files: Vec<File> = self
             .conn
             .prepare(
-                "SELECT id,name,size,mtime_ns,status,generation FROM files
+                "SELECT id,name,size,mtime_ns,status,generation FROM shown_files
                   WHERE dir_id=?1 AND generation>=?2 AND status<>'gone' ORDER BY lower(CAST(name AS TEXT)),id",
             )?
             .query_map([dir, done], |r| {
@@ -257,7 +259,7 @@ impl View<'_> {
             let found: Option<String> = self
                 .conn
                 .prepare_cached(
-                    "SELECT g.confidence FROM group_members m JOIN groups g ON g.id=m.group_id
+                    "SELECT g.confidence FROM group_members m JOIN shown_groups g ON g.id=m.group_id
                       WHERE m.item_id=?1 AND g.kind='folder' AND g.nested=0 AND m.role='extra'",
                 )?
                 .query_row([id], |r| r.get(0))
@@ -278,7 +280,7 @@ impl View<'_> {
         above: Option<&str>,
     ) -> Result<(Badge, bool, String)> {
         let (reason, confidence): (String, String) = self.conn.query_row(
-            "SELECT keeper_reason,confidence FROM groups WHERE id=?1",
+            "SELECT keeper_reason,confidence FROM shown_groups WHERE id=?1",
             [group],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -389,7 +391,7 @@ impl View<'_> {
         let group: Option<(i64, bool)> = self
             .conn
             .prepare_cached(
-                "SELECT g.id,g.hidden FROM group_members m JOIN groups g ON g.id=m.group_id
+                "SELECT g.id,g.hidden FROM group_members m JOIN shown_groups g ON g.id=m.group_id
                   WHERE m.item_id=?1 AND g.kind='folder' AND g.nested=0 AND g.rule<>'by-file'",
             )?
             .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -418,7 +420,7 @@ impl View<'_> {
                     "WITH RECURSIVE b(id) AS (SELECT ?1 UNION ALL SELECT d.id FROM dirs d JOIN b ON d.parent_id=b.id)
                      SELECT coalesce(sum(m.role IN ('extra','in_extra')),0),coalesce(sum(m.role='check'),0)
                        FROM b CROSS JOIN files f ON f.dir_id=b.id CROSS JOIN group_members m ON m.item_id=f.id
-                       CROSS JOIN groups g ON g.id=m.group_id WHERE g.kind='file' AND g.hidden=0",
+                       CROSS JOIN shown_groups g ON g.id=m.group_id WHERE g.kind='file' AND g.hidden=0",
                     [id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
@@ -439,7 +441,7 @@ impl View<'_> {
         let group: Option<(i64, bool)> = self
             .conn
             .prepare_cached(
-                "SELECT g.id,g.hidden FROM group_members m JOIN groups g ON g.id=m.group_id
+                "SELECT g.id,g.hidden FROM group_members m JOIN shown_groups g ON g.id=m.group_id
                   WHERE m.item_id=?1 AND g.kind='file'",
             )?
             .query_row([f.id], |r| Ok((r.get(0)?, r.get(1)?)))

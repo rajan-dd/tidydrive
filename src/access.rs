@@ -109,6 +109,13 @@ impl Seen {
     pub fn inside(&self, path: &[u8]) -> bool {
         self.scope.holds(path, Top::Everything)
     }
+    /// "Check this folder": a folder they are shown whole, not only on the way to one. A viewer
+    /// looks and starts nothing.
+    pub(crate) fn may_ask_check(&self, path: &[u8]) -> bool {
+        self.inside(path)
+            && !self.hidden_for_me(path)
+            && !matches!(self.access, Access::Viewer { .. })
+    }
     pub(crate) fn in_shared(&self, path: &[u8]) -> bool {
         in_folders(self.shared.iter().map(Vec::as_slice), path, Top::Everything)
     }

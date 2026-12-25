@@ -780,6 +780,43 @@ fn cut_put_back_and_delete_now_are_finished_at_the_next_mount() {
     }
 }
 
+/// Ruling CY 2: a put back on a drive stopped dead right after its rename. Its name is written once
+/// more, and when that cannot be saved, it is written down before the books say "put back".
+#[test]
+fn a_put_back_cut_after_its_rename_is_named_again() {
+    for fails in [true, false] {
+        let point = ("TIDYDRIVE_FAILPOINT", "drive_put_back_done:1".to_string());
+        let mut b = bench(&[point], |d| put_on(d, "Cam/a.jpg", b"aaaa"));
+        b.delete(&["Cam/a.jpg"]);
+        let a = row_of(&b, "Cam/a.jpg");
+        let ask = json!({"batch": a["batch"], "n": a["n"], "place": PLACE});
+        let s = post_and_leave(&b, "/api/safebin/put-back", &ask);
+        let step = if fails { 1 } else { 1000 };
+        b.env.retain(|(k, _)| *k != "TIDYDRIVE_FAILPOINT");
+        b.env
+            .push(("TIDYDRIVE_FAILSTEP", format!("put_back_again_sync:{step}")));
+        b.restart_after_crash();
+        drop(s);
+        let ask = json!({"action": "new_folder", "to": on_drive(""), "name": hex_of(b"Trip")});
+        let r = b.server.post("/api/files/plan", &b.owner, &ask.to_string());
+        let plan = r.json();
+        let run = json!({"id": plan["id"], "confirm": plan["button"]}).to_string();
+        let r = b.server.post("/api/files/run", &b.owner, &run);
+        assert_eq!(r.code, 200, "{}", text(&r));
+        assert_eq!(std::fs::read(b.drive.join("Cam/a.jpg")).unwrap(), b"aaaa");
+        assert_eq!(row_of(&b, "Cam/a.jpg"), Value::Null, "not in the bin");
+        let conn = tidydrive::db::open(&b.place.dir.path().join("data/tidydrive.db")).unwrap();
+        let noted: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM unsaved WHERE path=CAST('Cam/a.jpg' AS BLOB)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(noted, i64::from(fails), "fails: {fails}");
+    }
+}
+
 /// Planning P5-2 (T8 part 6): a delete on a drive cut short writes its "moved part of it" History
 /// line first, then ends its row. The program stopped dead between the two and started again:
 /// the job ends stopped with exactly one such line, and what went can be put back.

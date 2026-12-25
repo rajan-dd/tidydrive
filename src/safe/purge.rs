@@ -1,10 +1,12 @@
 //! Removing for good: what is due, and "Delete now" by the owner. The kept copy is read again
-//! before anything goes, so this works from the manifests, without the index.
+//! before anything goes, so this works from the manifests; the index is asked only whether the
+//! kept copy may not be saved (`unsaved`), and when it cannot be asked nothing goes.
 
 use super::back::{BatchDir, all_batches, holds_nothing};
 use super::disk::{self, Folder, Kind};
 use super::manifest::{ItemState, Line, State};
 use super::spot::{Place, Spot};
+use super::unsaved::NotKept;
 use super::verify::{self, DAY, Look};
 use super::{Engine, Lock, Refusal, Who, count, date_words, lossy, mirror, refuse, size_words};
 use anyhow::{Result, anyhow};
@@ -33,6 +35,12 @@ impl Engine {
         };
         let now = self.now();
         let mut announced: Vec<(String, i64, i64)> = Vec::new();
+        // All of them are settled before anything is removed: what one batch was putting back can
+        // be the kept copy of an item in another.
+        self.settle_put_backs(&root, &bin, conn.as_ref())?;
+        // Nothing goes for good without the index being asked. That says nothing about an item, so
+        // none is held for it: the next round asks again.
+        let can_ask = super::unsaved::can_ask(conn.as_ref());
         for mut bd in all_batches(&bin)? {
             let before = bd.batch.clone();
             self.finish_batch(&root, &mut bd, conn.as_ref())?;
@@ -58,11 +66,16 @@ impl Engine {
                 if now < when || told > now || now - told < DAY / 2 {
                     continue;
                 }
-                match self.remove_one(&root, &mut bd, n, &Who::System, false)? {
+                if !can_ask {
+                    out.later += 1;
+                    continue;
+                }
+                match self.remove_one(conn.as_ref(), &root, &mut bd, n, &Who::System, false)? {
                     Ok(freed) => {
                         out.purged += 1;
                         out.bytes += freed;
                     }
+                    Err(why) if why.later => out.later += 1,
                     Err(_) => out.held += 1,
                 }
             }
@@ -101,21 +114,29 @@ impl Engine {
                 json!({}),
             )?;
         }
+        if out.later > 0 {
+            tracing::warn!(
+                items = out.later,
+                "the index cannot be asked: what is due in the Safe Bin waits for the next round"
+            );
+        }
         Ok(out)
     }
 
     /// Removes one item for good. Reads the item and its kept copy again first; when either is
-    /// not as recorded the item is held instead (unless `last_copy_ok`, from "Delete now").
+    /// not as recorded the item is held instead (unless `last_copy_ok`, from "Delete now"). When
+    /// nobody could be asked it only stays (`NotKept::later`).
     /// Gives the bytes freed: a file that keeps another name frees nothing until its last name
     /// goes (file 15 F7).
     pub(super) fn remove_one(
         &self,
+        conn: Option<&rusqlite::Connection>,
         root: &Folder,
         bd: &mut BatchDir,
         n: u32,
         who: &Who,
         last_copy_ok: bool,
-    ) -> Result<Result<i64, String>> {
+    ) -> Result<Result<i64, NotKept>> {
         let s = bd.batch.items[&n].clone();
         let items = bd.items()?;
         let key = n.to_string().into_bytes();
@@ -131,7 +152,7 @@ impl Engine {
             _ => {
                 let why = "it is not in the Safe Bin any more";
                 self.hold(bd, n, why)?;
-                return Ok(Err(why.into()));
+                return Ok(Err(why.to_string().into()));
             }
         };
         match verify::content(&items, &key, &in_bin, &look) {
@@ -140,11 +161,13 @@ impl Engine {
             _ => {
                 let why = "it changed while in the Safe Bin";
                 self.hold(bd, n, why)?;
-                return Ok(Err(why.into()));
+                return Ok(Err(why.to_string().into()));
             }
         }
-        if !last_copy_ok && let Err(why) = self.check_keeper(root, &s, &items, &key) {
-            self.hold(bd, n, &why)?;
+        if !last_copy_ok && let Err(why) = self.check_keeper(conn, root, &s, &items, &key) {
+            if !why.later {
+                self.hold(bd, n, &why.why)?;
+            }
             return Ok(Err(why));
         }
         // Read just before the removal: a file with another name outside the item frees no
@@ -168,11 +191,12 @@ impl Engine {
     /// item is in the Safe Bin.
     pub fn check_keeper(
         &self,
+        conn: Option<&rusqlite::Connection>,
         root: &Folder,
         s: &ItemState,
         items: &Folder,
         key: &[u8],
-    ) -> Result<(), String> {
+    ) -> Result<(), NotKept> {
         let Some(keeper) = s.item.keeper_bytes() else {
             // An empty folder a merge left holds nothing, so no copy of it is needed. (Its own
             // content was read again and found unchanged before this is asked.) Only an item
@@ -184,9 +208,18 @@ impl Engine {
                 && s.item.twins_at.is_some()
                 && holds_nothing(s)
             {
-                return empty_twins_there(root, s, items, key);
+                empty_twins_there(root, s, items, key)?;
+                let at = s.item.twins_at.as_ref().and_then(|t| hex::decode(t).ok());
+                let at = at.unwrap_or_default();
+                let inside = verify::Content::default();
+                return super::unsaved::may_keep(conn, root, &at, true, &inside).map_err(|e| {
+                    NotKept {
+                        why: format!("the folder with its empty files, {}, {e}", lossy(&at)),
+                        later: e.later,
+                    }
+                });
             }
-            return Err("it is the only copy".into());
+            return Err("it is the only copy".to_string().into());
         };
         let look = Look {
             now: self.now(),
@@ -203,15 +236,22 @@ impl Engine {
             Kind::File
         };
         if found.stat.kind != want {
-            return Err(format!("its kept copy, {}, was replaced", lossy(&keeper)));
+            return Err(format!("its kept copy, {}, was replaced", lossy(&keeper)).into());
         }
         match verify::content(&found.parent, &found.name, &found.stat, &look) {
-            Ok(c) if hex::encode(&c.hash) == s.item.hash => Ok(()),
-            Ok(_) => Err(format!("its kept copy, {}, has changed", lossy(&keeper))),
+            Ok(c) if hex::encode(&c.hash) == s.item.hash => {
+                let folder = want == Kind::Folder;
+                super::unsaved::may_keep(conn, root, &keeper, folder, &c).map_err(|e| NotKept {
+                    why: format!("its kept copy, {}, {e}", lossy(&keeper)),
+                    later: e.later,
+                })
+            }
+            Ok(_) => Err(format!("its kept copy, {}, has changed", lossy(&keeper)).into()),
             Err(why) => Err(format!(
                 "its kept copy, {}, cannot be checked: {why}",
                 lossy(&keeper)
-            )),
+            )
+            .into()),
         }
     }
 
@@ -248,9 +288,10 @@ impl Engine {
             .is_some_and(|c| hex::encode(&c.hash) == s.item.hash);
         let named = now_in_bin.is_some_and(|st| st.kind == Kind::File && st.nlink > 1);
         let keeper = if item_ok {
-            self.check_keeper(&root, s, &items, &key)
+            self.check_keeper(self.healthy_db().as_ref(), &root, s, &items, &key)
         } else {
-            Err("it changed while in the Safe Bin, so what it holds now may be nowhere else".into())
+            let why = "it changed while in the Safe Bin, so what it holds now may be nowhere else";
+            Err(why.to_string().into())
         };
         Ok(match keeper {
             Ok(()) if holds_nothing(s) && s.item.keeper.is_none() => (
@@ -271,6 +312,12 @@ impl Engine {
                     "{path} will be removed for good. This cannot be undone. Its kept copy was checked and is fine."
                 ),
             ),
+            // Nobody could be asked: nobody can say that it is the last copy.
+            Err(why) if why.later => {
+                return refuse(format!(
+                    "{path} stays in the Safe Bin: {why}. Try again later."
+                ));
+            }
             Err(why) => (
                 "delete the last copy".into(),
                 format!(
@@ -324,15 +371,19 @@ impl Engine {
         typed: &str,
     ) -> Result<String> {
         self.only_owner_deletes(who, batch, n)?;
+        let conn = self.healthy_db();
+        let Spot { root, .. } = self.spot(&Place::Archive)?;
+        let read_only = root.is_read_only().unwrap_or(true);
+        if !read_only && let Some(bin) = self.bin(&root, false)? {
+            self.settle_put_backs(&root, &bin, conn.as_ref())?;
+        }
         // The words are worked out again under the lock, so a kept copy that went in the
         // meantime is noticed: then only "delete the last copy" goes on.
         let (words, warning) = self.delete_words(batch, n)?;
         if typed.trim() != words {
             return refuse(format!("{warning} To go on, type \"{words}\"."));
         }
-        let conn = self.healthy_db();
-        let Spot { root, .. } = self.spot(&Place::Archive)?;
-        if root.is_read_only().unwrap_or(true) {
+        if read_only {
             return refuse("The root folder is mounted read-only, so nothing can be removed now.");
         }
         let bin = self
@@ -350,7 +401,7 @@ impl Engine {
         }
         let path = lossy(&s.item.path_bytes());
         let last = words == "delete the last copy";
-        let freed = match self.remove_one(&root, &mut bd, n, who, last)? {
+        let freed = match self.remove_one(conn.as_ref(), &root, &mut bd, n, who, last)? {
             Ok(freed) => freed,
             Err(why) => return refuse(format!("{path} stays in the Safe Bin: {why}.")),
         };
@@ -379,6 +430,8 @@ pub struct PurgeOutcome {
     pub announced: i64,
     pub purged: i64,
     pub held: i64,
+    /// Due, but the index could not be asked: they wait for the next round.
+    pub later: i64,
     pub bytes: i64,
 }
 

@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { FileJob } from "../src/api.ts";
-import { BIG_PAGE, COPIED_HEAD, copiedCsv, csvCell, csvName, csvOf, hasLists, isLive, joinPages, liveWords, mergeJobs, nextOffset, percent, progressWords, sentenceOf, skippedCsv, SKIPPED_HEAD, stopTitle, titleOf } from "../src/jobwords.ts";
+import { BIG_PAGE, COPIED_HEAD, copiedCsv, csvCell, csvName, csvOf, hasLists, isLive, joinPages, leftOut, liveWords, mergeJobs, nextOffset, percent, progressWords, sentenceOf, skippedCsv, SKIPPED_HEAD, stopTitle, titleOf } from "../src/jobwords.ts";
 
 function job(over: Partial<FileJob> = {}): FileJob {
   return {
@@ -136,4 +136,12 @@ test("a job waiting for its drive says so", () => {
   const words = "The drive is gone. Waiting for CAM. Plug it in and allow changes, or press Stop.";
   assert.equal(sentenceOf(job({ state: "waiting", step: "copy", message: words })), words);
   assert.equal(sentenceOf(job({ state: "waiting", step: "count", message: "" })), "");
+});
+
+// Review 1 of deploy 2: a copy that may not be saved is in the "skipped" number, but it was
+// copied, and the job's own sentence names it: the words "left out" do not count it again.
+test("a copy that may not be saved is not counted as left out", () => {
+  assert.equal(leftOut({ skipped: 3, unsaved: 1 }), 2);
+  assert.equal(leftOut({ skipped: 1, unsaved: 1 }), 0);
+  assert.equal(leftOut({ skipped: 2 }), 2);
 });

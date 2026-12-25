@@ -1,8 +1,9 @@
 // Item 16, part 1: the Folders status line says something or takes no room. Every message it
 // showed before still shows; only the two idle hints are gone. Run: npm run -s test
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { driveWords, panelsLine, statusIdle, statusSays, type StatusIn } from "../src/foldstatus.ts";
+import { changedHere, checkedWords, driveWords, LATE, lateSaid, panelsLine, statusIdle, statusSays, type StatusIn } from "../src/foldstatus.ts";
 
 const quiet: StatusIn = { note: "", message: "", bad: false, drive: null, picking: null, wholeCopyAt: null, viewerOf: null };
 const noButtons = { next: false, running: false, undo: false, putBack: false, target: false };
@@ -88,4 +89,34 @@ test("each button alone keeps the line: Next, copy or merge progress, Undo, Put 
   for (const k of Object.keys(noButtons) as (keyof typeof noButtons)[]) {
     assert.equal(statusIdle(none, { ...noButtons, [k]: true }), false, k);
   }
+});
+
+test("marks that are behind: one quiet sentence, only after two seconds, beside what is said", () => {
+  assert.equal(LATE, "The copy marks are being updated.");
+  assert.equal(lateSaid(0, 5000), false, "they are right");
+  assert.equal(lateSaid(1000, 2900), false, "a small action says nothing");
+  assert.equal(lateSaid(1000, 3000), true);
+  assert.equal(statusIdle({ kind: "none" }, { ...noButtons, late: true }), false);
+  const page = readFileSync(new URL("../src/pages/Folders.svelte", import.meta.url), "utf8");
+  assert.match(page, /said\.kind === "none" && !late && "none"/, "on a phone the line is not taken away then");
+  assert.match(page, /\{#if late\}<span class="muted">\{LATE\}<\/span>\{\/if\}\s*<\/p>/, "in the line that is there");
+});
+
+test("a folder changed outside TidyDrive says so with its own button, and is quiet otherwise", () => {
+  assert.equal(changedHere(""), "");
+  assert.equal(changedHere("differs"), "This folder was changed outside TidyDrive.");
+  assert.equal(changedHere("checking"), "TidyDrive is checking this folder in the background.");
+  const page = readFileSync(new URL("../src/pages/Folders.svelte", import.meta.url), "utf8");
+  assert.match(page, /check === "differs"\} <button [^>]*onclick=\{checkFolder\}>Check this folder<\/button>/);
+  // A refused check says why in the status line: `problem` shows only without a folder.
+  const press = page.slice(page.indexOf("async function checkFolder()"), page.indexOf("function go(id"));
+  assert.match(press, /say\(problemText\(e\), true\)/);
+  assert.ok(!/\bproblem =/.test(press));
+  assert.ok(!page.includes("within a few minutes"));
+});
+
+test("the end of a check names the files that still wait", () => {
+  assert.equal(checkedWords("Photos", 0), "Photos is checked.");
+  assert.equal(checkedWords("Photos", 1), "TidyDrive looked at Photos. 1 file is not checked yet.");
+  assert.equal(checkedWords("Photos", 1200), "TidyDrive looked at Photos. 1,200 files are not checked yet.");
 });

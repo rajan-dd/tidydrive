@@ -211,7 +211,7 @@ pub fn list(conn: &Connection) -> Result<Value> {
     for confidence in [Confidence::Sure, Confidence::Probably] {
         for rule in TESTED {
             let askable: i64 = conn.query_row(
-                &format!("SELECT count(*) FROM groups g WHERE {ASKABLE}"),
+                &format!("SELECT count(*) FROM shown_groups g WHERE {ASKABLE}"),
                 params![rule.word(), confidence.word(), MOST_COPIES],
                 |r| r.get(0),
             )?;
@@ -264,7 +264,7 @@ pub fn begin(conn: &Connection, view: &mut View, rule: &str, confidence: &str) -
     // In the order of the folders, so that even steps spread the twenty over all of them.
     let all: Vec<(i64, String, Vec<u8>)> = tx
         .prepare(&format!(
-            "SELECT g.id,g.kind,g.key_hash FROM groups g WHERE {ASKABLE} ORDER BY
+            "SELECT g.id,g.kind,g.key_hash FROM shown_groups g WHERE {ASKABLE} ORDER BY
                (SELECT min(CASE WHEN g.kind='file' THEN (SELECT dir_id FROM files WHERE id=m.item_id) ELSE m.item_id END)
                   FROM group_members m WHERE m.group_id=g.id AND m.role='extra'), g.key_hash"
         ))?
@@ -362,7 +362,7 @@ fn next(conn: &Connection, test: i64) -> Result<Option<Asked>> {
     Ok(conn
         .query_row(
             "SELECT p.place,p.kind,g.id,p.keep,g.keeper_reason FROM trust_picks p
-               JOIN groups g ON g.kind=p.kind AND g.key_hash=p.key_hash AND g.hidden=0
+               JOIN shown_groups g ON g.kind=p.kind AND g.key_hash=p.key_hash AND g.hidden=0
                 AND g.rule=?2 AND g.confidence=?3
               WHERE p.test_id=?1 AND p.ok IS NULL
                 AND p.place=(SELECT min(place) FROM trust_picks WHERE test_id=?1 AND ok IS NULL)",

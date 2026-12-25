@@ -53,7 +53,7 @@ fn open_parts(lines: &[Value]) -> Vec<Open> {
                 part: Part { name, dev, ino },
             });
         }
-        for closed in ["made", "dropped"] {
+        for closed in ["made", "unsaved", "dropped"] {
             if let Some(part) = line
                 .get(closed)
                 .and_then(|c| c.get("part"))
@@ -73,6 +73,7 @@ impl Engine {
     pub fn recover_files(&self, conn: &Connection) -> Result<Vec<String>> {
         self.ids_stay_new(conn)?;
         let mut notes = self.recover_instant(conn)?;
+        notes.extend(self.recover_undo_merge(conn)?);
         let ids: Vec<i64> = conn
             .prepare(&format!(
                 "SELECT id FROM file_jobs WHERE state IN {BUSY} ORDER BY id"
@@ -144,7 +145,7 @@ impl Engine {
                 && serde_json::from_value::<super::plan::Plan>(job.body.clone()).is_ok()
             {
                 // A file named just before the stop is counted with the rest (planning AV 1).
-                if let Err(e) = self.settle_named_copies(&job) {
+                if let Err(e) = self.settle_named_copies(conn, &job) {
                     notes.push(format!("file job {id}: a copy named at the stop: {e:#}"));
                 }
                 if let Err(e) = self.copy_index(conn, &job) {

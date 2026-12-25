@@ -30,6 +30,7 @@ use crate::gate::{Gate, Stopped};
 use crate::paths::join;
 use crate::safe::disk::{self, Folder, Kind, Stat};
 use crate::safe::transfer::{self, Filled, Part};
+use crate::safe::unsaved::{self, Again};
 use crate::safe::{Engine, Refusal, reindex, size_words};
 use anyhow::{Result, anyhow};
 use rusqlite::{Connection, params};
@@ -64,6 +65,43 @@ enum Decided {
     There(Vec<u8>),
     /// It is left out, with the words.
     Left(String),
+    /// It was copied and named, and may not be on the disk (`unsaved`).
+    Unsaved,
+}
+
+/// The words of a folder that has its name and may not be on the disk.
+pub(super) fn folder_unsaved(path: &[u8]) -> anyhow::Error {
+    refused(format!(
+        "The folder {} may not be saved on the disk, so nothing is put into it. Check the disk; what was copied stays",
+        said(path)
+    ))
+}
+
+/// Refuses to put things into the folder `path` of `place` when it, or a folder on its way, may
+/// not be on the disk: they could be gone with it.
+pub(super) fn into_saved(
+    conn: &Connection,
+    place: &crate::places::Place,
+    root: &Folder,
+    path: &[u8],
+) -> Result<()> {
+    match unsaved::on_the_way(conn, place, root, path)? {
+        None => Ok(()),
+        Some(up) => Err(refused(format!(
+            "The folder {} may not be saved on the disk, so nothing is moved into it. Check the disk.",
+            said(&up)
+        ))),
+    }
+}
+
+/// The size and modified time a copy must have to be the one that was named, not one changed
+/// since: what it was given, as this file system keeps it.
+fn as_named(fs: crate::places::FsKind, st: &Stat, size: i64, mtime: i64) -> (i64, i64) {
+    if st.size == size && unsaved::as_given(fs, st.mtime_ns, mtime) {
+        (st.size, st.mtime_ns)
+    } else {
+        (size, mtime)
+    }
 }
 
 /// The open folders of one job, by path, so each file does not open its way again; and the
@@ -85,11 +123,13 @@ pub(super) struct Dirs {
     set_mode: bool,
     /// The place the copies go into.
     to: crate::places::Place,
+    /// Its kind of file system: how it keeps a modified time.
+    fs: crate::places::FsKind,
 }
 
 impl Dirs {
-    /// The folders of the Archive from its root, none open yet.
-    pub(super) fn of(root: Folder) -> Dirs {
+    /// The folders of `to` from its root, none open yet.
+    pub(super) fn of(root: Folder, to: crate::places::Place) -> Dirs {
         Dirs {
             root,
             open: None,
@@ -98,7 +138,8 @@ impl Dirs {
             src_inode: true,
             keep: crate::drives::KEEP_FREE,
             set_mode: true,
-            to: crate::places::Place::Archive,
+            to,
+            fs: crate::places::FsKind::Archive,
         }
     }
 
@@ -161,19 +202,28 @@ fn ctime_read(before: &Stat, after: &Stat) -> Option<i64> {
 impl Engine {
     /// A copy asked to stop, cut by a stop of the program (planning AV 1): a file it was making
     /// and had named just before the stop is its own when the name holds the very file of the
-    /// `making` line (device and inode); it gets its `made` line now, so the History line, its
-    /// Undo and the row count it. Nothing is changed on the disk.
-    pub(super) fn settle_named_copies(&self, job: &FileJob) -> Result<()> {
+    /// `making` line (device and inode); it is named once more, as nobody knows whether the
+    /// name was saved, and gets its `made` or `unsaved` line now, so the History line, its Undo
+    /// and the row count it.
+    pub(super) fn settle_named_copies(&self, conn: &Connection, job: &FileJob) -> Result<()> {
         let lines = self.files_journal().lines(job.id);
         let r = Replay::of(&lines);
         // On a drive: only while it is there, the same one (T8); else nothing is settled.
         let sides;
+        let mut held = Vec::new();
+        let mut fs = crate::places::FsKind::Archive;
+        let place = super::copy_sides::place_of(&job.place_to);
         let root = if job.place_to == "archive" {
             self.root()?.open_self().map_err(|e| anyhow!("{e}"))?
         } else {
             match self.copy_sides(job) {
                 Ok(s) => {
                     sides = s;
+                    fs = sides.to_fs;
+                    match sides.hold(&self.config) {
+                        Ok(h) => held = h,
+                        Err(_) => return Ok(()),
+                    }
                     sides.dst.open_self().map_err(|e| anyhow!("{e}"))?
                 }
                 Err(_) => return Ok(()),
@@ -184,6 +234,14 @@ impl Engine {
             .iter()
             .filter_map(|l| l.get("renaming"))
             .filter_map(|m| Some((m.get("n")?.as_u64()?, m.get("as")?.as_str()?.to_string())))
+            .collect();
+        let came: HashMap<u64, (i64, i64)> = lines
+            .iter()
+            .filter_map(|l| l.get("came"))
+            .filter_map(|m| {
+                let number = |k: &str| m.get(k)?.as_i64();
+                Some((m.get("n")?.as_u64()?, (number("size")?, number("mtime")?)))
+            })
             .collect();
         for line in &lines {
             let Some(m) = line.get("making") else {
@@ -222,6 +280,29 @@ impl Engine {
             if st.kind != Kind::File || (st.dev, st.ino) != (dev, ino) {
                 continue;
             }
+            let path = join(&dir, &name);
+            // An upload's modified time comes with its last byte (`came`); a copy's is its
+            // work's. An upload of an older program has none: it stays as it is, not saved.
+            let as_copied = came.get(&(n as u64)).copied().or_else(|| {
+                r.counted
+                    .iter()
+                    .flat_map(|c| &c.work)
+                    .find(|w| w.n == n)
+                    .map(|w| (w.size, w.mtime))
+            });
+            let Some((size, mtime)) = as_copied else {
+                continue;
+            };
+            let as_copied = as_named(fs, &st, size, mtime);
+            let saved =
+                match unsaved::name_again(conn, &place, &folder, &path, &part, &st, as_copied)? {
+                    Again::Saved => true,
+                    Again::Unsaved => false,
+                    Again::Gone => continue,
+                };
+            let Ok(Some(st)) = folder.stat_maybe(&name) else {
+                continue;
+            };
             let Ok(fd) = folder.open_file(&name) else {
                 continue;
             };
@@ -230,13 +311,17 @@ impl Engine {
             };
             self.copy_note(
                 job.id,
-                json!({"made": {
-                    "part": hex::encode(&part), "n": n, "to": hex::encode(join(&dir, &name)),
-                    "dev": st.dev, "ino": st.ino, "size": st.size, "mtime": st.mtime_ns,
-                    "ctime": ctime_read(&st, &read), "hash": hex::encode(hash),
-                }}),
+                super::copy_list::named_line(
+                    saved,
+                    json!({
+                        "part": hex::encode(&part), "n": n, "to": hex::encode(&path),
+                        "dev": st.dev, "ino": st.ino, "size": st.size, "mtime": st.mtime_ns,
+                        "ctime": ctime_read(&st, &read), "hash": hex::encode(hash),
+                    }),
+                ),
             )?;
         }
+        drop(held);
         Ok(())
     }
 
@@ -307,7 +392,11 @@ impl Engine {
             keep: sides.keep_free(),
             set_mode: sides.set_mode(),
             to: sides.to.clone(),
+            fs: sides.to_fs,
         };
+        if let Some(up) = unsaved::on_the_way(conn, &sides.to, &sides.dst, &to_path)? {
+            return Err(folder_unsaved(&up));
+        }
         let mut tick = std::time::Instant::now();
         let save = |f: i64, b: i64, s: i64| -> Result<()> {
             conn.execute(
@@ -411,14 +500,21 @@ impl Engine {
                 crate::drives::note_changed(conn, &sides.to, &into)?;
             }
             if w.folder {
-                let f = self.place_folder(id, &mut dirs, &r, w, &into, plan.taken)?;
+                let f = self.place_folder(conn, id, &mut dirs, &r, w, &into, plan.taken)?;
                 r.folders.insert(w.n, f);
                 r.done.insert(w.n);
                 continue;
             }
-            let outcome = self.place_file(id, &mut dirs, &r, w, &into, plan.taken)?;
+            let outcome = self.place_file(conn, id, &mut dirs, &r, w, &into, plan.taken)?;
             match outcome {
                 Some(Decided::There(_)) | Some(Decided::Left(_)) => skipped += 1,
+                // Not done, and its original stays; the job goes on with the next file.
+                Some(Decided::Unsaved) => {
+                    skipped += 1;
+                    r.done.insert(w.n);
+                    save(done_files, done_bytes, skipped)?;
+                    continue;
+                }
                 _ => {}
             }
             r.done.insert(w.n);
@@ -464,8 +560,10 @@ impl Engine {
     }
 
     /// Makes one folder of the work list (or goes inside the one there), never over anything.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn place_folder(
         &self,
+        conn: &Connection,
         id: i64,
         dirs: &mut Dirs,
         r: &Replay,
@@ -474,6 +572,7 @@ impl Engine {
         taken: Taken,
     ) -> Result<FolderDone> {
         dirs.forget();
+        let place = dirs.to.clone();
         let dir = dirs.at(into)?;
         let name = hex::decode(&w.name)?;
         let done = |to: Vec<u8>, st: Stat, made: bool| -> Result<FolderDone> {
@@ -501,7 +600,27 @@ impl Engine {
                         && st.kind == Kind::Folder
                         && (st.dev, st.ino) == (dev, ino)
                     {
-                        return done(join(into, &m.name), st, true);
+                        let path = join(into, &m.name);
+                        if unsaved::is(conn, &place, dir, &path, &st)? {
+                            return Err(folder_unsaved(&path));
+                        }
+                        let Some(part) = &m.part else {
+                            return done(path, st, true);
+                        };
+                        // Nobody knows whether its name was saved: it is given once more.
+                        let back = disk::rename_new_told(
+                            dir,
+                            &m.name,
+                            dir,
+                            part,
+                            "files_unname",
+                            (dev, ino),
+                        );
+                        if back != Ok(disk::Renamed::Saved) {
+                            // It may stand there under its name still: nothing goes into it later.
+                            unsaved::note(conn, &place, dir, &path, &st)?;
+                            return Err(folder_unsaved(&path));
+                        }
                     }
                     if let Some(part) = &m.part
                         && let Ok(Some(st)) = dir.stat_maybe(part)
@@ -531,7 +650,11 @@ impl Engine {
                 && let Ok(st) = dir.stat(there)
                 && st.kind == Kind::Folder
             {
-                return done(join(into, there), st, false);
+                let path = join(into, there);
+                if unsaved::is(conn, &place, dir, &path, &st)? {
+                    return Err(folder_unsaved(&path));
+                }
+                return done(path, st, false);
             }
         }
         let mode = (w.mode & 0o777) | 0o700;
@@ -565,10 +688,24 @@ impl Engine {
             let named = if crate::safe::failpoint::fails("name_part_folder") {
                 Err(rustix::io::Errno::IO)
             } else {
-                disk::rename_new(dir, &part, dir, &free, "copy_folder")
+                disk::rename_new_told(
+                    dir,
+                    &part,
+                    dir,
+                    &free,
+                    "copy_folder",
+                    (part_st.dev, part_st.ino),
+                )
             };
             match named {
-                Ok(()) => {
+                Ok(disk::Renamed::Unsaved) => {
+                    // Nothing is in it yet: it goes again, and where it cannot, it is known.
+                    let path = join(into, &free);
+                    unsaved::note(conn, &place, dir, &path, &part_st)?;
+                    let _ = disk::remove_made_folder(dir, &free, part_st.dev, part_st.ino);
+                    return Err(folder_unsaved(&path));
+                }
+                Ok(disk::Renamed::Saved) => {
                     let st = dir.stat(&free).map_err(|e| anyhow!("{e}"))?;
                     return done(join(into, &free), st, true);
                 }
@@ -595,8 +732,12 @@ impl Engine {
     /// already there (the same content), or left out (11 A). Nothing there is ever replaced.
     /// `there_as`: the name in `dir` that is `name` in any capitals, if one is (planning AE
     /// MUST 3: a name taken in any capitals is taken, as for folders and moves).
+    #[allow(clippy::too_many_arguments)]
     fn decide(
         &self,
+        conn: &Connection,
+        place: &crate::places::Place,
+        into: &[u8],
         dir: &Folder,
         name: &[u8],
         there_as: Option<Vec<u8>>,
@@ -612,7 +753,11 @@ impl Engine {
             // instant, the naming refuses and this is asked again.
             return Ok(Decided::Go(name.to_vec()));
         };
-        if there.kind == Kind::File && there.size == w.size {
+        // One that may not be on the disk is no copy to rely on, whatever it holds.
+        if there.kind == Kind::File
+            && there.size == w.size
+            && !unsaved::is(conn, place, dir, &join(into, &there_name), &there)?
+        {
             let fd = dir.open_file(&there_name).map_err(|e| anyhow!("{e}"))?;
             let theirs = disk::hash_open(&fd).map(|(h, _)| h);
             let ours = disk::hash_open(src).map(|(h, _)| h);
@@ -643,8 +788,10 @@ impl Engine {
 
     /// Copies one file of the work list into the folder at `into`. None: copied; else what
     /// became of it instead (already there, or left out), as written in the journal.
+    #[allow(clippy::too_many_arguments)]
     fn place_file(
         &self,
+        conn: &Connection,
         id: i64,
         dirs: &mut Dirs,
         r: &Replay,
@@ -686,39 +833,79 @@ impl Engine {
         let name = hex::decode(&w.name)?;
         let there_as = dirs.taken_as(into, &name)?;
         let (keep, set_mode, to_place) = (dirs.keep, dirs.set_mode, dirs.to.clone());
+        let fs = dirs.fs;
         let dir = dirs.at(into)?;
-        let made_line = |to_name: &[u8],
-                         st: &Stat,
-                         ctime: Option<i64>,
-                         hash: &[u8],
-                         part: &[u8]|
-         -> Result<()> {
-            self.copy_note(
+        let made_line =
+            |saved: bool,
+             to_name: &[u8],
+             st: &Stat,
+             ctime: Option<i64>,
+             hash: &[u8],
+             part: &[u8],
+             source: Option<&Stat>|
+             -> Result<()> {
+                let source = source.map(|s| json!([s.dev, s.ino, s.size, s.mtime_ns, s.ctime_ns]));
+                self.copy_note(
                 id,
-                json!({"made": {
+                super::copy_list::named_line(saved, json!({
+                    "source": source,
                     "part": hex::encode(part), "n": w.n, "to": hex::encode(join(into, to_name)),
                     "dev": st.dev, "ino": st.ino, "size": st.size, "mtime": st.mtime_ns,
                     "ctime": ctime, "hash": hex::encode(hash),
-                }}),
+                })),
             )
-        };
+            };
         // A restart: the copy was named just before the stop. It was read back before it was
         // named; it is known by its device and inode at the name it was to get.
         if let Some(m) = r.making.get(&w.n)
             && let Ok(Some(st)) = dir.stat_maybe(&m.to_name)
             && st.kind == Kind::File
             && (st.dev, st.ino) == (m.dev, m.ino)
-            && (st.size, st.mtime_ns) == (w.size, w.mtime)
         {
-            let fd = dir.open_file(&m.to_name).map_err(|e| anyhow!("{e}"))?;
-            let (hash, read) = disk::hash_open(&fd).map_err(|e| anyhow!("{e}"))?;
-            made_line(&m.to_name, &st, ctime_read(&st, &read), &hash, &m.part)?;
-            dirs.named(&m.to_name);
-            return Ok(None);
+            let path = join(into, &m.to_name);
+            let as_copied = as_named(fs, &st, w.size, w.mtime);
+            let how = unsaved::name_again(conn, &to_place, dir, &path, &m.part, &st, as_copied)?;
+            if !matches!(how, Again::Gone) {
+                let st = dir.stat(&m.to_name).map_err(|e| anyhow!("{e}"))?;
+                let fd = dir.open_file(&m.to_name).map_err(|e| anyhow!("{e}"))?;
+                let (hash, read) = disk::hash_open(&fd).map_err(|e| anyhow!("{e}"))?;
+                let saved = matches!(how, Again::Saved);
+                made_line(
+                    saved,
+                    &m.to_name,
+                    &st,
+                    ctime_read(&st, &read),
+                    &hash,
+                    &m.part,
+                    None,
+                )?;
+                dirs.named(&m.to_name);
+                return Ok((!saved).then_some(Decided::Unsaved));
+            }
         }
-        let mut to_name = match self.decide(dir, &name, there_as, w, &src, taken)? {
+        let mut to_name = match self
+            .decide(conn, &to_place, into, dir, &name, there_as, w, &src, taken)?
+        {
             Decided::Go(n) => n,
             Decided::There(n) => {
+                // On a drive that was away the numbers are other ones: the same content at
+                // the name this file was getting is the job's own copy, cut at its naming.
+                // It is no copy to rely on before it was named once more (ruling CY 2).
+                if let Some(m) = r.making.get(&w.n).filter(|m| m.to_name == n) {
+                    let st = dir.stat(&n).map_err(|e| anyhow!("{e}"))?;
+                    let path = join(into, &n);
+                    let is = (st.size, st.mtime_ns);
+                    let how = unsaved::name_again(conn, &to_place, dir, &path, &m.part, &st, is)?;
+                    if matches!(how, Again::Gone) {
+                        return left("its name was taken there in that moment".into());
+                    }
+                    if !matches!(how, Again::Saved) {
+                        let fd = dir.open_file(&n).map_err(|e| anyhow!("{e}"))?;
+                        let (hash, read) = disk::hash_open(&fd).map_err(|e| anyhow!("{e}"))?;
+                        made_line(false, &n, &st, ctime_read(&st, &read), &hash, &m.part, None)?;
+                        return Ok(Some(Decided::Unsaved));
+                    }
+                }
                 self.copy_note(
                     id,
                     json!({"there": {"n": w.n, "to": hex::encode(join(into, &n))}}),
@@ -726,6 +913,7 @@ impl Engine {
                 return Ok(Some(Decided::There(n)));
             }
             Decided::Left(why) => return left(why),
+            Decided::Unsaved => return Err(anyhow!("a copy is asked for only once")),
         };
         let free = crate::drives::free_space(dir)?;
         if free < w.size.saturating_add(keep) {
@@ -763,8 +951,13 @@ impl Engine {
                     e
                 }
             })?;
-        let (part, hash) = match filled {
-            Filled::Whole { part, hash } => (part, hash),
+        let (part, hash, source_facts, copy_held) = match filled {
+            Filled::Whole {
+                part,
+                hash,
+                source,
+                held,
+            } => (part, hash, source, held),
             Filled::Bad { part, removed, why } => {
                 self.copy_note(
                     id,
@@ -784,16 +977,20 @@ impl Engine {
             }
             Ok(())
         };
+        crate::safe::failpoint::slow("files_read_back_look");
+        let copy_held = copy_held.filter(transfer::Held::as_read);
         let mut tries = 0;
-        loop {
+        let how = loop {
             match part.name_as(dir, dir, &to_name, "files_copy_name") {
-                Ok(()) => break,
+                Ok(how) => break how,
                 Err(rustix::io::Errno::EXIST) if tries < 5 => {
                     tries += 1;
                     // Taken in this instant: settled again, as before the copy, from the
                     // folder as it is now.
                     let there_as = name_keys(dir)?.remove(&crate::db::name_key(&name));
-                    match self.decide(dir, &name, there_as, w, &src, taken)? {
+                    match self
+                        .decide(conn, &to_place, into, dir, &name, there_as, w, &src, taken)?
+                    {
                         Decided::Go(n) => {
                             to_name = n;
                             self.copy_note(
@@ -813,6 +1010,9 @@ impl Engine {
                             drop_part(Some(why.clone()))?;
                             return Ok(Some(Decided::Left(why)));
                         }
+                        Decided::Unsaved => {
+                            return Err(anyhow!("a copy is asked for only once"));
+                        }
                     }
                 }
                 Err(e) => {
@@ -824,7 +1024,7 @@ impl Engine {
                     )));
                 }
             }
-        }
+        };
         crate::safe::failpoint::hit("files_named");
         crate::safe::failpoint::slow("files_named_look");
         let st = dir.stat(&to_name).unwrap_or(Stat {
@@ -835,16 +1035,40 @@ impl Engine {
             ino: part.ino,
             ..Stat::default()
         });
+        if how == disk::Renamed::Unsaved {
+            // Written down before anything else can read it as a copy like the others.
+            unsaved::note(conn, &to_place, dir, &join(into, &to_name), &st)?;
+        }
         // A test build can play the `made` line failing to be written after the naming.
         if crate::safe::failpoint::fails("files_made_write") {
             return Err(anyhow::anyhow!(
                 "the journal could not be written: a test made it fail"
             ));
         }
-        let ctime =
-            super::copy_list::ctime_of_made(&st, (part.dev, part.ino), w.size, Some(w.mtime));
-        made_line(&to_name, &st, ctime, &hash, &part.name)?;
+        // Without the change time the fingerprint is not kept for the copy: the index step reads
+        // it as not checked yet.
+        let ctime = copy_held.filter(|h| h.is(&st)).and_then(|_| {
+            super::copy_list::ctime_of_made(&st, (part.dev, part.ino), w.size, Some(w.mtime))
+        });
+        let saved = how == disk::Renamed::Saved;
+        made_line(
+            saved,
+            &to_name,
+            &st,
+            ctime,
+            &hash,
+            &part.name,
+            source_facts.as_ref(),
+        )?;
         dirs.named(&to_name);
-        Ok(None)
+        if saved {
+            return Ok(None);
+        }
+        // A drive is asked again whether it can be written, and the job goes on or stops there.
+        if to_place != crate::places::Place::Archive {
+            return Err(anyhow::Error::new(rustix::io::Errno::IO)
+                .context(crate::safe::transfer::IoAt::Finish));
+        }
+        Ok(Some(Decided::Unsaved))
     }
 }

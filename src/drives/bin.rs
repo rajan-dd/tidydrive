@@ -18,8 +18,9 @@
 
 use super::change::{self, DriveTop, README};
 use super::*;
-use crate::places::FsKind;
+use crate::places::{FsKind, Place};
 use crate::safe::manifest::{self, Batch, Item, Line, State};
+use crate::safe::unsaved::{self, Out};
 use crate::safe::verify::{self, Look};
 use rustix::io::Errno;
 
@@ -418,6 +419,7 @@ impl NewBatch {
             at: now,
             ino,
             purge_after: None,
+            ctime: None,
         })?;
         Ok(MovedIn::Moved {
             files: content.files,
@@ -477,8 +479,18 @@ fn find<'a>(all: &'a mut [DriveBatch], batch: &str, n: u32) -> Option<&'a mut Dr
 
 /// Puts one item back where it was, never over anything: missing folders on the way are made
 /// again; a name taken there leaves it in the bin, in words. Says "changed in the Safe Bin"
-/// when it is not what was moved (BT.1 7). Gives the words.
-pub fn put_back(top: &DriveTop, batch: &str, n: u32, by: &str, now: i64) -> Result<String> {
+/// when it is not what was moved (BT.1 7). Gives the words,
+/// and whether what is back may not be saved on the drive.
+pub fn put_back(
+    conn: &Connection,
+    top: &DriveTop,
+    key: &str,
+    batch: &str,
+    n: u32,
+    by: &str,
+    now: i64,
+) -> Result<(String, bool)> {
+    let place = Place::Drive(key.to_string());
     let bin = top
         .bin(false)?
         .ok_or_else(|| anyhow::Error::new(Refusal::new(NOT_IN_BIN)))?;
@@ -524,7 +536,19 @@ pub fn put_back(top: &DriveTop, batch: &str, n: u32, by: &str, now: i64) -> Resu
     let (name, above) = names.split_last().expect("one name at least");
     // The folders on the way, made again where they are missing (never through a link).
     let mut at = top.top.open_self().map_err(away_or)?;
-    for folder in above {
+    for (i, folder) in above.iter().enumerate() {
+        let way = above[..=i].join(&b'/');
+        let may_be_gone = || {
+            refuse(format!(
+                "{shown} stays in this drive's Safe Bin: its folder {} may not be saved on the drive. Check the drive.",
+                lossy(&way)
+            ))
+        };
+        if let Ok(Some(st)) = at.stat_maybe(folder)
+            && unsaved::is(conn, &place, &at, &way, &st)?
+        {
+            return may_be_gone();
+        }
         at = match at.open(folder) {
             Ok(f) => f,
             Err(Errno::NOENT) => {
@@ -535,6 +559,10 @@ pub fn put_back(top: &DriveTop, batch: &str, n: u32, by: &str, now: i64) -> Resu
                 };
                 match disk::make_new_folder(&at, folder, mode) {
                     Ok(()) | Err(Errno::EXIST) => {}
+                    Err(_) if matches!(at.stat_maybe(folder), Ok(Some(_))) => {
+                        unsaved::folder_made(conn, &place, &at, &way)?;
+                        return may_be_gone();
+                    }
                     Err(e) => {
                         return refuse(format!(
                             "{shown} cannot be put back: a folder on its way cannot be made ({}). Nothing was changed.",
@@ -577,8 +605,9 @@ pub fn put_back(top: &DriveTop, batch: &str, n: u32, by: &str, now: i64) -> Resu
     })?;
     // Test builds: a pause here, so a test can close the page in the middle (BT.1 9).
     crate::safe::failpoint::slow("drive_put_back");
-    match disk::rename_new_known(&items, &key, &at, name, "drive_put_back", (st.dev, st.ino)) {
-        Ok(()) => {}
+    let is = (st.dev, st.ino);
+    let how = match disk::rename_new_told(&items, &key, &at, name, "drive_put_back", is) {
+        Ok(how) => how,
         Err(e) => {
             // It is still in the bin: the item is in the bin again.
             b.add(Line::Moved {
@@ -586,12 +615,19 @@ pub fn put_back(top: &DriveTop, batch: &str, n: u32, by: &str, now: i64) -> Resu
                 at: now,
                 ino: st.ino,
                 purge_after: None,
+                ctime: None,
             })?;
             return refuse(format!(
                 "{shown} could not be put back: {}. Nothing was changed.",
                 crate::safe::ops::instant::plain(e)
             ));
         }
+    };
+    let unsaved = how == disk::Renamed::Unsaved;
+    if unsaved {
+        // First, before the books say "put back": without it, the next look at a cut put back
+        // names it again (`finish_cut`).
+        unsaved::note(conn, &place, &at, &path, &at.stat(name).unwrap_or(st))?;
     }
     b.add(Line::PutBack {
         n,
@@ -600,11 +636,15 @@ pub fn put_back(top: &DriveTop, batch: &str, n: u32, by: &str, now: i64) -> Resu
         by: by.to_string(),
         changed,
     })?;
-    Ok(if changed {
+    let mut words = if changed {
         format!("{shown} is back. It changed in the Safe Bin, so it is not quite what was deleted.")
     } else {
         format!("{shown} is back.")
-    })
+    };
+    if unsaved {
+        words.push_str(" But it may not be saved on the drive. Check the drive, and keep any other copy of it.");
+    }
+    Ok((words, unsaved))
 }
 
 /// Removes one item for good: only the item TidyDrive moved there (its number in its batch),
@@ -742,8 +782,9 @@ pub fn tidy(top: &DriveTop) {
 /// first change of a new mount, under the drive's lock, with the drive proven the same (the
 /// caller's `DriveTop`). An item being removed is removed; one being put back is in the bin
 /// again or back at its place, by where it is; one being moved in is in the bin or where it
-/// was. Gives how many items it settled.
-pub fn finish_cut(top: &DriveTop, now: i64) -> usize {
+/// was. Gives how many items it settled. `conn`: the index, where a thing put back that may not be
+/// saved is written down.
+pub fn finish_cut(top: &DriveTop, place: &Place, conn: Option<&Connection>, now: i64) -> usize {
     let Ok(Some(bin)) = top.bin(false) else {
         return 0;
     };
@@ -753,16 +794,21 @@ pub fn finish_cut(top: &DriveTop, now: i64) -> usize {
     let mut settled = 0;
     for b in all.iter_mut() {
         let Ok(items) = b.items() else { continue };
-        let cut: Vec<(u32, State, Item)> = b
+        let cut: Vec<(u32, State, Item, Option<i64>)> = b
             .batch
             .items
             .values()
             .filter(|s| matches!(s.state, State::Purging | State::PuttingBack | State::Moving))
-            .map(|s| (s.item.n, s.state, s.item.clone()))
+            .map(|s| (s.item.n, s.state, s.item.clone(), s.bin_ino))
             .collect();
-        for (n, state, item) in cut {
+        for (n, state, item, ino) in cut {
             let key = n.to_string().into_bytes();
-            let in_bin = items.stat(&key).ok();
+            // Only "not there" says that it is not in the bin.
+            let in_bin = match items.stat(&key) {
+                Ok(st) => Some(st),
+                Err(Errno::NOENT) => None,
+                Err(_) => continue,
+            };
             let done = match state {
                 State::Purging => remove_item(b, &items, n, "TidyDrive", now).is_ok(),
                 State::PuttingBack | State::Moving => match in_bin {
@@ -772,17 +818,30 @@ pub fn finish_cut(top: &DriveTop, now: i64) -> usize {
                             at: now,
                             ino: st.ino,
                             purge_after: None,
+                            ctime: None,
                         })
                         .is_ok(),
-                    None if state == State::PuttingBack => b
-                        .add(Line::PutBack {
-                            n,
-                            at: now,
-                            to: item.path.clone(),
-                            by: "TidyDrive".into(),
-                            changed: false,
-                        })
-                        .is_ok(),
+                    None if state == State::PuttingBack => {
+                        match back_again(top, place, conn, &items, n, &item, ino) {
+                            Out::InBin => b.add(Line::Moved {
+                                n,
+                                at: now,
+                                ino: ino.unwrap_or(item.ino),
+                                purge_after: None,
+                                ctime: None,
+                            }),
+                            // Asked again at the next mount or start.
+                            Out::Unknown => Err(anyhow!("nobody knows where it is")),
+                            _ => b.add(Line::PutBack {
+                                n,
+                                at: now,
+                                to: item.path.clone(),
+                                by: "TidyDrive".into(),
+                                changed: false,
+                            }),
+                        }
+                        .is_ok()
+                    }
                     None => b
                         .add(Line::NotMoved {
                             n,
@@ -803,6 +862,50 @@ pub fn finish_cut(top: &DriveTop, now: i64) -> usize {
         let _ = drop_if_empty(&bin, b);
     }
     settled
+}
+
+/// A put back cut before its last line, with nothing in the bin any more: what is at its place is
+/// named once more, so that its name is on the disk for sure, or it is written down that it may
+/// not be (ruling CY 2). Nothing there, or something else: it was put back and went elsewhere.
+fn back_again(
+    top: &DriveTop,
+    place: &Place,
+    conn: Option<&Connection>,
+    items: &Folder,
+    n: u32,
+    item: &Item,
+    ino: Option<i64>,
+) -> Out {
+    let path = item.path_bytes();
+    let found = match verify::find(&top.top, &path) {
+        Ok(f) => f,
+        Err(Errno::NOENT | Errno::NOTDIR) => return Out::Saved,
+        Err(_) => return Out::Unknown,
+    };
+    let st = &found.stat;
+    let fs = top.part.fs_kind;
+    // The inode numbers of a Windows format are other ones at each mount.
+    let same = (st.kind == Kind::Folder) == item.is_folder()
+        && (Some(st.ino) == ino || fs.windows())
+        && (item.is_folder()
+            || (st.size == item.size && unsaved::as_given(fs, st.mtime_ns, item.mtime_ns)));
+    let key = n.to_string().into_bytes();
+    let out = if same {
+        unsaved::out_again(items, &key, &found.parent, &found.name, (st.dev, st.ino))
+    } else {
+        Out::Unsaved
+    };
+    if out == Out::Saved || out == Out::InBin {
+        return out;
+    }
+    match conn.filter(|_| out == Out::Unsaved) {
+        Some(c) if unsaved::note(c, place, &found.parent, &path, st).is_ok() => out,
+        Some(_) => Out::Unknown,
+        None => {
+            unsaved::note_later(place, &found.parent, &path, st);
+            Out::Unknown
+        }
+    }
 }
 
 /// How many items wait in the drive's bin and their bytes; None when it has no bin.

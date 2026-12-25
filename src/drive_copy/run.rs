@@ -1,6 +1,7 @@
 //! Copy to Archive, the job: the worker goes through the job's own list of the drive, file by
 //! file, writing down what became of each, and goes on after a restart where it was.
 
+use super::ended::{End, end};
 use super::file::{Maker, clean_parts, deepest_there, one_file};
 use super::landing::Landing;
 use super::lists::{Lists, archive_paths_for, list_path, write_lists};
@@ -120,28 +121,29 @@ pub fn run_copy(conn: &Connection, engine: &Engine, gate: &Gate, id: i64) -> Res
         if let Ok(root) = engine.root() {
             let _ = clean_parts(conn, &root, id, &row.target);
         }
-        conn.execute(
-            "UPDATE drive_copies SET state='stopped', finished=?2,
-                    message='TidyDrive stopped. The files copied and checked so far stay in the Archive.'
-              WHERE id=?1",
-            params![id, db::now()],
-        )?;
-        end_own_scan(conn, id, "stopped")?;
         // Its History line ends too: a share copy never goes on later (code round 1, SHOULD 5).
-        let _ = engine.log(
-            Some(conn),
-            &row.who,
-            "drive",
-            "",
-            "Copy to Archive stopped: TidyDrive stopped. The files copied and checked so far stay in the Archive.",
-            copy_detail(id, &row),
-        );
+        end(
+            conn,
+            engine,
+            End {
+                id,
+                who: &row.who,
+                state: "stopped",
+                line: "Copy to Archive stopped: TidyDrive stopped. The files copied and checked so far stay in the Archive.",
+                message: "TidyDrive stopped. The files copied and checked so far stay in the Archive.",
+                detail: copy_detail(id, &row),
+            },
+        )?;
     }
     // A part-file that cannot be taken away now keeps its note: the next start tries again.
     if let Ok(root) = engine.root()
         && let Err(e) = clean_parts(conn, &root, id, &row.target)
     {
         tracing::warn!(copy = id, "{e}");
+    }
+    // A stop of the program is no end: the next start goes on, and has to know.
+    if row.on_share() || !matches!(&result, Err(e) if e.is::<Stopped>()) {
+        super::file::forget_cut(conn, id)?;
     }
     let copied: i64 = conn.query_row("SELECT copied FROM drive_copies WHERE id=?1", [id], |r| {
         r.get(0)
@@ -180,30 +182,17 @@ pub fn run_copy(conn: &Connection, engine: &Engine, gate: &Gate, id: i64) -> Res
             )
         }
     };
-    conn.execute(
-        "UPDATE drive_copies SET state=?2, finished=?3, message=?4 WHERE id=?1",
-        params![id, state, db::now(), text],
-    )?;
-    end_own_scan(conn, id, if state == "done" { "done" } else { "stopped" })?;
-    if row.pick.is_some() || row.on_share() {
-        // A share's list never stands for a scan either: nothing of a share is trusted later
-        // (file 12 P 9), and no "in the Archive" or "new" word is given on a share.
-        // A list of the chosen files only does not stand for a scan of the whole drive: it is
-        // "partial", which the Plan and the Drives page pass by (design review 2b #2); its
-        // fingerprints are still used by the next scan or copy.
-        conn.execute(
-            "UPDATE drive_scans SET state='partial', message='Made by Copy to Archive of the chosen files only.'
-              WHERE id=(SELECT own_scan FROM drive_copies WHERE id=?1)",
-            [id],
-        )?;
-    }
-    engine.log(
-        Some(conn),
-        &row.who,
-        "drive",
-        "",
-        &text,
-        copy_detail(id, &row),
+    end(
+        conn,
+        engine,
+        End {
+            id,
+            who: &row.who,
+            state,
+            line: &text,
+            message: &text,
+            detail: copy_detail(id, &row),
+        },
     )?;
     Ok(true)
 }
@@ -253,6 +242,20 @@ pub(super) fn end_own_scan(conn: &Connection, id: i64, state: &str) -> Result<()
                 message=CASE WHEN ?2='done' THEN 'Made by Copy to Archive.' ELSE 'Copy to Archive did not finish.' END
           WHERE id=(SELECT own_scan FROM drive_copies WHERE id=?1) AND state='copying'",
         params![id, state, db::now()],
+    )?;
+    Ok(())
+}
+
+/// A share's list never stands for a scan: nothing of a share is trusted later (file 12 P 9),
+/// and no "in the Archive" or "new" word is given on a share. A list of the chosen files only
+/// does not stand for a scan of the whole drive: it is "partial", which the Plan and the Drives
+/// page pass by (design review 2b #2); its fingerprints are still used by the next scan or copy.
+pub(super) fn mark_partial(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE drive_scans SET state='partial', message='Made by Copy to Archive of the chosen files only.'
+          WHERE id=(SELECT own_scan FROM drive_copies
+                     WHERE id=?1 AND (pick IS NOT NULL OR drive LIKE 'share:%'))",
+        [id],
     )?;
     Ok(())
 }
@@ -375,6 +378,7 @@ pub(super) fn copy_steps(
     };
     // This job's part-file left by a cut (a crash, a power cut) goes first.
     clean_parts(conn, &root, id, &row.target)?;
+    crate::safe::failpoint::slow("drive_copy_begins");
     // A picked folder is found again by its index id (3a must-fix b): followed when TidyDrive
     // renamed or moved it, refused when it is gone; never made again at its old path.
     let target_path = if row.picked {

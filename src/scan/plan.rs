@@ -105,6 +105,9 @@ pub struct Plan {
     /// of them as the kept folder would hold back what the Home has; their files are decided
     /// one by one instead.
     by_file: HashSet<i64>,
+    /// Of each folder in a finding, whether every file in it has a copy in a Home; empty when
+    /// no folder is a Home.
+    in_homes: HashMap<i64, bool>,
     /// Folders with a file below them that has more than one name.
     linked: Option<HashSet<i64>>,
     generation: i64,
@@ -120,6 +123,92 @@ pub struct Member {
     pub dir_id: i64,
     pub candidate: Candidate,
     pub why: Why,
+}
+
+/// Bits of `plan_dirs`: the Homes hold every file of this folder, or not every one.
+pub(super) const IN_HOMES: i64 = 32;
+pub(super) const NOT_IN_HOMES: i64 = 64;
+
+/// So many files are looked up one by one; more are faster read all at once.
+const MOST_LOOKS: usize = 20_000;
+
+/// Looks up what the Homes hold, each content and each folder once.
+#[derive(Default)]
+struct HomeLook {
+    left: usize,
+    files: HashMap<Vec<u8>, bool>,
+    folders: HashMap<i64, bool>,
+}
+
+impl HomeLook {
+    /// Whether a Home holds this content. None when there were too many looks.
+    fn holds(&mut self, plan: &mut Plan, conn: &Connection, hash: &[u8]) -> Result<Option<bool>> {
+        if let Some(held) = self.files.get(hash) {
+            return Ok(Some(*held));
+        }
+        let mut stmt = conn.prepare_cached(
+            "SELECT dir_id,name FROM files WHERE full_hash=?1 AND generation=?2 AND +status='ok'",
+        )?;
+        let mut rows = stmt.query(params![hash, plan.generation])?;
+        let mut held = false;
+        while let Some(r) = rows.next()? {
+            if self.left == 0 {
+                return Ok(None);
+            }
+            self.left -= 1;
+            let name: Vec<u8> = r.get(1)?;
+            let path = plan.paths.bytes(conn, r.get(0)?, Some(&name))?;
+            if plan.counts_in_home(&path) {
+                held = true;
+                break;
+            }
+        }
+        self.files.insert(hash.to_vec(), held);
+        Ok(Some(held))
+    }
+
+    /// Whether the Homes hold every file in a folder, at any depth.
+    fn folder(&mut self, plan: &mut Plan, conn: &Connection, dir: i64) -> Result<Option<bool>> {
+        if let Some(all) = self.folders.get(&dir) {
+            return Ok(Some(*all));
+        }
+        let hashes: Vec<Option<Vec<u8>>> = conn
+            .prepare_cached(
+                "SELECT full_hash FROM files WHERE dir_id=?1 AND generation=?2 AND size>0 AND status<>'gone'",
+            )?
+            .query_map([dir, plan.generation], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        let mut all = true;
+        for hash in hashes {
+            // A file that was not read is held by none.
+            let held = match hash {
+                Some(hash) => self.holds(plan, conn, &hash)?,
+                None => Some(false),
+            };
+            let Some(held) = held else { return Ok(None) };
+            all = held;
+            if !all {
+                break;
+            }
+        }
+        if all {
+            let below: Vec<i64> = conn
+                .prepare_cached("SELECT id FROM dirs WHERE parent_id=?1 AND generation=?2")?
+                .query_map([dir, plan.generation], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            for id in below {
+                let Some(held) = self.folder(plan, conn, id)? else {
+                    return Ok(None);
+                };
+                all = held;
+                if !all {
+                    break;
+                }
+            }
+        }
+        self.folders.insert(dir, all);
+        Ok(Some(all))
+    }
 }
 
 /// Where a copy is, next to what is already settled.
@@ -156,12 +245,14 @@ fn staying(why: &Why) -> Option<Role> {
 impl Plan {
     /// Settles the shield too: `find_holders` runs here, so a plan never goes without it.
     /// `named`: the folders that hold something left alone by name, when they are known.
+    /// `part`: only what `part::refresh` noted has changed since the last time.
     pub fn new(
         conn: &Connection,
         root: &RootConfig,
         root_id: i64,
         generation: i64,
         named: Option<&[(i64, String)]>,
+        part: bool,
     ) -> Result<Plan> {
         let mut paths = Paths::default();
         let mut shield = Shield::load(conn, root)?;
@@ -180,6 +271,7 @@ impl Plan {
             extra: HashMap::new(),
             undecided: HashSet::new(),
             by_file: HashSet::new(),
+            in_homes: HashMap::new(),
             linked: None,
             generation,
             sets: Sets::default(),
@@ -188,7 +280,7 @@ impl Plan {
             paths,
             shield,
         };
-        plan.find_by_file(conn, root_id)?;
+        plan.find_by_file(conn, root_id, part)?;
         Ok(plan)
     }
 
@@ -196,7 +288,53 @@ impl Plan {
         &self.by_file
     }
 
-    fn find_by_file(&mut self, conn: &Connection, root_id: i64) -> Result<()> {
+    fn find_by_file(&mut self, conn: &Connection, root_id: i64, part: bool) -> Result<()> {
+        if self.labels.homes().next().is_none() {
+            return Ok(());
+        }
+        let rows: Vec<(i64, i64)> = conn
+            .prepare(
+                "SELECT m.group_id,m.item_id FROM groups g CROSS JOIN group_members m ON m.group_id=g.id
+                  WHERE g.kind='folder' ORDER BY m.group_id",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        if !(part && self.in_homes_again(conn, &rows)?) {
+            self.in_homes = self.all_in_homes(conn, root_id, &rows)?;
+        }
+        for members in rows.chunk_by(|a, b| a.0 == b.0) {
+            let mut all = true;
+            for (_, id) in members {
+                all = all && self.in_homes.get(id) == Some(&true);
+                if !all {
+                    break;
+                }
+                let path = self.paths.bytes(conn, *id, None)?;
+                all = self.labels.of(&path, true) != Some(Label::Home)
+                    && !self.shield.folder(*id, &path).stays();
+            }
+            if all {
+                self.by_file.extend(members.iter().map(|m| m.1));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a file at `path` with some content is that content's copy in a Home, in a place
+    /// that counts.
+    fn counts_in_home(&self, path: &[u8]) -> bool {
+        self.labels.of(path, false) == Some(Label::Home)
+            && !self.away.uncounted_place(path, false)
+            && self.shield.file(path, None).leave.is_none()
+    }
+
+    /// Of each folder of `rows`, whether the Homes hold all of it: reads the rows of all files.
+    fn all_in_homes(
+        &mut self,
+        conn: &Connection,
+        root_id: i64,
+        rows: &[(i64, i64)],
+    ) -> Result<HashMap<i64, bool>> {
         // The contents that a Home holds in a place that counts.
         let mut held: HashSet<u128> = HashSet::new();
         let homes: Vec<Vec<u8>> = self.labels.homes().map(<[u8]>::to_vec).collect();
@@ -213,63 +351,109 @@ impl Plan {
             while let Some(r) = rows.next()? {
                 let name: Vec<u8> = r.get(3)?;
                 let path = self.paths.bytes(conn, r.get(2)?, Some(&name))?;
-                let counts = self.labels.of(&path, false) == Some(Label::Home)
-                    && !self.away.uncounted_place(&path, false)
-                    && self.shield.file(&path, None).leave.is_none();
-                if counts {
+                if self.counts_in_home(&path) {
                     held.insert(content_key(r.get_ref(1)?.as_blob_or_null()?, r.get(0)?));
                 }
             }
         }
-        if held.is_empty() {
-            return Ok(());
-        }
         // Folders with something, at any depth, that no Home holds.
         let mut lacking: HashSet<i64> = HashSet::new();
-        let mut stmt = conn.prepare(
-            "SELECT id,full_hash,dir_id FROM files WHERE generation=?1 AND size>0 AND status<>'gone'",
-        )?;
-        let mut rows = stmt.query([self.generation])?;
-        while let Some(r) = rows.next()? {
-            let dir: i64 = r.get(2)?;
-            if !lacking.contains(&dir)
-                && !held.contains(&content_key(r.get_ref(1)?.as_blob_or_null()?, r.get(0)?))
-            {
-                for id in self.paths.chain(conn, dir)? {
-                    if !lacking.insert(id) {
-                        break;
+        if !held.is_empty() {
+            let mut stmt = conn.prepare(
+                "SELECT id,full_hash,dir_id FROM files WHERE generation=?1 AND size>0 AND status<>'gone'",
+            )?;
+            let mut rows = stmt.query([self.generation])?;
+            while let Some(r) = rows.next()? {
+                let dir: i64 = r.get(2)?;
+                if !lacking.contains(&dir)
+                    && !held.contains(&content_key(r.get_ref(1)?.as_blob_or_null()?, r.get(0)?))
+                {
+                    for id in self.paths.chain(conn, dir)? {
+                        if !lacking.insert(id) {
+                            break;
+                        }
                     }
                 }
             }
         }
-        let mut stmt = conn.prepare(
-            "SELECT m.group_id,m.item_id FROM groups g CROSS JOIN group_members m ON m.group_id=g.id
-              WHERE g.kind='folder' ORDER BY m.group_id",
-        )?;
-        let rows: Vec<(i64, i64)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        // A folder in a finding holds at least one file with something in it.
+        Ok(rows
+            .iter()
+            .map(|(_, id)| (*id, !held.is_empty() && !lacking.contains(id)))
+            .collect())
+    }
+
+    /// The same from what was known the last time (`plan_dirs`) and what `part::refresh` noted.
+    /// False when that would be more work than `all_in_homes`.
+    fn in_homes_again(&mut self, conn: &Connection, rows: &[(i64, i64)]) -> Result<bool> {
+        let ids = |sql: &str| -> Result<HashSet<i64>> {
+            Ok(conn
+                .prepare(sql)?
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<_, _>>()?)
+        };
+        let mut known: HashMap<i64, bool> = conn
+            .prepare("SELECT dir_id,state FROM plan_dirs WHERE state&?1<>0")?
+            .query_map([IN_HOMES | NOT_IN_HOMES], |r| {
+                Ok((r.get(0)?, r.get::<_, i64>(1)? & IN_HOMES != 0))
+            })?
             .collect::<Result<_, _>>()?;
-        for members in rows.chunk_by(|a, b| a.0 == b.0) {
-            let mut all = true;
-            for (_, id) in members {
-                let path = self.paths.bytes(conn, *id, None)?;
-                all = all
-                    && !lacking.contains(id)
-                    && self.labels.of(&path, true) != Some(Label::Home)
-                    && !self.shield.folder(*id, &path).stays();
-                if !all {
-                    break;
+        for id in ids("SELECT id FROM temp.part_up")? {
+            known.remove(&id);
+        }
+        // Contents that may have come into a Home or gone from one: each is looked up once.
+        let mut look = HomeLook {
+            left: MOST_LOOKS,
+            ..HomeLook::default()
+        };
+        let mut stmt = conn.prepare(
+            "SELECT key FROM temp.part_keys
+             UNION SELECT f.full_hash FROM
+               (WITH RECURSIVE b(id) AS (SELECT id FROM temp.part_dirs WHERE moved=1
+                  UNION SELECT d.id FROM b CROSS JOIN dirs d ON d.parent_id=b.id) SELECT id FROM b) t
+               CROSS JOIN files f ON f.dir_id=t.id WHERE f.full_hash IS NOT NULL",
+        )?;
+        let mut hashes = stmt.query([])?;
+        while let Some(r) = hashes.next()? {
+            let hash: Vec<u8> = r.get(0)?;
+            let Some(held) = look.holds(self, conn, &hash)? else {
+                return Ok(false);
+            };
+            let dirs: Vec<i64> = conn
+                .prepare_cached(
+                    "SELECT DISTINCT dir_id FROM files
+                      WHERE full_hash=?1 AND generation=?2 AND size>0 AND status<>'gone'",
+                )?
+                .query_map(params![hash, self.generation], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            for dir in dirs {
+                for id in self.paths.chain(conn, dir)? {
+                    if held {
+                        // It may have been the only one missing there.
+                        if known.get(&id) == Some(&false) {
+                            known.remove(&id);
+                        }
+                    } else {
+                        known.insert(id, false);
+                    }
                 }
             }
-            if all {
-                self.by_file.extend(members.iter().map(|m| m.1));
-            }
         }
-        Ok(())
+        for (_, id) in rows {
+            let all = match known.get(id) {
+                Some(all) => *all,
+                None => match look.folder(self, conn, *id)? {
+                    Some(all) => all,
+                    None => return Ok(false),
+                },
+            };
+            self.in_homes.insert(*id, all);
+        }
+        Ok(true)
     }
 
     /// What the folder findings settled, as bits for each folder: 1 extra, 2 kept,
-    /// 4 undecided, 16 extra but not for sure.
+    /// 4 undecided, 16 extra but not for sure. And what `in_homes` knows.
     pub fn states(&self) -> HashMap<i64, i64> {
         let mut out = HashMap::new();
         for (id, confidence) in &self.extra {
@@ -280,6 +464,9 @@ impl Plan {
             for id in set {
                 *out.entry(*id).or_insert(0) |= bit;
             }
+        }
+        for (id, all) in &self.in_homes {
+            *out.entry(*id).or_insert(0) |= if *all { IN_HOMES } else { NOT_IN_HOMES };
         }
         out
     }
@@ -527,7 +714,7 @@ impl Plan {
         if self.linked.is_none() {
             let dirs: Vec<i64> = conn
                 .prepare(
-                    "SELECT DISTINCT dir_id FROM files WHERE nlink>1 AND size>0 AND generation=?1",
+                    "SELECT DISTINCT dir_id FROM files WHERE nlink>1 AND size>0 AND generation=?1 AND +status<>'gone'",
                 )?
                 .query_map([self.generation], |r| r.get(0))?
                 .collect::<Result<_, _>>()?;
@@ -552,9 +739,9 @@ fn share_a_file(conn: &Connection, generation: i64, one: i64, two: i64) -> Resul
     Ok(conn
         .prepare_cached(&format!(
             "WITH RECURSIVE {BELOW} SELECT EXISTS(
-               SELECT dev,ino FROM files WHERE dir_id IN (SELECT id FROM a) AND generation=?3 AND size>0 AND nlink>1
+               SELECT dev,ino FROM files WHERE dir_id IN (SELECT id FROM a) AND generation=?3 AND size>0 AND nlink>1 AND +status<>'gone'
                INTERSECT
-               SELECT dev,ino FROM files WHERE dir_id IN (SELECT id FROM b) AND generation=?3 AND size>0 AND nlink>1)"
+               SELECT dev,ino FROM files WHERE dir_id IN (SELECT id FROM b) AND generation=?3 AND size>0 AND nlink>1 AND +status<>'gone')"
         ))?
         .query_row(params![one, two, generation], |r| r.get(0))?)
 }

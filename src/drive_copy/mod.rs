@@ -5,6 +5,7 @@
 //! used when the file has not changed since, so a known duplicate is not read at all.
 //! Nothing on the drive is ever changed.
 
+mod ended;
 mod file;
 mod landing;
 mod link;
@@ -16,6 +17,7 @@ mod run;
 mod seen_by;
 mod source;
 
+pub use ended::at_start as ended_at_start;
 pub use file::clean_left_parts;
 pub use link::why_of_many;
 pub use lists::list_path;
@@ -35,8 +37,10 @@ use crate::drives::{
     part_key, shown_name, split_all, stopping,
 };
 use crate::gate::{Gate, Stopped};
+use crate::places::Place;
 use crate::safe::disk::{self, Folder, Kind};
 use crate::safe::transfer::{self, Part};
+use crate::safe::unsaved;
 use crate::safe::verify::split;
 use crate::safe::{Engine, Refusal, Who, count, lossy, refuse, size_words};
 use anyhow::{Result, anyhow};

@@ -60,8 +60,18 @@ fn to_bin(server: &Server, owner: &str, paths: &[&str]) {
     assert_eq!(ran.code, 200, "{}", String::from_utf8_lossy(&ran.body));
 }
 
+/// (Backlog 18, deploy 2: a delete takes its rows out of the index at once; here that step fails,
+/// as after a very big delete, so the rows stay until the pass and say where their files are.)
 #[test]
 fn hide_bin_leaves_out_what_waits_in_the_safe_bin_and_nothing_else() {
+    // The rows stay until the pass, as after a very big delete; and as after any other one,
+    // whose rows go with it.
+    for normal in [false, true] {
+        leaves_out(normal);
+    }
+}
+
+fn leaves_out(normal: bool) {
     let place = Place::new();
     place.put("Photos/a.jpg", &noise(1, 3000));
     place.put("Photos/b.jpg", &noise(2, 3000));
@@ -70,7 +80,16 @@ fn hide_bin_leaves_out_what_waits_in_the_safe_bin_and_nothing_else() {
     place.put("Photos/Old/1.jpg", &noise(5, 3000));
     // A folder that goes file by file: its mark becomes "binned" all the same.
     place.put("Photos/Spare/2.jpg", &noise(6, 3000));
-    let (server, _config) = serve_env(&place, "data", "", &safety_extra(""), &[]);
+    let (server, _config) = serve_env(
+        &place,
+        "data",
+        "",
+        &safety_extra(""),
+        &[(
+            "TIDYDRIVE_FAILSTEP",
+            if normal { "none:1" } else { "bin_rows:1+" }.into(),
+        )],
+    );
     let owner = server.login();
     server.scan(&owner);
     let top = server.get("/api/panel/0", &owner).json();
@@ -91,30 +110,42 @@ fn hide_bin_leaves_out_what_waits_in_the_safe_bin_and_nothing_else() {
         &["Photos/Old", "Photos/a.jpg", "Photos/Spare/2.jpg"],
     );
 
-    // Without the flag: every row, as before, and no new key in the answer.
+    // Without the flag: every row, as before, and no new key in the answer. (What went with the
+    // delete is no row any more; the folder emptied file by file is an empty one now.)
     let plain = server.get(&url(""), &owner).json();
-    assert_eq!(
-        names(&plain),
-        ["Old", "Spare", "Trip 2019", "a.jpg", "b.jpg"]
-    );
-    assert_eq!(plain["total"], 5);
+    let all: &[&str] = if normal {
+        &["Spare", "Trip 2019", "b.jpg"]
+    } else {
+        &["Old", "Spare", "Trip 2019", "a.jpg", "b.jpg"]
+    };
+    assert_eq!(names(&plain), all);
+    assert_eq!(plain["total"], all.len());
     assert!(plain.get("binHidden").is_none(), "{plain}");
     let zero = server.get(&url("?hideBin=0"), &owner).json();
     assert_eq!(zero, plain, "hideBin=0 is the same as no flag");
 
     // With it: the binned folder, the folder emptied file by file and the binned file go.
     let hidden = server.get(&url("?hideBin=1"), &owner).json();
-    assert_eq!(names(&hidden), ["Trip 2019", "b.jpg"], "{hidden}");
-    assert_eq!(hidden["total"], 2);
-    assert_eq!(hidden["binHidden"], json!({"folders": 2, "files": 1}));
+    if normal {
+        assert_eq!(
+            names(&hidden),
+            all,
+            "an empty folder is not in the Safe Bin"
+        );
+        assert_eq!(hidden["binHidden"], json!({"folders": 0, "files": 0}));
+    } else {
+        assert_eq!(names(&hidden), ["Trip 2019", "b.jpg"], "{hidden}");
+        assert_eq!(hidden["total"], 2);
+        assert_eq!(hidden["binHidden"], json!({"folders": 2, "files": 1}));
 
-    // Inside a folder that is itself in the Safe Bin, nothing is left out.
-    let old = id_of(&plain, "Old");
-    let inside = server
-        .get(&format!("/api/panel/{old}?hideBin=1"), &owner)
-        .json();
-    assert_eq!(names(&inside), ["0.jpg", "1.jpg"], "{inside}");
-    assert_eq!(inside["binHidden"], json!({"folders": 0, "files": 0}));
+        // Inside a folder that is itself in the Safe Bin, nothing is left out.
+        let old = id_of(&plain, "Old");
+        let inside = server
+            .get(&format!("/api/panel/{old}?hideBin=1"), &owner)
+            .json();
+        assert_eq!(names(&inside), ["0.jpg", "1.jpg"], "{inside}");
+        assert_eq!(inside["binHidden"], json!({"folders": 0, "files": 0}));
+    }
 
     // Every role: the same rows as the owner, or the same refusal as without the flag.
     let tara = server.person(&owner, "Tara", "viewer", &[]);
@@ -176,8 +207,18 @@ fn hidden_on_both(server: &Server, owner: &str, dir: i64) -> (Vec<String>, Vec<S
 /// whole inside a Main folder keeps the mark "in a Main folder" and shows on both), a file by
 /// its path. A NEW file made later at a binned file's path is a new file and is not hidden, on
 /// either screen (planning BU item 1, tests/binned_path_taken.rs).
+/// (Backlog 18, deploy 2: a delete takes its rows out of the index at once; here that step fails,
+/// as after a very big delete, so the rows stay until the pass and say where their files are.)
 #[test]
 fn both_screens_hide_what_the_folders_screen_marks_binned() {
+    // The rows stay until the pass, as after a very big delete; and as after any other one,
+    // whose rows go with it.
+    for normal in [false, true] {
+        both_hide(normal);
+    }
+}
+
+fn both_hide(normal: bool) {
     let place = Place::new();
     place.put("Photos/a.jpg", &noise(1, 3000));
     place.put("Photos/b.jpg", &noise(2, 3000));
@@ -186,7 +227,16 @@ fn both_screens_hide_what_the_folders_screen_marks_binned() {
     place.put("Photos/Spare/2.jpg", &noise(6, 3000));
     place.put("Keep/Album/1.jpg", &noise(7, 3000));
     place.put("Keep/notes.txt", &noise(8, 3000));
-    let (server, _config) = serve_env(&place, "data", "", &safety_extra(""), &[]);
+    let (server, _config) = serve_env(
+        &place,
+        "data",
+        "",
+        &safety_extra(""),
+        &[(
+            "TIDYDRIVE_FAILSTEP",
+            if normal { "none:1" } else { "bin_rows:1+" }.into(),
+        )],
+    );
     let owner = server.login();
     server.scan(&owner);
     let top = server.get("/api/panel/0", &owner).json();
@@ -209,7 +259,12 @@ fn both_screens_hide_what_the_folders_screen_marks_binned() {
     );
 
     let (panel, folders) = hidden_on_both(&server, &owner, photos);
-    assert_eq!(panel, ["Old", "Spare", "a.jpg"]);
+    let gone: &[&str] = if normal {
+        &[]
+    } else {
+        &["Old", "Spare", "a.jpg"]
+    };
+    assert_eq!(panel, gone);
     assert_eq!(panel, folders, "the same rows on both screens");
     let (panel, folders) = hidden_on_both(&server, &owner, keep);
     assert!(

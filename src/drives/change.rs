@@ -792,7 +792,9 @@ pub fn open_checked(
                     "part-files left on the drive were removed"
                 );
             }
-            let settled = super::bin::finish_cut(&d, db::now());
+            let index = db::open(&config.db_path()).ok();
+            let place = crate::places::Place::Drive(key.to_string());
+            let settled = super::bin::finish_cut(&d, &place, index.as_ref(), db::now());
             if settled > 0 {
                 tracing::info!(
                     drive = key,

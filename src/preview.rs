@@ -30,7 +30,7 @@ struct Row {
 /// Files that are nowhere else, directly in folders that other files go out of.
 const LONELY: &str = "f.generation>=?1 AND f.status<>'gone' AND f.size>0
     AND f.id NOT IN (SELECT id FROM doomed) AND f.id NOT IN (SELECT id FROM hidden_files)
-    AND NOT EXISTS(SELECT 1 FROM group_members m JOIN groups g ON g.id=m.group_id AND g.kind='file'
+    AND NOT EXISTS(SELECT 1 FROM group_members m JOIN shown_groups g ON g.id=m.group_id AND g.kind='file'
           WHERE m.item_id=f.id)";
 
 impl View<'_> {
@@ -56,7 +56,7 @@ impl View<'_> {
         let (without, empty) = self.without_a_kept_copy(root, generation)?;
         let skipped = self.conn.query_row(
             "SELECT count(m.mark_label),count(m.leave_label),coalesce(sum(m.role='check'),0),coalesce(sum(m.role='both'),0)
-               FROM group_members m JOIN groups g ON g.id=m.group_id WHERE g.kind='file' AND g.hidden=0",
+               FROM group_members m JOIN shown_groups g ON g.id=m.group_id WHERE g.kind='file' AND g.hidden=0",
             [],
             |r| {
                 Ok(json!({
@@ -97,7 +97,7 @@ impl View<'_> {
         Ok(self.conn.query_row(
             &format!(
                 "SELECT count(DISTINCT b.id) FROM binned_files b JOIN group_members m ON m.item_id=b.id
-                   JOIN groups g ON g.id=m.group_id
+                   JOIN shown_groups g ON g.id=m.group_id
                   WHERE g.kind='file' AND g.hidden=0 AND m.role IN ('extra','in_extra') AND g.confidence IN {least}"
             ),
             [],
@@ -120,7 +120,7 @@ impl View<'_> {
         let rows: Vec<Row> = self
             .conn
             .prepare(&format!(
-                "SELECT m.item_id,g.id,g.file_count,g.unit_size,g.confidence,g.keeper_reason FROM groups g
+                "SELECT m.item_id,g.id,g.file_count,g.unit_size,g.confidence,g.keeper_reason FROM shown_groups g
                    JOIN group_members m ON m.group_id=g.id
                   WHERE g.kind='folder' AND g.nested=0 AND g.hidden=0 AND m.role='extra' AND g.confidence IN {least}
                     AND m.item_id NOT IN (SELECT id FROM binned_dirs)"
@@ -172,14 +172,14 @@ impl View<'_> {
             [generation],
         )?;
         self.conn.execute_batch(&format!(
-            "INSERT OR IGNORE INTO doomed SELECT m.item_id FROM groups g JOIN group_members m ON m.group_id=g.id
+            "INSERT OR IGNORE INTO doomed SELECT m.item_id FROM shown_groups g JOIN group_members m ON m.group_id=g.id
               WHERE g.kind='file' AND g.hidden=0 AND m.role='extra' AND g.confidence IN {least}
                 AND m.item_id NOT IN (SELECT id FROM binned_files);"
         ))?;
         // The files that go one by one, together for each folder, rule and confidence.
         let mut singles: HashMap<(i64, String, String), Row> = HashMap::new();
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT f.dir_id,g.id,f.size,g.confidence,g.keeper_reason,f.name FROM groups g
+            "SELECT f.dir_id,g.id,f.size,g.confidence,g.keeper_reason,f.name FROM shown_groups g
                JOIN group_members m ON m.group_id=g.id JOIN files f ON f.id=m.item_id
               WHERE g.kind='file' AND g.hidden=0 AND m.role='extra' AND g.confidence IN {least}
                 AND f.id NOT IN (SELECT id FROM binned_files)

@@ -32,6 +32,7 @@ pub mod run;
 pub mod snap;
 pub mod spot;
 pub mod transfer;
+pub mod unsaved;
 pub mod verify;
 
 use crate::config::Config;
@@ -122,6 +123,12 @@ impl Who {
     }
 }
 
+/// How often one person can have folders checked again: so many times in this time.
+const ASKS: usize = 4;
+const ASKS_IN: std::time::Duration = std::time::Duration::from_secs(20);
+/// So many folders whose check somebody waits for are kept.
+const WAITING: usize = 500;
+
 pub(crate) fn trim_slashes(p: &[u8]) -> &[u8] {
     let start = p.iter().position(|b| *b != b'/').unwrap_or(p.len());
     let end = p.iter().rposition(|b| *b != b'/').map_or(start, |e| e + 1);
@@ -183,6 +190,12 @@ pub struct Engine {
     holder: std::sync::Mutex<Option<&'static str>>,
     /// The uploads receiving files in this program (group 3 T5).
     pub(crate) uploads: std::sync::Arc<ops::upload::Uploads>,
+    /// The next pass does not wait `SETTLE_AFTER`: the marks of an action are behind.
+    soon: std::sync::atomic::AtomicBool,
+    /// Who asked for a check of folders, and when (`ask_check`).
+    asks: std::sync::Mutex<Vec<(String, std::time::Instant)>>,
+    /// Who waits for the end of which check (`waits_for`).
+    waiting: std::sync::Mutex<Vec<(String, Vec<u8>, std::time::Instant)>>,
 }
 
 /// While it lives, the lock's holder is named (`Engine::holding`).
@@ -234,6 +247,9 @@ impl Engine {
             acts: Default::default(),
             holder: std::sync::Mutex::new(None),
             uploads: Default::default(),
+            soon: Default::default(),
+            waiting: std::sync::Mutex::default(),
+            asks: Default::default(),
         }
     }
 
@@ -265,12 +281,89 @@ impl Engine {
         at.0 = (now + SETTLE_AFTER).min(at.1 + SETTLE_LATEST);
     }
 
+    /// At the end of an own action: the findings that its row edits touch are right before the
+    /// person sees the answer (backlog 18, deploy 2). Each row edit wrote down with itself that
+    /// they are owed, so a failure or a stop here only leaves them to the pass, which then
+    /// comes at once.
+    pub fn marks_now(&self, conn: &rusqlite::Connection) {
+        use crate::scan::part::{self, Now};
+        let now = crate::scan::owed::marks_late(conn).and_then(|late| match late {
+            false => Ok(Now::Right),
+            true => reindex::in_one(conn, || part::now(conn, &self.config)),
+        });
+        match now {
+            Ok(Now::Right) => {}
+            Ok(Now::Reading | Now::Later) => {
+                self.changed_now();
+                self.settle_soon();
+            }
+            Err(e) => {
+                tracing::warn!(problem = %format!("{e:#}"), "the marks of an action are left to the pass");
+                self.changed_now();
+                self.settle_soon();
+            }
+        }
+    }
+
+    /// A person (`who`, their key) asked to look at these folders again. A few times in a short
+    /// while and no more: each new ask makes the pass that runs begin again.
+    pub fn ask_check(
+        &self,
+        conn: &rusqlite::Connection,
+        who: &str,
+        folders: &[(&[u8], bool)],
+    ) -> Result<crate::scan::owed::Asked> {
+        use crate::scan::owed::{Asked, check};
+        let asked = check(conn, folders, || self.may_ask_again(who))?;
+        if matches!(asked, Asked::Now | Asked::Already) {
+            let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+            for (path, _) in folders {
+                waiting.retain(|(w, p, _)| w != who || p != path);
+                waiting.push((who.to_string(), path.to_vec(), std::time::Instant::now()));
+            }
+            // The oldest go first: a page that lost its question only hears of the end sooner.
+            let over = waiting.len().saturating_sub(WAITING);
+            waiting.drain(..over);
+        }
+        if asked == Asked::Now {
+            self.changed_now();
+            self.settle_soon();
+        }
+        Ok(asked)
+    }
+
+    /// Whether this person asked for a check of this folder in the last hour. Only they are told
+    /// that it still waits: to anybody else that would say that something was done there which
+    /// they are not shown.
+    pub(crate) fn waits_for(&self, who: &str, path: &[u8]) -> bool {
+        let waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        (waiting.iter()).any(|(w, p, at)| w == who && p == path && at.elapsed().as_secs() < 3600)
+    }
+
+    /// Whether this person asked fewer than `ASKS` times in the last `ASKS_IN`; counts this one.
+    fn may_ask_again(&self, who: &str) -> bool {
+        let mut asks = self.asks.lock().unwrap_or_else(|e| e.into_inner());
+        asks.retain(|(_, at)| at.elapsed() < ASKS_IN);
+        let few = asks.iter().filter(|(w, _)| w == who).count() < ASKS;
+        if few {
+            asks.push((who.to_string(), std::time::Instant::now()));
+        }
+        few
+    }
+
+    /// The marks of an action are still behind: its pass does not wait for more actions.
+    pub fn settle_soon(&self) {
+        self.soon.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Whether the pass is due now; it is then no longer due (the caller runs it). A later
     /// action makes it due again.
     pub fn settle_due(&self) -> bool {
         let mut at = self.settle_at.lock().unwrap_or_else(|e| e.into_inner());
-        let due = at.0 > 0 && self.now() >= at.0;
+        let soon = self.soon.load(std::sync::atomic::Ordering::SeqCst);
+        let due = at.0 > 0 && (soon || self.now() >= at.0);
         if due {
+            self.soon.store(false, std::sync::atomic::Ordering::SeqCst);
             *at = (0, 0);
         }
         due

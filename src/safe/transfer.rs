@@ -61,15 +61,16 @@ impl Part {
         got == want && ino.is_none_or(|i| i == self.ino)
     }
 
-    /// Gives the copy its name `to` in `to_dir`, never replacing anything.
+    /// Gives the copy its name `to` in `to_dir`, never replacing anything, and tells whether the
+    /// name was saved on the disk: a copy that was not is no copy to rely on (`unsaved`).
     pub fn name_as(
         &self,
         dir: &Folder,
         to_dir: &Folder,
         to: &[u8],
         step: &str,
-    ) -> Result<(), Errno> {
-        disk::rename_new_known(dir, &self.name, to_dir, to, step, (self.dev, self.ino))
+    ) -> Result<disk::Renamed, Errno> {
+        disk::rename_new_told(dir, &self.name, to_dir, to, step, (self.dev, self.ino))
     }
 
     /// Takes the part-file away, only while its name still holds this very file (ruling M2).
@@ -84,7 +85,15 @@ pub enum Filled {
     /// Written, fingerprinted as it was written, read back and found the same: the part-file
     /// waits to be named (`Part::name_as`); `hash` is the BLAKE3 of what was read from the
     /// source.
-    Whole { part: Part, hash: Vec<u8> },
+    Whole {
+        part: Part,
+        hash: Vec<u8>,
+        /// The source's facts, when all five were the same before and after it was read (the
+        /// five-fact rule): `hash` is then its fingerprint too.
+        source: Option<Stat>,
+        /// The copy, held since before it was read back; none when `hash` cannot be kept for it.
+        held: Option<Held>,
+    },
     /// Not copied, in plain words. The part-file was taken away again (`removed` says whether
     /// its name still held it).
     Bad {
@@ -92,6 +101,30 @@ pub enum Filled {
         removed: bool,
         why: String,
     },
+}
+
+/// A copy that was read back and waits for its name.
+pub struct Held {
+    file: disk::Unwritten,
+    read: Stat,
+}
+
+impl Held {
+    /// Whether it is still what was read back, by all five facts. For before the naming.
+    pub fn as_read(&self) -> bool {
+        self.file.still()
+            && disk::stat_fd(self.file.fd())
+                .is_ok_and(|now| now.five_facts() == self.read.five_facts())
+    }
+
+    /// Whether `named`, seen at the copy's name, is this file, and nobody wrote into it since it
+    /// was read back. The naming itself gave it another change time.
+    pub fn is(&self, named: &Stat) -> bool {
+        disk::stat_fd(self.file.fd()).is_ok_and(|now| {
+            now.five_facts() == named.five_facts()
+                && (now.size, now.mtime_ns) == (self.read.size, self.read.mtime_ns)
+        }) && self.file.still()
+    }
 }
 
 /// Which side of a copy a disk error came from (planning, T8 part 4, question B: a read or
@@ -164,6 +197,10 @@ pub fn copy_across(
         let _ = part.remove(dir);
         e
     };
+    let facts = |fd: &OwnedFd| disk::stat_fd(fd).map(|st| st.five_facts()).ok();
+    let may_keep = crate::proved::settled(from.ctime_ns)
+        && facts(src) == Some(from.five_facts())
+        && !disk::times_untrusted(src).unwrap_or(true);
     let before = match size_and_time(src) {
         Ok(b) => b,
         Err(e) => return Err(fail(&part, anyhow!("cannot look at the source: {e}"))),
@@ -208,6 +245,8 @@ pub fn copy_across(
         drop(out);
         return bad(part, "it changed while it was copied");
     }
+    super::failpoint::slow("files_source_read");
+    let source = (may_keep && facts(src) == Some(from.five_facts())).then_some(*from);
     let hash = match out.finish_with(set_mode.then_some(from.mode), Some(from.mtime_ns)) {
         Ok(h) => h,
         Err(e) => {
@@ -215,8 +254,12 @@ pub fn copy_across(
         }
     };
     // Read back what is on the disk now: this very file, the same fingerprint.
-    let back = part.open(dir).and_then(|fd| disk::hash_open(&fd));
-    let same = matches!(&back, Ok((got, st)) if part.read_back_as(got, Some(st.ino), &hash))
+    let mut held = part.open(dir).ok().and_then(disk::Unwritten::hold);
+    let back = match &held {
+        Some(file) => disk::hash_between(file.fd()),
+        None => part.open(dir).and_then(|fd| disk::hash_between(&fd)),
+    };
+    let same = matches!(&back, Ok((got, _, st)) if part.read_back_as(got, Some(st.ino), &hash))
         && !super::failpoint::fails("files_read_back");
     if !same {
         return bad(
@@ -224,5 +267,16 @@ pub fn copy_across(
             "the copy did not read back the same as the original, so it was taken away again",
         );
     }
-    Ok(Filled::Whole { part, hash })
+    let held = match back {
+        Ok((_, was, read)) if was.five_facts() == read.five_facts() => {
+            held.take().map(|file| Held { file, read })
+        }
+        _ => None,
+    };
+    Ok(Filled::Whole {
+        part,
+        hash,
+        source,
+        held,
+    })
 }

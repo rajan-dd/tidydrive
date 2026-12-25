@@ -580,8 +580,9 @@ impl Engine {
             )
         };
         self.log(Some(conn), &who.name(self.owner()), "copied_back", "", &text, json!({"from": name, "path": lossy(rel), "to": lossy(&to), "date": date_words(st.mtime_ns / 1_000_000_000)}))?;
-        let got = super::reindex::came_back(conn, &self.config, &root, &to);
+        let got = super::reindex::came_back(conn, &self.config, &root, &to, None);
         let _heard = super::reindex::heard(conn, "copy back", &to, got);
+        self.marks_now(conn);
         let _ = verify::DAY;
         Ok(text)
     }

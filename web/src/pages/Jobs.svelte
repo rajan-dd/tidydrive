@@ -2,7 +2,7 @@
   import { get, problemText, send, type FileJob, type JobLists } from "../api";
   import { fjobs, follow, loadJobs, older, stop } from "../filejobs.svelte";
   import { undoJob } from "../undo";
-  import { BIG_PAGE, COPIED_HEAD, copiedCsv, csvName, hasLists, isLive, joinPages, nextOffset, sentenceOf, skippedCsv, STATE_WORDS, stopLabel, stopTitle, titleOf, undoWhyOf, canUndoNow, saidIsStale } from "../jobwords";
+  import { BIG_PAGE, leftOut, COPIED_HEAD, copiedCsv, csvName, hasLists, isLive, joinPages, nextOffset, sentenceOf, skippedCsv, chipOf, stopLabel, stopTitle, titleOf, undoWhyOf, canUndoNow, saidIsStale } from "../jobwords";
   import { count, plural, size, when } from "../words";
   import Empty from "./Empty.svelte";
   import Icon from "./Icon.svelte";
@@ -176,7 +176,7 @@
       <li class="card job" data-job={j.id}>
         <div class="job-head">
           <b class="job-title" title={titleOf(j)}>{titleOf(j)}</b>
-          <span class={["chip", "job-state", j.state === "done" ? "keep" : j.state === "failed" ? "extra" : ""]}>{STATE_WORDS[j.state]}</span>
+          <span class={["chip", "job-state", chipOf(j).look]}>{chipOf(j).text}</span>
         </div>
         <p class="muted fine">{j.by}{j.started ? ` · ${when(j.started)}` : ""}{j.finished ? ` · ended ${when(j.finished)}` : ""}</p>
         {#if isLive(j)}
@@ -187,7 +187,7 @@
           </div>
         {:else}
           <p class={["fine", j.state === "failed" && "notice"]} role="status">{sentenceOf(j)}</p>
-          <p class="muted fine">{plural(j.files, "file", "files")} · {size(j.bytes)}{j.skipped ? (j.action === "copy" ? ` · ${plural(j.skipped, "file", "files")} left out or already there` : ` · ${plural(j.skipped, "thing", "things")} stayed where they were`) : ""}</p>
+          <p class="muted fine">{plural(j.files, "file", "files")} · {size(j.bytes)}{(j.action === "copy" ? leftOut(j) : j.skipped) ? (j.action === "copy" ? ` · ${plural(leftOut(j), "file", "files")} left out or already there` : ` · ${plural(j.skipped, "thing", "things")} stayed where they were`) : ""}</p>
           <div class="buttons">
             {#if j.action === "delete"}
               <a class="small" href="#/safebin"><Icon name="shield" />Safe Bin · Put back</a>
@@ -209,7 +209,7 @@
           </div>
           <h2 class="fine">Copied · {count(lists.total.copied)}</h2>
           {#if lists.total.copied === 0}
-            <p class="muted fine">No file was copied.</p>
+            {#if !j.unsaved}<p class="muted fine">No file was copied.</p>{/if}
           {:else}
             <ul class="plain small-list">
               {#each lists.copied.slice(0, shown[`c${j.id}`] ?? STEP) as c, n (n)}
@@ -218,7 +218,7 @@
             </ul>
             {#if lists.total.copied > (shown[`c${j.id}`] ?? STEP)}<button class="small quiet" onclick={() => showMore(j, "c")}>Show {count(Math.min(STEP, lists.total.copied - (shown[`c${j.id}`] ?? STEP)))} more</button>{/if}
           {/if}
-          <h2 class="fine">Left out · {count(lists.total.skipped)}</h2>
+          <h2 class="fine">{j.unsaved ? "Left out or not saved" : "Left out"} · {count(lists.total.skipped)}</h2>
           {#if lists.total.skipped === 0}
             <p class="muted fine">Nothing was left out.</p>
           {:else}

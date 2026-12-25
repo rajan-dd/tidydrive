@@ -1866,3 +1866,180 @@ fn a_safe_bin_on_a_share_is_named_never_passed_by_in_silence() {
     let target = s.place.root().join(job["target"].as_str().unwrap());
     assert!(!target.join(".tidydrive-safebin").exists());
 }
+
+/// The end lines of copy `id` in the History file: every line of it but the one that says it
+/// began.
+fn end_lines(config: &tidydrive::config::Config, id: i64) -> Vec<String> {
+    let (lines, check) = tidydrive::safe::history::History::new(&config.data_dir)
+        .read_all()
+        .unwrap();
+    assert!(check.problems.is_empty(), "{:?}", check.problems);
+    lines
+        .into_iter()
+        .filter(|l| l.kind == "drive" && l.detail["copy"] == id)
+        .map(|l| l.text)
+        .filter(|t| !t.starts_with("Copy to Archive began"))
+        .collect()
+}
+
+/// Starts the program over the data of `s` with `env`. With `dies`, waits for its failpoint;
+/// else until copy `id` is over, and returns its state and message.
+fn start_over(
+    place: &Place,
+    config: &tidydrive::config::Config,
+    shares: &std::path::Path,
+    id: i64,
+    env: &[(&str, String)],
+    dies: bool,
+) -> Option<(String, String)> {
+    let path = place.dir.path().join("data.toml");
+    let mut all = vec![("TIDYDRIVE_SHARES_ROOT", shares.display().to_string())];
+    all.extend(env.iter().cloned());
+    let port = config.bind[0].port();
+    let mut server = launch(&path, port, &all);
+    let end = Instant::now() + Duration::from_secs(30);
+    if dies {
+        while server.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < end, "it did not reach its failpoint");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        return None;
+    }
+    // It listens before its start is over, and answers after it.
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(server.child.try_wait().unwrap().is_none(), "it stopped");
+        assert!(Instant::now() < end, "it does not listen");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    server.get("/login", "");
+    let conn = tidydrive::db::open(&config.db_path()).unwrap();
+    loop {
+        let now: (String, String) = conn
+            .query_row(
+                "SELECT state,message FROM drive_copies WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        if matches!(now.0.as_str(), "done" | "failed" | "stopped") {
+            return Some(now);
+        }
+        assert!(Instant::now() < end, "{now:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A copy of the share that a power cut found in `state`, as the index holds it.
+fn cut_copy(s: &Set, id: i64, state: &str) {
+    let conn = tidydrive::db::open(&s.config.db_path()).unwrap();
+    conn.execute(
+        "INSERT INTO drive_copies(id,scan,drive,part,label,path,who,who_key,state,target,created,started,files,bytes)
+         VALUES(?4,0,?1,?1,?2,'/srv/shares/x','Sam','',?5,X'44726976657320',?3,?3,1,1)",
+        rusqlite::params![s.id(), NAME, tidydrive::db::now(), id, state],
+    )
+    .unwrap();
+}
+
+/// The last History line of a cut share copy (rulings CV 3, CX 9): a cut between the line and
+/// the state never leaves the copy ended without its line, and never gives it two.
+#[test]
+fn a_cut_at_the_end_of_a_share_copy_leaves_one_end_line_and_the_same_state() {
+    for step in ["copy_end_between", "copy_end_done"] {
+        // At the start that ends a copy cut in the middle.
+        let s = Set::new(&[]);
+        cut_copy(&s, 77, "running");
+        let shares = s.share.parent().unwrap().to_path_buf();
+        let Set {
+            server,
+            place,
+            config,
+            ..
+        } = s;
+        drop(server);
+        let cut = [("TIDYDRIVE_FAILPOINT", format!("{step}:1"))];
+        start_over(&place, &config, &shares, 77, &cut, true);
+        for again in 0..2 {
+            let (state, message) = start_over(&place, &config, &shares, 77, &[], false).unwrap();
+            let lines = end_lines(&config, 77);
+            assert_eq!(state, "stopped", "{step} {again}");
+            assert!(message.starts_with("TidyDrive restarted."), "{message}");
+            assert_eq!(lines.len(), 1, "start, {step} {again}: {lines:?}");
+            assert!(lines[0].contains("TidyDrive restarted."), "{lines:?}");
+        }
+    }
+    for step in ["copy_end_between", "copy_end_done"] {
+        // At the copy's own end: it was done, and stays done.
+        let mut s = Set::new(&[("TIDYDRIVE_FAILPOINT", format!("{step}:1"))]);
+        let plan = s.server.post(
+            "/api/drives/plan",
+            &s.owner,
+            &json!({"part": s.id()}).to_string(),
+        );
+        let id = plan.json()["id"].as_i64().unwrap();
+        s.server
+            .post("/api/drives/copy", &s.owner, &json!({"id": id}).to_string());
+        let end = Instant::now() + Duration::from_secs(30);
+        while s.server.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < end, "it did not reach its failpoint");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let shares = s.share.parent().unwrap().to_path_buf();
+        for again in 0..2 {
+            let (state, message) =
+                start_over(&s.place, &s.config, &shares, id, &[], false).unwrap();
+            let lines = end_lines(&s.config, id);
+            assert_eq!(state, "done", "{step} {again}: {message} {lines:?}");
+            assert_eq!(lines, [message], "end, {step} {again}");
+        }
+    }
+}
+
+/// Stop was pressed and the power went before the copy saw it: its History line ends too.
+#[test]
+fn a_copy_cut_while_it_was_stopping_gets_its_end_line() {
+    let s = Set::new(&[]);
+    cut_copy(&s, 78, "stopping");
+    let shares = s.share.parent().unwrap().to_path_buf();
+    let Set {
+        server,
+        place,
+        config,
+        ..
+    } = s;
+    drop(server);
+    for _ in 0..2 {
+        let (state, _) = start_over(&place, &config, &shares, 78, &[], false).unwrap();
+        assert_eq!(state, "stopped");
+        let lines = end_lines(&config, 78);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with("Copy to Archive stopped."),
+            "{lines:?}"
+        );
+    }
+}
+
+/// An end line that cannot be written (a full disk) is not lost in silence: the copy still
+/// ends, and the next start writes the line, once.
+#[test]
+fn an_end_line_that_could_not_be_written_is_written_at_the_next_start() {
+    let s = Set::new(&[]);
+    cut_copy(&s, 79, "running");
+    let shares = s.share.parent().unwrap().to_path_buf();
+    let Set {
+        server,
+        place,
+        config,
+        ..
+    } = s;
+    drop(server);
+    let fails = [("TIDYDRIVE_FAILSTEP", "copy_end_line:1".to_string())];
+    let (state, _) = start_over(&place, &config, &shares, 79, &fails, false).unwrap();
+    assert_eq!(state, "stopped");
+    assert!(end_lines(&config, 79).is_empty());
+    for _ in 0..2 {
+        start_over(&place, &config, &shares, 79, &[], false).unwrap();
+        let lines = end_lines(&config, 79);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+    }
+}

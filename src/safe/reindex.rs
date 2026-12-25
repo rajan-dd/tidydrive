@@ -1,27 +1,29 @@
 //! Keeping the index right after an action, without a full scan (03 section 8, 04 E): a file or
-//! folder added, a thing renamed or moved, a thing removed. It writes rows only, never the tree,
-//! and never `groups` or `group_members` (the settling scan does). The rows are a help for the
-//! pages: every later Safe Bin run checks keepers on the disk, so a wrong row can never cause a
+//! folder added, a thing renamed or moved, a thing removed. It writes rows only, never the tree;
+//! that the findings are owed is written with the rows, and the action works them out before its
+//! answer, or leaves them to the pass (`scan::part`). The rows are a help for the pages: every later Safe Bin run checks keepers on the disk, so a wrong row can never cause a
 //! wrong move. Each edit changes `dirs` or `files`, so the index's change count
 //! (`db::index_changes`, kept by triggers) moves with it and no kept answer outlives it.
 //!
 //! Order (03 section 8): `want_scan` before the disk step, then the disk step, then the edit
 //! here in one transaction. When the index cannot follow (the thing has no row yet, a stale
-//! row holds the new name), the edit is left to the settling scan, which `want_scan` asked
-//! for. A thing in the Safe Bin needs nothing: `mirror::in_bin_ids` shows it as binned.
+//! row holds the new name), the edit is left to the pass, which `want_scan` asked for. The rows
+//! of a thing that went to the Safe Bin say "gone" (`went`); until they do,
+//! `mirror::in_bin_ids` shows it as binned.
 
 use crate::config::Config;
 use crate::db;
 use crate::paths::rename_path;
 use crate::rollup;
 use crate::safe::disk::{Folder, Kind, Stat};
+use crate::scan::owed;
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 
 /// The setting that says something is outstanding (`scan::owed`): the number of the last scan
 /// that had begun then. A version before the list of changed folders runs a whole scan for it.
 pub const WANTED: &str = "rescan_wanted";
-/// The status of a file row an action added. Until the settling scan it reads as "not checked
+/// The status of a file row an action added that must be read first. Until then it reads as "not checked
 /// yet": never as "only here" and never as a copy (no finding holds it).
 pub const ADDED: &str = "added";
 
@@ -118,11 +120,11 @@ enum Row {
 }
 
 fn done_generation(conn: &Connection, root_id: i64) -> Result<i64> {
-    Ok(conn.query_row(
-        "SELECT coalesce(max(generation),0) FROM runs WHERE state='done' AND root_id=?1",
-        [root_id],
-        |r| r.get(0),
-    )?)
+    Ok(conn
+        .prepare_cached(
+            "SELECT coalesce(max(generation),0) FROM runs WHERE state='done' AND root_id=?1",
+        )?
+        .query_row([root_id], |r| r.get(0))?)
 }
 
 /// `path` split into the folder above and the last name.
@@ -139,11 +141,8 @@ fn dir_now(conn: &Connection, root_id: i64, done: i64, path: &[u8]) -> Result<Op
         return Ok(None);
     };
     Ok(conn
-        .query_row(
-            "SELECT id FROM dirs WHERE id=?1 AND generation>=?2",
-            params![id, done],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT id FROM dirs WHERE id=?1 AND generation>=?2")?
+        .query_row(params![id, done], |r| r.get(0))
         .optional()?)
 }
 
@@ -273,7 +272,9 @@ pub(super) fn rename_dir_row(
 }
 
 fn depth_of(conn: &Connection, dir: i64) -> Result<i64> {
-    Ok(conn.query_row("SELECT depth FROM dirs WHERE id=?1", [dir], |r| r.get(0))?)
+    Ok(conn
+        .prepare_cached("SELECT depth FROM dirs WHERE id=?1")?
+        .query_row([dir], |r| r.get(0))?)
 }
 
 /// `dir` and every folder above it, up to the top.
@@ -340,11 +341,14 @@ pub fn renamed(
     ctime_ns: Option<i64>,
 ) -> Result<bool> {
     let root_id = crate::scan::root_id(conn, config)?;
-    in_one(conn, || {
+    // On the disk before the caller writes the action down as done: after that line a start does
+    // not follow the rename again, and a power cut would leave the marks at the old name (CV 2).
+    crate::scan::owed::on_disk(conn, || {
         let done = done_generation(conn, root_id)?;
         let edited = move_row(conn, root_id, done, from, to, before, ctime_ns)?;
         folder_times(conn, config, root_id, &[split(from).0, split(to).0])?;
         follow_path(conn, config, from, to, edited)?;
+        owed::part_findings(conn)?;
         Ok(edited)
     })
 }
@@ -483,6 +487,7 @@ pub fn added_folder(
         )?;
         changed_below(conn, up, 0, 0)?;
         folder_times(conn, config, root_id, &[parent])?;
+        owed::part_findings(conn)?;
         // The pages' kept counts follow at once (`rollup::get` is kept by this version).
         crate::marks::raise_version(conn)?;
         Ok(true)
@@ -551,32 +556,33 @@ fn add_file(
         if let Some(id) = gone {
             leave_findings(conn, &[id], &[])?;
         }
-        conn.execute(
+        conn.prepare_cached(
             "INSERT INTO files(dir_id,name,ext,size,mtime_ns,ctime_ns,dev,ino,nlink,
                                partial_hash,full_hash,hashed_at,generation,status)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
              ON CONFLICT(dir_id,name) DO UPDATE SET ext=?3, size=?4, mtime_ns=?5, ctime_ns=?6,
                dev=?7, ino=?8, nlink=?9, partial_hash=?10, full_hash=?11, hashed_at=?12,
                generation=?13, status=?14",
-            params![
-                up,
-                name,
-                crate::scan::walk::extension(name),
-                stat.size,
-                stat.mtime_ns,
-                stat.ctime_ns,
-                stat.dev,
-                stat.ino,
-                stat.nlink,
-                partial_hash,
-                full_hash,
-                full_hash.map(|_| db::now()),
-                done,
-                ADDED
-            ],
-        )?;
+        )?
+        .execute(params![
+            up,
+            name,
+            crate::scan::walk::extension(name),
+            stat.size,
+            stat.mtime_ns,
+            stat.ctime_ns,
+            stat.dev,
+            stat.ino,
+            stat.nlink,
+            partial_hash,
+            full_hash,
+            full_hash.map(|_| db::now()),
+            done,
+            ADDED
+        ])?;
         changed_below(conn, up, stat.size, 1)?;
         folder_times(conn, config, root_id, &[dir])?;
+        owed::part_findings(conn)?;
         crate::marks::raise_version(conn)?;
         Ok(true)
     })
@@ -589,10 +595,8 @@ fn folder_times(conn: &Connection, config: &Config, root_id: i64, paths: &[&[u8]
     let Ok(root) = Folder::open_path(&config.root.path) else {
         return Ok(());
     };
-    for (i, path) in paths.iter().enumerate() {
-        if paths[..i].contains(path) {
-            continue;
-        }
+    let once: std::collections::BTreeSet<&&[u8]> = paths.iter().collect();
+    for path in once {
         let names: Vec<Vec<u8>> = path
             .split(|b| *b == b'/')
             .filter(|n| !n.is_empty())
@@ -674,47 +678,148 @@ pub fn purged(conn: &Connection, root_id: i64, path: &[u8]) -> Result<bool> {
         let Some(row) = find(conn, root_id, done, path)? else {
             return Ok(true);
         };
-        let (up, size, count, files, dirs) = match row {
-            Row::File { id, dir, size } => (dir, size, 1, vec![id], vec![]),
-            Row::Dir {
-                id,
-                parent,
-                total,
-                count,
-                ..
-            } => {
-                let dirs: Vec<i64> = conn
-                    .prepare_cached(
-                        "WITH RECURSIVE below(id) AS (SELECT ?1
-                           UNION ALL SELECT d.id FROM dirs d JOIN below b ON d.parent_id=b.id)
-                         SELECT id FROM below",
-                    )?
-                    .query_map([id], |r| r.get(0))?
-                    .collect::<Result<_, _>>()?;
-                let mut files: Vec<i64> = Vec::new();
-                for d in &dirs {
-                    let some: Vec<i64> = conn
-                        .prepare_cached("SELECT id FROM files WHERE dir_id=?1 AND status<>'gone'")?
-                        .query_map([d], |r| r.get(0))?
-                        .collect::<Result<_, _>>()?;
-                    files.extend(some);
-                }
-                (parent, total, count, files, dirs)
-            }
-        };
+        let (files, dirs) = gone(conn, row)?;
         leave_findings(conn, &files, &dirs)?;
-        for id in &files {
-            conn.prepare_cached("UPDATE files SET status='gone' WHERE id=?1")?
-                .execute([id])?;
-        }
-        for id in &dirs {
-            conn.prepare_cached("UPDATE dirs SET generation=0, fingerprint=NULL WHERE id=?1")?
-                .execute([id])?;
-        }
-        changed_below(conn, up, -size, -count)?;
+        owed::part_findings(conn)?;
         crate::marks::raise_version(conn)?;
         Ok(true)
     })
+}
+
+/// A thing that went to the Safe Bin: a file with the hash that was read for it, and its change
+/// time there when nothing changed it from that reading until just after the move.
+pub struct Went {
+    pub path: Vec<u8>,
+    pub hash: Vec<u8>,
+    pub ctime: Option<i64>,
+}
+
+/// A file that came back from the Safe Bin: as it was in there just before, and as it is now,
+/// the same thing by the checks of a rename.
+#[derive(Debug, Clone)]
+pub struct Kept {
+    pub in_bin: Stat,
+    pub now: Stat,
+}
+
+struct GoneRow {
+    facts: (i64, i64, i64, i64, i64),
+    full: Option<Vec<u8>>,
+    quick: Option<Vec<u8>>,
+}
+
+/// The row that a file which was at this place left behind.
+fn gone_row(
+    conn: &Connection,
+    root_id: i64,
+    done: i64,
+    dir: &[u8],
+    name: &[u8],
+) -> Result<Option<GoneRow>> {
+    let Some(up) = dir_now(conn, root_id, done, dir)? else {
+        return Ok(None);
+    };
+    Ok(conn
+        .prepare_cached(
+            "SELECT dev,ino,size,mtime_ns,ctime_ns,full_hash,partial_hash FROM files
+              WHERE dir_id=?1 AND name=?2 AND status='gone'",
+        )?
+        .query_row(params![up, name], |r| {
+            Ok(GoneRow {
+                facts: (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?),
+                full: r.get(5)?,
+                quick: r.get(6)?,
+            })
+        })
+        .optional()?)
+}
+
+/// These things went to the Safe Bin: their rows say "gone", with everything below a folder, as
+/// the pass would leave them when it lists their folders again. Their findings are worked out by
+/// the caller; that they are owed is written down with the rows.
+///
+/// The row of a file keeps its fingerprint and gets the change time that the move gave the file,
+/// when that is known: `came_back` compares all five facts with it (ruling CX 7). The manifest
+/// says that time too, but it lies in the tree, where others can write; the index does not.
+pub fn went(conn: &Connection, config: &Config, root_id: i64, things: &[Went]) -> Result<()> {
+    in_one(conn, || {
+        let done = done_generation(conn, root_id)?;
+        for t in things {
+            if let Some(row) = find(conn, root_id, done, &t.path)? {
+                let file = match row {
+                    Row::File { id, .. } => Some(id),
+                    Row::Dir { .. } => None,
+                };
+                gone(conn, row)?;
+                if let (Some(id), Some(ctime)) = (file, t.ctime) {
+                    conn.prepare_cached(
+                        "UPDATE files SET ctime_ns=?2 WHERE id=?1 AND full_hash=?3",
+                    )?
+                    .execute(params![id, ctime, t.hash])?;
+                }
+            }
+        }
+        // The folders they were in were changed by this only: nothing to tell the person.
+        let ups: std::collections::BTreeSet<&[u8]> = things
+            .iter()
+            .map(|t| crate::shield::parent(&t.path))
+            .collect();
+        folder_times(conn, config, root_id, &ups.into_iter().collect::<Vec<_>>())?;
+        owed::part_findings(conn)?;
+        crate::marks::raise_version(conn)
+    })
+}
+
+/// The rows of a thing, and of everything below it, say "gone". Gives the files and folders.
+fn gone(conn: &Connection, row: Row) -> Result<(Vec<i64>, Vec<i64>)> {
+    let (up, size, count, files, dirs) = match row {
+        Row::File { id, dir, size } => (dir, size, 1, vec![id], vec![]),
+        Row::Dir {
+            id,
+            parent,
+            total,
+            count,
+            ..
+        } => {
+            let dirs: Vec<i64> = conn
+                .prepare_cached(
+                    "WITH RECURSIVE below(id) AS (SELECT ?1
+                       UNION ALL SELECT d.id FROM dirs d JOIN below b ON d.parent_id=b.id)
+                     SELECT id FROM below",
+                )?
+                .query_map([id], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            let mut files: Vec<i64> = Vec::new();
+            for d in &dirs {
+                let some: Vec<i64> = conn
+                    .prepare_cached("SELECT id FROM files WHERE dir_id=?1 AND status<>'gone'")?
+                    .query_map([d], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+                files.extend(some);
+            }
+            (parent, total, count, files, dirs)
+        }
+    };
+    for id in &files {
+        conn.prepare_cached("UPDATE files SET status='gone' WHERE id=?1")?
+            .execute([id])?;
+    }
+    // A move of one name gives the file another change time under each of its names: the folders
+    // of the names that stay are listed again, as the pass does it for a name it finds gone.
+    for id in &files {
+        conn.prepare_cached(
+            "UPDATE dirs SET walked=0 WHERE walked=1 AND id IN
+               (SELECT o.dir_id FROM files f JOIN files o ON o.dev=f.dev AND o.ino=f.ino
+                 WHERE f.id=?1 AND f.nlink>1 AND o.status<>'gone')",
+        )?
+        .execute([id])?;
+    }
+    for id in &dirs {
+        conn.prepare_cached("UPDATE dirs SET generation=0, fingerprint=NULL WHERE id=?1")?
+            .execute([id])?;
+    }
+    changed_below(conn, up, -size, -count)?;
+    Ok((files, dirs))
 }
 
 /// How many things of a folder that came back get their rows while the person waits.
@@ -726,10 +831,26 @@ const BACK_AT_ONCE: usize = 200;
 /// without a fingerprint: the files read as "not checked yet". Of a big folder only the first
 /// `BACK_AT_ONCE` things: the rest is left to the pass, as the person waits here and the lock is
 /// held (security review, MUST 2). False when the index could not follow for all of it.
-pub fn came_back(conn: &Connection, config: &Config, root: &Folder, path: &[u8]) -> Result<bool> {
+///
+/// A file keeps its fingerprint when all five facts it rests on are the same (ruling CX 7): always
+/// by its row, which stayed behind as "gone" (`went`): the thing itself as it was in the Safe Bin
+/// (`kept`), a file in a folder as it is (a move of its folder changes none of its facts).
+pub fn came_back(
+    conn: &Connection,
+    config: &Config,
+    root: &Folder,
+    path: &[u8],
+    kept: Option<&Kept>,
+) -> Result<bool> {
     let root_id = crate::scan::root_id(conn, config)?;
     let done = done_generation(conn, root_id)?;
-    if find(conn, root_id, done, path)?.is_some() {
+    if let Some(row) = find(conn, root_id, done, path)? {
+        // A pass that saw the folder gone had begun to take its files out of the index.
+        if let Row::Dir { id, .. } = row
+            && holds_gone(conn, id)?
+        {
+            want(conn, &[(path, true)])?;
+        }
         crate::marks::raise_version(conn)?;
         return Ok(true);
     }
@@ -771,7 +892,19 @@ pub fn came_back(conn: &Connection, config: &Config, root: &Folder, path: &[u8])
             }
             match st.kind {
                 Kind::File => {
-                    whole &= add_file(conn, config, &at, &n, &st, None, None)?;
+                    let was = gone_row(conn, root_id, done, &at, &n)?;
+                    let (full, quick) = match (was, kept) {
+                        (Some(w), _) if w.facts == st.five_facts() => (w.full, w.quick),
+                        (Some(w), Some(k))
+                            if w.facts == k.in_bin.five_facts()
+                                && k.now.five_facts() == st.five_facts() =>
+                        {
+                            (w.full, w.quick)
+                        }
+                        _ => (None, None),
+                    };
+                    let (full, quick) = (full.as_deref(), quick.as_deref());
+                    whole &= add_file(conn, config, &at, &n, &st, full, quick)?;
                 }
                 Kind::Folder => {
                     if added_folder(conn, config, &at, &n, &st)? {
@@ -789,6 +922,16 @@ pub fn came_back(conn: &Connection, config: &Config, root: &Folder, path: &[u8])
     Ok(whole)
 }
 
+/// Whether a file at or below this folder reads "gone".
+fn holds_gone(conn: &Connection, dir: i64) -> Result<bool> {
+    Ok(conn.query_row(
+        "WITH RECURSIVE b(id) AS (SELECT ?1 UNION ALL SELECT d.id FROM dirs d JOIN b ON d.parent_id=b.id)
+         SELECT EXISTS(SELECT 1 FROM b CROSS JOIN files f ON f.dir_id=b.id WHERE f.status='gone')",
+        [dir],
+        |r| r.get(0),
+    )?)
+}
+
 /// The thing at `path` is gone from the tree outright (an empty folder or an empty file an
 /// Undo took away; never a thing moved to the Safe Bin, which needs nothing). A file row reads
 /// as the scanner leaves a file it did not find (`gone`); a folder row as one an older scan
@@ -803,6 +946,7 @@ pub fn removed(conn: &Connection, config: &Config, path: &[u8]) -> Result<bool> 
             Some(Row::File { id, dir, size }) => {
                 conn.execute("UPDATE files SET status='gone' WHERE id=?1", [id])?;
                 changed_below(conn, dir, -size, -1)?;
+                owed::part_findings(conn)?;
                 crate::marks::raise_version(conn)?;
                 Ok(true)
             }
@@ -819,6 +963,7 @@ pub fn removed(conn: &Connection, config: &Config, path: &[u8]) -> Result<bool> 
                 }
                 conn.execute("UPDATE dirs SET generation=0 WHERE id=?1", [id])?;
                 changed_below(conn, parent, 0, 0)?;
+                owed::part_findings(conn)?;
                 crate::marks::raise_version(conn)?;
                 Ok(true)
             }
@@ -1118,6 +1263,104 @@ pub struct HiddenFirst {
     added: Vec<(String, String)>,
     /// The settings file's list, for `hide_undone`.
     config: Vec<String>,
+    /// What was written of it for `settle_doubts`.
+    doubt: Option<Doubt>,
+}
+
+/// A thing with hidden folders in it was about to go from one place to another. Kept (the
+/// setting `hidden_doubt`) till it is seen where it is: when the rename was not done, the
+/// places written for it must not stay hidden for good (ruling CV 4).
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Doubt {
+    from: String,
+    to: String,
+    dev: i64,
+    ino: i64,
+    /// (entry of the settings file, the hidden place it has at `from`, the one at `to`).
+    places: Vec<(String, String, String)>,
+    /// The rename answered an error and the disk did not say where the thing is. Without it
+    /// the rename may still be going on.
+    #[serde(default)]
+    over: bool,
+}
+
+const DOUBT: &str = "hidden_doubt";
+
+fn doubts(conn: &Connection) -> Result<Vec<Doubt>> {
+    // One that cannot be read lets nothing go: its places stay hidden.
+    Ok(db::setting(conn, DOUBT)?
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default())
+}
+
+fn write_doubts(conn: &Connection, all: &[Doubt]) -> Result<()> {
+    db::set_setting(conn, DOUBT, &serde_json::to_string(all)?)
+}
+
+/// Looks where each thing of `doubts` is. It is still at its old place, the very same thing, and
+/// nothing at all is at the new one: the places written for the new one are let go. In every
+/// other case they stay hidden, which is the safe side; and a thing seen at the new place is
+/// there, so there is no doubt any more. At a start (`all`) no rename is going on; at a whole
+/// scan only the ones whose rename is `over` are looked at.
+pub fn settle_doubts(conn: &Connection, config: &Config, all: bool) -> Result<()> {
+    if doubts(conn)?.is_empty() {
+        return Ok(());
+    }
+    let Ok(root) = crate::safe::disk::Folder::open_path(&config.root.path) else {
+        return Ok(());
+    };
+    let look = |path: &str| -> Result<Option<(i64, i64)>, rustix::io::Errno> {
+        match crate::safe::verify::find(&root, path.as_bytes()).map(|f| f.stat) {
+            Ok(st) => Ok(Some((st.dev, st.ino))),
+            Err(rustix::io::Errno::NOENT) => Ok(None),
+            Err(e) => Err(e),
+        }
+    };
+    let same = |a: &str, b: &str| db::prefix_keys(a) == db::prefix_keys(b);
+    in_one(conn, || {
+        let mut taken = db::hidden_taken(conn)?;
+        let (mut left, mut gone) = (Vec::new(), false);
+        for d in doubts(conn)? {
+            let has =
+                |entry: &str, place: &str| db::taken_for(&taken, entry).any(|p| same(p, place));
+            // Its places were let go, or went on with a later rename.
+            if !d.places.iter().any(|(entry, _, to)| has(entry, to)) {
+                continue;
+            }
+            if !all && !d.over {
+                left.push(d);
+                continue;
+            }
+            let is = Some((d.dev, d.ino));
+            match (look(&d.from), look(&d.to)) {
+                (_, Ok(there)) if there == is => {}
+                (Ok(here), Ok(None))
+                    if here == is
+                        // Where it is must be hidden without the new place.
+                        && d.places
+                            .iter()
+                            .all(|(entry, at, _)| same(at, entry) || has(entry, at)) =>
+                {
+                    for (entry, _, to) in &d.places {
+                        for (k, places) in taken.iter_mut() {
+                            if same(k, entry) {
+                                places.retain(|p| !same(p, to));
+                            }
+                        }
+                    }
+                    gone = true;
+                }
+                _ => left.push(d),
+            }
+        }
+        write_doubts(conn, &left)?;
+        if gone {
+            taken.retain(|_, v| !v.is_empty());
+            db::set_setting(conn, "hidden_follow", &serde_json::to_string(&taken)?)?;
+            hidden_again(conn, &config.root.hidden_prefixes)?;
+        }
+        Ok(())
+    })
 }
 
 /// The pages go by the list kept with the root: it is written again in the transaction that
@@ -1149,6 +1392,8 @@ pub fn hide_first(
     to: &[u8],
 ) -> Result<HiddenFirst> {
     let to = String::from_utf8_lossy(to).into_owned();
+    // A name that is not text cannot be looked up again: no doubt is written for it.
+    let from_text = String::from_utf8_lossy(from).into_owned();
     let same = |a: &str, b: &str| db::prefix_keys(a) == db::prefix_keys(b);
     crate::scan::owed::on_disk(conn, || {
         if crate::safe::failpoint::fails("hide_first") {
@@ -1156,11 +1401,16 @@ pub fn hide_first(
         }
         let mut taken = db::hidden_taken(conn)?;
         let mut added = Vec::new();
+        // Every place this step takes a hidden folder to, the ones hidden already too.
+        let mut goes = Vec::new();
         for entry in &config.root.hidden_prefixes {
             let places: Vec<String> = db::taken_for(&taken, entry).cloned().collect();
             for at in std::iter::once(entry).chain(&places) {
-                if let Some(now) = hidden_goes(at, from, &to)
-                    && !same(&now, entry)
+                let Some(now) = hidden_goes(at, from, &to) else {
+                    continue;
+                };
+                goes.push((entry.clone(), at.clone(), now.clone()));
+                if !same(&now, entry)
                     && !places.iter().any(|p| same(p, &now))
                     && !added.iter().any(|(e, p): &(String, String)| e == entry && same(p, &now))
                 {
@@ -1184,9 +1434,47 @@ pub fn hide_first(
         if more {
             hidden_again(conn, &config.root.hidden_prefixes)?;
         }
+        let before = doubts(conn)?;
+        // A second try of the same rename whose first one is still in doubt: its places count as
+        // written now.
+        let (again, mut now): (Vec<Doubt>, Vec<Doubt>) = before
+            .iter()
+            .cloned()
+            .partition(|d| d.from == from_text && d.to == to);
+        for (entry, _, place) in again.iter().flat_map(|d| &d.places) {
+            if !added.iter().any(|(e, p)| e == entry && same(p, place)) {
+                added.push((entry.clone(), place.clone()));
+            }
+        }
+        // A place that another hidden folder goes to now is not let go for the first one's sake.
+        now.retain(|d| {
+            let to = |g: &str| d.places.iter().any(|(_, _, p)| same(p, g));
+            !goes.iter().any(|(_, _, g)| to(g))
+        });
+        let doubt = (!added.is_empty())
+            .then(|| crate::safe::disk::Folder::open_path(&config.root.path).ok())
+            .flatten()
+            .and_then(|root| crate::safe::verify::find(&root, from).ok())
+            .map(|f| Doubt {
+                from: from_text.clone(),
+                to: to.clone(),
+                dev: f.stat.dev,
+                ino: f.stat.ino,
+                places: goes
+                    .iter()
+                    .filter(|(e, _, p)| added.iter().any(|(ae, ap)| ae == e && same(ap, p)))
+                    .cloned()
+                    .collect(),
+                over: false,
+            });
+        now.extend(doubt.clone());
+        if now != before {
+            write_doubts(conn, &now)?;
+        }
         Ok(HiddenFirst {
             added,
             config: config.root.hidden_prefixes.clone(),
+            doubt,
         })
     })
     .map_err(|e| {
@@ -1205,8 +1493,18 @@ pub fn hide_undone(conn: &Connection, first: HiddenFirst, still_there: bool) {
     }
     if !still_there {
         tracing::warn!(
-            "a hidden folder is not seen at its old name after a rename that failed; its new place stays hidden"
+            "a hidden folder is not seen at its old name after a rename that failed; its new place stays hidden till it is"
         );
+        let over = in_one(conn, || {
+            let mut all = doubts(conn)?;
+            for d in &mut all {
+                d.over |= Some(&*d) == first.doubt.as_ref();
+            }
+            write_doubts(conn, &all)
+        });
+        if let Err(e) = over {
+            tracing::warn!(problem = %format!("{e:#}"), "it is looked at again at the next start only");
+        }
         return;
     }
     let out = in_one(conn, || {
@@ -1218,6 +1516,9 @@ pub fn hide_undone(conn: &Connection, first: HiddenFirst, still_there: bool) {
         }
         taken.retain(|_, v| !v.is_empty());
         db::set_setting(conn, "hidden_follow", &serde_json::to_string(&taken)?)?;
+        let mut all = doubts(conn)?;
+        all.retain(|d| Some(d) != first.doubt.as_ref());
+        write_doubts(conn, &all)?;
         hidden_again(conn, &first.config)
     });
     if let Err(e) = out {

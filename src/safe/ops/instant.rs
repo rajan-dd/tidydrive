@@ -286,6 +286,7 @@ impl Engine {
             tracing::warn!(problem = %format!("{e:#}"), job = id, "the end of an action could not be written in its journal");
         }
         self.changed_now();
+        self.marks_now(conn);
         Ok(line.seq)
     }
 
@@ -328,6 +329,12 @@ impl Engine {
             (false, false) => disk::make_empty_file(&dir, &name, (up.mode & 0o666) | 0o600),
             (false, true) => disk::make_empty_file_as_is(&dir, &name),
         };
+        if folder
+            && !matches!(made, Ok(()) | Err(rustix::io::Errno::EXIST))
+            && let Err(e) = crate::safe::unsaved::folder_made(conn, &to.place, &dir, &path)
+        {
+            tracing::warn!(problem = %format!("{e:#}"), "a new folder that may not be saved could not be written down");
+        }
         made.map_err(|e| match e {
             rustix::io::Errno::EXIST => refused(format!("{} is there already.", quoted(&name))),
             e => refused(format!(
@@ -470,6 +477,7 @@ impl Engine {
         if to.place == Place::Archive {
             writes_into(shield, &to.path)?;
         }
+        super::copy::into_saved(conn, &to.place, &self.spot(&to.place)?.root, &to.path)?;
         let mut checked: Vec<(&Open, ToChange)> = Vec::new();
         for thing in &found.things {
             same_place_move_allowed(&thing.path, &to.path)?;

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { lateSaid } from "./foldstatus";
   import { get, problemText, send, type Me, type Progress, type SafetyLine } from "./api";
   import History from "./pages/History.svelte";
   import Jobs from "./pages/Jobs.svelte";
@@ -61,6 +62,9 @@
   let hash = $state(location.hash.slice(2));
   let progress = $state<Progress | null>(null);
   let offline = $state("");
+  // When the marks were first seen to be behind the last actions, and whether the line says so.
+  let lateSince = 0;
+  let late = $state(false);
   let main = $state<HTMLElement>();
 
   const parts = $derived(hash.split("?")[0]!.split("/"));
@@ -96,6 +100,12 @@
       // Compared with what is on show when the answer comes: two of these can be on the way.
       const was = progress?.from?.at;
       progress = now;
+      if (!now.late || now.state !== "done") lateSince = 0;
+      else if (!lateSince) {
+        lateSince = Date.now();
+        setTimeout(() => void refresh(), 2100);
+      }
+      late = lateSaid(lateSince, Date.now());
       // The open lists read their marks again (Folders, Two panels).
       if (was !== undefined && now.from?.at !== was) window.dispatchEvent(new CustomEvent("td:marks"));
       offline = "";
@@ -331,7 +341,7 @@
       {:else if parts[0] === "overview"}
         <Home {progress} changed={refresh} />
       {:else if me}
-        <Folders dir={parts[0] === "folders" && parts[1] ? Number(parts[1]) || null : null} placeId={parts[0] === "folders" && (parts[1]?.startsWith("drive:") || parts[1]?.startsWith("share:")) ? parts[1] : null} rel={parts[0] === "folders" && (parts[1]?.startsWith("drive:") || parts[1]?.startsWith("share:")) && /^([0-9a-f]{2})*$/.test(parts[2] ?? "") ? (parts[2] ?? "") : ""} {me} />
+        <Folders dir={parts[0] === "folders" && parts[1] ? Number(parts[1]) || null : null} placeId={parts[0] === "folders" && (parts[1]?.startsWith("drive:") || parts[1]?.startsWith("share:")) ? parts[1] : null} rel={parts[0] === "folders" && (parts[1]?.startsWith("drive:") || parts[1]?.startsWith("share:")) && /^([0-9a-f]{2})*$/.test(parts[2] ?? "") ? (parts[2] ?? "") : ""} {me} {late} />
       {/if}
     </div>
   {/key}

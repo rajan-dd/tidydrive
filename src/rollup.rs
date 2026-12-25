@@ -144,6 +144,8 @@ impl Scope {
 pub struct Rollup {
     pub done: i64,
     pub counts: HashMap<i64, Count>,
+    /// Only the changed folders were counted, the rest is from an earlier roll-up.
+    pub part: bool,
     /// The Main folders' paths; a mark's number is a place in this list.
     pub mains: Vec<Vec<u8>>,
     main_dirs: Vec<Option<i64>>,
@@ -152,6 +154,19 @@ pub struct Rollup {
     holds_main: HashSet<i64>,
     parent: HashMap<i64, i64>,
     in_scope: HashMap<i64, bool>,
+    /// What each folder holds directly, and what else the next count can go on from.
+    own: HashMap<i64, Count>,
+    binned_files: HashSet<i64>,
+    binned_below: HashSet<i64>,
+    seq: Seq,
+}
+
+/// How far the notes of changed folders (`mark_log`) were when a roll-up was counted, and which
+/// index file they are in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Seq {
+    n: i64,
+    made: Vec<u8>,
 }
 
 impl Rollup {
@@ -161,6 +176,11 @@ impl Rollup {
 
     pub fn parent_of(&self, dir: i64) -> Option<i64> {
         self.parent.get(&dir).copied().filter(|p| *p != 0)
+    }
+
+    /// Whether a file of the folder `dir` is in the Safe Bin, by itself or with a folder.
+    pub fn binned(&self, file: i64, dir: i64) -> bool {
+        self.binned_files.contains(&file) || self.binned_below.contains(&dir)
     }
 
     pub fn visible(&self, dir: i64) -> bool {
@@ -288,6 +308,164 @@ struct FileRow {
 
 /// Counts the whole tree. `mains` are the Main folders' paths.
 pub fn count(conn: &Connection, root_id: i64, mains: &[Vec<u8>], scope: &Scope) -> Result<Rollup> {
+    count_from(conn, root_id, mains, scope, None)
+}
+
+/// More files than this in the folders to count again, and all is counted: that is as fast.
+const MOST_AGAIN: usize = 40_000;
+
+/// Counts from an earlier roll-up of the same Main folders and scope: the folders as they are
+/// now, and only the files whose marks can be other ones. What one person may see is worked out
+/// from the folders each time, as for a whole count.
+fn count_from(
+    conn: &Connection,
+    root_id: i64,
+    mains: &[Vec<u8>],
+    scope: &Scope,
+    before: Option<&Rollup>,
+) -> Result<Rollup> {
+    // One snapshot: the notes and the rows they are about. The caller's own when it has one.
+    let _one = if conn.is_autocommit() {
+        Some(conn.unchecked_transaction()?)
+    } else {
+        None
+    };
+    let (mut now, dirs) = shape(conn, root_id, mains, scope)?;
+    let again = match before {
+        Some(b) => count_again(conn, b, &now)?,
+        None => None,
+    };
+    now.part = again.is_some();
+    now.own = match (again, before) {
+        (Some(again), Some(b)) => {
+            let mut own = b.own.clone();
+            own.retain(|d, _| !again.contains(d) && now.parent.contains_key(d));
+            own.extend(own_counts(conn, &now, Some(&again))?);
+            own
+        }
+        _ => own_counts(conn, &now, None)?,
+    };
+
+    // Up the tree, the deepest folders first.
+    let mut counts: HashMap<i64, Count> = HashMap::with_capacity(dirs.len());
+    for (id, up, _) in dirs.iter().rev() {
+        let mine = {
+            let c = counts.entry(*id).or_default();
+            if let Some(own) = now.own.get(id) {
+                c.add(own);
+            }
+            c.mains.sort_unstable();
+            c.clone()
+        };
+        if *up != 0 {
+            counts.entry(*up).or_default().add(&mine);
+        }
+    }
+    counts.retain(|k, _| now.parent.contains_key(k));
+    now.counts = counts;
+    Ok(now)
+}
+
+/// The folders whose own files have to be counted again: those with changed rows or findings,
+/// those that are now another folder's, hidden, in a Main folder or in the Safe Bin when they
+/// were not, and those that hold a copy or another name of a file in one of these. None: count
+/// everything.
+fn count_again(conn: &Connection, before: &Rollup, now: &Rollup) -> Result<Option<HashSet<i64>>> {
+    let whole: i64 = conn.query_row("SELECT whole FROM mark_seq", [], |r| r.get(0))?;
+    if before.done != now.done
+        || before.seq.made != now.seq.made
+        || before.mains != now.mains
+        || whole > before.seq.n
+        || before.seq.n > now.seq.n
+    {
+        return Ok(None);
+    }
+    let mut first: HashSet<i64> = conn
+        .prepare("SELECT dir FROM mark_log WHERE at>?1 UNION SELECT dir FROM changed_rows")?
+        .query_map([before.seq.n], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for d in now.parent.keys() {
+        if before.in_scope.get(d) != now.in_scope.get(d)
+            || before.main_of.get(d) != now.main_of.get(d)
+            || before.binned_below.contains(d) != now.binned_below.contains(d)
+        {
+            first.insert(*d);
+        }
+    }
+    // A folder that is gone: what had a copy in it has lost it.
+    first.extend(before.parent.keys().filter(|d| !now.parent.contains_key(d)));
+    {
+        let mut dir_of = conn.prepare_cached("SELECT dir_id FROM files WHERE id=?1")?;
+        for id in before.binned_files.symmetric_difference(&now.binned_files) {
+            first.extend(dir_of.query_row([id], |r| r.get::<_, i64>(0)).optional()?);
+        }
+    }
+    // Their files, and where the copies and the other names of these are.
+    let mut all = first.clone();
+    let mut seen = 0usize;
+    let mut files = conn.prepare_cached("SELECT id,nlink,dev,ino FROM files WHERE dir_id=?1")?;
+    let mut copies = conn.prepare_cached(
+        "SELECT o.group_id,f.dir_id FROM group_members m CROSS JOIN groups g ON g.id=m.group_id AND g.kind='file'
+           CROSS JOIN group_members o ON o.group_id=g.id CROSS JOIN files f ON f.id=o.item_id
+          WHERE m.item_id=?1",
+    )?;
+    let mut group_of =
+        conn.prepare_cached("SELECT group_id FROM group_members WHERE item_id=?1")?;
+    let mut names = conn.prepare_cached("SELECT dir_id FROM files WHERE dev=?1 AND ino=?2")?;
+    let mut groups: HashSet<i64> = HashSet::new();
+    for dir in &first {
+        let mut rows = files.query([dir])?;
+        while let Some(r) = rows.next()? {
+            let (id, nlink): (i64, i64) = (r.get(0)?, r.get(1)?);
+            seen += 1;
+            // One look at each finding, however many of its copies are here.
+            let known = group_of
+                .query_map([id], |r| r.get::<_, i64>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            if known.iter().any(|g| !groups.contains(g)) {
+                let mut out = copies.query([id])?;
+                while let Some(o) = out.next()? {
+                    seen += 1;
+                    groups.insert(o.get(0)?);
+                    all.insert(o.get(1)?);
+                }
+            }
+            if nlink > 1 {
+                let mut out = names.query([r.get::<_, i64>(2)?, r.get(3)?])?;
+                while let Some(o) = out.next()? {
+                    all.insert(o.get(0)?);
+                }
+            }
+            if seen > MOST_AGAIN {
+                return Ok(None);
+            }
+        }
+    }
+    let mut size = conn.prepare_cached("SELECT count(*) FROM files WHERE dir_id=?1")?;
+    let mut n = 0usize;
+    for dir in &all {
+        n += size.query_row([dir], |r| r.get::<_, i64>(0))? as usize;
+        if n > MOST_AGAIN {
+            return Ok(None);
+        }
+    }
+    Ok(Some(all))
+}
+
+type Dirs = Vec<(i64, i64, i64)>;
+
+/// The folders of a roll-up, without any count: who may see which, the Main folders, what waits
+/// in the Safe Bin. With the list of folders (id, parent, depth) from the top down.
+fn shape(
+    conn: &Connection,
+    root_id: i64,
+    mains: &[Vec<u8>],
+    scope: &Scope,
+) -> Result<(Rollup, Dirs)> {
+    let seq = Seq {
+        n: conn.query_row("SELECT n FROM mark_seq", [], |r| r.get(0))?,
+        made: db::index_changes(conn)?.1,
+    };
     let done: i64 = conn.query_row(
         "SELECT coalesce(max(generation),0) FROM runs WHERE state='done' AND root_id=?1",
         [root_id],
@@ -312,7 +490,7 @@ pub fn count(conn: &Connection, root_id: i64, mains: &[Vec<u8>], scope: &Scope) 
         .collect::<Result<_, _>>()?;
 
     // The folders, from the top down.
-    let mut dirs: Vec<(i64, i64, i64)> = conn
+    let mut dirs: Dirs = conn
         .prepare("SELECT id,parent_id,depth FROM dirs WHERE root_id=?1 AND generation>=?2")?
         .query_map(params![root_id, done], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -379,13 +557,75 @@ pub fn count(conn: &Connection, root_id: i64, mains: &[Vec<u8>], scope: &Scope) 
         }
     }
 
-    // The files.
+    Ok((
+        Rollup {
+            done,
+            counts: HashMap::new(),
+            part: false,
+            mains: mains.to_vec(),
+            main_dirs,
+            main_of,
+            holds_main,
+            parent,
+            in_scope,
+            own: HashMap::new(),
+            binned_files,
+            binned_below,
+            seq,
+        },
+        dirs,
+    ))
+}
+
+/// What each of these folders holds directly, or every folder.
+fn own_counts(
+    conn: &Connection,
+    roll: &Rollup,
+    only: Option<&HashSet<i64>>,
+) -> Result<HashMap<i64, Count>> {
+    let (done, in_scope, main_of) = (roll.done, &roll.in_scope, &roll.main_of);
+    let (binned_files, binned_below) = (&roll.binned_files, &roll.binned_below);
+    // `count_dirs`: these folders. `count_files`: their files, all copies of these and all names.
+    let (which, which_copies, which_dirs) = match only {
+        None => ("", "", ""),
+        Some(dirs) => {
+            conn.execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS count_dirs(id INTEGER PRIMARY KEY);
+                 CREATE TEMP TABLE IF NOT EXISTS count_files(id INTEGER PRIMARY KEY);
+                 DELETE FROM count_dirs; DELETE FROM count_files;",
+            )?;
+            let mut add = conn.prepare_cached("INSERT INTO count_dirs VALUES(?1)")?;
+            for d in dirs {
+                add.execute([d])?;
+            }
+            conn.execute_batch(
+                "INSERT INTO count_files SELECT f.id FROM count_dirs d CROSS JOIN files f ON f.dir_id=d.id;
+                 INSERT OR IGNORE INTO count_files SELECT o.id FROM count_dirs d
+                   CROSS JOIN files f ON f.dir_id=d.id AND f.nlink>1
+                   CROSS JOIN files o ON o.dev=f.dev AND o.ino=f.ino;
+                 INSERT OR IGNORE INTO count_files SELECT o.item_id FROM
+                   (SELECT DISTINCT m.group_id AS g FROM count_dirs d CROSS JOIN files f ON f.dir_id=d.id
+                     CROSS JOIN group_members m ON m.item_id=f.id) t
+                   CROSS JOIN groups g ON g.id=t.g AND g.kind='file'
+                   CROSS JOIN group_members o ON o.group_id=g.id;",
+            )?;
+            (
+                " AND id IN (SELECT id FROM count_files)",
+                " AND m.item_id IN (SELECT id FROM count_files)",
+                " AND dir_id IN (SELECT id FROM count_dirs)",
+            )
+        }
+    };
+
     let mut files: HashMap<i64, FileRow> = HashMap::new();
+    let off = crate::scan::owed::off_known(conn, done, None, |file, dir| {
+        Ok(roll.visible(dir) && !roll.binned(file, dir))
+    })?;
     {
-        let mut stmt = conn.prepare(
-            "SELECT id,dir_id,size,status,generation,nlink,dev,ino FROM files
-              WHERE generation>=?1 AND status<>'gone' AND size>0",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id,dir_id,size,status,generation,nlink,dev,ino FROM shown_files
+              WHERE generation>=?1 AND status<>'gone' AND size>0{which}"
+        ))?;
         let mut rows = stmt.query([done])?;
         while let Some(r) = rows.next()? {
             let dir: i64 = r.get(1)?;
@@ -394,12 +634,14 @@ pub fn count(conn: &Connection, root_id: i64, mains: &[Vec<u8>], scope: &Scope) 
             }
             let status: String = r.get(3)?;
             let generation: i64 = r.get(4)?;
+            let id: i64 = r.get(0)?;
+            let known = status == "ok" || (status == "off" && off.contains_key(&id));
             files.insert(
-                r.get(0)?,
+                id,
                 FileRow {
                     dir,
                     size: r.get(2)?,
-                    ok: status == "ok" && generation <= done,
+                    ok: known && generation <= done,
                     dev: r.get(6)?,
                     ino: r.get(7)?,
                     nlink: r.get(5)?,
@@ -421,9 +663,9 @@ pub fn count(conn: &Connection, root_id: i64, mains: &[Vec<u8>], scope: &Scope) 
     let mut groups: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut group_of: HashMap<i64, i64> = HashMap::new();
     {
-        let mut stmt = conn.prepare(
-            "SELECT m.group_id,m.item_id FROM group_members m JOIN groups g ON g.id=m.group_id WHERE g.kind='file'",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT m.group_id,m.item_id FROM group_members m JOIN shown_groups g ON g.id=m.group_id WHERE g.kind='file'{which_copies}"
+        ))?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let (g, item): (i64, i64) = (r.get(0)?, r.get(1)?);
@@ -433,13 +675,25 @@ pub fn count(conn: &Connection, root_id: i64, mains: &[Vec<u8>], scope: &Scope) 
             }
         }
     }
+    for (item, g) in &off {
+        if let Some(g) = g
+            && files.contains_key(item)
+        {
+            groups.entry(*g).or_default().push(*item);
+            group_of.insert(*item, *g);
+        }
+    }
+    // In one order whatever came first: the Main folder that is named goes by it.
+    for members in groups.values_mut() {
+        members.sort_unstable();
+    }
 
     let mut own: HashMap<i64, Count> = HashMap::new();
     // The empty files, counted apart so that every screen gives the same number of files.
     {
-        let mut stmt = conn.prepare(
-            "SELECT id,dir_id FROM files WHERE generation>=?1 AND status<>'gone' AND size=0",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id,dir_id FROM files WHERE generation>=?1 AND status<>'gone' AND size=0{which_dirs}"
+        ))?;
         let mut rows = stmt.query([done])?;
         while let Some(r) = rows.next()? {
             let (id, dir): (i64, i64) = (r.get(0)?, r.get(1)?);
@@ -452,6 +706,9 @@ pub fn count(conn: &Connection, root_id: i64, mains: &[Vec<u8>], scope: &Scope) 
         }
     }
     for (id, f) in &files {
+        if only.is_some_and(|o| !o.contains(&f.dir)) {
+            continue;
+        }
         let c = own.entry(f.dir).or_default();
         if binned(*id, f) {
             c.binned += 1;
@@ -523,30 +780,7 @@ pub fn count(conn: &Connection, root_id: i64, mains: &[Vec<u8>], scope: &Scope) 
         }
     }
 
-    // Up the tree, the deepest folders first.
-    let mut counts: HashMap<i64, Count> = HashMap::new();
-    for (id, up, _) in dirs.iter().rev() {
-        let mut mine = own.remove(id).unwrap_or_default();
-        if let Some(below) = counts.remove(&-id) {
-            mine.add(&below);
-        }
-        if *up != 0 {
-            counts.entry(-*up).or_default().add(&mine);
-        }
-        counts.insert(*id, mine);
-    }
-    counts.retain(|k, _| *k > 0);
-
-    Ok(Rollup {
-        done,
-        counts,
-        mains: mains.to_vec(),
-        main_dirs,
-        main_of,
-        holds_main,
-        parent,
-        in_scope,
-    })
+    Ok(own)
 }
 
 // ---- Kept for a while: counting a large tree takes a moment ----
@@ -585,9 +819,23 @@ pub fn get(
     if let Some((_, r)) = KEPT.lock().unwrap().iter().find(|(k, _)| *k == key) {
         return Ok(r.clone());
     }
-    let r = Arc::new(count(conn, root_id, &mains, scope)?);
+    // The newest one of the same Main folders and scope, to go on from.
+    let before = KEPT
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(k, _)| (&k.0, &k.1, &k.2) == (&key.0, &key.1, &key.2))
+        .map(|(_, r)| r.clone());
+    let r = Arc::new(count_from(conn, root_id, &mains, scope, before.as_deref())?);
+    // Never one with changes that can still be undone: the notes of them would go too.
+    if !conn.is_autocommit()
+        && conn.transaction_state(Some("main"))? == rusqlite::TransactionState::Write
+    {
+        return Ok(r);
+    }
     let mut kept = KEPT.lock().unwrap();
-    kept.retain(|(k, _)| k.0 != key.0 || k.3 == key.3);
+    kept.retain(|(k, _)| (&k.0, &k.1, &k.2) != (&key.0, &key.1, &key.2));
     kept.push((key, r.clone()));
     if kept.len() > 6 {
         kept.remove(0);

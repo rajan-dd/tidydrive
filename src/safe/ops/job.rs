@@ -174,7 +174,7 @@ impl Engine {
             // learns at once of what it made (the settling scan, asked for before its first
             // copy, follows anyway).
             if state != State::Done {
-                if let Err(e) = self.settle_named_copies(job) {
+                if let Err(e) = self.settle_named_copies(conn, job) {
                     tracing::warn!(problem = %format!("{e:#}"), job = job.id, "the copies named before the end could not be settled");
                 }
                 if let Err(e) = self.copy_index(conn, job) {
@@ -190,17 +190,19 @@ impl Engine {
                 "UPDATE file_jobs SET seq=?2 WHERE id=?1 AND seq IS NULL",
                 params![job.id, seq],
             )?;
+            let r = super::copy_list::Replay::of(&self.files_journal().lines(job.id));
+            self.say_unsaved(conn, job.id, r.unsaved.len())?;
             // The row says what the History line says (planning AV 1, AX 3(b)).
             if state != State::Done {
-                let (files, bytes, skipped) =
-                    super::copy_list::Replay::of(&self.files_journal().lines(job.id)).done_counts();
+                let (files, bytes, skipped) = r.done_counts();
                 conn.execute(
                     "UPDATE file_jobs SET done_files=?2, done_bytes=?3, skipped=?4 WHERE id=?1",
                     params![job.id, files, bytes, skipped],
                 )?;
             }
-            self.end_files_job(conn, job, state, &text)?;
             self.changed_now();
+            self.marks_now(conn);
+            self.end_files_job(conn, job, state, &text)?;
             return Ok(());
         }
         // A move job refused at its start (nothing begun to move) writes no "moved 0 files"
@@ -220,8 +222,9 @@ impl Engine {
             && serde_json::from_value::<super::plan::Plan>(job.body.clone()).is_ok()
         {
             let (_, text) = self.move_history(conn, job, state, message)?;
-            self.end_files_job(conn, job, state, &text)?;
             self.changed_now();
+            self.marks_now(conn);
+            self.end_files_job(conn, job, state, &text)?;
             return Ok(());
         }
         if job.action == Action::Delete {
@@ -268,6 +271,19 @@ impl Engine {
             }
             _ => Err(Refusal::new(NOT_YET).into()),
         }
+    }
+
+    /// Writes on the row how many of the job's files may not be saved on the disk, so no page
+    /// says a plain "Done" of it.
+    pub(super) fn say_unsaved(&self, conn: &Connection, id: i64, n: usize) -> Result<()> {
+        if n > 0 {
+            conn.execute(
+                "UPDATE file_jobs SET result=json_set(CASE WHEN json_valid(result) THEN result ELSE '{}' END,'$.unsaved',?2)
+                  WHERE id=?1",
+                params![id, n as i64],
+            )?;
+        }
+        Ok(())
     }
 
     /// `finish_files_job` for the other parts of the file jobs.

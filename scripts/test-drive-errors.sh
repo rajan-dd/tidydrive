@@ -181,22 +181,25 @@ J
   done_files=$(echo "$j" | jq -r .doneFiles)
   hist=$(history_files "$job")
   plug_in_again
-  # What the History line counts is what is on the drive at final names, whole; no part-file
-  # is at a final name.
+  # What the History line counts is on the drive at final names, whole; no part-file is at a
+  # final name. A file named as the drive failed may be there or not: it is not counted, and
+  # said as one that may not be saved (ruling CY 2).
+  unsaved=$(echo "$j" | jq -r '.unsaved // 0')
   n=0
   for f in "$mnt/W/Big/"*.bin; do
     [ -e "$f" ] || continue
     cmp -s "$f" "$dir/archive/Big/$(basename "$f")" || fail "mid-write: $(basename "$f") on the drive is not the Archive's"
     n=$((n + 1))
   done
-  [ "$n" = "$hist" ] && [ "$n" = "$done_files" ] || fail "mid-write: $n files on the drive, History counts $hist, the job $done_files"
+  [ "$hist" = "$done_files" ] && [ "$n" -ge "$hist" ] && [ "$n" -le $((hist + unsaved)) ] || fail "mid-write: $n files on the drive, History counts $hist, the job $done_files, and $unsaved may not be saved"
+  [ "$unsaved" = 0 ] || echo "$j" | jq -r .message | grep -qF "may not be saved on" || fail "mid-write: the unsaved file is not named: $j"
   [ "$(job "$job" | jq -r .state)" = stopped ] || fail "mid-write: after the restart the job is $(job "$job" | jq -r .state)"
   left_before=$(parts_below "$mnt" | wc -l)
   allow
   # BT.1 3: the part-file the cut copy left goes at the next writable mount (its probe).
   for i in $(seq 50); do [ -z "$(parts_below "$mnt")" ] && break; sleep 0.1; done
   [ -z "$(parts_below "$mnt")" ] || fail "mid-write: a part-file stayed after the next writable mount: $(parts_below "$mnt")"
-  echo "$fs: mid-write: stopped in words after $n of 6 files (History $hist); $left_before part-file(s) left, gone at the next mount"
+  echo "$fs: mid-write: stopped in words after $n of 6 files (History $hist, may not be saved $unsaved); $left_before part-file(s) left, gone at the next mount"
   # Mid-read: a move from the drive into the Archive; its files are read cold (fresh mount).
   job=$(job_of move "$(on Cam/R)" "$(arc "From $fs")")
   [ "$job" != none ] || fail "the move was not pressed"

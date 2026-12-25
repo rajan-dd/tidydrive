@@ -59,6 +59,8 @@ pub struct Content {
     pub bytes: i64,
     /// Every (device, inode) of the files read, to find two names of one file.
     pub inodes: HashSet<(i64, i64)>,
+    /// The same of every folder read, the one asked for too.
+    pub folders: HashSet<(i64, i64)>,
 }
 
 /// Reads a file or folder found in `parent`. Err holds a plain reason it cannot be trusted.
@@ -147,6 +149,7 @@ fn one(
             if !dir.stat_self().map_err(why)?.same_thing(stat) {
                 return Err("it was replaced while it was read".into());
             }
+            out.folders.insert((stat.dev, stat.ino));
             let mut hasher = blake3::Hasher::new();
             hasher.update(b"folder");
             for child in dir.names().map_err(why)? {

@@ -418,17 +418,17 @@ pub(super) fn run_names(
             )
         }
     };
-    conn.execute(
-        "UPDATE drive_copies SET state=?2, finished=?3, message=?4 WHERE id=?1",
-        params![id, state, db::now(), text],
-    )?;
-    engine.log(
-        Some(conn),
-        &who,
-        "drive",
-        "",
-        &text,
-        json!({"copy": old, "names": id}),
+    super::ended::end(
+        conn,
+        engine,
+        super::ended::End {
+            id,
+            who: &who,
+            state,
+            line: &text,
+            message: &text,
+            detail: json!({"copy": old, "names": id}),
+        },
     )?;
     Ok(true)
 }

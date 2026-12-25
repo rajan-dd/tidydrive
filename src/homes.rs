@@ -164,7 +164,7 @@ impl Totals {
         Ok(conn.query_row(
             "SELECT coalesce(sum(CASE WHEN confidence='sure' THEN reclaimable END),0),
                     coalesce(sum(CASE WHEN confidence<>'sure' THEN reclaimable END),0),
-                    coalesce(sum(waiting),0) FROM groups WHERE kind='file' AND hidden=0",
+                    coalesce(sum(waiting),0) FROM shown_groups WHERE kind='file' AND hidden=0",
             [],
             |r| {
                 Ok(Totals {

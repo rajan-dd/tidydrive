@@ -8,6 +8,7 @@ use crate::keeper::Label;
 use crate::places::Order;
 use crate::rollup::{self, Mark, Rollup};
 use crate::safe::{count, mirror, size_words};
+use crate::scan::owed::Asked;
 use crate::shield::{Shield, folder_word};
 use crate::web::{Answer, App, Problem, Shared, problem, with_db};
 use crate::web_safe::{Access, Caller};
@@ -29,6 +30,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/tree/{dir}", get(tree))
         .route("/api/tree/{dir}/rows", get(rows))
         .route("/api/tree/{dir}/proof", get(proof))
+        .route("/api/tree/{dir}/check", post(check))
         .route("/api/main/preview", post(main_preview))
         .route("/api/main/set", post(main_set))
 }
@@ -239,6 +241,42 @@ impl<'c> Ctx<'c> {
         Ok(out)
     }
 
+    /// Whether the folder on the disk is another one than the index knows: "differs", or "". By
+    /// its own time only: a look at one folder, nothing below it. A folder that waits for the
+    /// background check says nothing: TidyDrive's own actions put theirs there too. Said to a
+    /// person who may ask for the check, about a folder they are shown whole.
+    /// The second: whether it waits. No line is drawn from it; it tells a person who pressed
+    /// "Check this folder" that their check is not over.
+    fn differs(&self, id: i64, path: &[u8]) -> anyhow::Result<(&'static str, bool)> {
+        if !self.seen.may_ask_check(path) {
+            return Ok(("", false));
+        }
+        let (listed, waits): (i64, bool) = self.conn.query_row(
+            "SELECT mtime_ns, walked=0 OR EXISTS(SELECT 1 FROM changed_dirs WHERE not_before=0 AND path=?2)
+               FROM dirs WHERE id=?1",
+            params![id, path],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if waits {
+            let mine = self.app.engine.waits_for(&self.seen.who.key(), path);
+            return Ok(("", mine));
+        }
+        let (mut names, name) = crate::safe::verify::split(path);
+        names.extend((!name.is_empty()).then_some(name));
+        let now = self
+            .app
+            .engine
+            .root()
+            .ok()
+            .map(|root| root.open_names(&names).and_then(|f| f.stat_self()));
+        let word = match now {
+            Some(Ok(st)) if listed != 0 && st.mtime_ns != listed => "differs",
+            Some(Err(rustix::io::Errno::NOENT)) => "differs",
+            _ => "",
+        };
+        Ok((word, false))
+    }
+
     fn crumbs(&mut self, id: i64) -> anyhow::Result<Value> {
         let mut chain = self.paths.chain(self.conn, id)?;
         chain.reverse();
@@ -379,20 +417,36 @@ pub(crate) fn no_folder() -> Problem {
     )
 }
 
+/// What this person knows of the findings that are off the pages (`owed::off_known`).
+type Off = HashMap<i64, Option<i64>>;
+
 /// Where the best other copy of a file is: in a Main folder if there is one.
-fn other_copy(c: &mut Ctx, file: i64, dev: i64, ino: i64) -> anyhow::Result<Option<(i64, bool)>> {
-    let others: Vec<(i64, i64, i64, String)> = c
+fn other_copy(
+    c: &mut Ctx,
+    file: i64,
+    dev: i64,
+    ino: i64,
+    off: &Off,
+) -> anyhow::Result<Option<(i64, bool)>> {
+    let others: Vec<(i64, i64, i64, i64, bool)> = c
         .conn
         .prepare_cached(
-            "SELECT f2.dir_id,f2.dev,f2.ino,f2.status FROM group_members m JOIN groups g ON g.id=m.group_id AND g.kind='file'
+            "SELECT f2.dir_id,f2.dev,f2.ino,f2.id,g.id IN (SELECT id FROM groups_off)
+               FROM group_members m JOIN groups g ON g.id=m.group_id AND g.kind='file'
                JOIN group_members m2 ON m2.group_id=m.group_id JOIN files f2 ON f2.id=m2.item_id
               WHERE m.item_id=?1 AND m2.item_id<>?1 AND f2.status='ok' LIMIT 200",
         )?
-        .query_map([file], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .query_map([file], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
         .collect::<Result<_, _>>()?;
     let mut best: Option<(i64, bool)> = None;
-    for (dir, d, i, _) in others {
-        if (d, i) == (dev, ino) || !c.roll.visible(dir) {
+    for (dir, d, i, id, is_off) in others {
+        if is_off && !off.contains_key(&id) {
+            continue;
+        }
+        // One in the Safe Bin is no other copy any more, also before the marks say so.
+        if (d, i) == (dev, ino) || !c.roll.visible(dir) || c.roll.binned(id, dir) {
             continue;
         }
         let in_main = c.roll.main_index(dir).is_some();
@@ -469,11 +523,15 @@ async fn rows(
         }
         let inside = c.seen.inside(&path);
         let in_bin = mirror::in_bin_paths(conn, &app.config.root.path)?;
+        crate::findings::View::new(conn, &app.config.root, app.root_id)?.load_hidden()?;
+        // What is read from here on is of one moment: a block of marks written between two reads
+        // would say that something went.
+        let one = conn.unchecked_transaction()?;
         // The files in this folder, the ones that exist only here first.
         type Row = (i64, Vec<u8>, i64, i64, String, i64, i64, i64, i64);
         let list: Vec<Row> = if inside {
             conn.prepare(
-                "SELECT f.id,f.name,f.size,f.mtime_ns,f.status,f.generation,f.nlink,f.dev,f.ino FROM files f
+                "SELECT f.id,f.name,f.size,f.mtime_ns,f.status,f.generation,f.nlink,f.dev,f.ino FROM shown_files f
                   WHERE f.dir_id=?1 AND f.generation>=?2 AND f.status<>'gone'
                   ORDER BY lower(CAST(f.name AS TEXT)),f.id",
             )?
@@ -484,11 +542,13 @@ async fn rows(
         } else {
             Vec::new()
         };
-        crate::findings::View::new(conn, &app.config.root, app.root_id)?.load_hidden()?;
         let hidden: HashSet<i64> = conn
             .prepare("SELECT id FROM hidden_files")?
             .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
+        let off = crate::scan::owed::off_known(conn, c.done, Some(id), |f, d| {
+            Ok(c.roll.visible(d) && !c.roll.binned(f, d))
+        })?;
         let mut files: Vec<(u8, Value)> = Vec::new();
         for (fid, name, size, mtime, status, generation, nlink, dev, ino) in list {
             if hidden.contains(&fid) {
@@ -503,10 +563,12 @@ async fn rows(
                 ("binned", 3, None)
             } else if size == 0 {
                 ("empty", 4, None)
-            } else if status != "ok" || generation > c.done {
+            } else if !(status == "ok" || (status == "off" && off.contains_key(&fid)))
+                || generation > c.done
+            {
                 ("unchecked", 1, None)
             } else {
-                match other_copy(&mut c, fid, dev, ino)? {
+                match other_copy(&mut c, fid, dev, ino, &off)? {
                     None => ("only", 0, None),
                     Some((d, true)) => ("main", 2, Some(d)),
                     Some((d, false)) => ("copy", 2, Some(d)),
@@ -564,34 +626,103 @@ async fn rows(
         let pages = total.div_ceil(PAGE).max(1);
         let page = q.page.min(pages - 1);
         let rows: Vec<Value> = all.into_iter().skip(page * PAGE).take(PAGE).collect();
+        // The look at the disk can take long: the index is not held meanwhile.
+        drop(one);
+        let (check, waits) = c.differs(id, &path)?;
         Ok(Json(json!({
             "rows": rows, "total": total, "page": page, "pages": pages,
             "onlyHere": only_here, "copiesHere": copies_here,
+            "check": check, "waits": waits,
         })))
     })
     .await
 }
+
+/// "Check this folder" (backlog 18, Part E): one folder is listed again by the background check,
+/// because something outside TidyDrive changed it. Never a whole scan: what would owe one (a
+/// folder that cannot be read, a scan that runs) is said instead.
+async fn check(
+    State(app): Shared,
+    Extension(caller): Extension<Caller>,
+    Extension(access): Extension<Access>,
+    Path(dir): Path<i64>,
+) -> Answer {
+    with_db(&app, move |conn, app| {
+        let seen = seen(conn, caller, access)?;
+        let mut c = Ctx::new(conn, app, seen)?;
+        let (_, path) = c.open(dir)?.ok_or_else(no_folder)?;
+        // A folder on the way to a person's own ones is shown for its name only.
+        if !c.seen.may_ask_check(&path) {
+            return Err(no_folder());
+        }
+        let root = app.engine.root()?;
+        let (above, name) = crate::safe::verify::split(&path);
+        let mut names = above;
+        names.extend((!name.is_empty()).then_some(name));
+        // Gone from the disk: the nearest folder above that is there says so when it is listed.
+        let readable = loop {
+            match root.open_names(&names) {
+                Ok(f) => break f.names().is_ok(),
+                Err(e) if e == rustix::io::Errno::NOENT && !names.is_empty() => {
+                    names.pop();
+                }
+                Err(_) => break false,
+            }
+        };
+        let place = names.join(&b'/');
+        if !readable {
+            // Of a folder above that is not theirs nothing is said, and nothing is asked.
+            if c.seen.may_ask_check(&place) {
+                return Err(problem(StatusCode::CONFLICT, CANNOT_READ));
+            }
+            return Ok(Json(json!({"ok": true, "check": "checking"})));
+        }
+        let who = c.seen.who.key();
+        match app.engine.ask_check(conn, &who, &[(&place, false)])? {
+            Asked::Scan => return Err(problem(StatusCode::CONFLICT, SCAN_RUNS)),
+            Asked::TooOften => return Err(problem(StatusCode::TOO_MANY_REQUESTS, TOO_OFTEN)),
+            Asked::Already | Asked::Now => {}
+        }
+        Ok(Json(json!({"ok": true, "check": "checking"})))
+    })
+    .await
+}
+
+const CANNOT_READ: &str = "TidyDrive cannot read this folder at the moment. Nothing was changed.";
+const TOO_OFTEN: &str = "You asked for several checks just now, so this one was not started. Try again in half a minute.";
+const SCAN_RUNS: &str =
+    "A scan is running. It looks at the folders too. Try again when it has ended.";
 
 // ---- The proof beside a folder ----
 
 /// The folder in Main folders that holds the copies of what is in `dir`, as close as it can
 /// be named, and how many of its files are among them.
 fn counterpart(c: &mut Ctx, dir: i64) -> anyhow::Result<Option<(i64, i64)>> {
-    let pairs: Vec<(i64, i64, i64)> = c
+    // Both reads are of one moment, as in `rows`.
+    let _one = c.conn.unchecked_transaction()?;
+    let off = crate::scan::owed::off_known(c.conn, c.done, None, |f, d| {
+        Ok(c.roll.visible(d) && !c.roll.binned(f, d))
+    })?;
+    let pairs: Vec<(i64, i64, i64, bool)> = c
         .conn
         .prepare(
             "WITH RECURSIVE b(id) AS (SELECT ?1 UNION ALL SELECT d.id FROM dirs d JOIN b ON d.parent_id=b.id WHERE d.generation>=?2)
-             SELECT f.id,f2.id,f2.dir_id FROM b JOIN files f ON f.dir_id=b.id
+             SELECT f.id,f2.id,f2.dir_id,g.id IN (SELECT id FROM groups_off) FROM b JOIN files f ON f.dir_id=b.id
                JOIN group_members m ON m.item_id=f.id JOIN groups g ON g.id=m.group_id AND g.kind='file'
                JOIN group_members m2 ON m2.group_id=g.id JOIN files f2 ON f2.id=m2.item_id
               WHERE f.generation>=?2 AND +f.status='ok' AND f.size>0 AND f2.id<>f.id AND +f2.status='ok'
                 AND NOT (f2.dev=f.dev AND f2.ino=f.ino)
               LIMIT 400000",
         )?
-        .query_map([dir, c.done], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map([dir, c.done], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
         .collect::<Result<_, _>>()?;
     let mut in_main: Vec<(i64, i64)> = Vec::new();
-    for (_, other, other_dir) in &pairs {
+    for (file, other, other_dir, is_off) in &pairs {
+        if *is_off && !(off.contains_key(file) && off.contains_key(other)) {
+            continue;
+        }
         if c.roll.main_index(*other_dir).is_some() && c.roll.visible(*other_dir) {
             in_main.push((*other, *other_dir));
         }

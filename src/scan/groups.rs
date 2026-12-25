@@ -14,7 +14,9 @@ pub fn file_groups(scan: &mut Scan) -> Result<()> {
     let (run_id, generation, root_id) = (scan.run_id, scan.generation, scan.root_id);
     let hidden = stored_hidden(&scan.conn, root_id)?;
     scan.commit(|tx| {
-        find_files(tx, generation)?;
+        // What an action changes from here on is noted again, and a pass works it out.
+        super::owed::rows_known(tx)?;
+        super::owed::all_marks(tx, || find_files(tx, generation))?;
         apply_hidden(tx, root_id, &hidden)?;
         set_phase(tx, run_id, "folders")
     })
@@ -58,7 +60,7 @@ fn clear(tx: &Connection, kind: &str) -> Result<()> {
 }
 
 /// A new finding. Nothing about its copies is settled before the end of the scan.
-fn add_group(
+pub(super) fn add_group(
     tx: &Connection,
     kind: &str,
     key: &[u8],
@@ -159,7 +161,23 @@ pub(super) fn find_folders(tx: &Connection, generation: i64) -> Result<()> {
 pub enum Scope {
     All,
     Touched(Touched),
+    /// What `part::refresh` put in its temporary tables. With a number: `TooMuch` when the folder
+    /// findings that changed settle more files than that.
+    Part(Option<i64>),
 }
+
+/// One small change can set very many findings free: a file renamed in a whole copy of a big
+/// folder makes a finding of each folder in it, and all their files say something else.
+#[derive(Debug)]
+pub struct TooMuch;
+
+impl std::fmt::Display for TooMuch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("more findings change than a person waits for")
+    }
+}
+
+impl std::error::Error for TooMuch {}
 
 /// What changed: everything at and below some paths, and every file with some contents.
 #[derive(Default)]
@@ -182,7 +200,7 @@ pub fn settle(
     generation: i64,
     scope: Scope,
 ) -> Result<()> {
-    let all = matches!(scope, Scope::All);
+    let (all, part) = (matches!(scope, Scope::All), matches!(scope, Scope::Part(_)));
     let mut plan = if all {
         let shield = crate::shield::Shield::load(tx, root)?;
         let named = shield.named_holders(tx, root_id, generation)?;
@@ -191,21 +209,45 @@ pub fn settle(
         for (dir, label) in &named {
             add.execute(params![dir, label])?;
         }
-        Plan::new(tx, root, root_id, generation, Some(&named))?
+        Plan::new(tx, root, root_id, generation, Some(&named), false)?
     } else {
         let named: Vec<(i64, String)> = tx
             .prepare("SELECT dir_id,label FROM held_names ORDER BY dir_id")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
-        Plan::new(tx, root, root_id, generation, Some(&named))?
+        Plan::new(tx, root, root_id, generation, Some(&named), part)?
     };
     let mut open = plan.shield.held_open(tx, &mut plan.paths)?;
     open.extend(plan.by_file());
     find_dup_dirs(tx, &open)?;
     let mut folders: HashSet<i64> = mark_nested_folders(tx)?;
     folders.extend(super::plan::write_folder_roles(tx, &mut plan)?);
-    add_folder_space(tx, generation, if all { None } else { Some(&folders) })?;
+    if part {
+        // The space of a folder finding counts what is below its copies.
+        for sql in [
+            "SELECT m.group_id FROM temp.part_up p CROSS JOIN group_members m ON m.item_id=p.id
+               CROSS JOIN groups g ON g.id=m.group_id WHERE g.kind='folder'",
+            "SELECT g.id FROM temp.part_keys k CROSS JOIN groups g ON g.key_hash=k.key WHERE g.kind='folder'",
+        ] {
+            let mut stmt = tx.prepare(sql)?;
+            for id in stmt.query_map([], |r| r.get::<_, i64>(0))? {
+                folders.insert(id?);
+            }
+        }
+    }
     let moved = changed_places(tx, &plan, &open)?;
+    fill_moved(tx, root_id, &scope, &moved)?;
+    if let Scope::Part(Some(most)) = scope {
+        let files: i64 = tx.query_row(
+            "SELECT count(*) FROM (SELECT 1 FROM temp.moved CROSS JOIN files f ON f.dir_id=moved.id LIMIT ?1)",
+            [most + 1],
+            |r| r.get(0),
+        )?;
+        if files > most {
+            return Err(TooMuch.into());
+        }
+    }
+    add_folder_space(tx, generation, if all { None } else { Some(&folders) })?;
     tx.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS touched(id INTEGER PRIMARY KEY); DELETE FROM touched;",
     )?;
@@ -216,7 +258,21 @@ pub fn settle(
                 [],
             )?;
         }
-        Scope::Touched(touched) => find_touched(tx, root_id, &touched, &moved)?,
+        Scope::Touched(touched) => find_touched(tx, &touched)?,
+        Scope::Part(_) => {
+            find_touched(tx, &Touched::default())?;
+            // What a file finding says also rests on the paths of its copies, and on what else
+            // is in their folders (`sets`).
+            tx.execute_batch(
+                "INSERT OR IGNORE INTO touched SELECT g.id FROM temp.part_keys k
+                   CROSS JOIN groups g ON g.key_hash=k.key WHERE g.kind='file';
+                 INSERT OR IGNORE INTO touched SELECT g.id FROM
+                   (WITH RECURSIVE b(id) AS (SELECT id FROM temp.part_dirs WHERE moved=1
+                      UNION SELECT d.id FROM b CROSS JOIN dirs d ON d.parent_id=b.id) SELECT id FROM b) t
+                   CROSS JOIN files f ON f.dir_id=t.id CROSS JOIN group_members m ON m.item_id=f.id
+                   CROSS JOIN groups g ON g.id=m.group_id WHERE g.kind='file';",
+            )?;
+        }
     }
     tx.execute_batch(
         "UPDATE groups SET nested=NOT nested WHERE kind='file' AND id IN (SELECT id FROM touched)
@@ -243,6 +299,8 @@ struct Moved {
 }
 
 const OPEN: i64 = 8;
+/// Kept for the next time only (`plan::find_by_file`): they change nothing by themselves.
+const KNOWN: i64 = super::plan::IN_HOMES | super::plan::NOT_IN_HOMES;
 
 fn changed_places(tx: &Connection, plan: &Plan, open: &HashSet<i64>) -> Result<Moved> {
     let mut now = plan.states();
@@ -258,7 +316,7 @@ fn changed_places(tx: &Connection, plan: &Plan, open: &HashSet<i64>) -> Result<M
         inside: Vec::new(),
     };
     let mut note = |id: i64, change: i64| {
-        if change & !OPEN != 0 {
+        if change & !(OPEN | KNOWN) != 0 {
             moved.below.push(id);
         }
         if change & OPEN != 0 {
@@ -283,8 +341,8 @@ fn changed_places(tx: &Connection, plan: &Plan, open: &HashSet<i64>) -> Result<M
     Ok(moved)
 }
 
-/// Fills `touched` with the file findings that can have changed.
-fn find_touched(tx: &Connection, root_id: i64, touched: &Touched, moved: &Moved) -> Result<()> {
+/// Fills `moved` with the folders whose files can say something else now.
+fn fill_moved(tx: &Connection, root_id: i64, scope: &Scope, moved: &Moved) -> Result<()> {
     tx.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS moved(id INTEGER PRIMARY KEY); DELETE FROM moved;",
     )?;
@@ -292,9 +350,11 @@ fn find_touched(tx: &Connection, root_id: i64, touched: &Touched, moved: &Moved)
     for id in &moved.below {
         add.execute([id])?;
     }
-    for path in &touched.trees {
-        if let Some(id) = db::dir_at(tx, root_id, path)? {
-            add.execute([id])?;
+    if let Scope::Touched(touched) = scope {
+        for path in &touched.trees {
+            if let Some(id) = db::dir_at(tx, root_id, path)? {
+                add.execute([id])?;
+            }
         }
     }
     tx.execute_batch(
@@ -304,6 +364,12 @@ fn find_touched(tx: &Connection, root_id: i64, touched: &Touched, moved: &Moved)
     for id in &moved.inside {
         add.execute([id])?;
     }
+    Ok(())
+}
+
+/// Fills `touched` with the file findings that can have changed: of the folders of `moved`, and
+/// of the contents given.
+fn find_touched(tx: &Connection, touched: &Touched) -> Result<()> {
     tx.execute_batch(
         "INSERT OR IGNORE INTO touched SELECT g.id FROM moved CROSS JOIN files f ON f.dir_id=moved.id
            CROSS JOIN group_members m ON m.item_id=f.id CROSS JOIN groups g ON g.id=m.group_id WHERE g.kind='file';",
@@ -388,9 +454,10 @@ fn find_dup_dirs(tx: &Connection, open: &HashSet<i64>) -> Result<()> {
     Ok(())
 }
 
-/// Gives the folder findings whose place changed.
+/// Gives the folder findings whose place changed. One inside another says nothing of its own any
+/// more: it reads as one that was never settled.
 fn mark_nested_folders(tx: &Connection) -> Result<HashSet<i64>> {
-    Ok(tx
+    let moved: HashSet<i64> = tx
         .prepare(
             "UPDATE groups SET nested=NOT nested WHERE kind='folder'
                AND nested<>(NOT EXISTS(SELECT 1 FROM group_members m JOIN dirs d ON d.id=m.item_id
@@ -398,7 +465,23 @@ fn mark_nested_folders(tx: &Connection) -> Result<HashSet<i64>> {
              RETURNING id",
         )?
         .query_map([], |r| r.get(0))?
-        .collect::<Result<_, _>>()?)
+        .collect::<Result<_, _>>()?;
+    for id in &moved {
+        let inside = tx
+            .prepare_cached(
+                "UPDATE groups SET reclaimable=0,waiting=0,keeper_reason=?2,rule=?3,confidence='check'
+                  WHERE id=?1 AND nested=1",
+            )?
+            .execute(params![id, Rule::NotDone.reason(), Rule::NotDone.word()])?;
+        if inside > 0 {
+            tx.prepare_cached(
+                "UPDATE group_members SET role='check',keeper=0,leave_label=NULL,mark_label=NULL,inside=0
+                  WHERE group_id=?1",
+            )?
+            .execute([id])?;
+        }
+    }
+    Ok(moved)
 }
 
 /// The space a file finding could free: each physical file whose every name can go. And the
@@ -453,7 +536,7 @@ fn add_folder_space(tx: &Connection, generation: i64, only: Option<&HashSet<i64>
         .collect::<Result<_, _>>()?;
     let mut space = tx.prepare(&format!(
         "{BELOW_EXTRAS} SELECT coalesce(sum(size),0) FROM (
-           SELECT max(size) AS size FROM files WHERE generation=?2 AND dir_id IN (SELECT id FROM below)
+           SELECT max(size) AS size FROM files WHERE generation=?2 AND +status<>'gone' AND dir_id IN (SELECT id FROM below)
             GROUP BY dev,ino HAVING max(nlink)<=count(*))"
     ))?;
     // A file the keeper shares has a name outside the extras, so its link count already
@@ -595,22 +678,61 @@ pub fn leave(conn: &Connection) -> Result<()> {
 /// The hidden folders now, kept and marked inside a transaction the caller holds (a rename or a
 /// move that took a hidden folder with it, T1b-2).
 pub fn hidden_moved(conn: &Connection, root_id: i64, hidden: &[String]) -> Result<()> {
-    conn.execute(
-        "UPDATE roots SET hidden_prefixes=?2 WHERE id=?1",
-        params![root_id, serde_json::to_string(hidden)?],
-    )?;
+    keep_hidden(conn, root_id, hidden)?;
     apply_hidden(conn, root_id, hidden)
 }
 
+/// Writes down the hidden folders the findings are marked by.
+pub(super) fn keep_hidden(conn: &Connection, root_id: i64, hidden: &[String]) -> Result<()> {
+    conn.prepare_cached("UPDATE roots SET hidden_prefixes=?2 WHERE id=?1 AND hidden_prefixes<>?2")?
+        .execute(params![root_id, serde_json::to_string(hidden)?])?;
+    Ok(())
+}
+
+/// The same for the findings `settle` touched, and for all folder findings, when the hidden
+/// folders are the ones the findings were marked by. Which ones those are the caller keeps
+/// (`keep_hidden`): a pass works this out where it cannot write.
+pub(super) fn hidden_in_part(conn: &Connection, root_id: i64, hidden: &[String]) -> Result<()> {
+    if stored_hidden(conn, root_id)? != hidden {
+        // Every finding can be another one by this, so all are compared and written.
+        conn.execute_batch("INSERT OR IGNORE INTO touched SELECT id FROM groups;")?;
+        return apply_hidden(conn, root_id, hidden);
+    }
+    find_hidden(conn, root_id, hidden)?;
+    for (kind, now) in HIDDEN {
+        conn.execute(
+            &format!(
+                "UPDATE groups SET hidden=NOT hidden WHERE id IN (SELECT id FROM touched)
+                    AND kind='{kind}' AND hidden<>{now}"
+            ),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+/// Whether a finding of each kind touches a hidden folder, by the tables of `find_hidden`.
+const HIDDEN: [(&str, &str); 2] = [
+    (
+        "file",
+        "EXISTS(SELECT 1 FROM group_members m JOIN files f ON f.id=m.item_id
+             WHERE m.group_id=groups.id AND (f.dir_id IN (SELECT id FROM hidden_dirs)
+               OR f.id IN (SELECT id FROM hidden_files)))",
+    ),
+    (
+        "folder",
+        "EXISTS(SELECT 1 FROM group_members m WHERE m.group_id=groups.id
+             AND (m.item_id IN (SELECT id FROM hidden_dirs) OR m.item_id IN (SELECT id FROM hidden_parents)))",
+    ),
+];
+
 pub(super) fn apply_hidden(conn: &Connection, root_id: i64, hidden: &[String]) -> Result<()> {
     find_hidden(conn, root_id, hidden)?;
-    conn.execute_batch(
-        "UPDATE groups SET hidden=EXISTS(SELECT 1 FROM group_members m JOIN files f ON f.id=m.item_id
-             WHERE m.group_id=groups.id AND (f.dir_id IN (SELECT id FROM hidden_dirs)
-               OR f.id IN (SELECT id FROM hidden_files))) WHERE kind='file';
-         UPDATE groups SET hidden=EXISTS(SELECT 1 FROM group_members m WHERE m.group_id=groups.id
-             AND (m.item_id IN (SELECT id FROM hidden_dirs) OR m.item_id IN (SELECT id FROM hidden_parents)))
-           WHERE kind='folder';",
-    )?;
+    for (kind, now) in HIDDEN {
+        conn.execute(
+            &format!("UPDATE groups SET hidden={now} WHERE kind='{kind}'"),
+            [],
+        )?;
+    }
     Ok(())
 }

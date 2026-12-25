@@ -1,7 +1,7 @@
 //! The checks of each item against the index and the disk (ROUTE-PLAN-IMMICH section 4, rows 9
 //! to 14), for a slice of items on one connection (`web::with_db`). Each item ends ready, with
-//! its file id, or refused with one reason. Row 13 (already in the Safe Bin) is asked before row
-//! 10: a binned file is no longer at its path, so opening it would only say "not there". Row 14
+//! its file id, or refused with one reason. Row 13 (already in the Safe Bin) is asked first:
+//! a binned file is in the index no more, nor at its path, so the others would only say that. Row 14
 //! is the Delete Plan's own per-thing checks (`Engine::things_each`), not a copy of them. It
 //! only reads (scripts/check-readonly.sh).
 
@@ -97,14 +97,15 @@ pub fn check_slice(
 
 /// Rows 9 to 13 for one item; the refusal words, or the file and what the index knows of it.
 fn one(cx: &Ctx, in_bin: &HashSet<Vec<u8>>, a: &Asked) -> Result<Result<Ready, String>> {
+    // Row 13: in the Safe Bin while nothing stands at its path (BU item 1, T8). Before row 9: a
+    // delete takes the file out of the index at once (backlog 18, deploy 2).
+    if in_bin.contains(&a.path) {
+        return Ok(Err(BINNED.into()));
+    }
     // Row 9: a file row of the last finished scan (a folder at the path is not a file).
     let Some(file) = crate::db::file_at(cx.conn, cx.root_id, &a.path)? else {
         return Ok(Err(NOT_INDEXED.into()));
     };
-    // Row 13: in the Safe Bin while nothing stands at its path (BU item 1, T8).
-    if in_bin.contains(&a.path) {
-        return Ok(Err(BINNED.into()));
-    }
     // Row 10: opened one name at a time, no link, no other disk, nothing odd.
     let open = match places::resolve(
         cx,
@@ -172,7 +173,7 @@ pub fn copies_outside(
     };
     let group: Option<i64> = conn
         .prepare_cached(
-            "SELECT g.id FROM group_members m JOIN groups g ON g.id=m.group_id
+            "SELECT g.id FROM group_members m JOIN shown_groups g ON g.id=m.group_id
               WHERE m.item_id=?1 AND g.kind='file' AND g.key_hash=?2 LIMIT 1",
         )?
         .query_row(rusqlite::params![file, hash], |r| r.get(0))

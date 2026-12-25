@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { FileJob } from "../src/api.ts";
-import { endLine, sentenceOf, stopLabel, titleOf, undoWhyOf } from "../src/jobwords.ts";
+import { chipOf, endLine, skippedCsv, sentenceOf, stopLabel, titleOf, undoWhyOf } from "../src/jobwords.ts";
 
 const job = (over: Partial<FileJob>): FileJob => ({
   id: 1, action: "move", by: "Sam", state: "running", step: "copy", from: ["Photos > Trip 2020"], to: "Documents",
@@ -49,4 +49,12 @@ test("UI review of round 2, SHOULD 3: the original's Undo stays grey while its o
   assert.equal(canUndoNow(original, [job({ undoOf: 7, state: "waiting" })]), false);
   assert.equal(canUndoNow(original, [job({ undoOf: 7, state: "done" })]), true);
   assert.equal(canUndoNow(job({ state: "done", seq: 7, canUndo: false }), []), false);
+});
+
+test("Ruling CY 2: a job with a file that may not be saved is never a plain Done", () => {
+  assert.equal(chipOf(job({ state: "done" })).text, "Done");
+  assert.deepEqual(chipOf(job({ state: "done", unsaved: 2 })), { text: "Done, but 2 files may not be saved", look: "extra" });
+  assert.equal(chipOf(job({ state: "stopped", unsaved: 1 })).text, "Stopped");
+  const lists = { copied: [], skipped: [{ from: "a", to: "b", size: 1, result: "unsaved" as const, why: "w" }], offset: 0, limit: 5, total: { copied: 0, skipped: 1 } };
+  assert.match(skippedCsv(lists), /may not be saved/);
 });

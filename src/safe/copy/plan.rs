@@ -1,8 +1,52 @@
 //! Copy and Merge, the Plans: what a gather or a merge would copy, and the words for it.
 
 use super::*;
+use crate::scan::owed::Asked;
+
+/// How many folders one refused Plan has looked at again; the next one asks for the rest.
+const LOOK_AT: usize = 100;
 
 impl Engine {
+    /// Some files are not checked, so this Plan cannot be made: their folders are looked at
+    /// again now, without a whole scan (backlog 18, Part E), and the person is told to come back.
+    fn look_again<T>(
+        &self,
+        conn: &Connection,
+        who: &Who,
+        files: &[Vec<u8>],
+        folder: &[u8],
+        cannot: &str,
+    ) -> Result<T> {
+        let dirs: std::collections::BTreeSet<Vec<u8>> =
+            files.iter().map(|f| parent_of(f)).collect();
+        // Each by itself, never all that is below: so much at once would owe a whole scan.
+        let list: Vec<(&[u8], bool)> = (dirs.iter().take(LOOK_AT))
+            .map(|d| (d.as_slice(), false))
+            .collect();
+        let one = files.len() == 1;
+        let what_now = match self.ask_check(conn, &who.key(), &list)? {
+            Asked::Scan => "A scan is running. Open this again when it has ended.".into(),
+            Asked::TooOften => "Open this again in half a minute.".into(),
+            _ => format!(
+                "TidyDrive checks {} now. Close this and open it again in a minute. {} changed just now can take {} minutes. If this stays, open the folder: the {} listed as not checked yet.",
+                if one { "it" } else { "them" },
+                if one {
+                    "A file that was"
+                } else {
+                    "Files that were"
+                },
+                self.config.scan.fresh_minutes + 1,
+                if one { "file is" } else { "files are" },
+            ),
+        };
+        refuse(format!(
+            "{} in {} {} not checked yet, so {cannot} safely. {what_now}",
+            count(files.len() as i64, "file", "files"),
+            shown(folder),
+            if one { "is" } else { "are" },
+        ))
+    }
+
     /// Copies what is not in a Main folder yet, from `dir` into a new folder inside `main_dir`.
     pub fn plan_gather(
         &self,
@@ -78,7 +122,7 @@ impl Engine {
         if dest.is_empty() {
             return refuse("There are too many folders called From … already.");
         }
-        let files = files_below(conn, &mut paths, dir, done)?;
+        let files = files_below(conn, &mut paths, dir, done, &seen)?;
         let in_bin = crate::safe::mirror::in_bin_paths(conn, &self.config.root.path)?;
         let now_ns = self.now().saturating_mul(1_000_000_000);
         let mut plan = CopyPlan {
@@ -104,7 +148,7 @@ impl Engine {
                 continue;
             }
             if !f.ok {
-                unread.push(lossy(&f.path));
+                unread.push(f.path.clone());
                 continue;
             }
             // Another name of this very file in a Main folder: it is there already (file 15 F9).
@@ -160,11 +204,11 @@ impl Engine {
             });
         }
         if !unread.is_empty() {
-            return refuse(format!(
-                "{} in {} could not be read at the last scan, so they cannot be copied safely. Scan again first.",
-                count(unread.len() as i64, "file", "files"),
-                shown(&source)
-            ));
+            let cannot = match unread.len() {
+                1 => "it cannot be copied",
+                _ => "they cannot be copied",
+            };
+            return self.look_again(conn, who, &unread, &source, cannot);
         }
         if plan.items.is_empty() {
             return refuse(format!(
@@ -339,8 +383,8 @@ impl Engine {
         }
         let done = done_generation(conn, root_id)?;
         let in_bin = crate::safe::mirror::in_bin_paths(conn, &self.config.root.path)?;
-        let keep_files = files_below(conn, &mut paths, keep_dir, done)?;
-        let other_files = files_below(conn, &mut paths, other_dir, done)?;
+        let keep_files = files_below(conn, &mut paths, keep_dir, done, &seen)?;
+        let other_files = files_below(conn, &mut paths, other_dir, done, &seen)?;
         let mut plan = CopyPlan {
             kind: "merge".into(),
             source: hex::encode(&other),
@@ -382,7 +426,7 @@ impl Engine {
                 plan.fresh += 1;
             }
             if f.size > 0 && !f.ok {
-                unread.push(lossy(&f.path));
+                unread.push(f.path.clone());
                 continue;
             }
             let rel = &f.path[other.len() + 1..];
@@ -462,11 +506,7 @@ impl Engine {
             });
         }
         if !unread.is_empty() {
-            return refuse(format!(
-                "{} in {} could not be read at the last scan, so the folders cannot be merged safely. Scan again first.",
-                count(unread.len() as i64, "file", "files"),
-                shown(&other)
-            ));
+            return self.look_again(conn, who, &unread, &other, "the folders cannot be merged");
         }
         if plan.source_files == 0 {
             return refuse(format!(

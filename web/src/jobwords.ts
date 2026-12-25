@@ -33,6 +33,13 @@ export const STATE_WORDS: Record<FileJob["state"], string> = {
   stopped: "Stopped",
 };
 
+/** The word on a job's chip, and how it looks: never a plain "Done" while a file of it may not be
+ *  saved on the disk. */
+export function chipOf(j: Pick<FileJob, "state" | "unsaved">): { text: string; look: string } {
+  if (j.state === "done" && j.unsaved) return { text: `Done, but ${plural(j.unsaved, "file", "files")} may not be saved`, look: "extra" };
+  return { text: STATE_WORDS[j.state], look: j.state === "done" ? "keep" : j.state === "failed" ? "extra" : "" };
+}
+
 export const STEP_WORDS: Record<string, string> = {
   count: "Counting what there is",
   snapshot: "Making a restore point",
@@ -126,7 +133,7 @@ export function copiedCsv(lists: JobLists): string {
 
 /** "List of files left out": left out by your choice, or already there with the same content. */
 export function skippedCsv(lists: JobLists): string {
-  return csvOf(SKIPPED_HEAD, lists.skipped.map((c) => [c.from, c.to, c.size, c.result === "there" ? "already there" : "left out", c.why]));
+  return csvOf(SKIPPED_HEAD, lists.skipped.map((c) => [c.from, c.to, c.size, c.result === "there" ? "already there" : c.result === "unsaved" ? "may not be saved" : "left out", c.why]));
 }
 
 /** The file name of a downloaded list: "copied-job-41.csv". */
@@ -172,10 +179,17 @@ export function stopLabel(j: Pick<FileJob, "action">): string {
   return j.action === "copy" ? "Stop after this file" : "Stop after this thing";
 }
 
+/** The files left out or there already. One that may not be saved was copied, and the job's own
+ *  sentence says so. */
+export function leftOut(j: Pick<FileJob, "skipped" | "unsaved">): number {
+  return Math.max(0, j.skipped - (j.unsaved ?? 0));
+}
+
 /** What the dialog says under a job that ended: how many stayed or were left out, and whether
  *  the Jobs page has lists of it. */
-export function endLine(j: Pick<FileJob, "action" | "skipped">): { text: string; lists: boolean } {
-  if (hasLists(j)) return { text: j.skipped ? `${j.skipped.toLocaleString("en-GB")} left out or already there. ` : "", lists: true };
+export function endLine(j: Pick<FileJob, "action" | "skipped" | "unsaved">): { text: string; lists: boolean } {
+  const left = leftOut(j);
+  if (hasLists(j)) return { text: left ? `${left.toLocaleString("en-GB")} left out or already there. ` : "", lists: true };
   if (!j.skipped) return { text: "", lists: false };
   return { text: `${plural(j.skipped, "thing", "things")} stayed where ${j.skipped === 1 ? "it was" : "they were"}.`, lists: false };
 }

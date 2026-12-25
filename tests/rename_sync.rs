@@ -1,8 +1,10 @@
 //! Planning AX 3(a) (safety review of group 2, SHOULD 3(a)): a rename can answer an error after
 //! it was done, when the folder sync after it fails. The thing is then at its new name and not
 //! at its old one: that is the rename done, and it is written as done, with its records. One
-//! helper (`disk::rename_new_known`) for the instant move, the instant rename, Rename many and a
-//! copy's naming; the move job has its own test in move_job_web.rs. Made-up names only (file 13).
+//! helper (`disk::rename_new_known`) for the instant move, the instant rename and Rename many;
+//! the move job has its own test in move_job_web.rs. A copy's naming is known too, but such a copy
+//! is not finished (ruling CY 2, which narrowed AX 3(b)): unsaved.rs, drive_jobs.rs. Made-up names
+//! only (file 13).
 
 mod common;
 #[path = "common/server.rs"]
@@ -115,7 +117,7 @@ fn rename_many_whose_sync_fails_after_a_rename_renames_them_all() {
 }
 
 #[test]
-fn a_copy_whose_sync_fails_after_its_naming_counts_the_copy() {
+fn a_copy_whose_sync_fails_after_its_naming_is_told_and_not_counted() {
     let (place, server, config, owner) = served("files_copy_name");
     let r = act(
         &server,
@@ -127,7 +129,8 @@ fn a_copy_whose_sync_fails_after_its_naming_counts_the_copy() {
         matches!(j["state"].as_str(), Some("done" | "failed" | "stopped"))
     });
     assert_eq!(j["state"], "done", "{j}");
-    assert_eq!(j["doneFiles"], 1, "{j}");
+    assert_eq!(j["doneFiles"], 0, "{j}");
+    assert_eq!(j["unsaved"], 1, "{j}");
     assert!(place.root().join("Keep/Trip/c.jpg").exists());
     let conn = tidydrive::db::open(&config.db_path()).unwrap();
     let text: String = conn
@@ -137,5 +140,11 @@ fn a_copy_whose_sync_fails_after_its_naming_counts_the_copy() {
             |r| r.get(0),
         )
         .unwrap();
-    assert!(text.contains("1 file"), "{text}");
+    // Nothing is said to be copied, and not "no file" either: the file is there, in doubt.
+    assert!(text.contains("started a copy from"), "{text}");
+    assert!(!text.contains("copied"), "{text}");
+    assert!(
+        text.contains("1 file may not be saved on Archive: Keep/Trip/c.jpg"),
+        "{text}"
+    );
 }

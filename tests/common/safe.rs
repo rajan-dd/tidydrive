@@ -346,6 +346,7 @@ pub fn plant_binned(
             at: now,
             ino,
             purge_after: days,
+            ctime: None,
         }]);
     }
     write(&[Line::Closed { at: now }]);

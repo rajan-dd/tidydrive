@@ -45,24 +45,29 @@ pub fn fails(step: &str) -> bool {
     let Ok(want) = std::env::var("TIDYDRIVE_FAILSTEP") else {
         return false;
     };
-    // Several steps, comma-separated; "<step>:<n>+" fails the n-th look and every later one.
-    let Some((n, from_on)) = want.split(',').find_map(|one| {
-        let (name, n) = one.split_once(':')?;
-        let (n, from_on) = match n.strip_suffix('+') {
-            Some(n) => (n, true),
-            None => (n, false),
-        };
-        (name == step).then(|| n.parse::<u64>().ok().map(|n| (n, from_on)))?
-    }) else {
+    // Several steps, or looks at one, comma-separated; "<step>:<n>+" fails the n-th look and every later one.
+    let looks: Vec<(u64, bool)> = (want.split(','))
+        .filter_map(|one| {
+            let (name, n) = one.split_once(':')?;
+            let (n, from_on) = match n.strip_suffix('+') {
+                Some(n) => (n, true),
+                None => (n, false),
+            };
+            (name == step).then(|| n.parse().ok().map(|n| (n, from_on)))?
+        })
+        .collect();
+    if looks.is_empty() {
         return false;
-    };
+    }
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let count = seen
         .get_or_insert_with(HashMap::new)
         .entry(step.into())
         .or_insert(0);
     *count += 1;
-    if from_on { *count >= n } else { *count == n }
+    looks
+        .iter()
+        .any(|(n, from_on)| if *from_on { *count >= *n } else { *count == *n })
 }
 
 #[cfg(not(feature = "testing"))]
@@ -95,6 +100,22 @@ pub fn slow(step: &str) {
 #[cfg(not(feature = "testing"))]
 #[inline(always)]
 pub fn slow(_step: &str) {}
+
+/// In a test build, TIDYDRIVE_BLOCK=<n> is how many findings a pass writes in one go, so a test
+/// can meet it between two writes. Always `usual` in a release build.
+#[cfg(feature = "testing")]
+pub fn block(usual: usize) -> usize {
+    std::env::var("TIDYDRIVE_BLOCK")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(usual)
+}
+
+#[cfg(not(feature = "testing"))]
+#[inline(always)]
+pub fn block(usual: usize) -> usize {
+    usual
+}
 
 /// In a test build, TIDYDRIVE_POWER_COPY=<folder> keeps there what of the index is on the disk
 /// for sure after a synced commit: all that a power cut leaves of it. Nothing in a release build.

@@ -46,8 +46,18 @@ fn pairs(place: &Place, cookie: &str, server: &Server, path_part: &str) -> Vec<(
     out
 }
 
+/// (Backlog 18, deploy 2: a delete takes its rows out of the index at once; here that step fails,
+/// as after a very big delete, so the rows stay until the pass and say where their files are.)
 #[test]
 fn owner_and_family_through_the_server() {
+    // The rows stay until the pass, as after a very big delete; and as after any other one,
+    // whose rows go with it.
+    for normal in [false, true] {
+        owner_and_family(normal);
+    }
+}
+
+fn owner_and_family(normal: bool) {
     let place = Place::new();
     for i in 0..3 {
         place.put(&format!("Home/{i}.bin"), &noise(3000 + i, 4000));
@@ -57,7 +67,16 @@ fn owner_and_family_through_the_server() {
     }
     place.put("Kids/Asha/only.bin", &noise(3200, 4000));
     place.put("Work/only here.bin", &noise(3201, 4000));
-    let (server, config) = serve(&place, "data", "", &safety_extra(""));
+    let (server, config) = serve_env(
+        &place,
+        "data",
+        "",
+        &safety_extra(""),
+        &[(
+            "TIDYDRIVE_FAILSTEP",
+            if normal { "none:1" } else { "bin_rows:1+" }.into(),
+        )],
+    );
     {
         let conn = tidydrive::db::open(&config.db_path()).unwrap();
         tidydrive::auth::set_family(
@@ -124,7 +143,14 @@ fn owner_and_family_through_the_server() {
     let one = server
         .get(&format!("/api/finding/{}", work[0].0), &owner)
         .json();
-    for c in one["list"].as_array().unwrap() {
+    // (With its rows gone it is no copy of the finding any more: one copy is left, or none.)
+    let list = one["list"].as_array().cloned().unwrap_or_default();
+    if normal {
+        assert!(!one.to_string().contains("Work copy/0.bin"), "{one}");
+    } else {
+        assert!(list.len() > 1, "{one}");
+    }
+    for c in &list {
         let binned = c["path"] == "Work copy/0.bin";
         assert_eq!(c["bin"].is_object(), binned, "{c}");
         if binned {
@@ -291,6 +317,10 @@ fn dir_id(config: &tidydrive::config::Config, path: &str) -> i64 {
 /// A place with the owner's "Owner/Album" and a near copy in Asha's folder; Asha is family,
 /// Neha a viewer of Asha's folder only.
 fn album_twins() -> (Place, Server, tidydrive::config::Config, String) {
+    album_twins_with(&[])
+}
+
+fn album_twins_with(env: &[(&str, String)]) -> (Place, Server, tidydrive::config::Config, String) {
     let place = Place::new();
     for i in 0..4 {
         place.put(&format!("Owner/Album/{i}.jpg"), &noise(4000 + i, 3000));
@@ -304,7 +334,7 @@ fn album_twins() -> (Place, Server, tidydrive::config::Config, String) {
     place.put("Owner/Private/holiday copy.jpg", &noise(4200, 3000));
     place.put("Owner/Private/salary.xlsx", &noise(4300, 3000));
     place.put("Owner/Old/salary.xlsx", &noise(4300, 3000));
-    let (server, config) = serve(&place, "data", "", &safety_extra(""));
+    let (server, config) = serve_env(&place, "data", "", &safety_extra(""), env);
     {
         let conn = tidydrive::db::open(&config.db_path()).unwrap();
         tidydrive::auth::set_family(
@@ -635,8 +665,18 @@ fn history_shows_a_person_only_their_own_lines() {
 
 /// Hunt-ui 1: after a move, the Plan and the Overview figure leave out what is in the Safe Bin
 /// already, at once, not only after the next scan.
+/// (Backlog 18, deploy 2: a delete takes its rows out of the index at once; here that step fails,
+/// as after a very big delete, so the rows stay until the pass and say where their files are.)
 #[test]
 fn plan_and_overview_leave_out_what_is_in_the_safe_bin() {
+    // The rows stay until the pass, as after a very big delete; and as after any other one,
+    // whose rows go with it.
+    for normal in [false, true] {
+        left_out(normal);
+    }
+}
+
+fn left_out(normal: bool) {
     let place = Place::new();
     for i in 0..3 {
         place.put(&format!("Work/{i}.bin"), &noise(4100 + i, 4000));
@@ -646,7 +686,16 @@ fn plan_and_overview_leave_out_what_is_in_the_safe_bin() {
         place.put(&format!("Mixed/own {i}.bin"), &noise(4300 + i, 5000));
     }
     place.put("Work/only here.bin", &noise(4400, 4000));
-    let (server, _config) = serve(&place, "data", "", &safety_extra(""));
+    let (server, _config) = serve_env(
+        &place,
+        "data",
+        "",
+        &safety_extra(""),
+        &[(
+            "TIDYDRIVE_FAILSTEP",
+            if normal { "none:1" } else { "bin_rows:1+" }.into(),
+        )],
+    );
     let owner = server.login();
     server.scan(&owner);
     let plan = server.get("/api/plan?probably=1", &owner).json();
@@ -708,7 +757,8 @@ fn plan_and_overview_leave_out_what_is_in_the_safe_bin() {
             "{plan}"
         );
         // Panel item 3: the empty Plan can say why: what it held is in the Safe Bin already.
-        assert!(plan["binned"].as_i64().unwrap_or(0) > 0, "{plan}");
+        // With the rows gone nothing is left to say it by.
+        assert_eq!(plan["binned"].as_i64().unwrap_or(0) > 0, !normal, "{plan}");
     }
     assert_eq!(server.get("/api/home", &owner).json()["space"], 0);
 }
@@ -893,9 +943,22 @@ fn the_engine_refuses_family_a_gather_from_a_folder_they_may_not_see() {
 
 /// Stage 1 panel (security 1): the proof of a folder on the way to someone's own lists only the
 /// Safe Bin batches, files and bytes inside what that person may see, never other people's.
+/// (Backlog 18, deploy 2: a delete takes its rows out of the index at once; here that step fails,
+/// as after a very big delete, so the rows stay until the pass and say where their files are.)
 #[test]
 fn the_proof_of_a_folder_lists_only_safe_bin_items_the_person_may_see() {
-    let (place, server, config, owner) = album_twins();
+    // The rows stay until the pass, as after a very big delete; and as after any other one,
+    // whose rows go with it.
+    for normal in [false, true] {
+        proof_lists(normal);
+    }
+}
+
+fn proof_lists(normal: bool) {
+    let (place, server, config, owner) = album_twins_with(&[(
+        "TIDYDRIVE_FAILSTEP",
+        if normal { "none:1" } else { "bin_rows:1+" }.into(),
+    )]);
     place.put("Kids/Ravi/diary/salary.xlsx", &noise(4300, 3000));
     place.put("Kids/Ravi/diary/b.xlsx", &noise(4100, 3000));
     server.scan(&owner);
@@ -944,6 +1007,14 @@ fn the_proof_of_a_folder_lists_only_safe_bin_items_the_person_may_see() {
         let bytes: i64 = rows.iter().map(|r| r["bytes"].as_i64().unwrap()).sum();
         (rows.len(), files, bytes)
     };
+    if normal {
+        // Its rows went with the delete, and the proof goes by the rows: it names nothing, and
+        // the Safe Bin page has what each may see.
+        for who in [&owner, &asha, &neha] {
+            assert_eq!(bin_of(who), (0, 0, 0));
+        }
+        return;
+    }
     assert_eq!(bin_of(&owner), (2, 3, 9000), "the owner sees every batch");
     assert_eq!(bin_of(&asha), (1, 1, 3000), "Asha sees only her own");
     assert_eq!(
@@ -955,9 +1026,22 @@ fn the_proof_of_a_folder_lists_only_safe_bin_items_the_person_may_see() {
 
 /// Stage 1 panel round 2 (UI 1): "Put back N files" on the proof of one folder puts back only
 /// what of the batch is in that folder, the N it shows; the rest of the move stays in the Safe Bin.
+/// (Backlog 18, deploy 2: a delete takes its rows out of the index at once; here that step fails,
+/// as after a very big delete, so the rows stay until the pass and say where their files are.)
 #[test]
 fn put_back_from_a_folder_proof_returns_only_that_folder() {
-    let (place, server, config, owner) = album_twins();
+    // The rows stay until the pass, as after a very big delete; and as after any other one,
+    // whose rows go with it.
+    for normal in [false, true] {
+        only_that_folder(normal);
+    }
+}
+
+fn only_that_folder(normal: bool) {
+    let (place, server, config, owner) = album_twins_with(&[(
+        "TIDYDRIVE_FAILSTEP",
+        if normal { "none:1" } else { "bin_rows:1+" }.into(),
+    )]);
     // Two folders that each hold something of their own, so their copies are found file by file.
     for (folder, seed) in [("More", 4600), ("Other", 4700)] {
         for i in 0..2 {
@@ -989,9 +1073,16 @@ fn put_back_from_a_folder_proof_returns_only_that_folder() {
     let proof = server
         .get(&format!("/api/tree/{more}/proof"), &owner)
         .json();
-    let bin = proof["bin"].as_array().unwrap();
-    assert_eq!(bin.len(), 1, "{proof}");
-    assert_eq!(bin[0]["files"], 2, "{proof}");
+    let all = server.get("/api/safebin", &owner).json();
+    let bin = if normal {
+        assert!(proof["bin"].is_null(), "{proof}");
+        &all["items"]
+    } else {
+        assert_eq!(proof["bin"][0]["files"], 2, "{proof}");
+        &proof["bin"]
+    };
+    let bin = bin.as_array().unwrap();
+    assert!(normal || bin.len() == 1, "{proof}");
     let back = server.post(
         "/api/safebin/put-back",
         &owner,
@@ -1163,9 +1254,22 @@ fn the_safety_line_counts_what_each_person_may_see() {
 /// Stage 1 carry (security r2 #2): the proof's Safe Bin list for a shared folder and for a
 /// viewer of everything. Everyone who may see the shared folder sees its batch; the viewer of
 /// everything sees every batch, as the owner does. Pins `Seen::inside` here, not `may_touch`.
+/// (Backlog 18, deploy 2: a delete takes its rows out of the index at once; here that step fails,
+/// as after a very big delete, so the rows stay until the pass and say where their files are.)
 #[test]
 fn the_proof_lists_shared_folder_batches_to_everyone_and_all_batches_to_a_viewer_of_everything() {
-    let (place, server, config, owner) = album_twins();
+    // The rows stay until the pass, as after a very big delete; and as after any other one,
+    // whose rows go with it.
+    for normal in [false, true] {
+        shared_batches(normal);
+    }
+}
+
+fn shared_batches(normal: bool) {
+    let (place, server, config, owner) = album_twins_with(&[(
+        "TIDYDRIVE_FAILSTEP",
+        if normal { "none:1" } else { "bin_rows:1+" }.into(),
+    )]);
     place.put("Shared/s.jpg", &noise(4000, 3000));
     place.put("Kids/Ravi/diary/salary.xlsx", &noise(4300, 3000));
     {
@@ -1223,6 +1327,8 @@ fn the_proof_lists_shared_folder_batches_to_everyone_and_all_batches_to_a_viewer
             .map(|rows| rows.iter().map(|r| r["files"].as_i64().unwrap()).sum())
             .unwrap_or(0)
     };
+    // When its rows went with the delete, the proof names nothing to anyone.
+    let shown = if normal { 0 } else { 1 };
     for (who, cookie) in [
         ("owner", &owner),
         ("Asha", &asha),
@@ -1231,16 +1337,20 @@ fn the_proof_lists_shared_folder_batches_to_everyone_and_all_batches_to_a_viewer
     ] {
         assert_eq!(
             files_in(cookie, "Shared"),
-            1,
+            shown,
             "{who}: the shared folder's batch"
         );
     }
     assert_eq!(
         files_in(&owner, "Kids"),
-        1,
+        shown,
         "the owner sees the batch below Kids"
     );
-    assert_eq!(files_in(&joel, "Kids"), 1, "so does a viewer of everything");
+    assert_eq!(
+        files_in(&joel, "Kids"),
+        shown,
+        "so does a viewer of everything"
+    );
     assert_eq!(files_in(&asha, "Kids"), 0, "Asha does not see Ravi's");
     assert_eq!(files_in(&neha, "Kids"), 0, "nor does a viewer of Kids/Asha");
 }

@@ -87,6 +87,10 @@ pub fn settled(ctime_ns: i64) -> bool {
 
 /// The fingerprint of the mark that holds for these facts, if there is one.
 pub fn mark(conn: &Connection, st: &Stat) -> Result<Option<Vec<u8>>> {
+    // A copy that may not be on the disk is no proof (ruling CY 2).
+    if crate::safe::unsaved::in_archive(conn, st)? {
+        return Ok(None);
+    }
     Ok(conn
         .prepare_cached(
             "SELECT hash FROM proved WHERE dev=?1 AND ino=?2 AND size=?3 AND mtime_ns=?4 AND ctime_ns=?5",
@@ -192,6 +196,18 @@ pub fn prove(
         return Ok(None);
     };
     if was.kind != Kind::File {
+        return Ok(None);
+    }
+    if crate::safe::unsaved::in_archive(conn, &was)? {
+        return Ok(None);
+    }
+    // Nor is one in a folder that may not be.
+    let up = crate::shield::parent(at);
+    let archive = crate::places::Place::Archive;
+    if !matches!(
+        crate::safe::unsaved::on_the_way(conn, &archive, root, up),
+        Ok(None)
+    ) {
         return Ok(None);
     }
     let may_mark = settled(was.ctime_ns);
