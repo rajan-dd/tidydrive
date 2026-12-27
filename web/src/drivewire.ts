@@ -16,6 +16,19 @@ export const TWO_DRIVES_MOVE = "Moving from one drive to another is not possible
 /** The session key the Drives page reads a handed choice from. */
 export const CHOOSE_KEY = "tidydrive.choose";
 
+/** What a drive's row is known by on the page. Its key; but two drives that cannot be told apart
+ *  have the same key, so each of those goes by the server's own name of the part. */
+export function rowKey(drive: { id: string }, part: { id: string; key: string; twin?: string } | null): string {
+  return part ? (part.twin ? part.id : part.key) : drive.id;
+}
+
+/** The end of a drive's own serial, from the server's name of the disk ("sdi-SERIAL"); "" when
+ *  the disk gives none. */
+export function serialEnd(driveId: string): string {
+  const at = driveId.indexOf("-");
+  return at < 0 ? "" : driveId.slice(at + 1).slice(-6);
+}
+
 /** Why nothing can be changed in `place` now: "" when it can (the Archive, or a drive whose
  *  changes are allowed). The engine asks again at run time. */
 export function lockedWhy(place: string, info: Pick<PlaceInfo, "writable" | "canAllowChanges" | "open"> | undefined): string {
@@ -102,8 +115,8 @@ export function sessionOrNull(): Storage | null {
 export const ARCHIVE_BIN_EMPTY = "Nothing is in the Archive's Safe Bin.";
 
 /** Whether the page's big "The Safe Bin is empty" is true: no section holds anything. */
-export function bigEmpty(archiveItems: number, drives: readonly { items: number }[]): boolean {
-  return archiveItems === 0 && drives.every((d) => d.items === 0);
+export function bigEmpty(archiveItems: number, drives: readonly { rows: readonly unknown[] }[]): boolean {
+  return archiveItems === 0 && drives.every((d) => d.rows.length === 0);
 }
 
 /** Which buttons a drive's Safe Bin row (or its section's Empty) draws for this person, and why

@@ -70,32 +70,32 @@ fn every_route_of_places_against_every_role() {
     let table: Vec<(String, [u16; 4])> = vec![
         ("/api/places".into(), [200, 200, 200, 200]),
         (
-            "/api/place/list?place=drive:7e57d71e&rel=".into(),
+            "/api/place/list?place=drive:7e57d71e_fde44e5888ba&rel=".into(),
             [200, 200, 403, 403],
         ),
         (
-            "/api/place/list?place=drive%3A7e57d71e".into(),
+            "/api/place/list?place=drive%3A7e57d71e_fde44e5888ba".into(),
             [200, 200, 403, 403],
         ),
         (
-            "/api/place/tree?place=drive:7e57d71e&rel=".into(),
+            "/api/place/tree?place=drive:7e57d71e_fde44e5888ba&rel=".into(),
             [200, 200, 403, 403],
         ),
         (
-            format!("/api/view?place=drive:7e57d71e&rel={c}"),
+            format!("/api/view?place=drive:7e57d71e_fde44e5888ba&rel={c}"),
             [200, 200, 403, 403],
         ),
         (
-            format!("/api/view?place=drive:7e57d71e&rel={c}&download=1"),
+            format!("/api/view?place=drive:7e57d71e_fde44e5888ba&rel={c}&download=1"),
             [200, 200, 403, 403],
         ),
         (
-            format!("/api/view?place=drive:7e57d71e&rel={c}&what=1"),
+            format!("/api/view?place=drive:7e57d71e_fde44e5888ba&rel={c}&what=1"),
             [200, 200, 403, 403],
         ),
         // No drive has a Safe Bin in this version; a viewer is not even told that.
         (
-            "/api/place/list?place=bin:7e57d71e".into(),
+            "/api/place/list?place=bin:7e57d71e_fde44e5888ba".into(),
             [409, 409, 403, 403],
         ),
         ("/api/place/list?place=bin".into(), [200, 200, 200, 200]),
@@ -132,7 +132,7 @@ fn every_route_of_places_against_every_role() {
         // A place that does not exist, two places, none: only the owner hears why.
         ("/api/view?place=usb:1&rel=".into(), [400, 403, 403, 403]),
         (
-            "/api/view?place=archive&place=drive:7e57d71e".into(),
+            "/api/view?place=archive&place=drive:7e57d71e_fde44e5888ba".into(),
             [400, 403, 403, 403],
         ),
         ("/api/place/list".into(), [400, 403, 403, 403]),

@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { useRunes } from "./runes.ts";
 
 useRunes();
-const { SCAN_AGAIN, folderChip, nothingNewHead, notWhole, proofLine, scanAgain, scanEnded, someNames, wasIn } = await import("../src/scanwords.ts");
+const { NO_FILES, SCAN_AGAIN, onlineLine, folderChip, nothingNewHead, notWhole, proofLine, scanAgain, scanEnded, someNames, wasIn } = await import("../src/scanwords.ts");
 
 const done = { finished: 1_766_480_000, newFiles: 0, haveFiles: 12, emptyFiles: 0, unread: 0, proved: true, nothingNew: true, all: true, notRead: [], leftOut: 0, leftNames: [] };
 const src = (name: string) => readFileSync(new URL(`../src/pages/${name}`, import.meta.url), "utf8");
@@ -32,11 +32,31 @@ test("a folder is all in the Archive only when all of it was read by a proved sc
   assert.equal(folderChip({ files: 2, new: 0, have: 2, notRead: 0 }, sure).text, "All in the Archive");
   assert.equal(folderChip({ files: 4, new: 0, have: 2, notRead: 2 }, sure).text, "2 not read");
   assert.equal(folderChip({ files: 2, new: 0, have: 2 }, { proved: false, whole: true }).text, "Matched");
-  assert.equal(folderChip({ files: 5, new: 3, have: 1, notRead: 1 }, sure).text, "3 new");
+  assert.equal(folderChip({ files: 5, new: 3, have: 1, notRead: 1 }, sure).text, "3 new · 1 not read");
   // Empty files match nothing, and something left out could be in this very folder.
   assert.equal(folderChip({ files: 2, new: 0, have: 0 }, sure).text, "Empty files only");
   assert.equal(folderChip({ files: 3, new: 0, have: 2 }, sure).text, "2 matched");
   assert.equal(folderChip({ files: 2, new: 0, have: 2 }, { proved: true, whole: false }).text, "2 matched");
+});
+
+test("a drive that may hide files, holds online-only files or shows none is never said to be all in the Archive", () => {
+  const why = "This drive was not closed properly.";
+  // Also when the server's own word said so: the page looks at each reason itself.
+  for (const more of [{ mayMiss: why }, { online: 2 }, { files: 0 }]) assert.equal(nothingNewHead({ ...done, ...more }), null, JSON.stringify(more));
+  assert.deepEqual(notWhole({ ...done, files: 3, mayMiss: why, online: 1 }), [why, onlineLine(1)]);
+  assert.deepEqual(notWhole({ ...done, files: 0 }), [NO_FILES]);
+  assert.match(onlineLine(1), /^1 file or folder is online only: the name is on this drive, but the content is not/);
+  assert.equal(onlineLine(0), "");
+  assert.ok(!/in the Archive/.test(scanEnded({ ...done, haveFiles: 0, files: 0 })));
+  assert.ok(scanEnded({ ...done, files: 12, mayMiss: why }).endsWith(why));
+  assert.equal(folderChip({ files: 2, new: 0, have: 1, notRead: 0, online: 1 }, { proved: true, whole: true }).text, "1 online only");
+});
+
+test("the page shows why files may not show, and offers nothing on drives it cannot tell apart", () => {
+  const page = src("Drives.svelte");
+  assert.ok(page.includes("<p>{part.mayMiss}</p>") && page.includes("<p>{part.twin}</p>"));
+  assert.ok(page.includes("part && open && !viewer && !part.twin") && page.includes("{#if part && open && !part.twin}"));
+  assert.ok(src("EmptyDriveBin.svelte").includes("TidyDrive did not check whether other copies"));
 });
 
 test("the read of the Archive's files is said, and an end that is not whole says so", () => {

@@ -106,13 +106,16 @@ fn a_drive_is_scanned_and_only_what_the_archive_lacks_is_copied_in() {
     let list = server.get("/api/drives", &owner).json();
     assert_eq!(list["drives"].as_array().unwrap().len(), 1, "{list}");
     let part = part_of(&list);
-    assert_eq!(part["key"], "7e57d71e7e57d71e");
+    assert_eq!(part["key"], "7e57d71e7e57d71e_fde44e5888ba");
     assert_eq!(part["scan"], Value::Null);
     assert_eq!(list["drives"][0]["busy"], json!([]));
-    let key = json!({"part": "7e57d71e7e57d71e"}).to_string();
+    let key = json!({"part": "7e57d71e7e57d71e_fde44e5888ba"}).to_string();
 
     // Looking inside needs a scan (or a finished copy) first.
-    let early = server.get("/api/drives/inside?part=7e57d71e7e57d71e", &owner);
+    let early = server.get(
+        "/api/drives/inside?part=7e57d71e7e57d71e_fde44e5888ba",
+        &owner,
+    );
     assert_eq!(early.code, 409);
 
     // Scan: matched by content, never by name or size alone.
@@ -127,7 +130,10 @@ fn a_drive_is_scanned_and_only_what_the_archive_lacks_is_copied_in() {
 
     // Looking inside: folders with counts, files with where the Archive has them.
     let top = server
-        .get("/api/drives/inside?part=7e57d71e7e57d71e", &owner)
+        .get(
+            "/api/drives/inside?part=7e57d71e7e57d71e_fde44e5888ba",
+            &owner,
+        )
         .json();
     let names: Vec<&str> = top["folders"]
         .as_array()
@@ -138,7 +144,7 @@ fn a_drive_is_scanned_and_only_what_the_archive_lacks_is_copied_in() {
     assert_eq!(names, ["Papers", "Pictures"]);
     let pics = server
         .get(
-            "/api/drives/inside?part=7e57d71e7e57d71e&folder=Pictures",
+            "/api/drives/inside?part=7e57d71e7e57d71e_fde44e5888ba&folder=Pictures",
             &owner,
         )
         .json();
@@ -297,7 +303,10 @@ fn a_drive_is_scanned_and_only_what_the_archive_lacks_is_copied_in() {
     assert_eq!(server.get("/api/drives", &viewer).code, 200);
     assert_eq!(
         server
-            .get("/api/drives/inside?part=7e57d71e7e57d71e", &viewer)
+            .get(
+                "/api/drives/inside?part=7e57d71e7e57d71e_fde44e5888ba",
+                &viewer
+            )
             .code,
         403
     );
@@ -390,7 +399,7 @@ fn a_path_outside_the_place_for_drives_is_never_read() {
     let scan = server.post(
         "/api/drives/scan",
         &owner,
-        "{\"part\":\"7e57d71e7e57d71e\"}",
+        "{\"part\":\"7e57d71e7e57d71e_fde44e5888ba\"}",
     );
     assert_eq!(scan.code, 409, "{}", String::from_utf8_lossy(&scan.body));
 }
@@ -416,7 +425,7 @@ fn only_the_person_who_planned_a_copy_runs_it_and_sees_it() {
     let owner = server.login();
     server.scan(&owner);
     let family = person(&server, &owner, "Asha", "family", &["Kids/Asha"]);
-    let key = json!({"part": "7e57d71e7e57d71e"}).to_string();
+    let key = json!({"part": "7e57d71e7e57d71e_fde44e5888ba"}).to_string();
 
     // The owner's Plan: family may not run it, nor see the job.
     let plan = server.post("/api/drives/plan", &owner, &key).json();
@@ -500,13 +509,13 @@ fn only_the_person_who_started_a_drive_job_or_the_owner_stops_it() {
     let conn = tidydrive::db::open(&config.db_path()).unwrap();
     conn.execute(
         "INSERT INTO drive_scans(drive,part,label,path,who,state,created)
-         VALUES('7e57d71e7e57d71e','sdb1','Old Drive','/x','Sam','running',0)",
+         VALUES('7e57d71e7e57d71e_fde44e5888ba','sdb1','Old Drive','/x','Sam','running',0)",
         [],
     )
     .unwrap();
     conn.execute(
         "INSERT INTO drive_copies(scan,drive,part,label,path,who,state,target,created,files,bytes)
-         VALUES(0,'7e57d71e7e57d71e','sdb1','Old Drive','/x','Sam','running',x'',0,0,0)",
+         VALUES(0,'7e57d71e7e57d71e_fde44e5888ba','sdb1','Old Drive','/x','Sam','running',x'',0,0,0)",
         [],
     )
     .unwrap();
@@ -514,7 +523,7 @@ fn only_the_person_who_started_a_drive_job_or_the_owner_stops_it() {
         conn.query_row(&format!("SELECT state FROM {table}"), [], |r| r.get(0))
             .unwrap()
     };
-    let key = json!({"part": "7e57d71e7e57d71e"}).to_string();
+    let key = json!({"part": "7e57d71e7e57d71e_fde44e5888ba"}).to_string();
     let stop = server.post("/api/drives/stop", &family, &key);
     assert_eq!(stop.code, 403, "{}", String::from_utf8_lossy(&stop.body));
     assert_eq!(state("drive_scans"), "running");
@@ -548,14 +557,14 @@ fn family_sees_archive_paths_of_drive_files_only_inside_their_folders() {
     let owner = server.login();
     server.scan(&owner);
     let family = person(&server, &owner, "Asha", "family", &["Kids/Asha"]);
-    let key = json!({"part": "7e57d71e7e57d71e"}).to_string();
+    let key = json!({"part": "7e57d71e7e57d71e_fde44e5888ba"}).to_string();
     assert_eq!(server.post("/api/drives/scan", &family, &key).code, 200);
     let scan = wait_scan(&server, &family);
     assert_eq!(scan["haveFiles"], 2, "{scan}");
     let file = |cookie: &str, name: &str| -> Value {
         let inside = server
             .get(
-                "/api/drives/inside?part=7e57d71e7e57d71e&folder=stuff",
+                "/api/drives/inside?part=7e57d71e7e57d71e_fde44e5888ba&folder=stuff",
                 cookie,
             )
             .json();

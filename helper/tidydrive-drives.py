@@ -44,6 +44,7 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 
 CONF = {
     "root": "/mnt/tidydrive-drives",          # host mount root (shared into CT)
@@ -288,12 +289,10 @@ def mount_options(fstype, rw):
         return "exfat", f"{mode},{own},umask=0077,noatime,{safe}"
     if fstype == "vfat":
         return "vfat", f"{mode},{own},umask=0077,utf8,shortname=mixed,noatime,{safe}"
-    if fstype in ("ext4", "ext3", "ext2"):
-        return fstype, f"ro,noatime,{safe},noload"
-    if fstype == "btrfs":
-        return "btrfs", f"ro,noatime,{safe},rescue=nologreplay"
-    if fstype in ("xfs", "f2fs"):
-        return fstype, f"ro,noatime,{safe},norecovery"
+    if fstype == "btrfs":                      # its top: a drive can name a part of itself as the default
+        return "btrfs", f"ro,subvolid=5,noatime,{safe}"
+    if fstype in ("ext4", "ext3", "ext2", "xfs", "f2fs"):
+        return fstype, f"ro,noatime,{safe}"
     if fstype == "hfsplus":
         return "hfsplus", f"ro,{own},umask=0077,{safe}"
     if fstype == "apfs":                       # newer Macs: FUSE, read-only (libfsapfs-utils)
@@ -301,6 +300,191 @@ def mount_options(fstype, rw):
     if fstype in ("iso9660", "udf"):
         return fstype, f"ro,{own},{safe}"
     return None, None
+
+
+# Formats with a journal, and how each is opened without it. A drive that was not closed
+# properly is refused by a plain read-only mount, as its device is read-only (the kernel may not
+# write the journal back). Without the journal it opens, but files on it may not show. (F2FS mostly
+# opens without a word: `f2fs_unclean` looks at the drive itself.)
+NO_JOURNAL = {"ext3": "noload", "ext4": "noload", "xfs": "norecovery", "f2fs": "norecovery",
+              "btrfs": "rescue=nologreplay"}
+WITHOUT_JOURNAL = ("noload", "norecovery", "nologreplay", "disable_roll_forward")
+
+
+def opened_without_journal(mountpoint):
+    """Whether the kernel says this mount passed its journal by; None when it is not listed."""
+    try:
+        with open("/proc/self/mountinfo") as f:
+            for line in f:
+                a, b = line.split(" - ", 1)
+                if a.split()[4].replace("\\040", " ") == mountpoint:
+                    return any(w in b.split()[2] for w in WITHOUT_JOURNAL)
+    except (OSError, IndexError, ValueError):
+        pass
+    return None
+
+
+def ntfs_unclean(f):
+    """True when Windows marked the volume dirty, or its log was left open (pulled out, or held
+    by Fast Startup). The kernel's driver opens such a drive read-only and says nothing. The same
+    test as ntfs-3g's: closed means no client in the log, or the "volume is clean" flag."""
+    boot = f.read(512)
+    if boot[3:11] != b"NTFS    ":
+        return None
+    sector, per = struct.unpack_from("<HB", boot, 11)
+    cluster = sector * (per if per <= 128 else 1 << (256 - per))
+    mft = struct.unpack_from("<Q", boot, 48)[0] * cluster
+    size = struct.unpack_from("<b", boot, 64)[0]
+    size = 1 << -size if size < 0 else size * cluster
+    if not 512 <= size <= 65536:
+        return None
+
+    def attribute(number, kind):
+        f.seek(mft + number * size)
+        rec = bytearray(f.read(size))
+        if rec[:4] != b"FILE":
+            raise ValueError("not a file record")
+        at, count = struct.unpack_from("<HH", rec, 4)
+        for i in range(1, count):                  # the last two bytes of each 512 are kept apart
+            rec[i * 512 - 2:i * 512] = rec[at + 2 * i:at + 2 * i + 2]
+        at = struct.unpack_from("<H", rec, 20)[0]
+        while True:
+            code, length = struct.unpack_from("<II", rec, at)
+            if code == 0xFFFFFFFF or length < 24:
+                raise ValueError("no such attribute")
+            if code == kind and rec[at + 9] == 0:  # the one without a name
+                return bytes(rec[at:at + length])
+            at += length
+
+    info = attribute(3, 0x70)                      # $Volume: its information
+    if struct.unpack_from("<H", info, struct.unpack_from("<H", info, 20)[0] + 10)[0] & 1:
+        return True
+    data = attribute(2, 0x80)                      # $LogFile: its first run on the disk
+    run = struct.unpack_from("<H", data, 32)[0]
+    n, m = data[run] & 15, data[run] >> 4
+    length = int.from_bytes(data[run + 1:run + 1 + n], "little") * cluster
+    f.seek(int.from_bytes(data[run + 1 + n:run + 1 + n + m], "little", signed=True) * cluster)
+    log = f.read(min(length, 8192))
+    if len(log) >= 4096 and not log.strip(b"\xff"):
+        return False                               # emptied: new, or replayed by Linux
+    newest = None
+    for page in (log[:4096], log[4096:8192]):
+        if page[:4] in (b"RSTR", b"CHKD"):
+            area = struct.unpack_from("<H", page, 24)[0]
+            lsn, _, _, in_use, flags = struct.unpack_from("<QHHHH", page, area)
+            if newest is None or lsn > newest[0]:
+                newest = (lsn, in_use == 0xFFFF or bool(flags & 2))
+    return None if newest is None else not newest[1]
+
+
+def f2fs_unclean(f):
+    """True when an F2FS drive was not closed properly, or notes a fault. The kernel opens such a
+    drive on a read-only device as it was at its last checkpoint, mostly without a word. So: the
+    newest checkpoint, by its sum, must be one of a proper close, and nothing may have been
+    written after it (a drive just plugged in and pulled out still has the note of its last
+    close). What a computer never wrote before the pull leaves no sign, as on every format."""
+    f.seek(1024)
+    sb = f.read(96)
+    if struct.unpack_from("<I", sb, 0)[0] != 0xF2F52010:
+        return None
+    log_block, log_segment = struct.unpack_from("<II", sb, 16)
+    if log_block not in (12, 14, 16) or log_segment != 9:
+        return None
+    f.seek((1 << log_block) + 1024)                # the second one; the kernel may use either
+    if f.read(96) != sb:
+        return None
+    block, first, logs = 1 << log_block, struct.unpack_from("<I", sb, 76)[0], struct.unpack_from("<I", sb, 92)[0]
+
+    def checkpoint(at):                            # one block of it, or None when its sum is wrong
+        f.seek(at * block)
+        cp = f.read(block)
+        end = struct.unpack_from("<I", cp, 164)[0]
+        if len(cp) != block or not 192 <= end <= block - 4:
+            return None
+        said = zlib.crc32(cp[:end], 0xF2F52010 ^ 0xFFFFFFFF)
+        if end < block - 4:
+            said = zlib.crc32(cp[end + 4:], said)
+        return cp if said ^ 0xFFFFFFFF == struct.unpack_from("<I", cp, end)[0] else None
+
+    good, seen, packs = {}, [], 0
+    for at in (first, first + (1 << log_segment)):
+        f.seek(at * block)
+        seen.append(struct.unpack("<Q", f.read(8))[0])
+        head = checkpoint(at)
+        blocks = struct.unpack_from("<I", head, 136)[0] if head else 0
+        foot = checkpoint(at + blocks - 1) if 2 <= blocks <= 1 << log_segment else None
+        if foot and foot[:8] == head[:8]:
+            good.setdefault(seen[-1], head)        # of two alike the kernel takes the first
+            packs += 1
+    if not good:
+        return None
+    version = max(good)
+    if version != max(seen) or (len(good) == 2 and version - min(good) > 1 and min(good)):
+        return True                                # a newer one is spoiled, or the two do not fit
+    if packs != 2 or version >> 63:
+        return None
+    head = good[version]
+    flags = struct.unpack_from("<I", head, 132)[0]
+    if not flags & 1 or flags & 0x18:
+        return True
+    for i in range(3):                             # the next free block of each log of file records
+        segment = struct.unpack_from("<I", head, 36 + 4 * i)[0]
+        place = struct.unpack_from("<H", head, 68 + 2 * i)[0]
+        if place >= 1 << log_segment:
+            return None
+        f.seek((logs + (segment << log_segment) + place + 1) * block - 12)
+        if struct.unpack("<Q", f.read(8))[0] & 0xFFFFFFFF == version & 0xFFFFFFFF:
+            return True
+    return False
+
+
+def within(seconds, look):
+    """What `look` gives, or None: when it fails, or is not done in time (it is left behind on a
+    thread of its own, so a drive that hangs, or was made to, cannot hold the helper)."""
+    box = {}
+
+    def work():
+        try:
+            box["v"] = look()
+        except (OSError, ValueError, IndexError, OverflowError, struct.error):
+            pass
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(seconds)
+    return box.get("v")
+
+
+def on_disk_unclean(dev, fstype):
+    """Whether the drive itself says it was not closed properly, for formats whose driver does
+    not refuse such a drive. None when that cannot be read. Gives up after 10 s."""
+    def look():
+        with open(dev, "rb") as f:
+            if fstype == "ntfs":
+                return ntfs_unclean(f)
+            if fstype == "f2fs":
+                return f2fs_unclean(f)
+            f.seek(1024)
+            head = f.read(512)                     # Linux never replays a Mac drive's journal
+            if head[:2] in (b"H+", b"HX"):
+                return not struct.unpack_from(">I", head, 4)[0] & 0x100
+            return None
+    return within(10, look)
+
+
+def may_be_incomplete(rec, target, rw):
+    """Whether files on this open drive may not show, as it was not closed properly. "Cannot
+    tell" counts as yes. Opened for changes, the driver has replayed the journal (or refused)."""
+    if rw:
+        return False
+    if rec["fstype"] == "f2fs" and on_disk_unclean(rec["dev"], "f2fs") is not False:
+        return True
+    if rec["fstype"] in NO_JOURNAL:
+        return opened_without_journal(target) is not False
+    if rec["fstype"] == "ntfs":
+        return on_disk_unclean(rec["dev"], "ntfs") is not False or windows_hibernated(target) is not False
+    if rec["fstype"] == "hfsplus":
+        return on_disk_unclean(rec["dev"], "hfsplus") is not False
+    return False
 
 
 def kernel_tail(devname, n=40):
@@ -344,6 +528,7 @@ def do_mount(rec, rw):
     if not ok:
         return False, "error", "Could not protect the drive before opening it: " + clean(err)[:120]
     os.makedirs(target, mode=0o755, exist_ok=True)
+    unreplayed = rec["incomplete"] = False
     if kind == "apfs":
         if not shutil.which("fsapfsmount"):
             os.rmdir(target)
@@ -351,6 +536,9 @@ def do_mount(rec, rw):
         rc, _, err = run(["fsapfsmount", "-X", opts, rec["dev"], target])
     else:
         rc, _, err = run(["mount", "-w" if rw else "-r", "-t", kind, "-o", opts, rec["dev"], target])
+        if rc not in (0, 124, 127) and fstype in NO_JOURNAL:   # not closed properly: without its journal
+            rc, _, err = run(["mount", "-r", "-t", kind, "-o", f"{opts},{NO_JOURNAL[fstype]}", rec["dev"], target])
+            unreplayed = rc == 0
     if rc != 0:
         try:
             os.rmdir(target)
@@ -358,6 +546,10 @@ def do_mount(rec, rw):
             pass
         state, msg = explain_failure(rec["name"], fstype, err)
         return False, state, msg
+    look = fstype not in NO_JOURNAL or fstype == "f2fs"
+    rec["incomplete"] = unreplayed or (look and may_be_incomplete(rec, target, rw))
+    if rec["incomplete"]:
+        log(f"not closed properly, some files may not show: {rec['name']} '{rec['label']}'")
     return True, ("mounted-rw" if rw else "mounted-ro"), target
 
 
@@ -390,15 +582,27 @@ def do_umount(target):
 
 def windows_hibernated(target):
     """True if Windows hibernated / Fast Startup left this NTFS volume (ntfs3 doesn't check).
-    None if it could not be checked (treated as 'no')."""
-    try:
-        for name in os.listdir(target):
-            if name.lower() == "hiberfil.sys":
-                with open(os.path.join(target, name), "rb") as f:
-                    return f.read(4).lower() in (b"hibr", b"wake", b"rstr")
-    except OSError:
-        return None
-    return False
+    None if it could not be checked. The name is the drive's: a link is not followed, and
+    a pipe or a device of that name is not read."""
+    def look():
+        top = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            for name in os.listdir(top):
+                if name.lower() == "hiberfil.sys":
+                    if not stat.S_ISREG(os.stat(name, dir_fd=top, follow_symlinks=False).st_mode):
+                        return None
+                    f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC,
+                                dir_fd=top)
+                    try:
+                        if not stat.S_ISREG(os.fstat(f).st_mode):
+                            return None
+                        return os.read(f, 4).lower() in (b"hibr", b"wake", b"rstr")
+                    finally:
+                        os.close(f)
+            return False
+        finally:
+            os.close(top)
+    return within(10, look)
 
 
 # ------------------------------------------------------------------- health
@@ -465,6 +669,7 @@ def reconcile(devs=None):
             if mps and all(m in mounts for m in mps):     # ours, from before a helper restart
                 rec.update(path=mps[0], message="",
                            state="mounted-rw" if (mounts[mps[0]]["rw"] and rec["fstype"] in RW_TYPES) else "mounted-ro")
+                rec["incomplete"] = may_be_incomplete(rec, mps[0], rec["state"] == "mounted-rw")
                 log(f"adopted {pid} at {mps[0]}")
                 continue
             if not pve_ready():                  # can't yet tell if a VM owns it: wait
@@ -532,7 +737,8 @@ def view():
             parts.append({"id": pid, "uuid": r["uuid"], "label": r["label"], "fstype": r["fstype"],
                           "size": r["size"], "free": free, "used": used,
                           "state": r["state"], "message": r["message"], "path": ct_path,
-                          "can_allow_changes": r["fstype"] in RW_TYPES and r["state"] == "mounted-ro"})
+                          "can_allow_changes": r["fstype"] in RW_TYPES and r["state"] == "mounted-ro",
+                          "incomplete": r["state"] in MOUNTED and bool(r.get("incomplete"))})
         out.append({"id": did, "model": d["model"], "vendor": d["vendor"], "size": d["size"],
                     "health": d["health"], "can_eject": not d["server"], "parts": parts})
     return {"ok": True, "drives": out}

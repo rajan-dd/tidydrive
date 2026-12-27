@@ -40,7 +40,11 @@ fn scan_and_copy_refuse_a_drive_folder_deeper_than_one_name() {
     server.scan(&owner);
     assert_eq!(
         server
-            .post("/api/drives/scan", &owner, r#"{"part":"7e57d71e"}"#)
+            .post(
+                "/api/drives/scan",
+                &owner,
+                r#"{"part":"7e57d71e_fde44e5888ba"}"#
+            )
             .code,
         200
     );
@@ -54,7 +58,10 @@ fn scan_and_copy_refuse_a_drive_folder_deeper_than_one_name() {
         "{scan}"
     );
     // The places say the same.
-    let got = server.get("/api/place/list?place=drive:7e57d71e&rel=", &owner);
+    let got = server.get(
+        "/api/place/list?place=drive:7e57d71e_fde44e5888ba&rel=",
+        &owner,
+    );
     assert_eq!(got.code, 409);
     assert_eq!(got.json()["error"], tidydrive::drives::NOT_IN_PLACE);
 }
@@ -109,7 +116,10 @@ fn old_drive_records_go_only_from_the_drives_page_and_never_a_noted_part_file() 
         assert_eq!(server.get("/api/places", cookie).code, 200);
         assert_eq!(
             server
-                .get("/api/place/list?place=drive:7e57d71e&rel=", cookie)
+                .get(
+                    "/api/place/list?place=drive:7e57d71e_fde44e5888ba&rel=",
+                    cookie
+                )
                 .code,
             code
         );

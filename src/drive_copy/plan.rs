@@ -443,14 +443,19 @@ pub fn plan_copy(
     // The newest scan that finished counts; a copy of the whole drive that finished is as good
     // as one. The list a copy of a choice made is not one (design review 2b #2).
     type Figures = (i64, i64, i64, i64, i64, i64, i64);
+    let fit = if share {
+        None
+    } else {
+        crate::drives::mark::fitting_scan(conn, part)?
+    };
     let scan: Option<(Figures, Checked)> = if share {
         None
     } else {
         conn.query_row(
             "SELECT id,new_files,new_bytes,have_files,have_bytes,empty_files,unread,
-                    proved,coalesce(finished,created),left_n,left_names,created
-               FROM drive_scans WHERE drive=?1 AND state='done' ORDER BY id DESC LIMIT 1",
-            [&key],
+                    proved AND mark IS NOT NULL,coalesce(finished,created),left_n,left_names,created
+               FROM drive_scans WHERE id=?1",
+            [fit],
             |r| {
                 let figures = (
                     r.get(0)?,
@@ -475,6 +480,31 @@ pub fn plan_copy(
         .optional()?
     };
     let scanned = scan.is_some();
+    // Files of the drive may not show: now, or when it was scanned. Never said of a share, which
+    // the computer that shares it reads.
+    let miss: String = if share {
+        String::new()
+    } else {
+        let kept: Option<Option<String>> = conn
+            .query_row(
+                "SELECT incomplete FROM drive_scans WHERE id=?1",
+                [fit],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match (crate::drives::may_miss(part), kept) {
+            ("", Some(kept)) => crate::drives::missed(kept, part),
+            (now, _) => now.to_string(),
+        }
+    };
+    let mut online = match &scan {
+        Some((f, _)) => {
+            conn.query_row("SELECT online FROM drive_scans WHERE id=?1", [f.0], |r| {
+                r.get::<_, i64>(0)
+            })?
+        }
+        None => 0,
+    };
     let (scan, checked) = scan.unzip();
     let checked = checked.unwrap_or_default();
     let (scan_id, mut new_files, mut new_bytes, mut have_files, mut have_bytes, mut empty, unread) =
@@ -487,6 +517,7 @@ pub fn plan_copy(
         if scanned {
             // The scan's figures for the chosen part only.
             (new_files, new_bytes, have_files, have_bytes, empty) = (0, 0, 0, 0, 0);
+            online = 0;
             let mut stmt = conn.prepare("SELECT rel,size,state FROM drive_files WHERE scan=?1")?;
             let mut rows = stmt.query([scan_id])?;
             let (mut n, mut b) = (0, 0);
@@ -498,6 +529,10 @@ pub fn plan_copy(
                 let size: i64 = r.get(1)?;
                 let state: String = r.get(2)?;
                 n += 1;
+                if state == crate::drives::scan::ONLINE {
+                    online += 1;
+                    continue;
+                }
                 b += size;
                 match state.as_str() {
                     "have" | "copied" => {
@@ -580,8 +615,8 @@ pub fn plan_copy(
     )?;
     conn.execute(
         "INSERT INTO drive_copies(scan,drive,part,label,path,who,who_key,state,target,created,files,bytes,picked,pick,
-                                  target_dir,target_new,names,source_dev,source_mnt)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,'planned',?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+                                  target_dir,target_new,names,source_dev,source_mnt,mark)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,'planned',?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
         params![
             scan_id,
             key,
@@ -602,7 +637,8 @@ pub fn plan_copy(
             ask.into.map(|i| serde_json::to_string(&i.new)).transpose()?,
             names,
             part["devNumber"].as_i64().filter(|_| share),
-            part["mountId"].as_i64().filter(|_| share)
+            part["mountId"].as_i64().filter(|_| share),
+            crate::drives::mark::of(part).filter(|_| !share)
         ],
     )?;
     let id = conn.last_insert_rowid();
@@ -674,6 +710,15 @@ pub fn plan_copy(
             format!("Chosen: {} · {}", count(n, "file", "files"), size_words(b)),
         );
     }
+    if online > 0 {
+        lines.push(format!(
+            "{} online only, not on this drive · left out",
+            count(online, "file is", "files are")
+        ));
+    }
+    if !miss.is_empty() {
+        lines.push(crate::drives::plan_words(&miss, part).to_string());
+    }
     let problem = if !enough && scanned {
         Some(format!(
             "The Archive has {} free; this needs {} and 1 GB to spare.",
@@ -691,7 +736,22 @@ pub fn plan_copy(
             },
             size_words(need)
         ))
-    } else if scanned && checked.proved && new_files == 0 && (unread == 0 || chosen.is_some()) {
+    } else if scanned
+        && checked.proved
+        && chosen.is_none()
+        && new_files + have_files + empty == 0
+        && unread == 0
+        && online == 0
+    {
+        // Never "everything is in the Archive": there was nothing to look at.
+        Some(format!(
+            "The check of {} found no files on this drive, so there is nothing to copy. That does not show that the drive is empty: do not wipe it because of this check.",
+            crate::safe::when_words(checked.at)
+        ))
+    } else if scanned && checked.proved && new_files == 0 && (unread == 0 || chosen.is_some())
+        // Files may be missing from the scan, or not be on the drive: no word that all is there.
+        && miss.is_empty() && online == 0
+    {
         Some(checked.nothing_words(chosen.is_some(), have_files, empty))
     } else {
         None
@@ -704,7 +764,8 @@ pub fn plan_copy(
         "files": new_files, "bytes": new_bytes,
         "have": have_files, "haveBytes": have_bytes, "empty": empty, "unread": unread,
         "used": used, "need": need, "free": free, "enough": enough, "lines": lines,
-        "problem": problem, "partial": partial,
+        "problem": problem, "partial": partial, "online": online,
+        "mayMiss": crate::drives::plan_words(&miss, part),
         "names": names, "namesDefault": names_default && names_allowed, "namesAllowed": names_allowed,
         "namesLast": names_last,
     }))

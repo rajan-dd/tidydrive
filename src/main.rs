@@ -127,8 +127,16 @@ fn serve(config: Config) -> Result<()> {
     drop(conn);
     // Finish what a stop left half done in the Safe Bin before anything else.
     let engine = Arc::new(safe::Engine::new(&config, safe::clock::from_env()));
-    for line in engine.recover()? {
-        tracing::warn!(note = %line, "safe bin at start");
+    match engine.recover() {
+        Ok(lines) => {
+            for line in lines {
+                tracing::warn!(note = %line, "safe bin at start");
+            }
+        }
+        // The program starts all the same: each action on the Safe Bin first finishes its batch.
+        Err(e) => {
+            tracing::error!(problem = %format!("{e:#}"), "the Safe Bin could not be looked at at the start")
+        }
     }
     safe::start_daily(engine.clone());
     let config = Arc::new(config);

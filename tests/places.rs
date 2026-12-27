@@ -54,7 +54,7 @@ fn drive_server(place: &Place, state: &str, fstype: &str) -> (Server, Config, Pa
 fn list(server: &Server, cookie: &str, rel: &[u8], more: &str) -> Reply {
     server.get(
         &format!(
-            "/api/place/list?place=drive:7e57d71e&rel={}{more}",
+            "/api/place/list?place=drive:7e57d71e_fde44e5888ba&rel={}{more}",
             hex_of(rel)
         ),
         cookie,
@@ -166,7 +166,10 @@ fn a_drive_is_listed_live_folders_first_without_our_own_names() {
     // The tree: folders only, each saying whether it holds folders.
     put_on(&drive, "Photos/Trip 2019/a.jpg", b"a");
     let t = server
-        .get("/api/place/tree?place=drive:7e57d71e&rel=", &owner)
+        .get(
+            "/api/place/tree?place=drive:7e57d71e_fde44e5888ba&rel=",
+            &owner,
+        )
         .json();
     assert_eq!(
         t["children"],
@@ -225,7 +228,10 @@ fn every_way_out_of_a_place_is_refused_and_nothing_is_opened() {
     ];
     for (rel, code) in &raw_rels {
         for route in ["/api/place/list", "/api/place/tree", "/api/view"] {
-            let got = server.get(&format!("{route}?place=drive:7e57d71e&rel={rel}"), &owner);
+            let got = server.get(
+                &format!("{route}?place=drive:7e57d71e_fde44e5888ba&rel={rel}"),
+                &owner,
+            );
             assert_eq!(
                 got.code,
                 *code,
@@ -238,7 +244,10 @@ fn every_way_out_of_a_place_is_refused_and_nothing_is_opened() {
     let said = |rel: &[u8]| {
         server
             .get(
-                &format!("/api/view?place=drive:7e57d71e&rel={}", hex_of(rel)),
+                &format!(
+                    "/api/view?place=drive:7e57d71e_fde44e5888ba&rel={}",
+                    hex_of(rel)
+                ),
                 &owner,
             )
             .json()["error"]
@@ -284,7 +293,12 @@ fn a_drive_that_is_not_really_there_is_refused() {
         &[("TIDYDRIVE_FAKE_MOUNT", real.display().to_string())],
     );
     let owner = server.login();
-    let ask = || server.get("/api/place/list?place=drive:7e57d71e&rel=", &owner);
+    let ask = || {
+        server.get(
+            "/api/place/list?place=drive:7e57d71e_fde44e5888ba&rel=",
+            &owner,
+        )
+    };
     assert_eq!(ask().code, 200);
     // A key that is not plugged in.
     let other = server.get("/api/place/list?place=drive:0be7ce11&rel=", &owner);
@@ -439,7 +453,11 @@ fn drive_rows_say_what_a_scan_found_and_where_only_inside_the_persons_folders() 
     server.scan(&owner);
     assert_eq!(
         server
-            .post("/api/drives/scan", &owner, r#"{"part":"7e57d71e"}"#)
+            .post(
+                "/api/drives/scan",
+                &owner,
+                r#"{"part":"7e57d71e_fde44e5888ba"}"#
+            )
             .code,
         200
     );
@@ -575,7 +593,7 @@ fn resolve_for_a_change_keeps_every_rule() {
     // drive with changes allowed for the owner; the write probe is made by the run under the
     // drive's lock, so `resolve` no longer refuses it as "not checked". Here the drive's folder
     // is no mount of its own, which is refused when it is opened.
-    let d = rel("drive:7e57d71e", b"a.jpg");
+    let d = rel("drive:7e57d71e_fde44e5888ba", b"a.jpg");
     assert!(try_as(&family, &d, Need::Change).unwrap_err().not_allowed);
     assert!(try_as(&viewer, &d, Need::Change).unwrap_err().not_allowed);
     assert!(try_as(&viewer, &d, Need::See).unwrap_err().not_allowed);
@@ -595,9 +613,9 @@ fn resolve_for_a_change_keeps_every_rule() {
     // The Safe Bin only puts back; a drive's Safe Bin does not exist in this version.
     let bin = Ref::from_parts("bin", None, None, Some("20260101-000000-abcdef"), Some(0)).unwrap();
     assert!(try_as(&owner, &bin, Need::Change).is_err());
-    assert!(try_as(&owner, &rel("bin:7e57d71e", b""), Need::See).is_err());
+    assert!(try_as(&owner, &rel("bin:7e57d71e_fde44e5888ba", b""), Need::See).is_err());
     // Numbers name only Archive things.
-    assert!(Ref::from_parts("drive:7e57d71e", Some("f1"), None, None, None).is_err());
+    assert!(Ref::from_parts("drive:7e57d71e_fde44e5888ba", Some("f1"), None, None, None).is_err());
     assert!(Ref::from_parts("archive", Some("f-1"), None, None, None).is_err());
     assert!(Ref::from_parts("archive", Some("x1"), None, None, None).is_err());
     assert!(Ref::from_parts("archive", Some("f1"), Some(""), None, None).is_err());

@@ -68,7 +68,7 @@
   const ICON: Record<string, IconName> = {
     made: "plus", renamed_to: "pencil", moved_to: "next", copied_to: "copies", uploaded: "save", undone: "undo",
     merged: "merge", merge_undone: "undo", copied: "gather", copy: "gather",
-    moved: "bin", put_back: "undo", purged: "warn", held: "warn", refused: "lock", restore_point: "camera",
+    moved: "bin", put_back: "undo", purged: "warn", emptying: "warn", held: "warn", refused: "lock", restore_point: "camera",
     copied_back: "undo", recovered: "tools", records: "warn", announced: "clock",
   };
 </script>

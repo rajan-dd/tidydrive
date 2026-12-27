@@ -27,6 +27,8 @@ pub(super) struct CopyRow {
     pub(super) source_dev: Option<i64>,
     /// And the kernel's id of that mount at the Plan.
     pub(super) source_mnt: Option<i64>,
+    /// The mark of the drive the Plan was made for (`drives/mark.rs`).
+    pub(super) mark: Option<String>,
 }
 
 impl CopyRow {
@@ -48,7 +50,7 @@ pub fn run_copy(conn: &Connection, engine: &Engine, gate: &Gate, id: i64) -> Res
         return super::old::run_names(conn, engine, gate, id, old);
     }
     let (row, state, pick) = conn.query_row(
-        "SELECT drive,part,label,path,who,target,step,own_scan,state,who_key,picked,pick,names,source_dev,source_mnt
+        "SELECT drive,part,label,path,who,target,step,own_scan,state,who_key,picked,pick,names,source_dev,source_mnt,mark
            FROM drive_copies WHERE id=?1",
         [id],
         |r| {
@@ -68,6 +70,7 @@ pub fn run_copy(conn: &Connection, engine: &Engine, gate: &Gate, id: i64) -> Res
                     names: r.get(12)?,
                     source_dev: r.get(13)?,
                     source_mnt: r.get(14)?,
+                    mark: r.get(15)?,
                 },
                 r.get::<_, String>(8)?,
                 r.get::<_, Option<String>>(11)?,
@@ -315,6 +318,8 @@ pub(super) struct Tally {
     pub(super) empty: i64,
     /// Folders and names of the drive that could not be read (counted in `failed` too).
     pub(super) unread: i64,
+    /// Files whose content is not on the drive: left out, named in the list, in no other count.
+    pub(super) online: i64,
     pub(super) how: HowDecided,
 }
 
@@ -337,6 +342,7 @@ impl Tally {
                 self.unread += 1;
                 self.failed += 1;
             }
+            crate::drives::scan::ONLINE => self.online += 1,
             _ => {
                 self.failed += 1;
                 self.failed_bytes += size;
@@ -362,7 +368,7 @@ pub(super) fn copy_steps(
     id: i64,
     row: &CopyRow,
 ) -> Result<Option<(String, bool)>> {
-    let source = Source::open(conn, engine, row)?;
+    let (source, miss) = Source::open(conn, engine, row)?;
     let root = engine.root()?;
     if root.is_read_only().unwrap_or(true) {
         return refuse(format!("{} is mounted read-only", engine.config.root.name));
@@ -466,8 +472,8 @@ pub(super) fn copy_steps(
         Some(own) => own,
         None => {
             conn.execute(
-                "INSERT INTO drive_scans(drive,part,label,path,who,who_key,state,step,created)
-                 VALUES(?1,?2,?3,?4,?5,?6,'copying','list',?7)",
+                "INSERT INTO drive_scans(drive,part,label,path,who,who_key,state,step,created,mark)
+                 VALUES(?1,?2,?3,?4,?5,?6,'copying','list',?7,(SELECT mark FROM drive_copies WHERE id=?8))",
                 params![
                     row.drive,
                     row.part,
@@ -475,7 +481,8 @@ pub(super) fn copy_steps(
                     row.path,
                     row.who,
                     row.who_key,
-                    db::now()
+                    db::now(),
+                    id
                 ],
             )?;
             let own = conn.last_insert_rowid();
@@ -486,6 +493,16 @@ pub(super) fn copy_steps(
             own
         }
     };
+    // Whether files of the drive may not show; once said of this job it stays said.
+    conn.execute(
+        "UPDATE drive_scans SET incomplete=?2 WHERE id=?1 AND coalesce(incomplete,'')=''",
+        params![own, miss],
+    )?;
+    let miss: String = conn.query_row(
+        "SELECT incomplete FROM drive_scans WHERE id=?1",
+        [own],
+        |r| r.get(0),
+    )?;
     if row.step != "copy" {
         conn.execute(
             "UPDATE drive_copies SET step='list', files=0, bytes=0, done_files=0, done_bytes=0 WHERE id=?1",
@@ -850,7 +867,15 @@ pub(super) fn copy_steps(
         [id],
         |r| r.get(0),
     )?;
-    let mut text = if row.names && !no_names && made {
+    // "Nothing new" is said only of a drive that was looked at whole.
+    let whole = miss.is_empty() && t.online == 0 && t.unread == 0 && t.failed == 0;
+    let mut text = if items.is_empty() && lists.left.borrow().is_empty() {
+        format!(
+            "No files were found on {}, so nothing was copied{}. That does not show that it is empty: do not wipe it because of this.",
+            row.label,
+            if made { "" } else { " and no folder was made" }
+        )
+    } else if row.names && !no_names && made {
         format!(
             "Copied {} ({}) from {} into {}; {} shown as second names of files the Archive already has (no extra space), {} left out.",
             count(t.copied, "file", "files"),
@@ -869,9 +894,15 @@ pub(super) fn copy_steps(
             target_words(engine, &target_path),
             count(t.skipped, "file was", "files were"),
         )
-    } else {
+    } else if whole {
         format!(
             "Nothing new came from {}: {} already in the Archive, so no folder was made. The lists are on the Drives and shares page.",
+            row.label,
+            count(t.skipped, "file was", "files were"),
+        )
+    } else {
+        format!(
+            "No file was copied from {}, but not everything on it could be looked at. {} already in the Archive. No folder was made. The lists are on the Drives and shares page.",
             row.label,
             count(t.skipped, "file was", "files were"),
         )
@@ -883,6 +914,17 @@ pub(super) fn copy_steps(
             " {} on the drive could not be read; not copied.",
             count(t.unread, "folder or name", "folders or names")
         ));
+    }
+    if t.online > 0 {
+        text.push_str(&format!(
+            " {} online only, not on this drive; not copied. {} in the list of files not copied.",
+            count(t.online, "file is", "files are"),
+            if t.online == 1 { "It is" } else { "They are" }
+        ));
+    }
+    if !miss.is_empty() {
+        text.push(' ');
+        text.push_str(crate::drives::past_words(&miss, true, ""));
     }
     if t.failed > t.unread {
         text.push_str(&format!(

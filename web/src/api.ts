@@ -471,7 +471,8 @@ export interface SafeItem {
   bytes: number;
   onlyCopy: boolean;
   retentionDays: number;
-  state: "in_bin" | "put_back" | "purged";
+  /** "purging": its removal was begun and is not finished; it is looked at again later. */
+  state: "in_bin" | "purging" | "put_back" | "purged";
   movedAt: number | null;
   purgeAfter: number | null;
   putBackAt: number | null;
@@ -492,6 +493,11 @@ export interface SafeBinPage {
   total: number;
   page: number;
   perPage: number;
+  /** Of each batch on this page: how many wait that this person may put back, on all pages, and
+   *  the mark "Put back all of these" sends back, so that nothing newer goes with them. */
+  batches?: Record<string, { waiting: number; upTo: number }>;
+  /** What could not be finished and is tried again later, in sentences (the owner only). */
+  waits?: string[];
   /** One section per plugged-in drive whose own Safe Bin holds something (T8). */
   drives?: DriveBinSection[];
 }
@@ -504,11 +510,18 @@ export interface DriveBinSection {
   name: string;
   items: number;
   bytes: number;
-  rows: { batch: string; n: number; kind: "file" | "folder"; path: string; size: number; files: number; bytes: number; movedAt: number | null; canAct: boolean; lockedWhy?: string }[];
+  /** Items beside `items` whose removal was begun and did not end: Empty finishes them first. */
+  unfinished?: number;
+  rows: { batch: string; n: number; kind: "file" | "folder"; path: string; size: number; files: number; bytes: number; movedAt: number | null; state?: string; held?: string | null; canAct: boolean; lockedWhy?: string }[];
   canAct: boolean;
   /** Why the owner cannot act on it now ("" when they can): the words of 03 section 5 when the
    *  drive is not writable. Its buttons then show greyed with these words. */
   lockedWhy?: string;
+  /** Which plug-in of the drive this list is of: sent back with every press, so that a copy of the
+   *  drive put in its place is left alone. */
+  mark?: string | null;
+  /** Everything `items` and `bytes` count (runs of item numbers): Empty sends it back as it is. */
+  shown: { batch: string; items: [number, number][] }[];
 }
 
 /** What to ask the engine to plan. */
@@ -1105,6 +1118,8 @@ export interface PlaceInfo {
   size?: number;
   fstype?: string;
   canAllowChanges?: boolean;
+  /** Why files on this drive may not show, in words; "" when none are held back. */
+  mayMiss?: string;
   items?: number;
   binBytes?: number;
 }

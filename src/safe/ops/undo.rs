@@ -224,6 +224,7 @@ impl Engine {
     ) -> UndoState {
         let out = (|| -> Result<()> {
             let (action, list) = self.undo_items(who, line, done)?;
+            self.line_drives(line)?;
             let Some((seen, root_id)) = owner.get_or_init(|| self.owner_seen(conn).ok()) else {
                 return Err(anyhow::anyhow!("the owner's view cannot be read"));
             };
@@ -282,6 +283,22 @@ impl Engine {
                 },
             },
         }
+    }
+
+    /// An Undo on a drive is for the very drive the line is about, never for its clone.
+    fn line_drives(&self, line: &Line) -> Result<()> {
+        use crate::drives::{change, mark};
+        for key in history::drives_in(&line.detail) {
+            change::answers(&self.config)?;
+            if change::part_now(&self.config, &key, change::FRESH).is_ok()
+                && !mark::key_is_of(line.detail[history::DRIVE_MARKS].get(&key), &key)
+            {
+                return Err(refused(
+                    "TidyDrive cannot be sure that the drive plugged in now is the one this change was made on: a copy of a drive can look the same. Nothing was changed.",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The first checks of an Undo: a file action's line of the Archive, this person's to undo,
@@ -586,6 +603,7 @@ impl Engine {
         };
         let done = undone_map(conn)?;
         let (action, list) = self.undo_items(who, &line, &done)?;
+        self.line_drives(&line)?;
         let (seen, root_id) = self.owner_seen(conn)?;
         let cx = Ctx {
             conn,

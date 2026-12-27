@@ -38,10 +38,35 @@ class TestSource(unittest.TestCase):
     CHANGED = {"handle": "renamed handle_drives; a new handle() sends share requests elsewhere",
                "main": "lines added only (--check shows shares, --ask share verbs, start_shares)",
                "CONF": "keys added only",
+               "mount_options": "Linux formats lose the option that skips the journal (LOST)",
+               "windows_hibernated": "follows no link, reads no pipe, and gives up after 10 s",
+               "do_mount": "tries that option second, and notes a drive not closed properly (LOST)",
+               "reconcile": "lines added only (the note after a restart of the helper)",
+               "view": "one field added (LOST)",
                "<imports>": "imports added only"}
+
+    # Every line of the reviewed helper that the drive safety update takes out, name by name.
+    LOST = {
+        "mount_options": ['    if fstype in ("ext4", "ext3", "ext2"):',
+                          '        return fstype, f"ro,noatime,{safe},noload"',
+                          '    if fstype == "btrfs":',
+                          '        return "btrfs", f"ro,noatime,{safe},rescue=nologreplay"',
+                          '    if fstype in ("xfs", "f2fs"):',
+                          '        return fstype, f"ro,noatime,{safe},norecovery"'],
+        "do_mount": [],
+        "reconcile": [],
+        "view": ['                          "can_allow_changes": r["fstype"] in RW_TYPES and r["state"] == "mounted-ro"})'],
+    }
 
     def setUp(self):
         self.base, self.new = top_level(BASE), top_level(NEW)
+
+    def test_the_drive_safety_update_takes_out_only_these_lines(self):
+        import difflib
+        for name, lost in self.LOST.items():
+            with self.subTest(name=name):
+                d = difflib.ndiff(self.base[name].splitlines(), self.new[name].splitlines())
+                self.assertEqual([l[2:] for l in d if l.startswith("- ")], lost)
 
     def test_everything_else_is_byte_identical(self):
         for name, src in self.base.items():
@@ -144,7 +169,15 @@ class TestSideBySide(unittest.TestCase):
 
     def test_same_answers_and_commands(self):
         old, new = self.run_one(BASE), self.run_one(NEW)
-        self.assertEqual(old, new)
+        # The drive safety update, and nothing else: a drive is first opened with its journal,
+        # and each part says whether it may be incomplete.
+        self.assertEqual(old.count(",noload"), 1)
+        got = json.loads(new)
+        for ans in got[0]:
+            for p in [p for d in ans.get("drives", []) for p in d["parts"]]:
+                self.assertIn(p.pop("incomplete"), (True, False))
+        got[2] = [e for e in got[2] if not e.startswith("not closed properly, ")]
+        self.assertEqual(json.loads(old.replace(",noload", "")), got)
         out = json.loads(new)[0]
         parts = {p["id"]: p for p in out[0]["drives"][0]["parts"]}
         self.assertEqual(parts["sdy-TESTSERIAL01/sdy1"]["state"], "mounted-ro")

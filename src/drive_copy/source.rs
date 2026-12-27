@@ -77,9 +77,18 @@ impl Source {
     /// The source of a copy row: the drive's top, or the share's (found in the helper's list
     /// now, opened through `shares::open_top`, and on the very device the Plan saw: a share
     /// mounted again since is not the one the Plan was made for, MUST i).
-    pub(super) fn open(conn: &Connection, engine: &Engine, row: &run::CopyRow) -> Result<Source> {
+    pub(super) fn open(
+        conn: &Connection,
+        engine: &Engine,
+        row: &run::CopyRow,
+    ) -> Result<(Source, &'static str)> {
         let Some(key) = row.drive.strip_prefix("share:") else {
-            return Ok(Source::Drive(open_drive(&engine.config, &row.path)?));
+            // This very drive, where it is open now; the job's list says whether files of it may
+            // not show, and once said stays said (a copy that goes on after a restart).
+            let (path, miss) =
+                crate::drives::open_now(&engine.config, &row.drive, row.mark.as_deref())?;
+            let drive = open_drive(&engine.config, &path)?;
+            return Ok((Source::Drive(drive), miss));
         };
         let share = crate::shares::find(conn, &engine.config, key)?;
         // A share that cannot be opened now ends the copy stopped, in its words (code NIT 5).
@@ -100,11 +109,14 @@ impl Source {
             ))
             .into());
         }
-        Ok(Source::Share(ShareTop {
-            top,
-            name: share.name,
-            dev,
-        }))
+        Ok((
+            Source::Share(ShareTop {
+                top,
+                name: share.name,
+                dev,
+            }),
+            "",
+        ))
     }
 
     /// What the source is, in a person's words: "drive" or "share".
@@ -195,11 +207,13 @@ impl SrcDir {
 
     pub(super) fn open(&self, name: &[u8], shown: &str) -> Result<SrcFile> {
         match self {
-            SrcDir::Drive(d) => {
-                Ok(SrcFile::Drive(d.open_file(name).map_err(|e| {
-                    Refusal::new(format!("{shown}: cannot be opened ({e})"))
-                })?))
-            }
+            SrcDir::Drive(d) => Ok(SrcFile::Drive(d.open_file(name).map_err(|e| {
+                Refusal::new(match e {
+                    crate::online::E_ONLINE => crate::online::ONLINE.to_string(),
+                    crate::online::E_UNSURE => crate::online::UNSURE.to_string(),
+                    e => format!("{shown}: cannot be opened ({e})"),
+                })
+            })?)),
             SrcDir::Share(d, share) => Ok(SrcFile::Share(
                 busy_retry(|| d.open_for_view(name))
                     .map_err(|e| share_fail(share, e, &format!("{shown}: cannot be opened")))?,

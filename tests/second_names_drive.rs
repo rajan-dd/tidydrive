@@ -19,7 +19,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const KEY: &str = "7e57d71e";
+const KEY: &str = "7e57d71e_fde44e5888ba";
 
 struct Bench {
     place: Place,

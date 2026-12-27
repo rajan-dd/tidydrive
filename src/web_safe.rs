@@ -142,7 +142,16 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/safebin/put-back", post(put_back))
         .route("/api/safebin/delete-words/{batch}/{n}", get(delete_words))
         .route("/api/safebin/delete-now", post(delete_now))
-        .route("/api/safebin/empty", post(empty_drive_bin))
+        // For a drive's Safe Bin a page must say what it showed. These have addresses of their
+        // own, so that a program from before them does nothing for a newer page left open (it
+        // answers "No such address"); the old address of Empty only refuses.
+        .route("/api/safebin/delete-shown", post(delete_shown))
+        .route("/api/safebin/empty", post(old_empty))
+        // Empty names every batch the page showed: far more than one folder of a drive holds.
+        .route(
+            "/api/safebin/empty-shown",
+            post(empty_drive_bin).layer(axum::extract::DefaultBodyLimit::max(16 << 20)),
+        )
         .route("/api/history", get(history_page))
         .route("/api/history/kept/{batch}/{n}", get(kept_one))
         .route("/api/restore-points", get(restore_points))
@@ -219,7 +228,7 @@ async fn safebin(
                     i.moved_at,i.purge_after,i.put_back_at,i.put_back_to,i.purged_at,i.held,i.changed_in_bin,i.not_moved_why,
                     b.created,b.by_who,i.keeper
                FROM bin_items i JOIN bin_batches b ON b.id=i.batch
-              WHERE i.state IN ('in_bin','put_back','purged') AND (?1='' OR i.state=?1)
+              WHERE i.state IN ('in_bin','purging','put_back','purged') AND (?1='' OR i.state=?1)
               ORDER BY b.created DESC, i.batch, i.n",
         )?;
         let only = if q.only == "in_bin" { "in_bin" } else { "" };
@@ -227,6 +236,9 @@ async fn safebin(
         let mut items = Vec::new();
         let mut skipped = 0;
         let mut total = 0;
+        // For "Put back all of these": how many of each batch wait that this person may put back,
+        // on every page of the list, and the highest number among them (sent back as `upTo`).
+        let mut waiting: std::collections::HashMap<String, (i64, i64)> = Default::default();
         while let Some(r) = rows.next()? {
             let path: Vec<u8> = r.get(3)?;
             // Ruling 2a-I: rows go by what the person may see (the rule of the line above
@@ -236,6 +248,11 @@ async fn safebin(
             }
             let can_act = who.may_touch(&path) && !matches!(access, Access::Viewer { .. });
             total += 1;
+            if can_act && r.get_ref(10)?.as_str() == Ok("in_bin") {
+                let (count, last) = waiting.entry(r.get(0)?).or_insert((0, 0));
+                *count += 1;
+                *last = r.get::<_, i64>(1)?.max(*last);
+            }
             if skipped < q.page * per {
                 skipped += 1;
                 continue;
@@ -258,6 +275,12 @@ async fn safebin(
                 "canAct": can_act,
             }));
         }
+        // What could not be finished and is tried again: the words name batches and files.
+        let waits: Vec<String> = if who.is_owner() && q.page == 0 {
+            crate::safe::recover::waiting(conn)?.into_values().collect()
+        } else {
+            Vec::new()
+        };
         // One section per plugged-in drive that has a Safe Bin (T8, brief 18 q), read live
         // from the drive; a drive that is away has none. Viewers see no drive (12 G).
         let drives = if matches!(access, Access::Viewer { .. }) || q.page != 0 {
@@ -265,7 +288,13 @@ async fn safebin(
         } else {
             crate::drives::bin::sections(conn, &app.config, who.is_owner())
         };
-        Ok(Json(json!({"line": line, "items": items, "total": total, "page": q.page, "perPage": per, "drives": drives})))
+        let batches: serde_json::Map<String, Value> = items
+            .iter()
+            .filter_map(|i| i["batch"].as_str())
+            .filter_map(|b| waiting.remove_entry(b))
+            .map(|(b, (count, last))| (b, json!({"waiting": count, "upTo": last})))
+            .collect();
+        Ok(Json(json!({"line": line, "items": items, "total": total, "page": q.page, "perPage": per, "batches": batches, "waits": waits, "drives": drives})))
     })
     .await
 }
@@ -459,6 +488,12 @@ struct PutBackForm {
     place: Option<String>,
     /// Only what of the batch is at or below this folder (the proof of a folder on Folders).
     dir: Option<i64>,
+    /// Only the batch's items up to this number: what the Safe Bin page showed of it.
+    #[serde(default, rename = "upTo")]
+    up_to: Option<u32>,
+    /// Of a drive's Safe Bin: the section's `mark`.
+    #[serde(default)]
+    mark: Option<String>,
 }
 
 async fn put_back(
@@ -475,7 +510,7 @@ async fn put_back(
             })?;
             let (text, _) = app
                 .engine
-                .drive_put_back(conn, &who, &key, &form.batch, n)
+                .drive_put_back(conn, &who, &key, &form.batch, n, form.mark.as_deref())
                 .map_err(answer)?;
             return Ok(Json(json!({"ok": true, "text": text})));
         }
@@ -525,6 +560,7 @@ async fn put_back(
                 .collect::<Result<_, _>>()?;
             let hidden = paths.iter().any(|(n, p)| {
                 form.n.is_none_or(|want| want as i64 == *n)
+                    && (form.n.is_some() || form.up_to.is_none_or(|last| *n <= last as i64))
                     && folder.as_ref().is_none_or(|f| crate::paths::in_folders([f.as_slice()], p, crate::paths::Top::Everything))
                     && who.may_touch(p)
                     && seen.hidden_for_me(p)
@@ -543,7 +579,10 @@ async fn put_back(
         let target = match (form.n, &folder) {
             (Some(n), _) => Target::Item(&form.batch, n),
             (None, Some(f)) => Target::Under(&form.batch, f),
-            (None, None) => Target::Batch(&form.batch),
+            (None, None) => match form.up_to {
+                Some(last) => Target::UpTo(&form.batch, last),
+                None => Target::Batch(&form.batch),
+            },
         };
         Ok(Json(json!(
             app.engine.put_back(&who, target).map_err(answer)?
@@ -606,6 +645,9 @@ struct DeleteForm {
     typed: String,
     #[serde(default)]
     place: Option<String>,
+    /// Of a drive's Safe Bin: the section's `mark`.
+    #[serde(default)]
+    mark: Option<String>,
 }
 
 async fn delete_now(
@@ -615,16 +657,55 @@ async fn delete_now(
 ) -> Answer {
     with_db(&app, move |conn, app| {
         let who = who(conn, caller)?;
-        if let Some(key) = drive_bin(form.place.as_deref())? {
-            let text = app
-                .engine
-                .drive_delete_now(conn, &who, &key, &form.batch, form.n, &form.typed)
-                .map_err(answer)?;
-            return Ok(Json(json!({"ok": true, "text": text})));
+        if drive_bin(form.place.as_deref())?.is_some() {
+            return Err(old_page(app, &who));
         }
         let text = app
             .engine
             .delete_now(&who, &form.batch, form.n, &form.typed)
+            .map_err(answer)?;
+        Ok(Json(json!({"ok": true, "text": text})))
+    })
+    .await
+}
+
+/// What a page from before `empty-shown` and `delete-shown` is told; anyone but the owner is
+/// refused as before.
+fn old_page(app: &App, who: &Who) -> Problem {
+    match app.engine.only_owner_on_drives(who) {
+        Err(e) => answer(e),
+        Ok(()) => problem(
+            StatusCode::CONFLICT,
+            crate::safe::ops::drive_delete::OLD_PAGE,
+        ),
+    }
+}
+
+async fn old_empty(State(app): Shared, Extension(caller): Extension<Caller>) -> Answer {
+    with_db(&app, move |conn, app| {
+        Err(old_page(app, &who(conn, caller)?))
+    })
+    .await
+}
+
+/// Delete now of one item of a drive's Safe Bin, on the drive the page showed.
+async fn delete_shown(
+    State(app): Shared,
+    Extension(caller): Extension<Caller>,
+    Json(form): Json<DeleteForm>,
+) -> Answer {
+    with_db(&app, move |conn, app| {
+        let who = who(conn, caller)?;
+        let Some(key) = drive_bin(form.place.as_deref())? else {
+            return Err(problem(
+                StatusCode::BAD_REQUEST,
+                "Only things in a drive's Safe Bin are removed here. Nothing was changed.",
+            ));
+        };
+        let mark = form.mark.as_deref();
+        let text = app
+            .engine
+            .drive_delete_now(conn, &who, &key, &form.batch, form.n, &form.typed, mark)
             .map_err(answer)?;
         Ok(Json(json!({"ok": true, "text": text})))
     })
@@ -636,9 +717,15 @@ struct EmptyForm {
     place: String,
     #[serde(default)]
     typed: String,
+    /// The section's `shown` and `mark`, as the page got them. Without them it is refused.
+    #[serde(default)]
+    shown: Option<Vec<crate::drives::bin::Shown>>,
+    #[serde(default)]
+    mark: Option<String>,
 }
 
-/// "Empty this drive's Safe Bin" (T8, brief 18 q): the owner only, with the words typed.
+/// "Empty this drive's Safe Bin" (T8, brief 18 q): the owner only, with the words typed; only
+/// what the page showed.
 async fn empty_drive_bin(
     State(app): Shared,
     Extension(caller): Extension<Caller>,
@@ -654,7 +741,14 @@ async fn empty_drive_bin(
         };
         let text = app
             .engine
-            .drive_empty(conn, &who, &key, &form.typed)
+            .drive_empty(
+                conn,
+                &who,
+                &key,
+                &form.typed,
+                form.shown.as_deref(),
+                form.mark.as_deref(),
+            )
             .map_err(answer)?;
         Ok(Json(json!({"ok": true, "text": text})))
     })

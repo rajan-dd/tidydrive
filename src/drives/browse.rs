@@ -49,16 +49,33 @@ struct InFolder {
     new: i64,
     have: i64,
     not_read: i64,
+    online: i64,
 }
 
 /// The files of a scan, folder by folder, for looking inside a drive: what each holds, and for
 /// each file whether the Archive has it, and where when the person may see that.
-pub fn browse(conn: &Connection, who: &Who, key: &str, folder: &str) -> Result<Value> {
+/// `part`: the drive as the helper lists it now, when it is plugged in.
+pub fn browse(
+    conn: &Connection,
+    who: &Who,
+    key: &str,
+    part: Option<&Value>,
+    folder: &str,
+) -> Result<Value> {
     let paths = ArchivePaths::of(conn, who)?;
-    let Some((scan, proved, finished, created, left)) = conn
+    // Of a drive that is plugged in, only a scan that fits it as it is now.
+    let fit = match part {
+        Some(part) => match super::mark::fitting_scan(conn, part)? {
+            Some(fit) => Some(fit),
+            None => return refuse("Scan the drive first."),
+        },
+        None => None,
+    };
+    let Some((scan, proved, finished, created, left, miss)) = conn
         .query_row(
-            "SELECT id,proved,finished,created,left_n FROM drive_scans WHERE drive=?1 AND state='done' ORDER BY id DESC LIMIT 1",
-            [key],
+            "SELECT id,proved AND mark IS NOT NULL,finished,created,left_n,incomplete FROM drive_scans
+              WHERE drive=?1 AND state='done' AND (?2 IS NULL OR id=?2) ORDER BY id DESC LIMIT 1",
+            params![key, fit],
             |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
@@ -66,12 +83,19 @@ pub fn browse(conn: &Connection, who: &Who, key: &str, folder: &str) -> Result<V
                     r.get::<_, Option<i64>>(2)?,
                     r.get::<_, i64>(3)?,
                     r.get::<_, i64>(4)?,
+                    r.get::<_, Option<String>>(5)?,
                 ))
             },
         )
         .optional()?
     else {
         return refuse("Scan the drive first.");
+    };
+    // Files of the drive may not have shown, or may not show now (`ident::may_miss`).
+    let miss = super::ident::missed(miss, part.unwrap_or(&Value::Null));
+    let miss = match part.map(super::ident::may_miss) {
+        Some(now) if !now.is_empty() => now.to_string(),
+        _ => miss,
     };
     // TidyDrive changed the drive since: what the scan matched is said as that, no more.
     let changed = super::changed_since(conn, key, created)?;
@@ -108,6 +132,7 @@ pub fn browse(conn: &Connection, who: &Who, key: &str, folder: &str) -> Result<V
                     "new" => e.new += 1,
                     "have" => e.have += 1,
                     "empty" => {}
+                    crate::drives::scan::ONLINE => e.online += 1,
                     _ => e.not_read += 1,
                 }
             }
@@ -124,7 +149,7 @@ pub fn browse(conn: &Connection, who: &Who, key: &str, folder: &str) -> Result<V
         .into_iter()
         .map(|(name, f)| {
             json!({"name": lossy(&name), "files": f.files, "bytes": f.bytes, "new": f.new,
-                   "have": f.have, "notRead": f.not_read})
+                   "have": f.have, "notRead": f.not_read, "online": f.online})
         })
         .collect();
     out_folders.sort_by(|a, b| {
@@ -145,9 +170,10 @@ pub fn browse(conn: &Connection, who: &Who, key: &str, folder: &str) -> Result<V
         "folder": folder, "folders": out_folders, "files": files,
         // What the words rest on: when the scan was, and whether it read the Archive's files
         // (`proved.rs`); one by an earlier version did not.
-        "proved": proved && !changed, "changed": changed, "checked": finished,
+        "proved": proved && !changed && miss.is_empty(), "changed": changed, "checked": finished,
         // Something on the drive is not in the list (a link, a system folder): no folder is then
-        // said to be in the Archive whole (ruling CL 3).
-        "leftOut": left.max(0), "whole": left == 0,
+        // said to be in the Archive whole (ruling CL 3). Nor when files may not all show.
+        "leftOut": left.max(0), "whole": left == 0 && miss.is_empty(),
+        "mayMiss": super::ident::plan_words(&miss, part.unwrap_or(&Value::Null)),
     }))
 }

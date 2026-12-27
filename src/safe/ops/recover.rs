@@ -72,6 +72,7 @@ impl Engine {
     /// journal for the next start.
     pub fn recover_files(&self, conn: &Connection) -> Result<Vec<String>> {
         self.ids_stay_new(conn)?;
+        crate::safe::recover::forget_waits(conn, true)?;
         let mut notes = self.recover_instant(conn)?;
         notes.extend(self.recover_undo_merge(conn)?);
         let ids: Vec<i64> = conn
@@ -92,124 +93,9 @@ impl Engine {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?
             .collect::<Result<_, _>>()?;
-        let journal = self.files_journal();
         for (id, state, action) in busy {
-            for open in open_parts(&journal.lines(id)) {
-                let place = Place::parse(&open.place);
-                if place != Some(Place::Archive) {
-                    notes.push(format!(
-                        "file job {id}: a part-file on {} waits until it can be opened",
-                        open.place
-                    ));
-                    continue;
-                }
-                let names: Vec<Vec<u8>> = if open.dir.is_empty() {
-                    Vec::new()
-                } else {
-                    open.dir.split(|b| *b == b'/').map(<[u8]>::to_vec).collect()
-                };
-                let dir = match self.root().and_then(|r| {
-                    r.open_names(&names)
-                        .map_err(|e| anyhow::anyhow!("cannot open the folder: {e}"))
-                }) {
-                    Ok(dir) => dir,
-                    Err(e) => {
-                        notes.push(format!("file job {id}: {e}"));
-                        continue;
-                    }
-                };
-                match open.part.remove(&dir) {
-                    Ok(gone) => {
-                        journal.add(
-                            id,
-                            json!({"dropped": {"part": hex::encode(&open.part.name), "removed": gone}}),
-                            self.now(),
-                        )?;
-                        notes.push(format!(
-                            "file job {id}: {} part-file {}",
-                            if gone {
-                                "took away its"
-                            } else {
-                                "left another file at its"
-                            },
-                            String::from_utf8_lossy(&open.part.name)
-                        ));
-                    }
-                    Err(e) => notes.push(format!("file job {id}: part-file not taken away: {e}")),
-                }
-            }
-            // A copy asked to stop gets its one History line of what was copied, then stops.
-            if state == State::Stopping.word()
-                && action == super::Action::Copy.word()
-                && let Some(job) = super::load(conn, id)?
-                && serde_json::from_value::<super::plan::Plan>(job.body.clone()).is_ok()
-            {
-                // A file named just before the stop is counted with the rest (planning AV 1).
-                if let Err(e) = self.settle_named_copies(conn, &job) {
-                    notes.push(format!("file job {id}: a copy named at the stop: {e:#}"));
-                }
-                if let Err(e) = self.copy_index(conn, &job) {
-                    notes.push(format!(
-                        "file job {id}: the index did not learn of its copies: {e:#}"
-                    ));
-                }
-                let (seq, text) = self.copy_history(conn, &job, State::Stopped, STOPPED)?;
-                // The row says what the History line says (planning AV 1).
-                let (files, bytes, skipped) =
-                    super::copy_list::Replay::of(&journal.lines(id)).done_counts();
-                conn.execute(
-                    "UPDATE file_jobs SET state='stopped', finished=?2, message=?3, seq=?4,
-                            done_files=?5, done_bytes=?6, skipped=?7
-                      WHERE id=?1 AND state='stopping'",
-                    params![id, self.now(), text, seq, files, bytes, skipped],
-                )?;
-                continue;
-            }
-            // A move asked to stop: its one History line of what moved, then it stops.
-            if state == State::Stopping.word()
-                && action == super::Action::Move.word()
-                && let Some(job) = super::load(conn, id)?
-                && super::move_job::is_inside_one_place(&job)
-            {
-                let (seq, text) = self.move_history(conn, &job, State::Stopped, STOPPED)?;
-                conn.execute(
-                    "UPDATE file_jobs SET state='stopped', finished=?2, message=?3, seq=?4
-                      WHERE id=?1 AND state='stopping'",
-                    params![id, self.now(), text, seq],
-                )?;
-                continue;
-            }
-            // A delete on a drive asked to stop ends as a stop of it does while the program
-            // runs: what went is said and in History, its line written once (T8 part 6; before,
-            // it read "Nothing was moved." although things had gone to the drive's Safe Bin).
-            if state == State::Stopping.word()
-                && action == super::Action::Delete.word()
-                && let Some(job) = super::load(conn, id)?
-                && (!job.drive_from.is_empty() || !job.drive_to.is_empty())
-            {
-                self.finish_drive_job(conn, &job, State::Stopped, STOPPED)?;
-                continue;
-            }
-            // A delete asked to stop: its batch was finished off already (`Engine::recover`).
-            if state == State::Stopping.word()
-                && action == super::Action::Delete.word()
-                && let Some(job) = super::load(conn, id)?
-            {
-                let text = self.delete_job_words(conn, &job, State::Stopped, STOPPED)?;
-                conn.execute(
-                    "UPDATE file_jobs SET state='stopped', finished=?2, message=?3
-                      WHERE id=?1 AND state='stopping'",
-                    params![id, self.now(), text],
-                )?;
-                continue;
-            }
-            if state == State::Stopping.word() {
-                conn.execute(
-                    "UPDATE file_jobs SET state='stopped', finished=?2, message=?3
-                      WHERE id=?1 AND state='stopping'",
-                    params![id, self.now(), STOPPED],
-                )?;
-            }
+            let done = self.recover_job(conn, id, &state, &action, &mut notes);
+            self.job_waits(conn, id, done, &mut notes)?;
         }
         // An upload that was receiving: nothing waits for bytes that will not come (BL.2).
         notes.extend(self.upload_recover(conn)?);
@@ -226,6 +112,242 @@ impl Engine {
             }
         }
         Ok(notes)
+    }
+
+    /// What `recover_files` does for one job.
+    fn recover_job(
+        &self,
+        conn: &Connection,
+        id: i64,
+        state: &str,
+        action: &str,
+        notes: &mut Vec<String>,
+    ) -> Result<()> {
+        let journal = self.files_journal();
+        for open in open_parts(&journal.lines(id)) {
+            let place = Place::parse(&open.place);
+            if place != Some(Place::Archive) {
+                notes.push(format!(
+                    "file job {id}: a part-file on {} waits until it can be opened",
+                    open.place
+                ));
+                continue;
+            }
+            let names: Vec<Vec<u8>> = if open.dir.is_empty() {
+                Vec::new()
+            } else {
+                open.dir.split(|b| *b == b'/').map(<[u8]>::to_vec).collect()
+            };
+            let dir = match self.root().and_then(|r| {
+                r.open_names(&names)
+                    .map_err(|e| anyhow::anyhow!("cannot open the folder: {e}"))
+            }) {
+                Ok(dir) => dir,
+                Err(e) => {
+                    notes.push(format!("file job {id}: {e}"));
+                    continue;
+                }
+            };
+            match open.part.remove(&dir) {
+                Ok(gone) => {
+                    journal.add(
+                        id,
+                        json!({"dropped": {"part": hex::encode(&open.part.name), "removed": gone}}),
+                        self.now(),
+                    )?;
+                    notes.push(format!(
+                        "file job {id}: {} part-file {}",
+                        if gone {
+                            "took away its"
+                        } else {
+                            "left another file at its"
+                        },
+                        String::from_utf8_lossy(&open.part.name)
+                    ));
+                }
+                Err(e) => notes.push(format!("file job {id}: part-file not taken away: {e}")),
+            }
+        }
+        // What it moved is told from its batch: it waits until that one is finished. One asked to
+        // stop ends below, and its words name the batch.
+        if state != State::Stopping.word()
+            && let Some(job) = super::load(conn, id)?
+            && let Some(batch) = job.result["batch"].as_str()
+            && self.batch_is_open(conn, batch)?
+        {
+            return Err(BatchWaits(batch.to_string()).into());
+        }
+        // A copy asked to stop gets its one History line of what was copied, then stops.
+        if state == State::Stopping.word()
+            && action == super::Action::Copy.word()
+            && let Some(job) = super::load(conn, id)?
+            && serde_json::from_value::<super::plan::Plan>(job.body.clone()).is_ok()
+        {
+            // A file named just before the stop is counted with the rest (planning AV 1).
+            if let Err(e) = self.settle_named_copies(conn, &job) {
+                notes.push(format!("file job {id}: a copy named at the stop: {e:#}"));
+            }
+            if let Err(e) = self.copy_index(conn, &job) {
+                notes.push(format!(
+                    "file job {id}: the index did not learn of its copies: {e:#}"
+                ));
+            }
+            let (seq, text) = self.copy_history(conn, &job, State::Stopped, STOPPED)?;
+            // The row says what the History line says (planning AV 1).
+            let (files, bytes, skipped) =
+                super::copy_list::Replay::of(&journal.lines(id)).done_counts();
+            conn.execute(
+                "UPDATE file_jobs SET state='stopped', finished=?2, message=?3, seq=?4,
+                        done_files=?5, done_bytes=?6, skipped=?7
+                  WHERE id=?1 AND state='stopping'",
+                params![id, self.now(), text, seq, files, bytes, skipped],
+            )?;
+            return Ok(());
+        }
+        // A move asked to stop: its one History line of what moved, then it stops.
+        if state == State::Stopping.word()
+            && action == super::Action::Move.word()
+            && let Some(job) = super::load(conn, id)?
+            && super::move_job::is_inside_one_place(&job)
+        {
+            let (seq, text) = self.move_history(conn, &job, State::Stopped, STOPPED)?;
+            conn.execute(
+                "UPDATE file_jobs SET state='stopped', finished=?2, message=?3, seq=?4
+                  WHERE id=?1 AND state='stopping'",
+                params![id, self.now(), text, seq],
+            )?;
+            return Ok(());
+        }
+        // A move between a drive and the Archive asked to stop: the same.
+        if state == State::Stopping.word()
+            && let Some(job) = super::load(conn, id)?
+            && super::move_across::is_across(&job)
+        {
+            return self.finish_files_job_pub(conn, &job, State::Stopped, STOPPED);
+        }
+        // A delete on a drive asked to stop ends as a stop of it does while the program
+        // runs: what went is said and in History, its line written once (T8 part 6; before,
+        // it read "Nothing was moved." although things had gone to the drive's Safe Bin).
+        if state == State::Stopping.word()
+            && action == super::Action::Delete.word()
+            && let Some(job) = super::load(conn, id)?
+            && (!job.drive_from.is_empty() || !job.drive_to.is_empty())
+        {
+            self.finish_drive_job(conn, &job, State::Stopped, STOPPED)?;
+            return Ok(());
+        }
+        // A delete asked to stop: its batch was finished off already (`Engine::recover`).
+        if state == State::Stopping.word()
+            && action == super::Action::Delete.word()
+            && let Some(job) = super::load(conn, id)?
+        {
+            let text = self.delete_job_words(conn, &job, State::Stopped, STOPPED)?;
+            conn.execute(
+                "UPDATE file_jobs SET state='stopped', finished=?2, message=?3
+                  WHERE id=?1 AND state='stopping'",
+                params![id, self.now(), text],
+            )?;
+            return Ok(());
+        }
+        if state == State::Stopping.word() {
+            conn.execute(
+                "UPDATE file_jobs SET state='stopped', finished=?2, message=?3
+                  WHERE id=?1 AND state='stopping'",
+                params![id, self.now(), STOPPED],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Whether the start could not finish what this job had begun (`job_waits`).
+    pub fn job_is_waiting(&self, id: i64) -> bool {
+        let wait = self.jobs_wait.lock().unwrap_or_else(|e| e.into_inner());
+        wait.contains_key(&id)
+    }
+
+    fn is_batch_done(&self, batch: &str) -> bool {
+        let done = self.batches_done.lock().unwrap_or_else(|e| e.into_inner());
+        done.contains(batch)
+    }
+
+    /// Whether a batch of the Archive's Safe Bin was neither gone through to its end since the
+    /// start, nor has the History line of its run.
+    pub(super) fn batch_is_open(&self, conn: &Connection, batch: &str) -> Result<bool> {
+        Ok(crate::safe::recover::waiting(conn)?.contains_key(batch)
+            || !(self.is_batch_done(batch) || super::delete_job::moved_line(conn, batch).is_some()))
+    }
+
+    /// Whether some job waited for a batch that was gone through since (the worker's idle tick
+    /// asks before it opens the index).
+    pub fn any_job_freed(&self) -> bool {
+        let wait = self.jobs_wait.lock().unwrap_or_else(|e| e.into_inner());
+        wait.values().flatten().any(|b| self.is_batch_done(b))
+    }
+
+    /// The jobs that waited only for their batch, which was gone through since the start: the
+    /// worker goes on with them now.
+    pub fn jobs_freed(&self, conn: &Connection) -> Result<Vec<i64>> {
+        let due: Vec<(i64, String)> = {
+            let wait = self.jobs_wait.lock().unwrap_or_else(|e| e.into_inner());
+            wait.iter()
+                .filter_map(|(id, batch)| Some((*id, batch.clone()?)))
+                .filter(|(_, batch)| self.is_batch_done(batch))
+                .collect()
+        };
+        let mut out = Vec::new();
+        for (id, batch) in due {
+            let Some(job) = super::load(conn, id)? else {
+                self.job_ended(conn, id)?;
+                continue;
+            };
+            let mut notes = Vec::new();
+            let (state, action) = (job.state.word(), job.action.word());
+            let done = self.recover_job(conn, id, state, action, &mut notes);
+            if done.is_ok() {
+                self.job_ended(conn, id)?;
+                out.push(id);
+            } else {
+                // The batch waits again: the next round that gets through it asks again.
+                let mut all = self.batches_done.lock().unwrap_or_else(|e| e.into_inner());
+                all.remove(&batch);
+            }
+            self.job_waits(conn, id, done, &mut notes)?;
+            for note in notes {
+                tracing::warn!(note = %note, "a file job that waited");
+            }
+        }
+        Ok(out)
+    }
+
+    /// A job does not wait any more.
+    pub(super) fn job_ended(&self, conn: &Connection, id: i64) -> Result<()> {
+        crate::safe::recover::note_waits(conn, &format!("job {id}"), None)?;
+        let mut wait = self.jobs_wait.lock().unwrap_or_else(|e| e.into_inner());
+        wait.remove(&id);
+        Ok(())
+    }
+
+    /// One job that cannot be finished at the start never stops the others, or the program: it
+    /// is said, and stays as it is for the next start. The worker does not go on with it.
+    pub(crate) fn job_waits(
+        &self,
+        conn: &Connection,
+        id: i64,
+        done: Result<()>,
+        notes: &mut Vec<String>,
+    ) -> Result<()> {
+        let Err(e) = done else { return Ok(()) };
+        let mut wait = self.jobs_wait.lock().unwrap_or_else(|e| e.into_inner());
+        let batch = e.downcast_ref::<BatchWaits>().map(|b| b.0.clone());
+        let when = match batch {
+            Some(_) => "It goes on once that is done, or you can stop it",
+            None => "It is left as it is, and tried again at the next start of TidyDrive",
+        };
+        wait.insert(id, batch);
+        let words = format!("File job {id} cannot be finished now: {e:#}. {when}.");
+        crate::safe::recover::note_waits(conn, &format!("job {id}"), Some(&words))?;
+        notes.push(words);
+        Ok(())
     }
 
     /// An instant action (or an Undo) cut by a stop of the program part-way: what its journal
@@ -304,133 +426,160 @@ impl Engine {
             .collect::<Result<_, _>>()?;
         let mut notes = Vec::new();
         let mut history: Option<Vec<crate::safe::history::Line>> = None;
-        for (id, who, body, started) in rows {
-            let Ok(plan) = serde_json::from_str::<super::plan::Plan>(&body) else {
-                continue;
-            };
-            if !plan.instant {
-                continue;
-            }
-            let who_name = serde_json::from_str::<crate::safe::copy::WhoSaved>(&who)
-                .map(|w| w.name)
-                .unwrap_or_else(|_| self.owner().to_string());
-            // Its journal, without lines older than this action (another action's of the same
-            // number, before the index was made again).
-            let lines: Vec<Value> = self
-                .files_journal()
-                .lines(id)
-                .into_iter()
-                .filter(|l| l["at"].as_i64().unwrap_or(0) >= started)
-                .collect();
-            // Its History line was written (it names this row), or the journal says it ended:
-            // only the row's end was cut. Never a second line for one action. The History
-            // file is the record (the index copy of a line can be missing), read once.
-            if history.is_none() {
-                history = Some(self.history.read_all()?.0);
-            }
-            // Its line, and never an older one of the same number (a line written before this
-            // action began is another action's, 3c must-fix).
-            let written = history.iter().flatten().find(|l| {
-                l.detail
-                    .get(super::instant::ACTION_ID)
-                    .and_then(Value::as_i64)
-                    == Some(id)
-                    && l.at >= started
-            });
-            if written.is_some() || lines.iter().any(|l| l.get("ended").is_some()) {
-                // A line of part of the action ends the row failed, with its words (safety
-                // NIT 4).
-                let part_way = written.is_some_and(|l| {
-                    l.detail.get("partly") == Some(&Value::Bool(true))
-                        || l.detail.get("whole") == Some(&Value::Bool(false))
-                });
-                conn.execute(
-                    "UPDATE file_jobs SET state=?4, finished=?2, seq=coalesce(seq,?3),
-                       message=CASE WHEN ?4='failed' THEN ?5 ELSE message END
-                      WHERE id=?1 AND state='running'",
-                    params![
-                        id,
-                        self.now(),
-                        written.map(|l| l.seq),
-                        if part_way { "failed" } else { "done" },
-                        written.map(|l| l.text.clone()).unwrap_or_default()
-                    ],
-                )?;
-                continue;
-            }
-            let root = self.root()?;
-            // An action on a drive (T8): its steps are `doing_at` / `did_at`, its paths the
-            // drive's. Nothing of the Archive follows them; a step begun and not written as
-            // done is not looked for (the drive may be away), so it is not counted.
-            let drive = plan.things.iter().chain(plan.to.iter()).find_map(|t| {
-                match crate::places::Place::parse(&t.place) {
-                    Some(p @ crate::places::Place::Drive(_)) => Some(p),
-                    _ => None,
-                }
-            });
-            let (doing_key, did_key) = super::instant::step_keys(drive.is_some());
-            let mut done = Vec::new();
-            let mut doing: Option<Value> = None;
-            for line in &lines {
-                if let Some(step) = line.get(doing_key) {
-                    doing = Some(step.clone());
-                }
-                if let Some(d) = line.get(did_key).and_then(done_of) {
-                    done.push(d);
-                    doing = None;
-                }
-            }
-            if drive.is_none()
-                && let Some(step) = &doing
-                && let Some(d) = made_meanwhile(&root, step)
-            {
-                done.push(d);
-            }
-            if done.is_empty() {
-                // On a drive a step begun may have been done: the words do not say it was not.
-                let words = if drive.is_some() && doing.is_some() {
-                    "The program stopped in the middle of a change on the drive. Look at the drive to see whether it was made."
-                } else {
-                    "The program stopped before anything was changed."
-                };
-                conn.execute(
-                    "UPDATE file_jobs SET state='failed', finished=?2, message=?3
-                      WHERE id=?1 AND state='running'",
-                    params![id, self.now(), words],
-                )?;
-                continue;
-            }
-            // The records kept by path follow each rename and move that was done, as the run
-            // would have done next (design review 3a round 2, R2-1): the index row keeps its id,
-            // marks, labels and Safe Bin records name the new place. Safe to repeat for a step
-            // whose records had followed already: nothing is kept at the old path any more.
-            for d in &done {
-                let Some(from) = &d.from else { continue };
-                if let Some(place) = &drive {
-                    if let Err(e) = self.follows_in(conn, place, from, &d.to, None, None) {
-                        notes.push(format!("file action {id}: {e:#}"));
-                    }
-                    continue;
-                }
-                // Nothing says a file was not changed around the stop, so its row keeps no
-                // fingerprint (ruling CK, A2); the next scan reads it.
-                if let Err(e) = self.follows(conn, from, &d.to, None, None) {
-                    notes.push(format!(
-                        "file action {id}: the records of a rename could not follow: {e:#}"
-                    ));
-                }
-            }
-            let (text, said) =
-                super::lines::part_way(&plan, &who_name, &done, "the program stopped");
-            self.end_instant(conn, id, &plan, &who_name, &text, &said, &done, false)?;
-            notes.push(format!(
-                "file action {id}: {} things done before the stop are in History",
-                done.len()
-            ));
+        for row in rows {
+            let id = row.0;
+            let done = self.recover_instant_one(conn, row, &mut history, &mut notes);
+            self.job_waits(conn, id, done, &mut notes)?;
         }
         Ok(notes)
     }
+
+    fn recover_instant_one(
+        &self,
+        conn: &Connection,
+        (id, who, body, started): (i64, String, String, i64),
+        history: &mut Option<Vec<crate::safe::history::Line>>,
+        notes: &mut Vec<String>,
+    ) -> Result<()> {
+        let Ok(plan) = serde_json::from_str::<super::plan::Plan>(&body) else {
+            return Ok(());
+        };
+        if !plan.instant {
+            return Ok(());
+        }
+        let who_name = serde_json::from_str::<crate::safe::copy::WhoSaved>(&who)
+            .map(|w| w.name)
+            .unwrap_or_else(|_| self.owner().to_string());
+        // Its journal, without lines older than this action (another action's of the same
+        // number, before the index was made again).
+        let lines: Vec<Value> = self
+            .files_journal()
+            .lines(id)
+            .into_iter()
+            .filter(|l| l["at"].as_i64().unwrap_or(0) >= started)
+            .collect();
+        // Its History line was written (it names this row), or the journal says it ended:
+        // only the row's end was cut. Never a second line for one action. The History
+        // file is the record (the index copy of a line can be missing), read once.
+        if history.is_none() {
+            *history = Some(self.history.read_all()?.0);
+        }
+        // Its line, and never an older one of the same number (a line written before this
+        // action began is another action's, 3c must-fix).
+        let written = history.iter().flatten().find(|l| {
+            l.detail
+                .get(super::instant::ACTION_ID)
+                .and_then(Value::as_i64)
+                == Some(id)
+                && l.at >= started
+        });
+        if written.is_some() || lines.iter().any(|l| l.get("ended").is_some()) {
+            // A line of part of the action ends the row failed, with its words (safety
+            // NIT 4).
+            let part_way = written.is_some_and(|l| {
+                l.detail.get("partly") == Some(&Value::Bool(true))
+                    || l.detail.get("whole") == Some(&Value::Bool(false))
+            });
+            conn.execute(
+                "UPDATE file_jobs SET state=?4, finished=?2, seq=coalesce(seq,?3),
+                   message=CASE WHEN ?4='failed' THEN ?5 ELSE message END
+                  WHERE id=?1 AND state='running'",
+                params![
+                    id,
+                    self.now(),
+                    written.map(|l| l.seq),
+                    if part_way { "failed" } else { "done" },
+                    written.map(|l| l.text.clone()).unwrap_or_default()
+                ],
+            )?;
+            return Ok(());
+        }
+        let root = self.root()?;
+        // An action on a drive (T8): its steps are `doing_at` / `did_at`, its paths the
+        // drive's. Nothing of the Archive follows them; a step begun and not written as
+        // done is not looked for (the drive may be away), so it is not counted.
+        let drive =
+            plan.things.iter().chain(plan.to.iter()).find_map(
+                |t| match crate::places::Place::parse(&t.place) {
+                    Some(p @ crate::places::Place::Drive(_)) => Some(p),
+                    _ => None,
+                },
+            );
+        let (doing_key, did_key) = super::instant::step_keys(drive.is_some());
+        let mut done = Vec::new();
+        let mut doing: Option<Value> = None;
+        for line in &lines {
+            if let Some(step) = line.get(doing_key) {
+                doing = Some(step.clone());
+            }
+            if let Some(d) = line.get(did_key).and_then(done_of) {
+                done.push(d);
+                doing = None;
+            }
+        }
+        if drive.is_none()
+            && let Some(step) = &doing
+            && let Some(d) = made_meanwhile(&root, step)
+        {
+            done.push(d);
+        }
+        if done.is_empty() {
+            // On a drive a step begun may have been done: the words do not say it was not.
+            let words = if drive.is_some() && doing.is_some() {
+                "The program stopped in the middle of a change on the drive. Look at the drive to see whether it was made."
+            } else {
+                "The program stopped before anything was changed."
+            };
+            conn.execute(
+                "UPDATE file_jobs SET state='failed', finished=?2, message=?3
+                  WHERE id=?1 AND state='running'",
+                params![id, self.now(), words],
+            )?;
+            return Ok(());
+        }
+        // The records kept by path follow each rename and move that was done, as the run
+        // would have done next (design review 3a round 2, R2-1): the index row keeps its id,
+        // marks, labels and Safe Bin records name the new place. Safe to repeat for a step
+        // whose records had followed already: nothing is kept at the old path any more.
+        for d in &done {
+            let Some(from) = &d.from else { continue };
+            if let Some(place) = &drive {
+                if let Err(e) = self.follows_in(conn, place, from, &d.to, None, None) {
+                    notes.push(format!("file action {id}: {e:#}"));
+                }
+                continue;
+            }
+            // Nothing says a file was not changed around the stop, so its row keeps no
+            // fingerprint (ruling CK, A2); the next scan reads it.
+            if let Err(e) = self.follows(conn, from, &d.to, None, None) {
+                notes.push(format!(
+                    "file action {id}: the records of a rename could not follow: {e:#}"
+                ));
+            }
+        }
+        let (text, said) = super::lines::part_way(&plan, &who_name, &done, "the program stopped");
+        self.end_instant(conn, id, &plan, &who_name, &text, &said, &done, false)?;
+        notes.push(format!(
+            "file action {id}: {} things done before the stop are in History",
+            done.len()
+        ));
+        Ok(())
+    }
 }
+
+/// The batch of a job was not gone through since the program started.
+#[derive(Debug)]
+struct BatchWaits(String);
+impl std::fmt::Display for BatchWaits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "its batch {} of the Safe Bin is not finished yet",
+            self.0
+        )
+    }
+}
+impl std::error::Error for BatchWaits {}
 
 /// A `did` line back into what was done.
 fn done_of(v: &Value) -> Option<super::instant::Done> {
@@ -636,21 +785,27 @@ pub fn sweep_drive_parts(
     let Ok(conn) = crate::db::open(&config.db_path()) else {
         return 0;
     };
+    // Jobs of a version before knew the drive by its number alone; the size, device and inode
+    // asked below still have to be those of the part-file.
+    let number = crate::drives::number_in(key).unwrap_or(key);
     let ids: Vec<(i64, bool)> = match conn
         .prepare(
             "SELECT id, state IN ('receiving','running','stopping','waiting') FROM file_jobs
-              WHERE ?1<>'' AND (drive_from=?1 OR drive_to=?1)
+              WHERE ?1<>'' AND (drive_from IN (?1,?2) OR drive_to IN (?1,?2))
                AND action IN ('copy','move','upload') ORDER BY id",
         )
         .and_then(|mut s| {
-            s.query_map([key], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)))?
-                .collect::<Result<Vec<(i64, bool)>, _>>()
+            s.query_map([key, number], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?))
+            })?
+            .collect::<Result<Vec<(i64, bool)>, _>>()
         }) {
         Ok(ids) => ids,
         Err(_) => return 0,
     };
     let journal = crate::safe::journal::Journal::jobs(&config.data_dir);
     let place = Place::Drive(key.to_string()).word();
+    let place_before = Place::Drive(number.to_string()).word();
     let by_inode = !matches!(
         fs,
         crate::places::FsKind::Windows(crate::places::WinFs::Vfat | crate::places::WinFs::Exfat)
@@ -679,7 +834,9 @@ pub fn sweep_drive_parts(
             })
             .collect();
         for open in open_parts(&lines) {
-            if open.place != place || live.contains(&hex::encode(&open.part.name)) {
+            if (open.place != place && open.place != place_before)
+                || live.contains(&hex::encode(&open.part.name))
+            {
                 continue;
             }
             let Some(&most) = sizes.get(&hex::encode(&open.part.name)) else {

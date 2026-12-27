@@ -88,6 +88,7 @@ pub fn run(config: &Config, config_path: &Path) -> Result<u32> {
             },
         );
         leftover_parts(config, &conn, &mut r);
+        bin_waits(&conn, &mut r);
         // Reads on Windows shares left behind after their time limit (file 12 P 3): the
         // running program writes the count; they hold nothing, and end when the computer
         // answers again or TidyDrive restarts.
@@ -261,6 +262,136 @@ fn leftover_parts(config: &Config, conn: &rusqlite::Connection, r: &mut Report) 
     ));
 }
 
+/// The words of the command that takes restore points, as far as they can be looked at without
+/// running it: the program and the files it names are here. The helper may be a file here, or run
+/// on another computer through ssh, when the command ends in that computer's address. No address
+/// is said. Err: what is wrong.
+fn helper_command(words: &[String]) -> Result<String, String> {
+    use std::path::Path;
+    let program = words.first().map(String::as_str).unwrap_or("");
+    if !can_be_run(program) {
+        // Never a whole command line in one word, which may hold the address.
+        let plain = Path::new(program).is_absolute() && !program.contains([' ', '@']);
+        return Err(format!(
+            "the snapshot helper's program{} is not here, or cannot be run",
+            if plain {
+                format!(", {program},")
+            } else {
+                String::new()
+            }
+        ));
+    }
+    if Path::new(program).file_name().is_none_or(|n| n != "ssh") {
+        let helper = Path::new(words.last().map(String::as_str).unwrap_or(""));
+        return if helper.is_absolute() && helper.exists() {
+            Ok(format!("the snapshot helper is {}", helper.display()))
+        } else {
+            Err(
+                if helper.is_absolute() && !helper.to_string_lossy().contains([' ', '@']) {
+                    format!("the snapshot helper {} is not here", helper.display())
+                } else {
+                    "the snapshot helper's command does not end in a file that is here".into()
+                },
+            )
+        };
+    }
+    // ssh's options that take a value, in the same word or the next one.
+    const WITH_VALUE: &str = "BbcDEeFIiJLlmOoPpQRSWw";
+    let mut files: Vec<String> = Vec::new();
+    let mut server = None;
+    let mut rest = words[1..].iter();
+    while let Some(word) = rest.next() {
+        let Some(flags) = word.strip_prefix('-') else {
+            server = Some(word.as_str());
+            break;
+        };
+        let Some(at) = flags.find(|c| WITH_VALUE.contains(c)) else {
+            continue;
+        };
+        let value = match &flags[at + 1..] {
+            "" => rest.next().cloned().unwrap_or_default(),
+            joined => joined.to_string(),
+        };
+        match &flags[at..at + 1] {
+            "i" | "F" => files.push(value),
+            "o" => {
+                let (name, file) = value.split_once(['=', ' ']).unwrap_or((&value, ""));
+                if ["identityfile", "userknownhostsfile"]
+                    .contains(&name.trim().to_ascii_lowercase().as_str())
+                {
+                    files.push(file.trim().to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    if server.is_none_or(|s| s.is_empty() || s.contains('/')) {
+        return Err("the snapshot helper goes through ssh, but its command names no server".into());
+    }
+    // A file this user may not look for is not said to be gone.
+    if let Some(gone) = files
+        .iter()
+        .find(|f| Path::new(f).is_absolute() && matches!(Path::new(f).try_exists(), Ok(false)))
+    {
+        return Err(format!(
+            "the snapshot helper goes through ssh, but its file {gone} is not here"
+        ));
+    }
+    Ok("the snapshot helper runs on another computer through ssh, and the files its command names are here".into())
+}
+
+/// Whether a program of this name can be started here: by its path, or found on PATH.
+fn can_be_run(program: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let runs = |p: &std::path::Path| {
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    if program.contains('/') {
+        return runs(std::path::Path::new(program));
+    }
+    !program.is_empty()
+        && std::env::var_os("PATH")
+            .is_some_and(|all| std::env::split_paths(&all).any(|dir| runs(&dir.join(program))))
+}
+
+/// What of the Safe Bin could not be finished: whole batches and jobs, and items that cannot be
+/// removed. Everything else goes on.
+fn bin_waits(conn: &rusqlite::Connection, r: &mut Report) {
+    use crate::safe::manifest::{CANNOT_GO, REST_STAYS};
+    let looked = (|| -> Result<(Vec<String>, i64, Option<String>)> {
+        let waits = crate::safe::recover::waiting(conn)?.into_values().collect();
+        let (items, first) = conn.query_row(
+            "SELECT count(*),min(CAST(path AS TEXT)||': '||coalesce(held,'its removal is not finished')) FROM bin_items
+              WHERE state='purging' OR (state='in_bin' AND (substr(held,1,length(?1))=?1 OR substr(held,1,length(?2))=?2))",
+            [CANNOT_GO, REST_STAYS],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok((waits, items, first))
+    })();
+    match looked {
+        Ok((waits, items, first)) => {
+            for words in &waits {
+                r.line(false, words);
+            }
+            if let Some(first) = first {
+                r.line(
+                    false,
+                    &format!(
+                        "{} in the Safe Bin cannot be removed now, and the rest goes on. {first}",
+                        crate::safe::count(items, "item", "items")
+                    ),
+                );
+            } else if waits.is_empty() {
+                r.line(true, "nothing in the Safe Bin waits to be finished");
+            }
+        }
+        Err(e) => r.line(
+            false,
+            &format!("what waits in the Safe Bin cannot be read: {e}"),
+        ),
+    }
+}
+
 /// The Safe Bin: whether anything can be moved, and why not.
 fn safety(config: &Config, r: &mut Report) {
     let s = &config.safety;
@@ -274,12 +405,15 @@ fn safety(config: &Config, r: &mut Report) {
     } else if s.snapshot_helper.is_empty() {
         r.note("no snapshot helper is set up (safety.snapshot_helper): every clean-up is refused until there is one");
     } else {
-        let helper =
-            std::path::Path::new(s.snapshot_helper.last().map(String::as_str).unwrap_or(""));
-        r.line(
-            helper.is_absolute() && helper.exists(),
-            &format!("the snapshot helper is {}", helper.display()),
-        );
+        match helper_command(&s.snapshot_helper) {
+            Ok(text) => r.line(
+                true,
+                &format!(
+                    "{text}. Whether it answers and restore points can be taken was not checked"
+                ),
+            ),
+            Err(text) => r.line(false, &text),
+        }
     }
     let history = config.data_dir.join(crate::safe::history::FILE);
     if history.exists() {

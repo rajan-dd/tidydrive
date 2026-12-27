@@ -2,15 +2,63 @@
 //! manifests, and the index copy of the Safe Bin is made again from them.
 
 use super::back::{BatchDir, all_batches, batch_problems, purge_date};
-use super::disk::{self, Folder};
+use super::disk::Folder;
 use super::manifest::{self, ItemState, Line, State};
 use super::spot::{Place, Spot};
 use super::verify::{self, Look};
-use super::{Engine, Lock, count, lossy, mirror, size_words};
+use super::{Engine, Lock, Who, count, lossy, mirror, size_words};
 use anyhow::{Result, anyhow};
 use rusqlite::Connection;
 use rustix::io::Errno;
 use serde_json::json;
+use std::collections::BTreeMap;
+
+/// Said when a folder's removal was stopped and what is left of it cannot be read.
+pub(super) const NOT_CHECKED: &str =
+    "its removal was stopped, so a part of it may be gone, and it cannot be checked now";
+/// Why an item is held that is not what was moved there.
+pub(super) const CHANGED: &str = "it changed while in the Safe Bin";
+/// Before the reason why the rest of a folder stays, for the owner to look at.
+pub(super) const PART_GONE: &str = "a part of it may be gone: its removal was stopped, and now ";
+
+/// The setting that names what could not be finished, for the Safe Bin page and the doctor: a
+/// batch, a file job ("job <id>") or the whole Safe Bin (""), and the words.
+const WAITS: &str = "bin_waits";
+
+/// What could not be finished and is tried again later (`Engine::waits`).
+pub fn waiting(conn: &Connection) -> Result<BTreeMap<String, String>> {
+    Ok(crate::db::setting(conn, WAITS)?
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default())
+}
+
+/// Writes down that `what` waits, with the words, or (None) that it does not wait any more. One
+/// statement: the round and the start write here at the same time, and neither loses the
+/// other's.
+pub(super) fn note_waits(conn: &Connection, what: &str, words: Option<&str>) -> Result<()> {
+    if waiting(conn)?.get(what).map(String::as_str) == words {
+        return Ok(());
+    }
+    // A key with null is taken out by json_patch.
+    conn.execute(
+        "INSERT INTO settings(key,value) VALUES(?1,json_patch('{}',json_object(?2,?3)))
+         ON CONFLICT(key) DO UPDATE SET
+           value=json_patch(CASE WHEN json_valid(value) THEN value ELSE '{}' END,json_object(?2,?3))",
+        rusqlite::params![WAITS, what, words],
+    )?;
+    Ok(())
+}
+
+/// Before all of them are gone through again: takes out what waits of the file jobs and merges
+/// (`jobs`), or of the Safe Bin and its batches.
+pub(super) fn forget_waits(conn: &Connection, jobs: bool) -> Result<()> {
+    for what in waiting(conn)?.into_keys() {
+        if (what.starts_with("job ") || what.starts_with("merge ")) == jobs {
+            note_waits(conn, &what, None)?;
+        }
+    }
+    Ok(())
+}
 
 /// Whether a put back in this batch was begun and is not settled.
 pub(super) fn putting_back(bd: &BatchDir) -> bool {
@@ -57,14 +105,111 @@ impl Engine {
             if !putting_back(&bd) {
                 continue;
             }
-            for line in self.finish_batch(root, &mut bd, conn)? {
-                tracing::warn!(batch = bd.batch.id, "{line}");
-            }
+            let mut done = self.finish_batch(root, &mut bd, conn).map(|said| {
+                for line in said {
+                    tracing::warn!(batch = bd.batch.id, "{line}");
+                }
+            });
+            let doubted = match done {
+                Err(_) => self.puts_in_doubt(root, &bd, conn),
+                Ok(()) => Ok(()),
+            };
             if let Some(conn) = conn {
-                mirror::write(conn, &bd.batch)?;
+                done = done.and(mirror::write(conn, &bd.batch));
             }
+            self.batch_waits(conn, &mut bd, done);
+            // Nobody can say what stands there: nothing goes now because of a kept copy.
+            doubted?;
         }
         Ok(())
+    }
+
+    /// The put backs of a batch that could not be finished: what stands at their places may not
+    /// be saved on the disk, so it is no kept copy that lets another thing go.
+    /// Err when such a place cannot be read now, so that it could not be doubted.
+    fn puts_in_doubt(&self, root: &Folder, bd: &BatchDir, conn: Option<&Connection>) -> Result<()> {
+        let mut out = Ok(());
+        use super::unsaved;
+        let open = bd.batch.items.values();
+        for s in open.filter(|s| s.state == State::PuttingBack) {
+            let to = s.put_back_to.as_ref().and_then(|t| hex::decode(t).ok());
+            for to in s.putting_to.iter().chain(&to) {
+                let f = match verify::find(root, to) {
+                    Ok(f) => f,
+                    // Not there, or a place that no path can lead to any more.
+                    Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::INVAL) => continue,
+                    Err(e) => {
+                        out = Err(anyhow!(
+                            "{} was being put back and cannot be read now ({e})",
+                            lossy(to)
+                        ));
+                        continue;
+                    }
+                };
+                let known = conn.is_some_and(|c| {
+                    unsaved::is(c, &Place::Archive, &f.parent, to, &f.stat).unwrap_or(false)
+                });
+                if !known {
+                    unsaved::note_later(&Place::Archive, &f.parent, to, &f.stat);
+                }
+            }
+        }
+        out
+    }
+
+    /// As `waits` for one batch that was gone through. One that waited since before has its index
+    /// copy settled and written again first: only then it does not wait any more.
+    pub(super) fn batch_waits(
+        &self,
+        conn: Option<&Connection>,
+        bd: &mut BatchDir,
+        mut done: Result<()>,
+    ) {
+        if let Some(conn) = conn
+            && done.is_ok()
+        {
+            done = waiting(conn).and_then(|all| match all.contains_key(&bd.batch.id) {
+                true => self.settle_records(conn, bd),
+                false => Ok(()),
+            });
+        }
+        self.waits(conn, &bd.batch.id, done.as_ref().err());
+        if done.is_ok() {
+            self.batch_done(&bd.batch.id);
+        }
+    }
+
+    /// One batch was gone through to its end: what waits for that may go on.
+    fn batch_done(&self, batch: &str) {
+        let mut all = self.batches_done.lock().unwrap_or_else(|e| e.into_inner());
+        all.insert(batch.to_string());
+    }
+
+    /// Something of the Safe Bin could not be finished (`e`), or was (None): said in the log, on
+    /// the Safe Bin page and by the doctor. `what`: a batch, or "" for the whole Safe Bin. Its
+    /// things stay where they are, and it is tried again later. Gives the words.
+    pub(super) fn waits(
+        &self,
+        conn: Option<&Connection>,
+        what: &str,
+        e: Option<&anyhow::Error>,
+    ) -> Option<String> {
+        let words = e.map(|e| {
+            let name = match what {
+                "" => "The Safe Bin".to_string(),
+                id => format!("Batch {id} of the Safe Bin"),
+            };
+            format!("{name} cannot be finished now: {e:#}. Its things stay where they are, and it is tried again later.")
+        });
+        if let Some(words) = &words {
+            tracing::error!(batch = what, "{words}");
+        }
+        if let Some(conn) = conn
+            && let Err(e) = note_waits(conn, what, words.as_deref())
+        {
+            tracing::error!(batch = what, problem = %format!("{e:#}"), "it was not written down that a batch waits");
+        }
+        words
     }
 
     /// Finishes or undoes what a stop left half done in one batch, from what is on the disk.
@@ -290,6 +435,13 @@ impl Engine {
                         let doubtful = Some(st.ino) != s.bin_ino
                             || read.is_err()
                             || (!whole && !s.item.is_folder());
+                        if Some(st.ino) == s.bin_ino && read.is_err() {
+                            // That says nothing about what it holds: it is read again in a day.
+                            self.back_to_bin(bd, &s)?;
+                            let why = self.hold_stuck(bd, &s, false, NOT_CHECKED)?;
+                            said.push(format!("{shown} stays in the Safe Bin: {why}."));
+                            continue;
+                        }
                         if doubtful {
                             self.back_to_bin(bd, &s)?;
                             let why =
@@ -314,7 +466,11 @@ impl Engine {
                                 said.push(format!("{shown} stays in the Safe Bin: its removal was stopped, and now {why}. It is tried again later."));
                                 continue;
                             }
-                            let why = format!("its removal was stopped, and now {why}");
+                            let why = if whole {
+                                format!("its removal was stopped, and now {why}")
+                            } else {
+                                format!("{PART_GONE}{why}")
+                            };
                             bd.add(Line::Held {
                                 n,
                                 at: self.now(),
@@ -323,17 +479,42 @@ impl Engine {
                             said.push(format!("{shown} stays in the Safe Bin: {why}."));
                             continue;
                         }
+                        // What was added or changed since may be nowhere else.
+                        if !whole {
+                            let why = match self.is_part(root, &s, f, &key) {
+                                Ok(true) => None,
+                                Ok(false) => {
+                                    self.back_to_bin(bd, &s)?;
+                                    bd.add(Line::Held {
+                                        n,
+                                        at: self.now(),
+                                        why: CHANGED.into(),
+                                    })?;
+                                    Some(CHANGED.to_string())
+                                }
+                                Err(why) => {
+                                    self.back_to_bin(bd, &s)?;
+                                    Some(self.hold_stuck(bd, &s, false, &why)?)
+                                }
+                            };
+                            if let Some(why) = why {
+                                said.push(format!("{shown} stays in the Safe Bin: {why}."));
+                                continue;
+                            }
+                        }
+                        if let Err(why) = self.take_out(bd, f, n, &Who::System, !whole)? {
+                            said.push(format!(
+                                "{shown} stays in the Safe Bin: {why}. It is tried again in a day."
+                            ));
+                            continue;
+                        }
+                    } else {
+                        bd.add(Line::Purged {
+                            n,
+                            at: self.now(),
+                            by: "system".into(),
+                        })?;
                     }
-                    if let (Some(f), Some(_)) = (&items, in_bin) {
-                        disk::remove_all(f, &key)
-                            .map_err(|e| anyhow!("cannot finish removing an item: {e}"))?;
-                        f.sync().ok();
-                    }
-                    bd.add(Line::Purged {
-                        n,
-                        at: self.now(),
-                        by: "system".into(),
-                    })?;
                     said.push(format!("{shown} was being removed for good when the program stopped; that was finished."));
                 }
                 _ => {}
@@ -447,7 +628,15 @@ impl Engine {
                 "What may not be saved on the disk stays noted, it could not be looked at: {e:#}"
             ));
         }
-        said.extend(self.recover_locked(&lock)?);
+        let conn = self.healthy_db();
+        if let Some(conn) = &conn
+            && let Err(e) = forget_waits(conn, false)
+        {
+            said.push(format!("What waits could not be written down: {e:#}"));
+        }
+        let done = self.recover_locked(&lock);
+        self.waits(conn.as_ref(), "", done.as_ref().err());
+        said.extend(done?);
         Ok(said)
     }
 
@@ -459,8 +648,10 @@ impl Engine {
         if conn.is_none() {
             said.push("The index is damaged: nothing can be moved until it is made again. Put back still works.".to_string());
         }
-        let check = self.history.check_and_restore(conn.as_ref())?;
-        said.extend(check.problems.iter().cloned());
+        match self.history.check_and_restore(conn.as_ref()) {
+            Ok(check) => said.extend(check.problems),
+            Err(e) => said.push(format!("History could not be checked: {e:#}")),
+        }
         if let Some(conn) = &conn {
             conn.execute(
                 "UPDATE cleanup_plans SET state='stopped' WHERE state='running'",
@@ -470,13 +661,29 @@ impl Engine {
         let Spot { root, .. } = self.spot(&Place::Archive)?;
         let writable = !root.is_read_only().unwrap_or(true);
         if let Some(bin) = self.bin(&root, false)? {
-            said.extend(batch_problems(&bin));
+            for (id, words) in batch_problems(&bin) {
+                if let Some(conn) = &conn {
+                    note_waits(conn, &id, Some(&words))?;
+                }
+                said.push(words);
+            }
             let mut all = all_batches(&bin)?;
             // First what was being put back: it can be the kept copy of a removal that was cut.
             all.sort_by_key(|bd| !putting_back(bd));
             for mut bd in all {
+                // One batch that cannot be finished never stops the others, or the program.
+                let mut done = Ok(());
                 if writable {
-                    said.extend(self.finish_batch(&root, &mut bd, conn.as_ref())?);
+                    match self.finish_batch(&root, &mut bd, conn.as_ref()) {
+                        Ok(lines) => said.extend(lines),
+                        Err(e) => {
+                            // Each round and Delete now ask again (`settle_put_backs`).
+                            if let Err(e) = self.puts_in_doubt(&root, &bd, conn.as_ref()) {
+                                said.push(format!("{e:#}."));
+                            }
+                            done = Err(e);
+                        }
+                    }
                 }
                 if bd.batch.bad_lines > 0 {
                     said.push(format!(
@@ -486,10 +693,50 @@ impl Engine {
                     ));
                 }
                 if let Some(conn) = &conn {
-                    self.settle_records(conn, &mut bd)?;
+                    // The pages, and what counts the copies, still get the batch as it is.
+                    let kept = self
+                        .settle_records(conn, &mut bd)
+                        .or_else(|e| mirror::write(conn, &bd.batch).and(Err(e)));
+                    done = done.and(kept);
+                }
+                said.extend(self.waits(conn.as_ref(), &bd.batch.id, done.as_ref().err()));
+                if writable && done.is_ok() {
+                    self.batch_done(&bd.batch.id);
                 }
             }
         }
         Ok(said)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The round and the start write at the same time: neither loses what the other wrote.
+    #[test]
+    fn two_writers_keep_each_others_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        let conn = crate::db::create(&path).unwrap();
+        std::thread::scope(|s| {
+            for who in ["job", "batch"] {
+                let path = &path;
+                s.spawn(move || {
+                    let conn = crate::db::open(path).unwrap();
+                    for n in 0..300 {
+                        note_waits(&conn, &format!("{who} {n}"), Some("it \"waits\"")).unwrap();
+                    }
+                });
+            }
+        });
+        let all = waiting(&conn).unwrap();
+        assert_eq!(all.len(), 600);
+        assert_eq!(all["job 7"], "it \"waits\"");
+        note_waits(&conn, "", Some("all")).unwrap();
+        forget_waits(&conn, false).unwrap();
+        assert_eq!(waiting(&conn).unwrap().len(), 300, "the jobs stay");
+        forget_waits(&conn, true).unwrap();
+        assert!(waiting(&conn).unwrap().is_empty());
     }
 }

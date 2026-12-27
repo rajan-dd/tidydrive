@@ -285,6 +285,17 @@ pub fn may_keep(
     }
 }
 
+/// A drive's place as a version before this one wrote it, by the drive's number alone.
+fn word_before(place: &Place) -> String {
+    match place {
+        Place::Drive(key) => match crate::drives::number_in(key) {
+            Some(number) => Place::Drive(number.to_string()).word(),
+            None => place.word(),
+        },
+        _ => place.word(),
+    }
+}
+
 /// Whether what is seen as `st` at `path` of `place`, in the open folder `dir`, may not be on the
 /// disk. By its path too: a Windows format gives a file another number when it likes.
 pub fn is(conn: &Connection, place: &Place, dir: &Folder, path: &[u8], st: &Stat) -> Result<bool> {
@@ -292,7 +303,7 @@ pub fn is(conn: &Connection, place: &Place, dir: &Folder, path: &[u8], st: &Stat
     let folder = st.kind == Kind::Folder;
     let mounts: Vec<Option<i64>> = conn
         .prepare_cached(
-            "SELECT mount FROM unsaved WHERE place=?1 AND ((dev=?2 AND ino=?3) OR path=?4)
+            "SELECT mount FROM unsaved WHERE place IN (?1,?8) AND ((dev=?2 AND ino=?3) OR path=?4)
                 AND folder=?5 AND (folder OR (size=?6 AND mtime_ns=?7))",
         )?
         .query_map(
@@ -303,7 +314,8 @@ pub fn is(conn: &Connection, place: &Place, dir: &Folder, path: &[u8], st: &Stat
                 path,
                 folder,
                 st.size,
-                st.mtime_ns
+                st.mtime_ns,
+                word_before(place)
             ],
             |r| r.get(0),
         )?
@@ -327,8 +339,8 @@ pub fn on_the_way(
 ) -> Result<Option<Vec<u8>>> {
     settle(conn)?;
     let any: bool = conn
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM unsaved WHERE folder AND place=?1)")?
-        .query_row([place.word()], |r| r.get(0))?;
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM unsaved WHERE folder AND place IN (?1,?2))")?
+        .query_row([place.word(), word_before(place)], |r| r.get(0))?;
     if !any {
         return Ok(None);
     }

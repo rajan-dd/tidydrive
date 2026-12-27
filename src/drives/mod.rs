@@ -25,6 +25,7 @@ pub mod bin;
 mod browse;
 pub mod change;
 mod helper;
+mod ident;
 pub(crate) mod scan;
 
 pub(crate) use browse::ArchivePaths;
@@ -32,9 +33,12 @@ pub use browse::browse;
 pub(crate) use helper::folder_name;
 pub use helper::{
     Away, ask, busy_on, busy_on_now, call, copy_by_id, find_part, forget_list, forget_now,
-    fresh_list, fresh_list_to_look, last_copy, last_copy_by, list, listed_part, part_key,
-    shown_name,
+    fresh_list, fresh_list_to_look, last_copy, last_copy_by, list, listed_part, shown_name,
 };
+pub use ident::{TWINS, WHICH_DRIVE, number_alone, part_key, rekey};
+pub(crate) use ident::{may_miss, missed, number_in, open_now, past_words, plan_words, the_part};
+pub(crate) mod mark;
+pub use mark::NOT_SURE;
 pub(crate) use scan::{list_into, list_share_into};
 pub use scan::{new_scan, run_scan, stop, unfinished};
 
@@ -94,6 +98,7 @@ CREATE TABLE IF NOT EXISTS drive_scans(
   message TEXT NOT NULL DEFAULT '', by_size INTEGER NOT NULL DEFAULT 0,
   by_quick INTEGER NOT NULL DEFAULT 0, by_full INTEGER NOT NULL DEFAULT 0,
   who_key TEXT NOT NULL DEFAULT '');
+-- incomplete (added in db.rs): why files may not have shown; NULL: a version that did not ask.
 CREATE INDEX IF NOT EXISTS drive_scans_drive ON drive_scans(drive, id);
 CREATE TABLE IF NOT EXISTS drive_files(
   scan INTEGER NOT NULL, n INTEGER NOT NULL, rel BLOB NOT NULL, size INTEGER NOT NULL,

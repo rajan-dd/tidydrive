@@ -21,6 +21,9 @@
     free: number;
     enough: boolean;
     lines: string[];
+    /** Files whose content is not on the drive, and why files may not show ("" when none are held back). */
+    online?: number;
+    mayMiss?: string;
     problem: string | null;
     /** A count on a share that met a whole-walk cap: the Plan is partial, and why. */
     partial?: string | null;
@@ -44,6 +47,9 @@
     linked?: number;
     /** Folders or files of a share that could not be read: the copy is not whole. */
     unread?: number;
+    files?: number;
+    online?: number;
+    mayMiss?: string;
     /** TidyDrive has a list of files not copied for this copy (UI review round 3, R3-1). */
     notCopied?: boolean;
     /** Read of the Archive's own files, to be sure it has what was left out. */
@@ -59,7 +65,7 @@
   import { afterRefusedPlan, copyEndLook, countingWords } from "../sharecopy";
   import { tick } from "svelte";
   import { plural, size, when } from "../words";
-  import { proofLine } from "../scanwords";
+  import { onlineLine, proofLine } from "../scanwords";
   import ChooseTicks from "./ChooseTicks.svelte";
   import FolderPick from "./FolderPick.svelte";
   import Icon from "./Icon.svelte";
@@ -289,6 +295,8 @@
       Each new copy is read back and compared before it gets its name. Nothing on the drive changes.
       {#if plan.picked}TidyDrive keeps the lists of copied and skipped files, with where every skipped file's copy is, and offers them here when the copy ends; nothing else is added to your folder.{:else}You get copied.csv and skipped.csv in the new folder, with where every skipped file's copy is.{/if}
     </p>
+    {#if plan.mayMiss}<p class="warnline"><Icon name="warn" />{plan.mayMiss}</p>{/if}
+    {#if plan.online}<p class="warnline"><Icon name="warn" />{onlineLine(plan.online)}</p>{/if}
     {#if plan.partial}<p class="warnline"><Icon name="warn" />{plan.partial}</p>{/if}
     {#if plan.problem}<p class="warnline"><Icon name="warn" />{plan.problem}</p>{/if}
     <div class="btns">

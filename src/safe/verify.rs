@@ -78,12 +78,54 @@ pub fn content(parent: &Folder, name: &[u8], stat: &Stat, look: &Look) -> Result
     Ok(out)
 }
 
+/// Whether everything in the folder `left` is in the folder `kept` too, at the same path, with the
+/// same kind, size and content. `kept` may hold more. Err holds why it cannot be told.
+pub fn part_of(left: &Folder, kept: &Folder) -> Result<bool, String> {
+    for name in left.names().map_err(why)? {
+        let st = left.stat(&name).map_err(why)?;
+        let other = match kept.stat(&name) {
+            Ok(o) => o,
+            Err(Errno::NOENT) => return Ok(false),
+            Err(e) => return Err(why(e)),
+        };
+        if st.kind != other.kind {
+            return Ok(false);
+        }
+        let same = match st.kind {
+            Kind::Folder => part_of(
+                &left.open(&name).map_err(why)?,
+                &kept.open(&name).map_err(why)?,
+            )?,
+            Kind::File if st.size != other.size => false,
+            Kind::File => {
+                let mut read = Content::default();
+                let look = Look {
+                    now: 0,
+                    not_recent: false,
+                    not_in_use: false,
+                    shield: None,
+                    dev: None,
+                };
+                one(left, &name, &st, &look, None, &mut read)?
+                    == one(kept, &name, &other, &look, None, &mut read)?
+            }
+            _ => false,
+        };
+        if !same {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn why(e: Errno) -> String {
     match e {
         Errno::NOENT => "it is not there any more".into(),
         Errno::ACCESS | Errno::PERM => "no permission to read it".into(),
         Errno::LOOP | Errno::NOTDIR => "it was replaced by a link".into(),
         Errno::AGAIN => "it changed while it was read".into(),
+        crate::online::E_ONLINE => format!("it is {}", crate::online::ONLINE),
+        crate::online::E_UNSURE => format!("it {}", crate::online::UNSURE),
         other => format!("it could not be read ({other})"),
     }
 }

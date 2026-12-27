@@ -94,10 +94,11 @@ export function countingWords(c: { folders: number; files: number }): string {
 /** How the end of a share copy looks (planning, 20 Dec 12:32, ruling 1): "ok" (the plain look)
  *  only when it is done and every folder and file of the share could be read; a done copy
  *  with folders or files that could not be read is "warn", never the plain look; any other end
- *  is "bad". */
-export function shareCopyTone(c: { state: string; unread?: number }): "ok" | "warn" | "bad" {
+ *  is "bad". The same for a drive's copy: one that found no files, left out files that are
+ *  online only, or read a drive whose files may not all show is never the plain look. */
+export function shareCopyTone(c: { state: string; unread?: number; files?: number; online?: number; mayMiss?: string }): "ok" | "warn" | "bad" {
   if (c.state !== "done") return "bad";
-  return (c.unread ?? 0) > 0 ? "warn" : "ok";
+  return (c.unread ?? 0) > 0 || !!c.mayMiss || (c.online ?? 0) > 0 || c.files === 0 ? "warn" : "ok";
 }
 
 /** How the result card of a Copy to Archive looks (UI review round 3, R3-1; ruling 1): a done
@@ -105,7 +106,7 @@ export function shareCopyTone(c: { state: string; unread?: number }): "ok" | "wa
  *  files could not be read, or when anything was not copied (`notCopied`: the server kept a
  *  list of files not copied, such as folders passed by as too deep); never the plain look.
  *  The list of files not copied is offered whenever there is one. */
-export function copyEndLook(c: { state: string; unread?: number; failed?: number; notCopied?: boolean }): {
+export function copyEndLook(c: { state: string; unread?: number; failed?: number; notCopied?: boolean; files?: number; online?: number; mayMiss?: string }): {
   tone: "ok" | "warn" | "bad";
   icon: "check" | "warn";
   heading: string;
@@ -115,8 +116,10 @@ export function copyEndLook(c: { state: string; unread?: number; failed?: number
   // An older job has no flag: files that failed or things that could not be read are listed.
   const notCopied = !!c.notCopied || (c.failed ?? 0) > 0 || unread;
   if (c.state === "done") {
-    if (shareCopyTone(c) === "warn") return { tone: "warn", icon: "warn", heading: "Copy to Archive finished, but not everything was read", notCopied };
-    if (notCopied) return { tone: "warn", icon: "warn", heading: "Copy to Archive finished, but not everything was copied", notCopied };
+    if (c.files === 0) return { tone: "warn", icon: "warn", heading: "Copy to Archive finished, but no files were found", notCopied };
+    if (c.mayMiss) return { tone: "warn", icon: "warn", heading: "Copy to Archive finished, but some files on the drive may not show", notCopied };
+    if (unread) return { tone: "warn", icon: "warn", heading: "Copy to Archive finished, but not everything was read", notCopied };
+    if (notCopied || c.online) return { tone: "warn", icon: "warn", heading: "Copy to Archive finished, but not everything was copied", notCopied };
     return { tone: "ok", icon: "check", heading: "Copy to Archive finished", notCopied };
   }
   return { tone: "bad", icon: "warn", heading: c.state === "stopped" ? "Copy to Archive stopped" : "Copy to Archive did not finish", notCopied };

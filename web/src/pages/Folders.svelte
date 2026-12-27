@@ -5,7 +5,7 @@
   import { aria, key, match, tip, keyWords } from "../keytable";
   import { get, notThere, placeQuery, problemText, send, type PlaceList, type PlaceRow, type PlaceTree, type CopyJob, type CopyPlanAnswer, type MainPreview, type MainSet, type MarkWord, type Me, type MoveOutcome, type PersonNote, type Proof, type Roll, type TreeAnswer, type TreeFile, type TreeNode, type TreeRow, type TreeRows } from "../api";
   import { light, lightNames } from "../live";
-  import { wasIn } from "../scanwords";
+  import { emptyFolder, MAY_NOT_SHOW, noteFact, wasIn } from "../scanwords";
   import { count, dateWords, folderSaid, markName, place, plural, said as saidOf, size } from "../words";
   import { copying, ended, pickUp, statusWords } from "../copyjob.svelte";
   import CopyPlan from "./CopyPlan.svelte";
@@ -1374,6 +1374,7 @@
         {/snippet}
       </Crumbs>
       <div class="rows">
+        {#if drive?.mayMiss}<p class="notice" role="status">{MAY_NOT_SHOW} <a href="#/drives">Drives and shares</a> says why.</p>{/if}
         {#each driveRows as r (r.rel)}
           {#if r.kind === "folder"}
             {@const t = tickBox(placeId ?? "", hexKey(r.rel), { kind: "folder", rel: r.rel, name: r.name })}
@@ -1381,7 +1382,7 @@
               <input class="tick" type="checkbox" {@attach tri(t.now)} aria-label={`Tick ${r.name}`} onclick={(e) => { e.stopPropagation(); t.go(); }} />
               <span class="fi"><Icon name="folder" /></span>
               <span class="n">{r.name}</span>
-              <span class="w"></span>
+              <span class="w">{r.note ? driveWords(r) : ""}</span>
               <span class="g">{dateWords(r.modified)}</span>
               <span class="g sz"></span>
             </a>
@@ -1401,7 +1402,7 @@
           <button class="show-more" onclick={() => driveSlice(driveRows.length)}><Icon name="next" />Show more · {count(driveList.total - driveRows.length)} left</button>
         {/if}
         {#if driveList && driveList.total === 0}
-          <p class="muted pad">This folder is empty.</p>
+          <p class="muted pad">{emptyFolder("This folder is empty.", drive?.mayMiss)}</p>
         {/if}
         {#if driveProblem}
           <p class="notice" role="alert">{driveProblem}</p>
@@ -1562,7 +1563,7 @@
             {#if f.kind === "file"}<dt>Size</dt><dd>{size(f.size)}</dd>{/if}
             <dt>Changed</dt><dd>{dateWords(f.modified)}</dd>
             {#if f.kind !== "file"}<dt>What it is</dt><dd>{driveWords(f)}</dd>{/if}
-            {#if f.note}<dt>Archive</dt><dd>{f.note === "new" ? "Not in the Archive, as of the drive's last scan." : `This file ${wasIn(f.checked, f.where ? saidOf(f.where) : "")}`}</dd>{/if}
+            {#if f.note}{@const n = noteFact(f.note)}<dt>{n.term}</dt><dd>{n.is === "archive" ? `This file ${wasIn(f.checked, f.where ? saidOf(f.where) : "")}` : n.text}</dd>{/if}
           </dl>
         </div>
       </div>

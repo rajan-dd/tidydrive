@@ -29,8 +29,18 @@ fn archive_access(cx: &Ctx, path: &[u8], folder: bool, need: Need) -> Result<()>
 /// odd is refused with its own words, and so is anything on another device than the place's
 /// top (`dev`): a disk mounted inside the Archive or a drive is not part of it, as the scanner
 /// passes it by too (planning should-fix from 2a).
-fn open_one(dir: &fsread::Folder, name: &[u8], dev: i64) -> Result<Thing> {
+/// `parts`: a drive opened read-only may be made of parts (btrfs calls them subvolumes), each with
+/// a device number of its own on the one mount; a disk mounted there has another mount.
+fn open_one(dir: &fsread::Folder, name: &[u8], dev: i64, parts: bool) -> Result<Thing> {
     let facts = dir.stat(name).map_err(read_refusal)?;
+    if parts && facts.kind == Kind::Folder && facts.dev != dev {
+        let folder = dir.open_folder(name).map_err(read_refusal)?;
+        let mount = |f: &fsread::Folder| f.mount_id().map_err(read_refusal);
+        if mount(&folder)? != mount(dir)? {
+            return Err(refused(OTHER_DISK));
+        }
+        return Ok(Thing::Folder(folder));
+    }
     if facts.dev != dev {
         return Err(refused(OTHER_DISK));
     }
@@ -54,6 +64,9 @@ pub(super) fn read_refusal(e: ReadError) -> anyhow::Error {
     match e {
         ReadError::Denied => refused("TidyDrive may not read this."),
         ReadError::Moved => refused(NOT_HERE),
+        ReadError::Other(code) if crate::online::words_of(code).is_some() => {
+            refused(crate::online::words_of(code).unwrap_or_default())
+        }
         // A device that stopped answering: a drive pulled out, most of the time.
         ReadError::Other(code)
             if code == rustix::io::Errno::IO.raw_os_error()
@@ -68,8 +81,8 @@ pub(super) fn read_refusal(e: ReadError) -> anyhow::Error {
 /// Walks `names` from `top`, one name at a time, never onto another device. Every name but the
 /// last must be a folder; the last may be a folder or a regular file. TidyDrive's own names are refused in every letter
 /// case (`ours`).
-fn walk(top: fsread::Folder, names: &[Vec<u8>]) -> Result<Thing> {
-    let dev = dev_of(&top)?;
+fn walk(top: fsread::Folder, names: &[Vec<u8>], parts: bool) -> Result<Thing> {
+    let mut dev = dev_of(&top)?;
     let mut at = Thing::Folder(top);
     for name in names {
         if ours(name) {
@@ -78,7 +91,10 @@ fn walk(top: fsread::Folder, names: &[Vec<u8>]) -> Result<Thing> {
         let Thing::Folder(dir) = &at else {
             return Err(refused(NOT_HERE));
         };
-        at = open_one(dir, name, dev)?;
+        at = open_one(dir, name, dev, parts)?;
+        if parts && let Thing::Folder(folder) = &at {
+            dev = dev_of(folder)?;
+        }
     }
     Ok(at)
 }
@@ -114,7 +130,7 @@ pub fn resolve(cx: &Ctx, r: &Ref, need: Need) -> Result<Open> {
                 // shows only once it is opened, so both rules are met before anything is shown.
                 archive_access(cx, &path, true, need)?;
                 let (top, dev, writable) = archive_top(cx.config)?;
-                let thing = walk(top, names)?;
+                let thing = walk(top, names, false)?;
                 if matches!(thing, Thing::File(_)) {
                     archive_access(cx, &path, false, need)?;
                 }
@@ -200,7 +216,7 @@ fn resolve_id(cx: &Ctx, file: bool, id: i64, need: Need) -> Result<Open> {
     let path = names.join(&b'/');
     archive_access(cx, &path, !file, need)?;
     let (top, dev, writable) = archive_top(cx.config)?;
-    let thing = walk(top, &names)?;
+    let thing = walk(top, &names, false)?;
     if matches!(thing, Thing::File(_)) != file {
         return Err(refused(NOT_HERE));
     }
@@ -278,7 +294,15 @@ fn resolve_drive(cx: &Ctx, key: &str, names: &[Vec<u8>], need: Need) -> Result<O
     }
     let (top, dev) = open_drive_top(cx.config, &part)?;
     let writable = part.state == "mounted-rw" && !top.is_read_only().map_err(read_refusal)?;
-    let thing = walk(top, names)?;
+    let parts = part.info["fstype"]
+        .as_str()
+        .is_some_and(|f| f.eq_ignore_ascii_case("btrfs"))
+        && !writable;
+    let thing = walk(top, names, parts)?;
+    let dev = match &thing {
+        Thing::Folder(folder) if parts => dev_of(folder)?,
+        _ => dev,
+    };
     let path = names.join(&b'/');
     Ok(Open {
         place: Place::Drive(key.to_string()),
@@ -309,7 +333,7 @@ fn resolve_share(cx: &Ctx, key: &str, names: &[Vec<u8>], need: Need) -> Result<O
         .guard()
         .map(|g| g.dev())
         .ok_or_else(|| refused(NOT_HERE))?;
-    let thing = walk(top, names).map_err(|e| share_words(&share.name, e))?;
+    let thing = walk(top, names, false).map_err(|e| share_words(&share.name, e))?;
     let path = names.join(&b'/');
     Ok(Open {
         place: Place::Share(key.to_string()),
@@ -391,9 +415,9 @@ fn resolve_binned(cx: &Ctx, batch: &str, n: u32, names: &[Vec<u8>], need: Need) 
     for name in &inside[..3] {
         at = at.open_folder(name).map_err(read_refusal)?;
     }
-    let item_thing = open_one(&at, &inside[3], dev_of(&at)?)?;
+    let item_thing = open_one(&at, &inside[3], dev_of(&at)?, false)?;
     let thing = match item_thing {
-        Thing::Folder(f) => walk(f, names)?,
+        Thing::Folder(f) => walk(f, names, false)?,
         file if names.is_empty() => file,
         _ => return Err(refused(NOT_HERE)),
     };
@@ -425,9 +449,16 @@ mod tests {
         let proc_dev =
             dev_of(&fsread::Folder::open_path(std::path::Path::new("/proc")).unwrap()).unwrap();
         assert_ne!(root_dev, proc_dev, "the test needs /proc on its own device");
-        let e = walk(top(), &[b"proc".to_vec()]).err().expect("refused");
+        let e = walk(top(), &[b"proc".to_vec()], false)
+            .err()
+            .expect("refused");
         assert!(e.to_string().contains("another disk"), "{e}");
-        let e = walk(top(), &[b"proc".to_vec(), b"self".to_vec()])
+        let e = walk(top(), &[b"proc".to_vec(), b"self".to_vec()], false)
+            .err()
+            .expect("refused");
+        assert!(e.to_string().contains("another disk"), "{e}");
+        // Nor on a drive that may be made of parts: a mount of its own is no part.
+        let e = walk(top(), &[b"proc".to_vec()], true)
             .err()
             .expect("refused");
         assert!(e.to_string().contains("another disk"), "{e}");

@@ -269,7 +269,11 @@ fn a_drive_file_never_names_a_copy_below_a_hidden_prefix_to_anyone_but_the_owner
     server.scan(&owner);
     assert_eq!(
         server
-            .post("/api/drives/scan", &owner, r#"{"part":"7e57d71e"}"#)
+            .post(
+                "/api/drives/scan",
+                &owner,
+                r#"{"part":"7e57d71e_fde44e5888ba"}"#
+            )
             .code,
         200
     );
@@ -281,7 +285,7 @@ fn a_drive_file_never_names_a_copy_below_a_hidden_prefix_to_anyone_but_the_owner
         let v = server
             .get(
                 &format!(
-                    "/api/place/list?place=drive:7e57d71e&rel={}",
+                    "/api/place/list?place=drive:7e57d71e_fde44e5888ba&rel={}",
                     hex_of(b"Cam")
                 ),
                 cookie,
@@ -301,7 +305,10 @@ fn a_drive_file_never_names_a_copy_below_a_hidden_prefix_to_anyone_but_the_owner
     assert_eq!(row(&family, "b copy.jpg")["where"], "Kids/Asha/b.jpg");
     // The older look inside a scanned drive follows the same rule.
     let inside = server
-        .get("/api/drives/inside?part=7e57d71e&folder=Cam", &family)
+        .get(
+            "/api/drives/inside?part=7e57d71e_fde44e5888ba&folder=Cam",
+            &family,
+        )
         .json();
     let a = inside["files"]
         .as_array()
@@ -413,20 +420,24 @@ fn nothing_changes_a_safe_bin_row_the_person_may_only_see() {
             "/api/cleanup/run",
             "/api/safebin",
             "/api/safebin/delete-now",
+            "/api/safebin/delete-shown",
             "/api/safebin/delete-words/{batch}/{n}",
             "/api/safebin/empty",
+            "/api/safebin/empty-shown",
             "/api/safebin/put-back",
         ]
     );
     // T8: Empty of a drive's Safe Bin is the owner's; anyone else is refused before anything
     // (also drive_roles::every_new_or_opened_drive_route_by_role).
-    for cookie in [&family, &viewer] {
-        let got = server.post(
-            "/api/safebin/empty",
-            cookie,
-            r#"{"place":"bin:7e57d71e","typed":"delete for good"}"#,
-        );
-        assert_eq!(got.code, 403, "{}", String::from_utf8_lossy(&got.body));
+    for path in ["empty", "empty-shown", "delete-shown"] {
+        for cookie in [&family, &viewer] {
+            let got = server.post(
+                &format!("/api/safebin/{path}"),
+                cookie,
+                r#"{"place":"bin:7e57d71e_fde44e5888ba","batch":"b","n":0,"typed":"delete for good"}"#,
+            );
+            assert_eq!(got.code, 403, "{}", String::from_utf8_lossy(&got.body));
+        }
     }
 }
 

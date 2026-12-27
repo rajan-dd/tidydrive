@@ -158,7 +158,7 @@ fn a_copy_to_archive_does_not_start_into_a_running_delete() {
     let plan = server.post(
         "/api/drives/plan",
         &owner,
-        &json!({"part": "7e57d71e7e57d71e"}).to_string(),
+        &json!({"part": "7e57d71e7e57d71e_fde44e5888ba"}).to_string(),
     );
     assert_eq!(plan.code, 200, "{}", String::from_utf8_lossy(&plan.body));
     let plan = plan.json();

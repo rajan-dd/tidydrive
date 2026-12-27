@@ -4,12 +4,12 @@
   import { tick } from "svelte";
   import { count, plural, size, when } from "../words";
   import { copyingInto } from "../copywords";
-  import { folderChip, nothingNewHead, notWhole, proofLine, scanAgain, scanEnded } from "../scanwords";
+  import { emptyFolder, folderChip, leftLines, nothingNewHead, proofLine, scanAgain, scanEnded, scanWarns, warnLines } from "../scanwords";
   import { shareCopyTone, takeShareHanded } from "../sharecopy";
   import { shareTone as toneOf, shareWhy as whyOf, showsServerWords, type ShareState } from "../sharestate";
   import Crumbs from "./Crumbs.svelte";
   import CopyToArchive, { type CopyPlanAnswer } from "./CopyToArchive.svelte";
-  import { busyWords, ejectWhy, takeHanded } from "../drivewire";
+  import { busyWords, ejectWhy, rowKey, serialEnd, takeHanded } from "../drivewire";
   import Icon from "./Icon.svelte";
   import { ops } from "../ops.svelte";
 
@@ -41,6 +41,9 @@
     notRead?: string[];
     leftOut?: number;
     leftNames?: string[];
+    /** Files whose content is not on the drive, and why files may not have shown. */
+    online?: number;
+    mayMiss?: string;
     /** Read of the Archive's own files, to be sure it has what was matched. */
     proofBytes?: number;
     /** Made by Copy to Archive, which reads the drive as a scan does. */
@@ -80,6 +83,9 @@
     linked?: number;
     /** Left-out files that a job of second names did not show, one line per reason. */
     notShown?: { why: string; count: number }[];
+    /** Files left out as online only, and why files on the drive may not have shown. */
+    online?: number;
+    mayMiss?: string;
     /** It left files out, and its list of them is gone: no more can be shown. */
     listGone?: boolean;
   }
@@ -97,7 +103,15 @@
     path: string | null;
     can_allow_changes: boolean;
     scan: Scan | null;
+    /** Why an earlier check is not shown: it was not surely of this drive as it is now. */
+    checkLost?: string | null;
     copy: CopyJob | null;
+    /** Why files on it may not show (not closed properly), in words; "" when none are held back. */
+    mayMiss?: string;
+    /** Another plugged-in drive has the same number: a copy of this one, most of the time. */
+    sameNumber?: boolean;
+    /** It cannot be told apart from another plugged-in drive: nothing is done on it. */
+    twin?: string;
     /** Where this person's copy goes by default (ruling N1): a path, or they must pick. */
     copyTo?: { path: string | null; pick: boolean };
   }
@@ -145,11 +159,12 @@
   }
   interface Inside {
     folder: string;
-    folders: { name: string; files: number; bytes: number; new: number; have?: number; notRead?: number }[];
-    files: { name: string; size: number; state: "new" | "have" | "empty" | "unread"; archive: string | null }[];
+    folders: { name: string; files: number; bytes: number; new: number; have?: number; notRead?: number; online?: number }[];
+    files: { name: string; size: number; state: "new" | "have" | "empty" | "unread" | "online"; archive: string | null }[];
     proved?: boolean;
     changed?: boolean;
     whole?: boolean;
+    mayMiss?: string;
     checked?: number | null;
   }
 
@@ -296,7 +311,7 @@
     }
     return out;
   });
-  const row = $derived(rows.find((r) => (r.part?.key ?? r.drive.id) === chosen) ?? rows[0] ?? null);
+  const row = $derived(rows.find((r) => rowKey(r.drive, r.part) === chosen) ?? rows[0] ?? null);
   const part = $derived(row?.part ?? null);
   const drive = $derived(row?.drive ?? null);
   const scan = $derived(part?.scan ?? null);
@@ -345,7 +360,7 @@
   $effect(() => {
     const s = scan ? `${scan.id}:${scan.state}` : "";
     if (lastScanState && s !== lastScanState && scan?.state === "done" && !scan.byCopy) {
-      say(scanEnded(scan));
+      say(scanEnded(scan), false, scanWarns(scan));
       if (looking) void look(folder);
     } else if (lastScanState && s !== lastScanState && scan?.state === "failed") {
       say(scan.message, true);
@@ -359,7 +374,7 @@
     const c = copy ? `${copy.id}:${copy.state}` : "";
     if (pressedId !== null && copy?.id !== pressedId) return;
     if (lastCopyState && c !== lastCopyState && copy && ["done", "failed", "stopped"].includes(copy.state)) {
-      say(copy.message, copy.state === "failed");
+      say(copy.message, copy.state === "failed", copy.state === "done" && shareCopyTone(copy) === "warn");
       window.dispatchEvent(new CustomEvent("td:changed"));
     }
     pressedId = null;
@@ -408,6 +423,8 @@
 
   function badge(p: Part | null): { text: string; tone: "ok" | "warn" | "bad" | "grey" } {
     if (!p) return { text: "No files", tone: "grey" };
+    if (p.twin) return { text: "Cannot be told apart", tone: "warn" };
+    if (p.mayMiss && p.state === "mounted-ro") return { text: "Files may not show", tone: "warn" };
     switch (p.state) {
       case "mounted-ro":
         return isMac(p) ? { text: "Read-only · Mac", tone: "grey" } : { text: "Read-only", tone: "ok" };
@@ -627,6 +644,7 @@
     if (share) return `${share.name}: ${share.words.toLowerCase()} · ${shareCopying ? "copying to the Archive" : busyWords([], [])}`;
     if (list.away) return "Drive support is not running on the server.";
     if (!drive) return shares.length ? "Choose a drive or a share to see it." : "No USB drive is connected.";
+    if (part?.twin) return `${name(drive, part)} cannot be told apart from another drive`;
     const busy = busyWords(drive.busy, drive.waits ?? []);
     return `${name(drive, part)} is ${part?.state === "mounted-rw" ? "open with changes allowed" : open ? "open read-only" : "not open"} · ${busy}`;
   });
@@ -682,7 +700,7 @@
       <span class="muted">{list ? plural(rows.length, "drive", "drives") : ""}</span>
     </div>
     <ul class="drives" role="listbox" aria-label="Drives">
-      {#each rows as r (r.part?.key ?? r.drive.id)}
+      {#each rows as r (rowKey(r.drive, r.part))}
         {@const b = badge(r.part)}
         {@const f = facts(r.drive, r.part)}
         {@const h = health(r.drive)}
@@ -695,14 +713,14 @@
           onclick={() => {
             chosenShare = "";
             adding = false;
-            chosen = r.part?.key ?? r.drive.id;
+            chosen = rowKey(r.drive, r.part);
           }}
           onkeydown={(e) => {
             if (match(e, "drives") === "drive-choose") {
               e.preventDefault();
               chosenShare = "";
               adding = false;
-              chosen = r.part?.key ?? r.drive.id;
+              chosen = rowKey(r.drive, r.part);
             }
           }}
         >
@@ -888,7 +906,24 @@
           <Icon name="warn" />
           <div><b>{badge(part).text}</b><p>{part.message}</p></div>
         </div>
+      {:else if part && part.twin}
+        <div class="state-box warn" role="status">
+          <Icon name="warn" />
+          <div><b>Cannot be told apart</b><p>{part.twin}</p></div>
+        </div>
       {:else if part && open}
+        {#if part.mayMiss}
+          <div class="state-box warn" role="status">
+            <Icon name="warn" />
+            <div><b>Some files may not show</b><p>{part.mayMiss}</p></div>
+          </div>
+        {/if}
+        {#if part.sameNumber}
+          <div class="state-box warn" role="status">
+            <Icon name="warn" />
+            <div><b>One of two copies</b><p>Another drive that is plugged in looks like a copy of this one. TidyDrive keeps them apart, but their names may be the same. {drive && serialEnd(drive.id) ? `This one's serial number ends in ${serialEnd(drive.id)}. ` : ""}Unplug the one you do not need before you change or eject anything.</p></div>
+          </div>
+        {/if}
         <div class={["state-box", part.state === "mounted-rw" && "rw"]}>
           <Icon name={part.state === "mounted-rw" ? "unlock" : "shield"} />
           <div>
@@ -898,6 +933,10 @@
                 Programs on the server may change this drive now. Switch back when you are done.
               {:else if isMac(part)}
                 Mac drives always open read-only. TidyDrive can look and copy from it.
+              {:else if !isWindows(part)}
+                Drives of this format always open read-only. TidyDrive can look and copy from it.
+              {:else if !owner}
+                TidyDrive only reads this drive. Only {me.ownerName} can allow changes.
               {:else}
                 TidyDrive only reads this drive. Turn on Allow changes to rename, move, delete or copy to it. Deleted things go to a Safe Bin on the drive.
               {/if}
@@ -918,7 +957,7 @@
         </div>
       {/if}
 
-      {#if part && open && !viewer}
+      {#if part && open && !viewer && !part.twin}
         <div class="acts">
           {#if scanning}
             <button class="act" onclick={stopWork} disabled={scan?.state === "stopping"}>
@@ -949,7 +988,7 @@
         </div>
       {/if}
 
-      {#if part && open}
+      {#if part && open && !part.twin}
         {#if !viewer && drive}
           <CopyToArchive bind:this={copier} bind:plan bind:pending {me} {part} label={name(drive, part)} {copy} {say} reload={load} {pressed} mustPick={!!part.copyTo?.pick} />
         {/if}
@@ -1041,12 +1080,14 @@
                       <span class="fchip new">New</span>
                     {:else if f.state === "empty"}
                       <span class="fchip grey">Empty</span>
+                    {:else if f.state === "online"}
+                      <span class="fchip bad" title="Online only, not on this drive">Online only</span>
                     {:else}
                       <span class="fchip bad">Could not read</span>
                     {/if}
                   </li>
                 {/each}
-                {#if inside.folders.length === 0 && inside.files.length === 0}<li class="frow muted">Nothing in this folder.</li>{/if}
+                {#if inside.folders.length === 0 && inside.files.length === 0}<li class="frow muted">{emptyFolder("The check found nothing in this folder.", inside.mayMiss)}</li>{/if}
               </ul>
               {#if inside.files.some((f) => f.archive)}<p class="small muted">Point at a file's label to see where its copy is.</p>{/if}
             {/if}
@@ -1055,11 +1096,12 @@
           <div class="box all-in">
             <h3><Icon name="check" />{nothingNewHead(scan)}</h3>
             <p class="small muted">{plural(scan.haveFiles, "file was", "files were")} matched by content{scan.emptyFiles ? `, and ${plural(scan.emptyFiles, "empty file holds", "empty files hold")} nothing` : ""}.{scan.all && !viewer ? " You can eject it." : ""}</p>
-            {#each notWhole(scan) as line}<p class="small names">{line}</p>{/each}
+            {#each warnLines(scan, !!part.mayMiss) as line}<p class="warnline small names"><Icon name="warn" />{line}</p>{/each}
+            {#each leftLines(scan) as line}<p class="small names">{line}</p>{/each}
             {@render proof(scan)}
             {@render decided(scan.by)}
             {#if lastCopy && !lastCopy.picked}
-              <p class={["small", lastCopy.state === "failed" ? "bad" : "muted"]}>Last copy: {lastCopy.message}</p>
+              <p class={["small", lastCopy.state === "failed" ? "bad" : lastCopy.state === "done" && shareCopyTone(lastCopy) === "warn" ? "warnt" : "muted"]}>Last copy: {lastCopy.message}</p>
             {/if}
             {@render names()}
           </div>
@@ -1079,11 +1121,12 @@
               {/if}
             </div>
             <p class="small muted">{scan.byCopy ? "Last copied" : "Scanned"} {when(scan.finished)}. Matched by content, never by name.{viewer ? "" : " You get a list of every skipped file and where its copy is."}</p>
-            {#each notWhole(scan) as line}<p class="small names">{line}</p>{/each}
+            {#each warnLines(scan, !!part.mayMiss) as line}<p class="warnline small names"><Icon name="warn" />{line}</p>{/each}
+            {#each leftLines(scan) as line}<p class="small names">{line}</p>{/each}
             {@render proof(scan)}
             {@render decided(scan.by)}
             {#if lastCopy && !lastCopy.picked}
-              <p class={["small", lastCopy.state === "failed" ? "bad" : "muted"]}>Last copy: {lastCopy.message}</p>
+              <p class={["small", lastCopy.state === "failed" ? "bad" : lastCopy.state === "done" && shareCopyTone(lastCopy) === "warn" ? "warnt" : "muted"]}>Last copy: {lastCopy.message}</p>
             {/if}
             {@render names()}
           </div>
@@ -1091,6 +1134,7 @@
           <div class="box"><h3>The scan did not finish</h3><p class="bad small">{scan.message}</p></div>
         {:else}
           <div class="box quiet-box">
+            {#if part.checkLost}<p class="warnline"><Icon name="warn" />{part.checkLost}</p>{/if}
             {#if viewer}
               <h3>What is on this drive</h3>
               <p class="small muted">You can look at this drive; copying it to the Archive is for {me.ownerName}.</p>

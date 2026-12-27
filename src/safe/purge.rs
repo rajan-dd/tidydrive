@@ -4,7 +4,8 @@
 
 use super::back::{BatchDir, all_batches, holds_nothing};
 use super::disk::{self, Folder, Kind};
-use super::manifest::{ItemState, Line, State};
+use super::manifest::{CANNOT_GO, ItemState, Line, REST_STAYS, State};
+use super::recover::{CHANGED, NOT_CHECKED, PART_GONE};
 use super::spot::{Place, Spot};
 use super::unsaved::NotKept;
 use super::verify::{self, DAY, Look};
@@ -18,7 +19,12 @@ impl Engine {
     /// are announced first in History; nothing goes before it was announced half a day earlier.
     pub fn purge_due(&self) -> Result<PurgeOutcome> {
         let lock = self.lock()?;
-        self.purge_due_locked(&lock)
+        let out = self.purge_due_locked(&lock);
+        // A round that did not come to the batches takes back no warning of the start.
+        if !out.as_ref().is_ok_and(|o| !o.looked) {
+            self.waits(self.healthy_db().as_ref(), "", out.as_ref().err());
+        }
+        out
     }
 
     /// As `purge_due`, for a caller that holds the Safe Bin lock already. Ruling M1: the lock is
@@ -41,49 +47,25 @@ impl Engine {
         // Nothing goes for good without the index being asked. That says nothing about an item, so
         // none is held for it: the next round asks again.
         let can_ask = super::unsaved::can_ask(conn.as_ref());
-        for mut bd in all_batches(&bin)? {
+        let all = all_batches(&bin)?;
+        out.looked = true;
+        for mut bd in all {
             let before = bd.batch.clone();
-            self.finish_batch(&root, &mut bd, conn.as_ref())?;
-            let due: Vec<ItemState> = bd
-                .batch
-                .items
-                .values()
-                .filter(|s| s.state == State::Moved)
-                .cloned()
-                .collect();
-            for s in due {
-                let n = s.item.n;
-                if s.item.only_copy || s.held.is_some() {
-                    continue;
-                }
-                let Some(when) = s.purge_after else { continue };
-                if now >= when - DAY && s.announced_at.is_none() {
-                    bd.add(Line::Announced { n, at: now })?;
-                    announced.push((lossy(&s.item.path_bytes()), s.item.bytes, when));
-                    continue;
-                }
-                let Some(told) = s.announced_at else { continue };
-                if now < when || told > now || now - told < DAY / 2 {
-                    continue;
-                }
-                if !can_ask {
-                    out.later += 1;
-                    continue;
-                }
-                match self.remove_one(conn.as_ref(), &root, &mut bd, n, &Who::System, false)? {
-                    Ok(freed) => {
-                        out.purged += 1;
-                        out.bytes += freed;
-                    }
-                    Err(why) if why.later => out.later += 1,
-                    Err(_) => out.held += 1,
-                }
-            }
+            let mut done = self.purge_batch(
+                conn.as_ref(),
+                &root,
+                &mut bd,
+                can_ask,
+                &mut out,
+                &mut announced,
+            );
             if let Some(conn) = &conn
                 && bd.batch != before
             {
-                mirror::write(conn, &bd.batch)?;
+                done = done.and(mirror::write(conn, &bd.batch));
             }
+            // One batch that cannot be finished never stops the others.
+            self.batch_waits(conn.as_ref(), &mut bd, done);
         }
         if !announced.is_empty() {
             let bytes: i64 = announced.iter().map(|a| a.1).sum();
@@ -123,6 +105,61 @@ impl Engine {
         Ok(out)
     }
 
+    /// The round of one batch: announces, and removes what is due.
+    fn purge_batch(
+        &self,
+        conn: Option<&rusqlite::Connection>,
+        root: &Folder,
+        bd: &mut BatchDir,
+        can_ask: bool,
+        out: &mut PurgeOutcome,
+        announced: &mut Vec<(String, i64, i64)>,
+    ) -> Result<()> {
+        let now = self.now();
+        self.finish_batch(root, bd, conn)?;
+        let due: Vec<ItemState> = bd
+            .batch
+            .items
+            .values()
+            .filter(|s| s.state == State::Moved)
+            .cloned()
+            .collect();
+        for s in due {
+            let n = s.item.n;
+            // What could not be removed is tried again a day after the last try.
+            let again = s.tries_again() && s.held_at.is_none_or(|at| at > now || now - at >= DAY);
+            if s.item.only_copy || (s.held.is_some() && !again) {
+                continue;
+            }
+            // One whose removal was begun was due already, or the owner asked for it.
+            if !(again && s.removal_begun) {
+                let Some(when) = s.purge_after else { continue };
+                if now >= when - DAY && s.announced_at.is_none() {
+                    bd.add(Line::Announced { n, at: now })?;
+                    announced.push((lossy(&s.item.path_bytes()), s.item.bytes, when));
+                    continue;
+                }
+                let Some(told) = s.announced_at else { continue };
+                if now < when || told > now || now - told < DAY / 2 {
+                    continue;
+                }
+            }
+            if !can_ask {
+                out.later += 1;
+                continue;
+            }
+            match self.remove_one(conn, root, bd, n, &Who::System, false)? {
+                Ok(freed) => {
+                    out.purged += 1;
+                    out.bytes += freed;
+                }
+                Err(why) if why.later => out.later += 1,
+                Err(_) => out.held += 1,
+            }
+        }
+        Ok(())
+    }
+
     /// Removes one item for good. Reads the item and its kept copy again first; when either is
     /// not as recorded the item is held instead (unless `last_copy_ok`, from "Delete now"). When
     /// nobody could be asked it only stays (`NotKept::later`).
@@ -149,40 +186,172 @@ impl Engine {
         };
         let in_bin = match items.stat(&key) {
             Ok(st) if Some(st.ino) == s.bin_ino => st,
+            Err(e) if e != rustix::io::Errno::NOENT => {
+                let why = format!("it could not be read ({e})");
+                return Ok(Err(self.hold_stuck(bd, &s, false, &why)?.into()));
+            }
             _ => {
                 let why = "it is not in the Safe Bin any more";
                 self.hold(bd, n, why)?;
                 return Ok(Err(why.to_string().into()));
             }
         };
+        // Before it and its kept copy are read whole: what cannot go now is not read each day.
+        if let Err(why) = disk::can_go(&items, &key) {
+            let part = (s.held.as_deref()).is_some_and(|h| h.starts_with(REST_STAYS));
+            return Ok(Err(self.hold_stuck(bd, &s, part, &why)?.into()));
+        }
+        // A folder whose removal was cut: what is left of it goes when its kept copy is whole and
+        // has all of that.
+        let cut = s.removal_begun && s.item.is_folder();
+        let mut part = false;
         match verify::content(&items, &key, &in_bin, &look) {
             Ok(c) if hex::encode(&c.hash) == s.item.hash => {}
-            _ if last_copy_ok => {}
-            _ => {
-                let why = "it changed while in the Safe Bin";
-                self.hold(bd, n, why)?;
-                return Ok(Err(why.to_string().into()));
+            read if last_copy_ok => part = cut && read.is_ok_and(|c| c.files < s.item.files),
+            Ok(_) if cut => part = true,
+            Ok(_) => {
+                self.hold(bd, n, CHANGED)?;
+                return Ok(Err(CHANGED.to_string().into()));
+            }
+            // That says nothing about what it holds: it is read again a day later.
+            Err(why) => {
+                let why = if cut { NOT_CHECKED } else { &why };
+                return Ok(Err(self.hold_stuck(bd, &s, false, why)?.into()));
             }
         }
-        if !last_copy_ok && let Err(why) = self.check_keeper(conn, root, &s, &items, &key) {
+        if !last_copy_ok && let Err(mut why) = self.check_keeper(conn, root, &s, &items, &key) {
             if !why.later {
+                if part {
+                    why.why = format!("{PART_GONE}{why}");
+                }
                 self.hold(bd, n, &why.why)?;
             }
             return Ok(Err(why));
         }
+        if part && !last_copy_ok {
+            match self.is_part(root, &s, &items, &key) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.hold(bd, n, CHANGED)?;
+                    return Ok(Err(CHANGED.to_string().into()));
+                }
+                Err(why) => return Ok(Err(self.hold_stuck(bd, &s, false, &why)?.into())),
+            }
+        }
         // Read just before the removal: a file with another name outside the item frees no
         // space now (file 15 F7, ruling K Q2).
         let freed = bytes_freed(&items, &key).unwrap_or(s.item.bytes);
-        bd.add(Line::Purging { n, at: self.now() })?;
-        super::failpoint::hit("purge_announced");
-        disk::remove_all(&items, &key).map_err(|e| anyhow!("cannot remove an item: {e}"))?;
-        items.sync().ok();
-        bd.add(Line::Purged {
-            n,
-            at: self.now(),
-            by: who.key(),
-        })?;
-        Ok(Ok(freed))
+        Ok(match self.take_out(bd, &items, n, who, part)? {
+            Ok(()) => Ok(freed),
+            Err(why) => Err(why.into()),
+        })
+    }
+
+    /// The last step of a removal, once the kept copy was proved: looks whether all of the item
+    /// can go before the first thing of it goes, and removes it. When it cannot go, or not all
+    /// of it went, it is in the Safe Bin's books again, held with the reason (Err), and tried
+    /// again a day later. `part`: a part of it is gone already.
+    pub(super) fn take_out(
+        &self,
+        bd: &mut BatchDir,
+        items: &Folder,
+        n: u32,
+        who: &Who,
+        mut part: bool,
+    ) -> Result<Result<(), String>> {
+        let s = bd.batch.items[&n].clone();
+        let key = n.to_string().into_bytes();
+        let why = match disk::open_up(items, &key) {
+            Err(why) => why,
+            Ok(opened) => {
+                if s.state != State::Purging {
+                    let mut lines = Vec::new();
+                    if s.tries_again() {
+                        lines.push(Line::Held {
+                            n,
+                            at: self.now(),
+                            why: "released".into(),
+                        });
+                    }
+                    lines.push(Line::Purging { n, at: self.now() });
+                    if let Err(e) = lines.into_iter().try_for_each(|l| bd.add(l)) {
+                        opened.as_before(items, &key);
+                        return Err(e);
+                    }
+                    super::failpoint::hit("purge_announced");
+                }
+                let mut gone = false;
+                match disk::remove_all(items, &key, &mut gone) {
+                    Ok(()) => {
+                        items.sync().ok();
+                        bd.add(Line::Purged {
+                            n,
+                            at: self.now(),
+                            by: who.key(),
+                        })?;
+                        return Ok(Ok(()));
+                    }
+                    Err(e) => {
+                        part |= gone;
+                        if !gone {
+                            opened.as_before(items, &key);
+                        }
+                        disk::not_removed(e)
+                    }
+                }
+            }
+        };
+        if bd.batch.items[&n].state == State::Purging {
+            self.back_to_bin(bd, &s)?;
+        }
+        Ok(Err(self.hold_stuck(bd, &s, part, &why)?))
+    }
+
+    /// Whether what is left of a folder whose removal was begun is only a part of its kept copy:
+    /// each thing in it is there too, at the same path, with the same kind, size and content.
+    /// Anything else was added or changed since, and may be nowhere else. Asked once the kept
+    /// copy was proved whole (`check_keeper`). Err: it cannot be read now.
+    pub(super) fn is_part(
+        &self,
+        root: &Folder,
+        s: &ItemState,
+        items: &Folder,
+        key: &[u8],
+    ) -> Result<bool, String> {
+        let error = |e| format!("it cannot be compared with its kept copy ({e})");
+        let left = items.open(key).map_err(error)?;
+        let Some(keeper) = s.item.keeper_bytes() else {
+            // What a merge left held nothing, and `check_keeper` looked at each empty file.
+            return holds_nothing_now(&left).map_err(error);
+        };
+        let kept = verify::find(root, &keeper).map_err(error)?;
+        let kept = kept.parent.open(&kept.name).map_err(error)?;
+        verify::part_of(&left, &kept)
+    }
+
+    /// Holds an item (`s`: as it was before the try) that cannot be removed now, to be tried
+    /// again a day later. Gives the reason as it is written down.
+    pub(super) fn hold_stuck(
+        &self,
+        bd: &mut BatchDir,
+        s: &ItemState,
+        part: bool,
+        why: &str,
+    ) -> Result<String> {
+        let n = s.item.n;
+        let why = format!("{}{why}", if part { REST_STAYS } else { CANNOT_GO });
+        if s.held.as_ref() == Some(&why) {
+            // Said in History already: only the day of this try is written down.
+            bd.add(Line::Held {
+                n,
+                at: self.now(),
+                why: why.clone(),
+            })?;
+        } else if s.held.is_none() || s.tries_again() || part {
+            self.hold(bd, n, &why)?;
+        }
+        // Another reason for the owner to look at it stays: such an item is not tried again.
+        Ok(why)
     }
 
     /// Reads the kept copy of an item again and compares it with the item's own hash. For an
@@ -270,7 +439,7 @@ impl Engine {
         if s.state != State::Moved {
             return refuse("That item is not in the Safe Bin.");
         }
-        let path = lossy(&s.item.path_bytes());
+        let mut path = lossy(&s.item.path_bytes());
         // The item itself must still be what was moved: if it changed in the Safe Bin, what it
         // holds now may be nowhere else.
         let items = bd.items()?;
@@ -283,15 +452,30 @@ impl Engine {
             dev: None,
         };
         let now_in_bin = items.stat(&key).ok().filter(|st| Some(st.ino) == s.bin_ino);
-        let item_ok = now_in_bin
-            .and_then(|st| verify::content(&items, &key, &st, &look).ok())
-            .is_some_and(|c| hex::encode(&c.hash) == s.item.hash);
+        let read = now_in_bin.and_then(|st| verify::content(&items, &key, &st, &look).ok());
+        let whole = (read.as_ref()).is_some_and(|c| hex::encode(&c.hash) == s.item.hash);
+        // What is left of a folder whose removal was cut (`remove_one`).
+        let part = !whole && s.removal_begun && s.item.is_folder() && read.is_some();
+        let item_ok = whole || part;
+        let fewer = read.as_ref().is_some_and(|c| c.files < s.item.files);
         let named = now_in_bin.is_some_and(|st| st.kind == Kind::File && st.nlink > 1);
+        if part && fewer {
+            path = format!("What is left of {path} (a part of it is gone already)");
+        }
+        let changed = || {
+            let why = format!("{CHANGED}, so what it holds now may be nowhere else");
+            Err(why.into())
+        };
         let keeper = if item_ok {
             self.check_keeper(self.healthy_db().as_ref(), &root, s, &items, &key)
+                .and_then(|()| {
+                    if part && !self.is_part(&root, s, &items, &key).unwrap_or(false) {
+                        return changed();
+                    }
+                    Ok(())
+                })
         } else {
-            let why = "it changed while in the Safe Bin, so what it holds now may be nowhere else";
-            Err(why.to_string().into())
+            changed()
         };
         Ok(match keeper {
             Ok(()) if holds_nothing(s) && s.item.keeper.is_none() => (
@@ -433,6 +617,25 @@ pub struct PurgeOutcome {
     /// Due, but the index could not be asked: they wait for the next round.
     pub later: i64,
     pub bytes: i64,
+    /// The round came to the batches: not when the disk is read-only or there is no Safe Bin.
+    #[serde(skip)]
+    pub looked: bool,
+}
+
+/// Whether a folder holds only folders and empty files.
+fn holds_nothing_now(dir: &Folder) -> Result<bool, rustix::io::Errno> {
+    for name in dir.names()? {
+        let st = dir.stat(&name)?;
+        let nothing = match st.kind {
+            Kind::Folder => holds_nothing_now(&dir.open(&name)?)?,
+            Kind::File => st.size == 0,
+            _ => false,
+        };
+        if !nothing {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The bytes removing `name` (a file or a whole folder) frees: each file once, and only a file

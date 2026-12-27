@@ -77,6 +77,14 @@ impl Engine {
             // Asked to stop between the look above and now.
             return self.run_files_job(conn, gate, id);
         }
+        // The very drives it was made for, never a clone plugged in since.
+        if let Err(e) = self.right_drives(conn, &job) {
+            let Ok(r) = e.downcast::<Refusal>() else {
+                return Err(anyhow::anyhow!("the drives of the job cannot be checked"));
+            };
+            self.files_note(id, json!({"stopped": "another drive"}))?;
+            return self.finish_files_job(conn, &job, State::Stopped, &r.text);
+        }
         super::recover::live_here(id, self.files_journal().lines(id).len());
         // Each drive's name, kept in the journal at the job's start, for the words of a job
         // that waits for it (code review round 1 MUST 3).

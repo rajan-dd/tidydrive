@@ -23,6 +23,7 @@ pub mod index_seen;
 pub mod keeper;
 pub mod leave;
 pub mod marks;
+pub mod online;
 pub mod panels;
 pub mod paths;
 pub mod places;

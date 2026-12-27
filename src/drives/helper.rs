@@ -1,7 +1,13 @@
 //! The helper on the host that mounts USB drives: the list, with what this program knows about
 //! each part, and Allow changes / Read-only / Eject.
 
+use super::ident::{
+    is_twin, may_miss, miss_words, missed, past_words, same_number, the_part_or_gone,
+};
 use super::*;
+
+/// Said when the helper cannot be reached.
+pub(super) const NOT_RUNNING: &str = "The drive helper is not running on the server.";
 
 /// The helper could not be reached: no drive support on this machine, or it is not running.
 #[derive(Debug)]
@@ -61,7 +67,9 @@ fn list_and(conn: &Connection, config: &Config, forget: bool) -> Result<Value> {
     }
     // Shares: key, display name, state and device only, whatever the helper sent (MUST j).
     crate::shares::clean_list(&mut answer);
+    super::mark::put_marks(&mut answer);
     let mut here = Vec::new();
+    let all = answer.clone();
     if let Some(drives) = answer.get_mut("drives").and_then(Value::as_array_mut) {
         for drive in drives {
             let mut busy = Vec::new();
@@ -77,8 +85,19 @@ fn list_and(conn: &Connection, config: &Config, forget: bool) -> Result<Value> {
                         // A path the program would not read from does not count as open.
                         o.insert("path".into(), Value::Null);
                     }
-                    let scan = last_scan(conn, &key)?;
-                    let copy = last_copy(conn, &key)?;
+                    // Two drives that cannot be told apart: nothing kept is shown for either.
+                    let twin = is_twin(&all, part);
+                    let mut scan = if twin { None } else { last_scan(conn, part)? };
+                    let copy = if twin {
+                        None
+                    } else {
+                        last_copy(conn, &key, Some(part))?
+                    };
+                    // A check that was not of this drive as it is now is not shown; why is.
+                    let lost = scan.as_mut().map_or(Value::Null, |s| s["lost"].take());
+                    if lost.is_string() {
+                        scan = None;
+                    }
                     for job in [&scan, &copy].into_iter().flatten() {
                         if matches!(
                             job["state"].as_str(),
@@ -95,8 +114,21 @@ fn list_and(conn: &Connection, config: &Config, forget: bool) -> Result<Value> {
                     // Only facts of the drive go into the list that every person's answer
                     // is made from; a copy is a person's, and `drive_copy::for_person` adds
                     // the one each person may see (design review 2b R3, NIT A).
+                    let miss = miss_words(may_miss(part), part);
+                    let same = same_number(&all, part);
+                    // Of a drive that is closed now nothing is known: no word on what it was.
+                    let lost = if part["path"].is_string() {
+                        lost
+                    } else {
+                        json!("")
+                    };
                     if let Some(o) = part.as_object_mut() {
                         o.insert("key".into(), json!(key));
+                        o.insert("twin".into(), json!(if twin { TWINS } else { "" }));
+                        o.insert("sameNumber".into(), json!(same));
+                        // Why files on it may not show, in words ("" when none are held back).
+                        o.insert("mayMiss".into(), json!(miss));
+                        o.insert("checkLost".into(), lost);
                         o.insert("scan".into(), scan.unwrap_or(Value::Null));
                         // The write probe of this run of the program (T8): "ok", "unsafe" or
                         // "unchecked".
@@ -161,16 +193,9 @@ pub fn forget_list() {
 pub fn listed_part(conn: &Connection, config: &Config, key: &str) -> Result<Value> {
     let answer = fresh_list_to_look(conn, config)?;
     if answer["away"] == Value::Bool(true) {
-        return refuse("The drive helper is not running on the server.");
+        return refuse(NOT_RUNNING);
     }
-    for drive in answer["drives"].as_array().into_iter().flatten() {
-        for part in drive["parts"].as_array().into_iter().flatten() {
-            if part_key(part) == key {
-                return Ok(part.clone());
-            }
-        }
-    }
-    refuse("That drive is not connected any more.")
+    Ok(the_part_or_gone(&answer, key)?.1.clone())
 }
 
 /// Asks the helper to change something. A refusal from it comes back as a plain answer.
@@ -202,50 +227,30 @@ pub fn ask(config: &Config, request: &Value) -> Result<Value> {
     refuse(text)
 }
 
-/// The key a drive's part is known by from one plug-in to the next: its file system's UUID.
-pub fn part_key(part: &Value) -> String {
-    let uuid = part.get("uuid").and_then(Value::as_str).unwrap_or("");
-    if uuid.is_empty() {
-        part.get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string()
-    } else {
-        uuid.to_lowercase()
-    }
-}
-
 /// The part of a drive the helper lists now, by its key: (drive id, part).
 pub fn find_part(config: &Config, key: &str) -> Result<(String, Value)> {
-    let answer = call(
+    let mut answer = call(
         &config.drives.socket,
         &json!({"op": "list"}),
         Duration::from_secs(60),
     )
     .map_err(|e| {
         if e.is::<Away>() {
-            anyhow::Error::new(Refusal::new(
-                "The drive helper is not running on the server.",
-            ))
+            anyhow::Error::new(Refusal::new(NOT_RUNNING))
         } else {
             e
         }
     })?;
-    for drive in answer["drives"].as_array().into_iter().flatten() {
-        for part in drive["parts"].as_array().into_iter().flatten() {
-            if part_key(part) == key || part["id"].as_str() == Some(key) {
-                let mut part = part.clone();
-                let path = part["path"].as_str().unwrap_or("");
-                if !under(&config.drives.root, path)
-                    && let Some(o) = part.as_object_mut()
-                {
-                    o.insert("path".into(), Value::Null);
-                }
-                return Ok((drive["id"].as_str().unwrap_or("").to_string(), part));
-            }
-        }
+    super::mark::put_marks(&mut answer);
+    let (drive, part) = the_part_or_gone(&answer, key)?;
+    let mut part = part.clone();
+    let path = part["path"].as_str().unwrap_or("");
+    if !under(&config.drives.root, path)
+        && let Some(o) = part.as_object_mut()
+    {
+        o.insert("path".into(), Value::Null);
     }
-    refuse("That drive is not connected any more.")
+    Ok((drive.to_string(), part))
 }
 
 /// What a person sees of a drive: its label, or what it is.
@@ -308,26 +313,47 @@ fn unread_names(conn: &Connection, scan: i64) -> rusqlite::Result<Vec<String>> {
     .collect()
 }
 
-pub(super) fn last_scan(conn: &Connection, key: &str) -> Result<Option<Value>> {
+pub(super) fn last_scan(conn: &Connection, part: &Value) -> Result<Option<Value>> {
+    let key = &part_key(part);
     Ok(conn
         .query_row(
             "SELECT id,state,step,created,finished,files,bytes,done_files,done_bytes,new_files,new_bytes,
                     have_files,have_bytes,empty_files,unread,message,
                     EXISTS(SELECT 1 FROM drive_copies c WHERE c.own_scan=drive_scans.id),
-                    by_size,by_quick,by_full,proved,proof_bytes,left_n,left_names
+                    by_size,by_quick,by_full,proved,proof_bytes,left_n,left_names,incomplete,online,mark
                FROM drive_scans WHERE drive=?1 AND state<>'partial' ORDER BY id DESC LIMIT 1",
             [key],
             |r| {
                 let (id, state): (i64, String) = (r.get(0)?, r.get(1)?);
                 let (new, unread, left): (i64, i64, i64) = (r.get(9)?, r.get(14)?, r.get(22)?);
-                let proved: bool = r.get(20)?;
+                let mark: Option<String> = r.get(26)?;
+                let busy = matches!(state.as_str(), "waiting" | "running" | "stopping" | "copying");
+                let lost = if busy { "" } else { super::mark::misfit(mark.as_deref(), part) };
+                // A scan by a version that did not know which drive it was of, nor looked for
+                // files that are online only, proves nothing any more.
+                let proved = r.get::<_, bool>(20)? && mark.is_some();
                 // Nothing to copy: every file the scan read is in the Archive, by a read of the
                 // Archive's files too. "All" is said only when nothing was left out of it either
                 // (ruling CL 3).
                 // TidyDrive's own change on the drive since then ends both.
                 let changed = super::changed_since(conn, key, r.get(3)?)?;
-                let nothing_new =
-                    state == "done" && proved && !changed && new == 0 && unread == 0;
+                // Nor of a drive whose files may not all show, now or when it was scanned, of
+                // files that are online only, or of a drive on which no file was found: that is
+                // never "everything" (drive safety update).
+                let kept_miss: Option<String> = r.get(24)?;
+                let asked = kept_miss.is_some();
+                let miss = missed(kept_miss, part);
+                let online: i64 = r.get(25)?;
+                let files: i64 = r.get(5)?;
+                let nothing_new = state == "done"
+                    && proved
+                    && !changed
+                    && new == 0
+                    && unread == 0
+                    && online == 0
+                    && files > 0
+                    && miss.is_empty()
+                    && may_miss(part).is_empty();
                 let not_read = if state == "done" && unread > 0 {
                     unread_names(conn, id)?
                 } else {
@@ -336,12 +362,14 @@ pub(super) fn last_scan(conn: &Connection, key: &str) -> Result<Option<Value>> {
                 let left_names: Value =
                     serde_json::from_str(&r.get::<_, String>(23)?).unwrap_or_else(|_| json!([]));
                 Ok(json!({
+                    "lost": (!lost.is_empty()).then_some(lost),
                     "proved": proved, "changed": changed, "nothingNew": nothing_new, "all": nothing_new && left == 0,
                     "proofBytes": r.get::<_, i64>(21)?, "notRead": not_read,
+                    "mayMiss": past_words(&miss, asked, may_miss(part)), "online": online,
                     "leftOut": left.max(0), "leftNames": left_names,
                     "what": "a scan", "id": id, "state": state,
                     "step": r.get::<_, String>(2)?, "created": r.get::<_, i64>(3)?,
-                    "finished": r.get::<_, Option<i64>>(4)?, "files": r.get::<_, i64>(5)?,
+                    "finished": r.get::<_, Option<i64>>(4)?, "files": files,
                     "bytes": r.get::<_, i64>(6)?, "doneFiles": r.get::<_, i64>(7)?,
                     "doneBytes": r.get::<_, i64>(8)?, "newFiles": r.get::<_, i64>(9)?,
                     "newBytes": r.get::<_, i64>(10)?, "haveFiles": r.get::<_, i64>(11)?,
@@ -378,11 +406,16 @@ pub(super) fn copy_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "notCopied": r.get::<_, bool>(24)?,
         // What was read of the Archive to be sure it has the files that were left out.
         "proofBytes": r.get::<_, i64>(25)?,
+        // Files that are online only, and why files of the drive may not have shown.
+        "online": r.get::<_, Option<i64>>(26)?.unwrap_or(0),
+        "mayMiss": past_words(&r.get::<_, Option<String>>(27)?.unwrap_or_default(), true, ""),
+        "mark": r.get::<_, Option<String>>(28)?,
     }))
 }
 
 pub(super) const COPY_COLS: &str = "id,state,created,finished,target,files,bytes,done_files,done_bytes,copied,skipped,failed,message,scan,step,copied_bytes,by_size,by_quick,by_full,picked,lists_kept,names,
-  (SELECT count(*) FROM drive_copy_links l WHERE l.copy=drive_copies.id AND l.state='linked'),unread,not_copied,proof_bytes";
+  (SELECT count(*) FROM drive_copy_links l WHERE l.copy=drive_copies.id AND l.state='linked'),unread,not_copied,proof_bytes,
+  (SELECT s.online FROM drive_scans s WHERE s.id=own_scan),(SELECT s.incomplete FROM drive_scans s WHERE s.id=own_scan),mark";
 
 /// What the page says of a copy's second names: how many files were not shown and why, one
 /// line per reason (backlog 19 c), and whether its list of files is gone, so that no more can
@@ -426,8 +459,10 @@ fn with_names(conn: &Connection, copy: Option<Value>) -> Result<Option<Value>> {
     Ok(Some(copy))
 }
 
-pub fn last_copy(conn: &Connection, key: &str) -> Result<Option<Value>> {
-    with_names(conn, conn
+/// The newest Copy to Archive of a drive or share. `part`: the drive as it is listed now; a share
+/// has none.
+pub fn last_copy(conn: &Connection, key: &str, part: Option<&Value>) -> Result<Option<Value>> {
+    let copy = conn
         .query_row(
             &format!(
                 "SELECT {COPY_COLS} FROM drive_copies WHERE drive=?1 AND state<>'planned' AND names_of IS NULL ORDER BY id DESC LIMIT 1"
@@ -435,12 +470,30 @@ pub fn last_copy(conn: &Connection, key: &str) -> Result<Option<Value>> {
             [key],
             copy_json,
         )
-        .optional()?)
+        .optional()?;
+    with_names(conn, fitting(copy, part))
+}
+
+/// A copy that ended is shown only for the drive it was made from, as it still is.
+fn fitting(copy: Option<Value>, part: Option<&Value>) -> Option<Value> {
+    let mut copy = copy?;
+    let mark = copy.as_object_mut()?.remove("mark");
+    let busy = matches!(
+        copy["state"].as_str(),
+        Some("waiting" | "running" | "stopping")
+    );
+    let mark = mark.as_ref().and_then(Value::as_str);
+    (busy || part.is_none_or(|p| super::mark::misfit(mark, p).is_empty())).then_some(copy)
 }
 
 /// The newest Copy to Archive of a drive made by one person (design review 2b round 3, NIT B).
-pub fn last_copy_by(conn: &Connection, key: &str, who_key: &str) -> Result<Option<Value>> {
-    with_names(conn, conn
+pub fn last_copy_by(
+    conn: &Connection,
+    key: &str,
+    part: Option<&Value>,
+    who_key: &str,
+) -> Result<Option<Value>> {
+    let copy = conn
         .query_row(
             &format!(
                 "SELECT {COPY_COLS} FROM drive_copies WHERE drive=?1 AND who_key=?2 AND state<>'planned' AND names_of IS NULL
@@ -449,7 +502,8 @@ pub fn last_copy_by(conn: &Connection, key: &str, who_key: &str) -> Result<Optio
             [key, who_key],
             copy_json,
         )
-        .optional()?)
+        .optional()?;
+    with_names(conn, fitting(copy, part))
 }
 
 /// One Copy to Archive, for the person who planned it or the owner.
@@ -473,7 +527,11 @@ pub fn copy_by_id(conn: &Connection, who: &Who, id: i64) -> Result<Option<Value>
             [id],
             copy_json,
         )
-        .optional()?,
+        .optional()?
+        .map(|mut copy| {
+            copy.as_object_mut().map(|o| o.remove("mark"));
+            copy
+        }),
     )
 }
 

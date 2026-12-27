@@ -769,6 +769,7 @@ fn stream_zip(
     let mut changed: Vec<String> = Vec::new();
     let mut gone: Vec<String> = Vec::new();
     let mut left: Vec<String> = Vec::new();
+    let mut online: Vec<String> = Vec::new();
     let mut entries = 0u64;
     let mut bytes = 0u64;
     let mut full = false;
@@ -806,6 +807,11 @@ fn stream_zip(
                     // A share that stopped answering ends the zip at once; its slot goes back.
                     Err(e @ (fsread::ReadError::Stuck | fsread::ReadError::Busy)) => {
                         return Err(Halt(format!("a file could not be read: {e}")));
+                    }
+                    // Online only, or it cannot be told: never its zeros.
+                    Err(fsread::ReadError::Other(c)) if crate::online::words_of(c).is_some() => {
+                        online.push(name);
+                        return Ok(true);
                     }
                     Err(_) => {
                         gone.push(name);
@@ -856,6 +862,7 @@ fn stream_zip(
     }
     if !(changed.is_empty()
         && gone.is_empty()
+        && online.is_empty()
         && left.is_empty()
         && long.is_empty()
         && other_disk.is_empty()
@@ -871,6 +878,10 @@ fn stream_zip(
             (
                 "Files that were gone when their turn came (not in the zip):",
                 &gone,
+            ),
+            (
+                "Files that are online only, or of which TidyDrive cannot tell whether they are on this drive (not in the zip):",
+                &online,
             ),
             ("Links and special files, left out:", &left),
             (

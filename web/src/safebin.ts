@@ -2,16 +2,17 @@
  *  panels (ruling J, design review 2b #8): the engine's own sentence, then what stayed and why.
  *  A line saying an item was put back already is not a problem and is left out. */
 import { problemText, send, type PutBackOutcome } from "./api";
+import type { BackAsk } from "./binshown";
 
 const HARMLESS = " already; nothing to do.";
 
-export async function putBackItems(items: { batch: string; n?: number }[]): Promise<string> {
+export async function putBackItems(items: BackAsk[]): Promise<string> {
   const texts: string[] = [];
   const problems: string[] = [];
   let back = 0;
   for (const it of items) {
     try {
-      const out = await send<PutBackOutcome>("/api/safebin/put-back", it.n === undefined ? { batch: it.batch } : { batch: it.batch, n: it.n });
+      const out = await send<PutBackOutcome>("/api/safebin/put-back", it);
       back += out.back.length;
       if (out.back.length) texts.push(out.text);
       problems.push(...out.not_back.filter((line) => !line.endsWith(HARMLESS)));

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { allOfBatch, binHolds, notDrawn, type BackAsk, type DeleteItem } from "../binshown";
   import { putBackItems } from "../safebin";
   import { ARCHIVE_BIN_EMPTY, bigEmpty, binActs, lockedLine } from "../drivewire";
   import { said as pathWords } from "../delete";
@@ -20,14 +21,14 @@
   let tries = $state(0);
   let page = $state(0);
   let proof = $state(false);
-  let deleting = $state<{ batch: string; n: number; path: string; place?: string } | null>(null);
+  let deleting = $state<DeleteItem | null>(null);
   let emptying = $state<DriveBinSection | null>(null);
 
   /** Put back of one item of a drive's own Safe Bin (T8): the engine's sentence. */
-  async function putBackOnDrive(place: string, batch: string, n: number) {
+  async function putBackOnDrive(d: DriveBinSection, batch: string, n: number) {
     said = "";
     try {
-      const r = await send<{ text: string }>("/api/safebin/put-back", { batch, n, place });
+      const r = await send<{ text: string }>("/api/safebin/put-back", { batch, n, place: d.place, mark: d.mark ?? undefined });
       said = r.text;
     } catch (e) {
       said = problemText(e);
@@ -69,9 +70,9 @@
     return out;
   });
 
-  async function putBack(batch: string, n?: number) {
+  async function putBack(ask: BackAsk) {
     said = "";
-    said = await putBackItems([{ batch, n }]);
+    said = await putBackItems([ask]);
     tries += 1;
   }
 
@@ -91,6 +92,7 @@
   function stateText(it: SafeItem): string {
     if (it.state === "put_back") return `Put back ${day(it.putBackAt)}${it.putBackTo && it.putBackTo !== it.path ? ` as ${it.putBackTo}` : ""}`;
     if (it.state === "purged") return `Removed for good ${day(it.purgedAt)}`;
+    if (it.state === "purging") return "Its removal is not finished: a part of it may be gone. It is looked at again later";
     if (it.onlyCopy) return "The only copy: stays until you delete it";
     return it.purgeAfter ? `Goes for good after ${day(it.purgeAfter)}` : `Kept ${keptFor(it.retentionDays)}`;
   }
@@ -102,6 +104,7 @@
   after its kept copy is read again.
 </p>
 {#if problem}<Notice text={problem} again={() => (tries += 1)} />{/if}
+{#each data?.waits ?? [] as w (w)}<p class="held"><Icon name="warn" />{w}</p>{/each}
 {#if data?.drives?.length}
   <!-- With a drive's own Safe Bin below, the shield line and the rows up to the drives are the Archive's (05 section 9). -->
   <h2 class="place-head"><Icon name="home" />Archive</h2>
@@ -130,7 +133,8 @@
         <header>
           <h2>{when(b.created)}</h2>
           {#if b.items.some((i) => i.state === "in_bin" && i.canAct)}
-            <button class="quiet small" onclick={() => putBack(b.id)}><Icon name="undo" />Put back all of these</button>
+            {@const all = allOfBatch(b.id, b.items.filter((i) => i.state === "in_bin" && i.canAct).length, data.batches?.[b.id])}
+            <button class="quiet small" onclick={() => putBack(all.ask)}><Icon name="undo" />{all.words}</button>
           {/if}
         </header>
         <ul class="plain">
@@ -148,7 +152,7 @@
               </div>
               {#if it.state === "in_bin"}
                 <div class="buttons">
-                  {#if it.canAct}<button class="quiet small" title="Put back where it was" onclick={() => putBack(it.batch, it.n)}><Icon name="undo" /><span class="word">Put back</span></button>{/if}
+                  {#if it.canAct}<button class="quiet small" title="Put back where it was" onclick={() => putBack({ batch: it.batch, n: it.n })}><Icon name="undo" /><span class="word">Put back</span></button>{/if}
                   {#if it.keeper && it.canAct}<button class="quiet small" title="Show me the kept one" onclick={() => kept(it)}><Icon name="look" /><span class="word">Show me the kept one</span></button>{/if}
                   {#if me.owner && it.canAct}<button class="quiet small danger apart" title="Delete now, for good. It asks you to type a confirmation." onclick={() => askDelete(it)}><Icon name="bin" /><span class="word">Delete now</span></button>{/if}
                 </div>
@@ -170,7 +174,7 @@
     {@const sec = binActs(me, d)}
     <section class="card batch drive">
       <header>
-        <h2 title="These wait on the drive itself. Each stays in this drive's Safe Bin until you delete it; a drive has no restore points."><Icon name="drive" />On {d.name}: {plural(d.items, "item", "items")}, {size(d.bytes)}</h2>
+        <h2 title="These wait on the drive itself. Each stays in this drive's Safe Bin until you delete it; a drive has no restore points."><Icon name="drive" />On {d.name}: {binHolds(d, { plural, size })}</h2>
         {#if sec.del}
           <button class="quiet small danger" disabled={!!sec.why} title={sec.why || "Remove everything in this drive's Safe Bin for good. It asks you to type a confirmation."} onclick={() => (emptying = d)}><Icon name="bin" />Empty this drive's Safe Bin…</button>
         {/if}
@@ -183,16 +187,17 @@
             <span class={["badge", it.kind]}><Icon name={it.kind} /></span>
             <div class="what">
               <p class="path">{pathWords(it.path)}</p>
-              <p class="muted">{it.kind === "folder" ? plural(it.files, "file", "files") + ", " : ""}{size(it.bytes)} · The only copy: stays until you delete it</p>
+              <p class="muted">{it.kind === "folder" ? plural(it.files, "file", "files") + ", " : ""}{size(it.bytes)} · {it.state === "purging" ? "Its removal is not finished" : "Stays until you delete it"}. Other copies were not checked</p>
+              {#if it.held}<p class="held"><Icon name="warn" />{it.held}</p>{/if}
             </div>
             <div class="buttons">
-              {#if acts.put}<button class="quiet small" disabled={!!acts.why} title={acts.why || "Put back where it was, on the drive"} onclick={() => putBackOnDrive(d.place, it.batch, it.n)}><Icon name="undo" /><span class="word">Put back</span></button>{/if}
-              {#if acts.del}<button class="quiet small danger apart" disabled={!!acts.why} title={acts.why || "Delete now, for good. It asks you to type a confirmation."} onclick={() => (deleting = { batch: it.batch, n: it.n, path: it.path, place: d.place })}><Icon name="bin" /><span class="word">Delete now</span></button>{/if}
+              {#if acts.put}<button class="quiet small" disabled={!!acts.why} title={acts.why || "Put back where it was, on the drive"} onclick={() => putBackOnDrive(d, it.batch, it.n)}><Icon name="undo" /><span class="word">Put back</span></button>{/if}
+              {#if acts.del}<button class="quiet small danger apart" disabled={!!acts.why} title={acts.why || "Delete now, for good. It asks you to type a confirmation."} onclick={() => (deleting = { batch: it.batch, n: it.n, path: it.path, place: d.place, mark: d.mark })}><Icon name="bin" /><span class="word">Delete now</span></button>{/if}
             </div>
           </li>
         {/each}
       </ul>
-      {#if d.items > d.rows.length}<p class="muted fine">And {plural(d.items - d.rows.length, "more item", "more items")}.</p>{/if}
+      {#if notDrawn(d) > 0}<p class="muted fine">And {plural(notDrawn(d), "more item", "more items")}.</p>{/if}
     </section>
   {/each}
 {:else if !problem}

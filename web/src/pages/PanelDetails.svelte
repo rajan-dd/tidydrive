@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { noteFact } from "../scanwords";
   import { keyWords } from "../keytable";
   import { get, problemText, type FileFacts, type PanelRow } from "../api";
   import { LABELS, place, plural, size, when } from "../words";
@@ -53,7 +54,7 @@
       {#if row.live}
         {#if row.live.kind === "file" || row.live.binned}<dt>Modified</dt><dd>{when(row.modified ?? null)}</dd>{/if}
         {#if row.live.binned && row.live.binned.daysLeft !== undefined}<dt>Safe Bin</dt><dd>{row.live.binned.daysLeft === null ? "Kept until you delete it" : `${row.live.binned.daysLeft} days left`}</dd>{/if}
-        {#if row.live.note}<dt>Archive</dt><dd class="path">{row.live.note === "new" ? "Not in the Archive (as of the drive's last scan)" : row.live.where ? `In the Archive: ${place(row.live.where)}` : "In the Archive"}</dd>{/if}
+        {#if row.live.note}{@const n = noteFact(row.live.note)}<dt>{n.term}</dt><dd class="path">{n.is !== "archive" ? n.text : row.live.where ? `In the Archive: ${place(row.live.where)}` : "In the Archive"}</dd>{/if}
         {#if row.text && (row.live.kind === "link" || row.live.kind === "other")}<dt>What it is</dt><dd>{row.text}</dd>{/if}
       {:else}
         <dt>Copies</dt><dd>{row.copies > 1 ? plural(row.copies, "copy", "copies") + " in all" : row.where || "none known"}</dd>

@@ -23,8 +23,8 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const KEY: &str = "7e57d71e";
-const PLACE: &str = "bin:7e57d71e";
+const KEY: &str = "7e57d71e_fde44e5888ba";
+const PLACE: &str = "bin:7e57d71e_fde44e5888ba";
 
 struct Bench {
     place: Place,
@@ -157,6 +157,14 @@ impl Bench {
             .cloned()
     }
 
+    /// What the page sends for Empty: the list it was given.
+    fn empty_ask(&self) -> Value {
+        let page = self.section(&self.owner).expect("a section");
+        let shown = &page["shown"];
+        assert!(shown.as_array().is_some_and(|s| !s.is_empty()), "{page}");
+        json!({"place": PLACE, "typed": "delete for good", "shown": shown, "mark": page["mark"]})
+    }
+
     fn bin(&self) -> PathBuf {
         self.drive.join(".tidydrive-safebin")
     }
@@ -258,9 +266,9 @@ fn only_the_owner_changes_a_drive_and_its_bin() {
     );
     assert_eq!(r.code, 403, "{}", text(&r));
     let r = b.server.post(
-        "/api/safebin/empty",
+        "/api/safebin/empty-shown",
         &asha,
-        &json!({"place": PLACE, "typed": "delete for good"}).to_string(),
+        &b.empty_ask().to_string(),
     );
     assert_eq!(r.code, 403, "{}", text(&r));
     assert_eq!(b.section(&b.owner).unwrap()["items"], 1);
@@ -308,6 +316,7 @@ fn put_back_delete_now_and_empty_on_a_drive_bin() {
     assert_eq!(std::fs::read(b.drive.join("Cam/B.JPG")).unwrap(), b"new");
     // Delete now: the words, then gone for good.
     let c = row("Cam/c.jpg");
+    let mark = b.section(&b.owner).unwrap()["mark"].clone();
     let w = b.server.get(
         &format!(
             "/api/safebin/delete-words/{}/{}?place={PLACE}",
@@ -319,15 +328,16 @@ fn put_back_delete_now_and_empty_on_a_drive_bin() {
     assert_eq!(w.code, 200, "{}", text(&w));
     assert_eq!(w.json()["words"], "delete for good");
     let wrong = b.server.post(
-        "/api/safebin/delete-now",
+        "/api/safebin/delete-shown",
         &b.owner,
-        &json!({"batch": c["batch"], "n": c["n"], "typed": "yes", "place": PLACE}).to_string(),
+        &json!({"batch": c["batch"], "n": c["n"], "typed": "yes", "place": PLACE, "mark": mark})
+            .to_string(),
     );
     assert_eq!(wrong.code, 409, "{}", text(&wrong));
     let r = b.server.post(
-        "/api/safebin/delete-now",
+        "/api/safebin/delete-shown",
         &b.owner,
-        &json!({"batch": c["batch"], "n": c["n"], "typed": "delete for good", "place": PLACE})
+        &json!({"batch": c["batch"], "n": c["n"], "typed": "delete for good", "place": PLACE, "mark": mark})
             .to_string(),
     );
     assert_eq!(r.code, 200, "{}", text(&r));
@@ -335,9 +345,9 @@ fn put_back_delete_now_and_empty_on_a_drive_bin() {
     // Empty: a thing in the folder that is not TidyDrive's stays, and the answer says so.
     std::fs::write(b.bin().join("notes from another computer.txt"), b"keep").unwrap();
     let r = b.server.post(
-        "/api/safebin/empty",
+        "/api/safebin/empty-shown",
         &b.owner,
-        &json!({"place": PLACE, "typed": "delete for good"}).to_string(),
+        &b.empty_ask().to_string(),
     );
     assert_eq!(r.code, 200, "{}", text(&r));
     let said = r.json()["text"].as_str().unwrap().to_string();
@@ -441,9 +451,9 @@ fn a_planted_drive_bin_is_never_trusted() {
     assert!(!b.drive.join("Cam/link.txt").exists());
     assert_eq!(std::fs::read(&outside).unwrap(), b"secret");
     let r = b.server.post(
-        "/api/safebin/empty",
+        "/api/safebin/empty-shown",
         &b.owner,
-        &json!({"place": PLACE, "typed": "delete for good"}).to_string(),
+        &b.empty_ask().to_string(),
     );
     assert_eq!(r.code, 200, "{}", text(&r));
     assert!(
@@ -492,12 +502,12 @@ fn empty_goes_on_when_the_page_goes_away() {
         "Cam/3.jpg",
         "Cam/4.jpg",
     ]);
-    let body = json!({"place": PLACE, "typed": "delete for good"}).to_string();
+    let body = b.empty_ask().to_string();
     let host = b.server.host();
     let mut s = TcpStream::connect(("127.0.0.1", b.port)).unwrap();
     write!(
         s,
-        "POST /api/safebin/empty HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nX-TidyDrive: 1\r\nCookie: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST /api/safebin/empty-shown HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nX-TidyDrive: 1\r\nCookie: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         b.owner,
         body.len()
     )
@@ -525,12 +535,12 @@ fn an_empty_cut_off_is_finished_at_the_next_mount() {
     );
     b.delete(&["Cam/0.jpg", "Cam/1.jpg", "Cam/2.jpg"]);
     // The program stops dead in the middle: no answer comes.
-    let body = json!({"place": PLACE, "typed": "delete for good"}).to_string();
+    let body = b.empty_ask().to_string();
     let host = b.server.host();
     let mut s = TcpStream::connect(("127.0.0.1", b.port)).unwrap();
     write!(
         s,
-        "POST /api/safebin/empty HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nX-TidyDrive: 1\r\nCookie: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST /api/safebin/empty-shown HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nX-TidyDrive: 1\r\nCookie: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         b.owner,
         body.len()
     )
@@ -543,6 +553,14 @@ fn an_empty_cut_off_is_finished_at_the_next_mount() {
         before,
         Some(json!(1)),
         "one gone, one being removed, one waiting"
+    );
+    // What went is told although the end line was never written.
+    let history = b.server.get("/api/history", &b.owner).json()["lines"].clone();
+    assert!(
+        history
+            .to_string()
+            .contains("began to empty the Safe Bin of Test Drive: 3 items"),
+        "{history}"
     );
     // The first change of the new mount settles it.
     let r = b.server.post(
@@ -661,6 +679,10 @@ fn row_of(b: &Bench, path: &str) -> Value {
         .iter()
         .find(|r| r["path"] == path)
         .cloned()
+        .map(|mut r| {
+            r["mark"] = section["mark"].clone();
+            r
+        })
         .unwrap_or(Value::Null)
 }
 
@@ -698,8 +720,8 @@ fn delete_now_goes_on_when_the_page_goes_away() {
     let a = row_of(&b, "Cam/a.jpg");
     let s = post_and_leave(
         &b,
-        "/api/safebin/delete-now",
-        &json!({"batch": a["batch"], "n": a["n"], "place": PLACE, "typed": "delete for good"}),
+        "/api/safebin/delete-shown",
+        &json!({"batch": a["batch"], "n": a["n"], "place": PLACE, "mark": a["mark"], "typed": "delete for good"}),
     );
     std::thread::sleep(Duration::from_millis(300));
     drop(s);
@@ -720,7 +742,7 @@ fn cut_put_back_and_delete_now_are_finished_at_the_next_mount() {
         ("drive_put_back", "/api/safebin/put-back", json!({})),
         (
             "drive_bin_purge",
-            "/api/safebin/delete-now",
+            "/api/safebin/delete-shown",
             json!({"typed": "delete for good"}),
         ),
     ] {
@@ -733,6 +755,7 @@ fn cut_put_back_and_delete_now_are_finished_at_the_next_mount() {
         ask["batch"] = a["batch"].clone();
         ask["n"] = a["n"].clone();
         ask["place"] = json!(PLACE);
+        ask["mark"] = a["mark"].clone();
         let s = post_and_leave(&b, path, &ask);
         b.restart_after_crash();
         drop(s);

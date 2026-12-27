@@ -5,7 +5,10 @@
 
 use super::failpoint;
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
-use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, Timespec, Timestamps};
+use rustix::fs::{
+    Access, AtFlags, CWD, Dir, FileType, IFlags, Mode, OFlags, RenameFlags, StatxAttributes,
+    StatxFlags, Timespec, Timestamps,
+};
 use rustix::io::Errno;
 use std::ffi::CString;
 use std::path::Path;
@@ -220,10 +223,11 @@ impl Folder {
         Ok(st.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY))
     }
 
-    /// Opens a file for reading, never a symlink, without waiting on a pipe.
+    /// Opens a file for reading, never a symlink, without waiting on a pipe. A file that is
+    /// online only is refused (`online::E_ONLINE`): its zeros are never read as its content.
     pub fn open_file(&self, name: &[u8]) -> Result<OwnedFd, Errno> {
         let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        match rustix::fs::openat(
+        let fd = match rustix::fs::openat(
             &self.fd,
             &*c_name(name)?,
             flags | OFlags::NOATIME,
@@ -231,7 +235,9 @@ impl Folder {
         ) {
             Err(Errno::PERM) => rustix::fs::openat(&self.fd, &*c_name(name)?, flags, Mode::empty()),
             other => other,
-        }
+        }?;
+        crate::online::of_open(&fd).or_refused()?;
+        Ok(fd)
     }
 
     /// Makes a folder; one that is there already is fine when it is a folder.
@@ -471,33 +477,317 @@ pub fn read_small(dir: &Folder, name: &[u8]) -> Result<Vec<u8>, Errno> {
     }
 }
 
-/// Removes `name` and everything below it. Only ever called on a name inside the Safe Bin.
-/// It never goes into another file system mounted below (EXDEV).
-pub fn remove_all(dir: &Folder, name: &[u8]) -> Result<(), Errno> {
+/// Removes `name` and everything below it. Only ever called on a name inside the Safe Bin, after
+/// `make_removable`. It never goes into anything mounted below (EXDEV). `gone` is set as soon as
+/// something of it went, so that after an error the caller knows whether it is still whole.
+pub fn remove_all(dir: &Folder, name: &[u8], gone: &mut bool) -> Result<(), Errno> {
     let dev = dir.stat_self()?.dev;
-    remove_on(dir, name, dev)
+    remove_on(dir, name, dev, gone)
 }
 
-fn remove_on(dir: &Folder, name: &[u8], dev: i64) -> Result<(), Errno> {
+fn remove_on(dir: &Folder, name: &[u8], dev: i64, gone: &mut bool) -> Result<(), Errno> {
     let st = dir.stat(name)?;
     if st.dev != dev {
         return Err(Errno::XDEV);
     }
-    if st.kind == Kind::Folder {
+    // A test build can play a thing that stays (`failpoint::stuck`).
+    if failpoint::stuck(name, st.mode).is_some() {
+        return Err(Errno::PERM);
+    }
+    let how = if st.kind == Kind::Folder {
+        // A folder of the same disk can be mounted here too: what is in it is not the item's.
+        if attributes(dir, name).is_some_and(|(is, _)| is.contains(StatxAttributes::MOUNT_ROOT)) {
+            return Err(Errno::XDEV);
+        }
         let sub = dir.open(name)?;
         if sub.stat_self()?.dev != dev {
             return Err(Errno::XDEV);
         }
         for child in sub.names()? {
-            remove_on(&sub, &child, dev)?;
+            remove_on(&sub, &child, dev, gone)?;
         }
-        failpoint::hit("purge_unlink");
-        rustix::fs::unlinkat(&dir.fd, &*c_name(name)?, AtFlags::REMOVEDIR)?;
+        AtFlags::REMOVEDIR
     } else {
-        failpoint::hit("purge_unlink");
-        rustix::fs::unlinkat(&dir.fd, &*c_name(name)?, AtFlags::empty())?;
-    }
+        AtFlags::empty()
+    };
+    failpoint::hit("purge_unlink");
+    rustix::fs::unlinkat(&dir.fd, &*c_name(name)?, how)?;
+    *gone = true;
     Ok(())
+}
+
+/// Why `remove_all` could not go on, in words.
+pub fn not_removed(e: Errno) -> String {
+    match e {
+        Errno::PERM | Errno::ACCESS => "TidyDrive has no permission to remove all of it".into(),
+        Errno::XDEV | Errno::BUSY => "something is mounted in it".into(),
+        Errno::ROFS => "the disk is read-only".into(),
+        e => format!("the disk gave an error ({e})"),
+    }
+}
+
+/// The kernel's marks of `name`, and which marks its file system tells at all. None when the
+/// kernel does not say.
+fn attributes(dir: &Folder, name: &[u8]) -> Option<(StatxAttributes, StatxAttributes)> {
+    let x = rustix::fs::statx(
+        &dir.fd,
+        &*c_name(name).ok()?,
+        AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT,
+        StatxFlags::BASIC_STATS,
+    )
+    .ok()?;
+    Some((x.stx_attributes, x.stx_attributes_mask))
+}
+
+/// Looks at all of `name`, a thing in the Safe Bin, before the first part of it is removed: Err
+/// with the reason in words when some of it would stay, and then nothing was changed. A folder in
+/// it that is this program's own user's and only lacks the owner's bits gets them, by its open
+/// descriptor; never the folder the thing is in. Only called once its kept copy was proved.
+pub fn make_removable(dir: &Folder, name: &[u8]) -> Result<(), String> {
+    open_up(dir, name).map(|_| ())
+}
+
+/// As `make_removable`; gives what takes the bits back (`Removable::as_before`) when nothing of
+/// the thing went after all.
+pub fn open_up(dir: &Folder, name: &[u8]) -> Result<Removable, String> {
+    let mut look = Removable::new(false);
+    match look.all(dir, name) {
+        Ok(()) => Ok(look),
+        Err(why) => {
+            look.as_before(dir, name);
+            Err(why)
+        }
+    }
+}
+
+/// The same look, which changes nothing and so needs no proof before it: Err when some of the
+/// thing would stay. What is in a folder that cannot be read before it gets its bits is not seen.
+pub fn can_go(dir: &Folder, name: &[u8]) -> Result<(), String> {
+    Removable::new(true).all(dir, name)
+}
+
+/// One look of `make_removable`.
+pub struct Removable {
+    /// Only looks: no folder gets any bit.
+    only_look: bool,
+    me: u32,
+    /// Folders that got the owner's bits, by their names below the thing.
+    opened: Vec<(Vec<Vec<u8>>, Stat)>,
+    /// Folders that need them once the whole thing was looked at.
+    todo: Vec<(Vec<Vec<u8>>, Stat)>,
+    /// The file system does not know FS_IOC_GETFLAGS.
+    no_marks: bool,
+}
+
+impl Removable {
+    fn new(only_look: bool) -> Removable {
+        Removable {
+            only_look,
+            me: rustix::process::geteuid().as_raw(),
+            opened: Vec::new(),
+            todo: Vec::new(),
+            no_marks: false,
+        }
+    }
+
+    fn all(&mut self, dir: &Folder, name: &[u8]) -> Result<(), String> {
+        let up = dir
+            .stat_self()
+            .map_err(|e| format!("the Safe Bin cannot be read ({e})"))?;
+        if let Err(e) = may_change(dir) {
+            return Err(format!("the Safe Bin's own folder cannot be changed ({e})"));
+        }
+        self.one(dir, &up, name, &mut Vec::new())?;
+        if self.only_look {
+            return Ok(());
+        }
+        for (path, st) in std::mem::take(&mut self.todo) {
+            self.add_bits(dir, name, &path, &st)?;
+        }
+        Ok(())
+    }
+
+    /// `name` in the open folder `dir` (seen as `up`), and all below it. `path`: its names below
+    /// the thing that is looked at.
+    fn one(
+        &mut self,
+        dir: &Folder,
+        up: &Stat,
+        name: &[u8],
+        path: &mut Vec<Vec<u8>>,
+    ) -> Result<(), String> {
+        let not_seen = |e: Errno| format!("{} cannot be looked at ({e})", at(path));
+        let st = dir.stat(name).map_err(not_seen)?;
+        if st.dev != up.dev || self.mounted_on(dir, name, &st) {
+            return Err(format!("something is mounted on {}", at(path)));
+        }
+        if self.locked(dir, name, &st) {
+            return Err(format!("{} is locked against changes", at(path)));
+        }
+        let other = || format!("{} belongs to another user", at(path));
+        // In a folder with the sticky bit only the owner of a thing, or of the folder, removes it.
+        let sticky = up.mode & 0o1000 != 0 && self.me != 0;
+        if sticky && st.uid != self.me && up.uid != self.me {
+            return Err(other());
+        }
+        if st.kind != Kind::Folder {
+            return Ok(());
+        }
+        let mine = st.uid == self.me;
+        if mine && self.me != 0 && st.mode & 0o500 != 0o500 {
+            if self.only_look {
+                return Ok(());
+            }
+            self.add_bits_here(dir, name, path, &st)?;
+        }
+        let sub = match dir.open(name) {
+            Err(Errno::ACCESS) if !mine => return Err(other()),
+            sub => sub.map_err(not_seen)?,
+        };
+        let now = sub.stat_self().map_err(not_seen)?;
+        if (now.dev, now.ino) != (st.dev, st.ino) {
+            return Err("it changed while it was looked at".into());
+        }
+        let names = sub.names().map_err(not_seen)?;
+        if names.is_empty() {
+            return Ok(());
+        }
+        let stays = failpoint::stuck(name, st.mode) == Some("other user");
+        match may_change(&sub) {
+            _ if stays => return Err(other()),
+            Ok(()) => {}
+            Err(Errno::ACCESS) if mine && st.mode & 0o700 != 0o700 => {
+                self.todo.push((path.clone(), st));
+            }
+            Err(Errno::ACCESS) if !mine => return Err(other()),
+            Err(Errno::PERM) => return Err(format!("{} is locked against changes", at(path))),
+            Err(e) => return Err(format!("{} cannot be changed ({e})", at(path))),
+        }
+        for child in names {
+            path.push(child);
+            let child = path.last().expect("just added").clone();
+            self.one(&sub, &now, &child, path)?;
+            path.pop();
+        }
+        Ok(())
+    }
+
+    fn mounted_on(&self, dir: &Folder, name: &[u8], st: &Stat) -> bool {
+        failpoint::stuck(name, st.mode) == Some("mount")
+            || attributes(dir, name).is_some_and(|(is, _)| is.contains(StatxAttributes::MOUNT_ROOT))
+    }
+
+    /// Whether `name` has the mark "immutable" or "append only", which no permission gets past.
+    fn locked(&mut self, dir: &Folder, name: &[u8], st: &Stat) -> bool {
+        if failpoint::stuck(name, st.mode) == Some("locked") {
+            return true;
+        }
+        let marks = StatxAttributes::IMMUTABLE | StatxAttributes::APPEND;
+        if let Some((is, told)) = attributes(dir, name)
+            && told.contains(marks)
+        {
+            return is.intersects(marks);
+        }
+        if self.no_marks || !matches!(st.kind, Kind::File | Kind::Folder) {
+            return false;
+        }
+        let Ok(c) = c_name(name) else { return false };
+        let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let Ok(fd) = rustix::fs::openat(&dir.fd, &*c, flags, Mode::empty()) else {
+            return false;
+        };
+        match rustix::fs::ioctl_getflags(&fd) {
+            Ok(is) => is.intersects(IFlags::IMMUTABLE | IFlags::APPEND),
+            Err(e) => {
+                self.no_marks = matches!(e, Errno::NOTTY | Errno::OPNOTSUPP | Errno::NOSYS);
+                false
+            }
+        }
+    }
+
+    /// Gives the folder `name` in `dir` the owner's bits.
+    fn add_bits_here(
+        &mut self,
+        dir: &Folder,
+        name: &[u8],
+        path: &[Vec<u8>],
+        st: &Stat,
+    ) -> Result<(), String> {
+        // Without the set-id and sticky bits: the service may not set those.
+        change_mode(dir, name, st, st.mode & 0o777 | 0o700)
+            .map_err(|e| format!("{} cannot be changed ({e})", at(path)))?;
+        self.opened.push((path.to_vec(), *st));
+        Ok(())
+    }
+
+    fn add_bits(
+        &mut self,
+        dir: &Folder,
+        name: &[u8],
+        path: &[Vec<u8>],
+        st: &Stat,
+    ) -> Result<(), String> {
+        let (up, last) = above(dir, name, path)
+            .map_err(|e| format!("{} cannot be looked at ({e})", at(path)))?;
+        self.add_bits_here(up.as_ref().unwrap_or(dir), last, path, st)
+    }
+
+    /// The thing stays: every folder has its own bits again, the last one first. (A stop of the
+    /// program between the bits and this leaves them: that is accepted, they only give the
+    /// owner's rights to the owner.)
+    pub fn as_before(&self, dir: &Folder, name: &[u8]) {
+        for (path, st) in self.opened.iter().rev() {
+            let done = above(dir, name, path).and_then(|(up, last)| {
+                let up = up.as_ref().unwrap_or(dir);
+                change_mode(up, last, st, st.mode)
+                    .or_else(|_| change_mode(up, last, st, st.mode & 0o777))
+            });
+            if let Err(e) = done {
+                tracing::warn!(problem = %e, "a folder in the Safe Bin did not get its own permissions again");
+            }
+        }
+    }
+}
+
+/// The folder that the last name of `path` (below `name` in `dir`) is in, and that name; None
+/// for `dir` itself.
+fn above<'a>(
+    dir: &Folder,
+    name: &'a [u8],
+    path: &'a [Vec<u8>],
+) -> Result<(Option<Folder>, &'a [u8]), Errno> {
+    match path.split_last() {
+        None => Ok((None, name)),
+        Some((last, up)) => Ok((Some(dir.open(name)?.open_names(up)?), last)),
+    }
+}
+
+/// Changes the mode of the folder `name` in `dir`, only while it is the very folder seen as `st`:
+/// by an open descriptor, which needs no permission to read the folder and follows no link.
+fn change_mode(dir: &Folder, name: &[u8], st: &Stat, mode: u32) -> Result<(), Errno> {
+    use std::os::fd::AsRawFd;
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = rustix::fs::openat(&dir.fd, &*c_name(name)?, flags, Mode::empty())?;
+    let now = stat_fd(&fd)?;
+    if (now.dev, now.ino) != (st.dev, st.ino) {
+        return Err(Errno::STALE);
+    }
+    let this = format!("/proc/self/fd/{}", fd.as_raw_fd());
+    rustix::fs::chmod(this, Mode::from_raw_mode(mode))
+}
+
+/// Whether this program may take names out of the open folder: asked of the kernel.
+fn may_change(dir: &Folder) -> Result<(), Errno> {
+    let want = Access::WRITE_OK | Access::EXEC_OK;
+    rustix::fs::accessat(&dir.fd, c".", want, AtFlags::EACCESS)
+}
+
+/// The words for a place in a thing: "it", or "'a/b' in it".
+fn at(path: &[Vec<u8>]) -> String {
+    if path.is_empty() {
+        return "it".into();
+    }
+    format!("'{}' in it", String::from_utf8_lossy(&path.join(&b'/')))
 }
 
 /// Writes a new file from an open source file, never replacing one. The new file gets the

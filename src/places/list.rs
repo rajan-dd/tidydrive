@@ -252,6 +252,20 @@ fn list_live(cx: &Ctx, r: &Ref, ask: &ListAsk) -> Result<Value> {
         Place::Drive(key) => drive_notes(cx, key, &open.names)?,
         _ => Default::default(),
     };
+    // Files whose content is not on the drive, by their marks now, whatever a scan said.
+    let away: std::collections::HashMap<Vec<u8>, crate::online::Here> = match &open.place {
+        Place::Drive(_) | Place::DriveBin(_) if dir.may_hold_online() => dir
+            .here_many(
+                rows.iter()
+                    .filter(|r| matches!(r.kind, Kind::File | Kind::Folder))
+                    .map(|r| r.name.clone())
+                    .collect(),
+            )
+            .into_iter()
+            .filter(|(_, h)| *h != crate::online::Here::Yes)
+            .collect(),
+        _ => Default::default(),
+    };
     let out_rows: Vec<Value> = rows
         .iter()
         .map(|row| {
@@ -262,7 +276,13 @@ fn list_live(cx: &Ctx, r: &Ref, ask: &ListAsk) -> Result<Value> {
             });
             // A word only while the file has the size and modified time the scan wrote (brief
             // 18 m, rule 1): a file changed since, by TidyDrive or anything else, gets none.
-            if let Some((note, at, size, mtime)) = notes.get(&row.name)
+            if let Some(here) = away.get(&row.name) {
+                v["note"] = json!(if *here == crate::online::Here::No {
+                    crate::online::ONLINE
+                } else {
+                    crate::online::UNSURE
+                });
+            } else if let Some((note, at, size, mtime)) = notes.get(&row.name)
                 && row.kind == Kind::File
                 && row.size == *size
                 && row
@@ -325,17 +345,28 @@ fn drive_notes(
     let mut out = std::collections::HashMap::new();
     // A scan by an earlier version did not read the Archive's files to be sure: no words from it
     // (ruling CL 6; the Drives page says to scan again).
-    let scan: Option<(i64, i64, bool, i64)> = cx
-        .conn
-        .query_row(
-            "SELECT id,created,proved,coalesce(finished,created) FROM drive_scans WHERE drive=?1 AND state='done' ORDER BY id DESC LIMIT 1",
-            [key],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?;
-    let Some((scan, started, true, checked)) = scan else {
+    // Only a scan that fits the drive as it is now (`drives/mark.rs`).
+    let listed = drives::fresh_list_to_look(cx.conn, cx.config)?;
+    let Some((_, part)) = drives::the_part(&listed, key)? else {
         return Ok((out, 0));
     };
+    let Some(fit) = drives::mark::fitting_scan(cx.conn, part)? else {
+        return Ok((out, 0));
+    };
+    let scan: Option<(i64, i64, bool, i64, Option<String>)> = cx
+        .conn
+        .query_row(
+            "SELECT id,created,proved AND mark IS NOT NULL,coalesce(finished,created),incomplete FROM drive_scans WHERE id=?1",
+            [fit],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let Some((scan, started, true, checked, miss)) = scan else {
+        return Ok((out, 0));
+    };
+    // A drive that was not closed properly can show an old version of a file: "in the Archive" is
+    // not said of any file on it.
+    let whole = drives::may_miss(part).is_empty() && drives::missed(miss, part).is_empty();
     // Brief 18 m, rule 2: a folder TidyDrive changed (or one above it) since that scan began
     // gets no words at all until a scan that starts after the change has finished.
     let mut at: Vec<u8> = Vec::new();
@@ -377,7 +408,7 @@ fn drive_notes(
         }
         let state: String = r.get(1)?;
         let note = match state.as_str() {
-            "have" | "copied" => "in the Archive",
+            "have" | "copied" if whole => "in the Archive",
             "new" | "reserved" => "new",
             _ => continue,
         };
@@ -598,17 +629,28 @@ pub fn all(cx: &Ctx) -> Result<Value> {
             let mounted = (state == "mounted-ro" || state == "mounted-rw")
                 && drives::under(&cx.config.drives.root, path);
             let may = role_allows(seen.access, &Place::Drive(key.clone()), Act::Look);
+            let twin = part["twin"].as_str().unwrap_or("");
+            let mounted = mounted && twin.is_empty();
             let message = if !may {
                 VIEWERS.to_string()
+            } else if !twin.is_empty() {
+                twin.to_string()
             } else {
                 part["message"].as_str().unwrap_or("").to_string()
             };
             places.push(json!({
-                "id": format!("drive:{key}"), "name": drives::shown_name(part), "kind": "drive",
+                // Two that cannot be told apart have one key: each still has a line of its own,
+                // with an id that opens nothing.
+                "id": if twin.is_empty() {
+                    format!("drive:{key}")
+                } else {
+                    format!("drive:{key}/{}", part["id"].as_str().unwrap_or(""))
+                },
+                "name": drives::shown_name(part), "kind": "drive",
                 "state": state, "message": message, "open": mounted && may,
                 "writable": state == "mounted-rw" && seen.is_owner(),
                 "free": part["free"], "size": part["size"], "fstype": part["fstype"],
-                "canAllowChanges": part["can_allow_changes"],
+                "canAllowChanges": part["can_allow_changes"], "mayMiss": part["mayMiss"],
             }));
         }
     }

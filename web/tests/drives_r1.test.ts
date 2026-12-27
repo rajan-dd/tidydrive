@@ -133,8 +133,11 @@ test("ui3: Rename many on a drive: the drive's whole ticks with their names reac
 // ---- MUST 4 ----
 test("ui4: the Safe Bin page says 'empty' only when no section holds anything, and names the Archive", () => {
   assert.equal(dw.bigEmpty(0, []), true);
-  assert.equal(dw.bigEmpty(0, [{ items: 0 }]), true);
-  assert.equal(dw.bigEmpty(0, [{ items: 2 }]), false);
+  assert.equal(dw.bigEmpty(0, [{ rows: [] }]), true);
+  assert.equal(dw.bigEmpty(0, [{ rows: [{}, {}] }]), false);
+  // A row whose removal did not end is not in `items`, and it is there all the same.
+  const unfinished = { items: 0, unfinished: 1, rows: [{ state: "purging" }] };
+  assert.equal(dw.bigEmpty(0, [unfinished]), false);
   assert.equal(dw.bigEmpty(3, []), false);
   assert.equal(dw.ARCHIVE_BIN_EMPTY, "Nothing is in the Archive's Safe Bin.");
   const page = src("pages/SafeBin.svelte");

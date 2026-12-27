@@ -53,7 +53,7 @@ def answer(req):
             for p in d["parts"]:
                 parts.append({k: p[k] for k in (
                     "id", "uuid", "label", "fstype", "size", "free", "used", "state", "message",
-                    "path", "can_allow_changes")})
+                    "path", "can_allow_changes", "incomplete") if k in p})
             drives.append({**{k: d[k] for k in ("id", "model", "vendor", "size", "health", "can_eject")},
                            "parts": parts})
         return {"ok": True, "drives": drives}

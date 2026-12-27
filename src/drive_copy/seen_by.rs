@@ -22,9 +22,9 @@ pub fn for_person(conn: &Connection, engine: &Engine, seen: &Seen, list: &mut Va
             let label = share["name"].as_str().unwrap_or("").to_string();
             let key = share["id"].as_str().unwrap_or("").to_string();
             share["copy"] = if seen.is_owner() {
-                crate::drives::last_copy(conn, &key)?
+                crate::drives::last_copy(conn, &key, None)?
             } else {
-                crate::drives::last_copy_by(conn, &key, &me)?
+                crate::drives::last_copy_by(conn, &key, None, &me)?
             }
             .unwrap_or(Value::Null);
             shown_copy(seen, &mut share["copy"]);
@@ -54,10 +54,13 @@ pub fn for_person(conn: &Connection, engine: &Engine, seen: &Seen, list: &mut Va
             // Family sees only their own copies: the newest one they made, even when someone
             // else copied the drive after them (design review 2b round 3, NIT B).
             let key = part_key(part);
-            part["copy"] = if seen.is_owner() {
-                crate::drives::last_copy(conn, &key)?
+            // Drives that cannot be told apart have nothing kept shown (`list`).
+            part["copy"] = if part["twin"].as_str().is_some_and(|w| !w.is_empty()) {
+                None
+            } else if seen.is_owner() {
+                crate::drives::last_copy(conn, &key, Some(part))?
             } else {
-                crate::drives::last_copy_by(conn, &key, &me)?
+                crate::drives::last_copy_by(conn, &key, Some(part), &me)?
             }
             .unwrap_or(Value::Null);
             shown_copy(seen, &mut part["copy"]);

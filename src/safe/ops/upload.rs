@@ -1187,12 +1187,16 @@ impl Engine {
             .collect::<Result<_, _>>()?;
         let mut notes = Vec::new();
         for id in ids {
-            self.upload_end(
+            let done = self.upload_end(
                 conn,
                 id,
                 State::Stopped,
                 "The program restarted while files came",
-            )?;
+            );
+            if done.is_err() {
+                self.job_waits(conn, id, done, &mut notes)?;
+                continue;
+            }
             notes.push(format!(
                 "file job {id}: the upload that was receiving ended"
             ));

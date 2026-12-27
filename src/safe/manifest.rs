@@ -236,6 +236,27 @@ pub struct ItemState {
     pub changed_in_bin: bool,
     pub not_moved_why: Option<String>,
     pub moving_at: Option<i64>,
+    /// When it was held last: the day of the last try, for one that waits (`tries_again`).
+    pub held_at: Option<i64>,
+    /// Its removal for good was begun once. A folder that is not as it was since then may have
+    /// lost a part.
+    pub removal_begun: bool,
+    /// When it was begun last.
+    pub purging_at: Option<i64>,
+}
+
+/// Why a whole item waits in the Safe Bin that was due or asked to go: some of it cannot be
+/// removed. The purge tries again once a day. An older program holds it for the owner to look at.
+pub const CANNOT_GO: &str = "it cannot be removed now: ";
+/// The same, when its removal was cut half way.
+pub const REST_STAYS: &str = "a part of it is gone, and the rest cannot be removed now: ";
+
+impl ItemState {
+    /// Whether it is held only because it could not be removed.
+    pub fn tries_again(&self) -> bool {
+        let why = self.held.as_deref().unwrap_or_default();
+        why.starts_with(CANNOT_GO) || why.starts_with(REST_STAYS)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -365,6 +386,9 @@ impl Batch {
                         changed_in_bin: false,
                         not_moved_why: None,
                         moving_at: None,
+                        held_at: None,
+                        removal_begun: false,
+                        purging_at: None,
                     },
                 );
             }
@@ -404,13 +428,18 @@ impl Batch {
                 s.held = None;
             }),
             Line::Announced { n, at } => self.with(*n, |s| s.announced_at = Some(*at)),
-            Line::Purging { n, .. } => self.with(*n, |s| s.state = State::Purging),
+            Line::Purging { n, at } => self.with(*n, |s| {
+                s.state = State::Purging;
+                s.removal_begun = true;
+                s.purging_at = Some(*at);
+            }),
             Line::Purged { n, at, .. } => self.with(*n, |s| {
                 s.state = State::Purged;
                 s.purged_at = Some(*at);
             }),
             Line::Closed { .. } => self.closed = true,
-            Line::Held { n, why, .. } => self.with(*n, |s| {
+            Line::Held { n, why, at } => self.with(*n, |s| {
+                s.held_at = Some(*at);
                 if why == "released" {
                     s.held = None;
                 } else {

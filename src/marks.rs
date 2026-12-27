@@ -123,7 +123,14 @@ fn read_file(path: &Path) -> Result<Vec<Saved>> {
         bail!("it was written by a newer TidyDrive");
     }
     for mark in &file.marks {
-        if MarkKind::from_word(&mark.kind).is_none() || hex::decode(&mark.path_hex).is_err() {
+        // Asked here, not where a mark is taken back: `beside::take` then decides about the file.
+        let hash = mark.hash.as_deref().map(hex::decode);
+        let bad_hash =
+            matches!(hash, Some(Err(_))) || (hash.is_none() && mark.kind == MarkKind::Same.word());
+        if MarkKind::from_word(&mark.kind).is_none()
+            || hex::decode(&mark.path_hex).is_err()
+            || bad_hash
+        {
             bail!("it holds a mark that this TidyDrive does not know");
         }
     }

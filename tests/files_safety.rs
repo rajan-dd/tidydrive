@@ -143,7 +143,7 @@ impl World {
         self.conn
             .execute(
                 "INSERT INTO drive_copies(scan,drive,part,label,path,who,state,target,created,files,bytes)
-                 VALUES(0,'7e57d71e','sdb1','Cam','/nowhere','Sam','running',?1,1,0,0)",
+                 VALUES(0,'7e57d71e_fde44e5888ba','sdb1','Cam','/nowhere','Sam','running',?1,1,0,0)",
                 [target.as_bytes().to_vec()],
             )
             .unwrap();

@@ -198,7 +198,7 @@ fn helper_list(config: &Config, age: Duration) -> Result<Value> {
     {
         return Ok(v.clone());
     }
-    let answer = call(&config.drives.socket, &json!({"op": "list"}), HELPER_WAIT).map_err(|e| {
+    let mut answer = call(&config.drives.socket, &json!({"op": "list"}), HELPER_WAIT).map_err(|e| {
         if e.is::<Away>() {
             anyhow::Error::new(Refusal::new(
                 "The drive helper is not running on the server, so drives cannot be changed. Nothing was changed.",
@@ -207,6 +207,7 @@ fn helper_list(config: &Config, age: Duration) -> Result<Value> {
             anyhow::Error::new(Refusal::new(GONE))
         }
     })?;
+    super::mark::put_marks(&mut answer);
     *ANSWER.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), answer.clone()));
     Ok(answer)
 }
@@ -251,6 +252,9 @@ pub struct PartNow {
     pub fstype: String,
     pub path: String,
     pub label: String,
+    /// The helper's own id of it ("sdb/sdb1"), and its mark (`mark.rs`) as last listed.
+    pub id: String,
+    pub mark: Value,
 }
 
 /// The formats a drive may be changed on. A Mac format never (brief 18: "Mac formats stay
@@ -270,6 +274,11 @@ pub fn part_now(config: &Config, key: &str, age: Duration) -> Result<PartNow> {
     part_in(config, &answer, key)
 }
 
+/// Whether the helper answers at all: when it does not, nobody can say which drive is here.
+pub fn answers(config: &Config) -> Result<()> {
+    helper_list(config, FRESH).map(|_| ())
+}
+
 /// The part with this key in the helper's answer kept now, of any age, without asking the
 /// helper; None when no answer is kept (Allow changes, Read-only or Eject forgot it). For the
 /// checks made under a drive's lock, after the helper was asked with no lock held.
@@ -283,14 +292,10 @@ fn part_kept(config: &Config, key: &str) -> Option<Result<PartNow>> {
 }
 
 fn part_in(config: &Config, answer: &Value, key: &str) -> Result<PartNow> {
-    let part = answer["drives"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .flat_map(|d| d["parts"].as_array().into_iter().flatten())
-        .find(|p| part_key(p) == key)
-        .cloned()
-        .ok_or_else(|| anyhow::Error::new(Refusal::new(GONE)))?;
+    let part = super::ident::the_part(answer, key)?
+        .ok_or_else(|| anyhow::Error::new(Refusal::new(GONE)))?
+        .1
+        .clone();
     remember_name(key, &shown_name(&part));
     if part["uuid"].as_str().unwrap_or("").trim().is_empty() {
         return refuse(NO_NUMBER);
@@ -321,6 +326,8 @@ fn part_in(config: &Config, answer: &Value, key: &str) -> Result<PartNow> {
         fstype,
         path,
         label: shown_name(&part),
+        id: part["id"].as_str().unwrap_or("").to_string(),
+        mark: part["mark"].clone(),
     })
 }
 
@@ -336,7 +343,7 @@ pub struct Mount {
 }
 
 /// STATX_MNT_ID_UNIQUE (Linux 6.8): a mount id never given twice while the system runs.
-const MNT_ID_UNIQUE: u32 = 0x4000;
+pub(super) const MNT_ID_UNIQUE: u32 = 0x4000;
 
 /// The mount the open folder is on.
 pub fn mount_of(top: &Folder) -> Result<Mount, Errno> {
@@ -367,12 +374,12 @@ pub fn mount_of(top: &Folder) -> Result<Mount, Errno> {
 /// (TIDYDRIVE_NO_MOUNT_ID=1), so the fallback (a probe per hold of the drive's lock, planning
 /// BT.1 10) is tested too. Never in a release build.
 #[cfg(feature = "testing")]
-fn no_mount_id_asked() -> bool {
+pub(super) fn no_mount_id_asked() -> bool {
     std::env::var("TIDYDRIVE_NO_MOUNT_ID").is_ok_and(|v| v == "1")
 }
 
 #[cfg(not(feature = "testing"))]
-fn no_mount_id_asked() -> bool {
+pub(super) fn no_mount_id_asked() -> bool {
     false
 }
 
@@ -703,6 +710,9 @@ pub struct DriveTop {
     pub part: PartNow,
     pub top: Folder,
     pub mount: Mount,
+    /// Items of its Safe Bin (batch, number) held as this opened it: what was left of a cut
+    /// removal and cannot go, or changed since.
+    pub just_held: Vec<(String, u32)>,
 }
 
 impl DriveTop {
@@ -748,7 +758,12 @@ pub fn open_checked(
     if want_dev.is_some_and(|d| d != mount.dev) {
         return refuse(OTHER_DRIVE);
     }
-    let d = DriveTop { part, top, mount };
+    let mut d = DriveTop {
+        part,
+        top,
+        mount,
+        just_held: Vec::new(),
+    };
     match probe_known(key, mount) {
         Some(Probe::Passed) => {}
         Some(Probe::Failed) => return refuse(UNSAFE),
@@ -792,19 +807,74 @@ pub fn open_checked(
                     "part-files left on the drive were removed"
                 );
             }
-            let index = db::open(&config.db_path()).ok();
-            let place = crate::places::Place::Drive(key.to_string());
-            let settled = super::bin::finish_cut(&d, &place, index.as_ref(), db::now());
-            if settled > 0 {
-                tracing::info!(
-                    drive = key,
-                    settled,
-                    "items of a cut Safe Bin run were settled"
-                );
-            }
+            d.just_held = settle(config, key, &d, false).held;
         }
     }
     Ok(d)
+}
+
+/// The one History line for removals from a drive's Safe Bin that were cut off and are finished
+/// now, or cannot be.
+fn cut_removal_told(
+    config: &Config,
+    index: Option<&Connection>,
+    key: &str,
+    name: &str,
+    s: &super::bin::Settled,
+) {
+    use crate::safe::{count, size_words};
+    let mut text = Vec::new();
+    if s.removed > 0 {
+        text.push(format!(
+            "Removed {} ({}) for good from the Safe Bin of {name}: the removal was begun before and was cut off.",
+            count(s.removed as i64, "item", "items"),
+            size_words(s.bytes)
+        ));
+    }
+    if let Some(first) = s.stuck.first() {
+        text.push(format!(
+            "{} in the Safe Bin of {name} could not be removed. The first is {first}.",
+            count(s.stuck.len() as i64, "item", "items")
+        ));
+    }
+    if text.is_empty() {
+        return;
+    }
+    let done = crate::safe::history::History::new(&config.data_dir).add(
+        index,
+        db::now(),
+        "TidyDrive",
+        if s.removed > 0 { "purged" } else { "held" },
+        "",
+        &text.join(" "),
+        json!({"place": format!("bin:{key}"), "items": s.removed, "bytes": s.bytes, "stuck": s.stuck.len()}),
+    );
+    if let Err(e) = done {
+        tracing::error!(drive = key, problem = %format!("{e:#}"), "a removal on a drive was not written to History");
+    }
+}
+
+/// Finishes what was cut off in the Safe Bin of a drive whose lock is held, or only the
+/// `removals`, and says it in History.
+fn settle(config: &Config, key: &str, d: &DriveTop, removals: bool) -> super::bin::Settled {
+    let index = db::open(&config.db_path()).ok();
+    let place = crate::places::Place::Drive(key.to_string());
+    let settled = super::bin::finish_cut(d, &place, index.as_ref(), db::now(), removals);
+    if settled.items > 0 {
+        tracing::info!(
+            drive = key,
+            settled = settled.items,
+            "items of a cut Safe Bin run were settled"
+        );
+    }
+    cut_removal_told(config, index.as_ref(), key, &d.part.label, &settled);
+    settled
+}
+
+/// The removals that were cut off on this very mount, by an error of the drive: tried again at
+/// the next change in its Safe Bin, its lock held. No other run is in the middle of one then.
+pub fn settle_removals(config: &Config, key: &str, d: &DriveTop) -> super::bin::Settled {
+    settle(config, key, d, true)
 }
 
 /// The lock of a drive and its top, checked, for one change: the helper is asked first with no
@@ -903,7 +973,12 @@ pub fn held_top(config: &Config, key: &str) -> Result<DriveTop> {
     }
     let mount = mount_of(&top).map_err(|_| anyhow::Error::new(Refusal::new(GONE)))?;
     match probe_known(key, mount) {
-        Some(Probe::Passed) => Ok(DriveTop { part, top, mount }),
+        Some(Probe::Passed) => Ok(DriveTop {
+            part,
+            top,
+            mount,
+            just_held: Vec::new(),
+        }),
         Some(Probe::Failed) => refuse(UNSAFE),
         None => refuse(
             "TidyDrive has not checked that this drive can be changed safely. Nothing was changed.",
@@ -924,16 +999,13 @@ pub fn listed_now(config: &Config, key: &str) -> bool {
     let Ok(answer) = helper_list(config, Duration::ZERO) else {
         return false;
     };
-    answer["drives"]
-        .as_array()
-        .into_iter()
+    super::ident::the_part(&answer, key)
+        .ok()
         .flatten()
-        .flat_map(|d| d["parts"].as_array().into_iter().flatten())
-        .any(|p| {
-            part_key(p) == key
-                && p["state"]
-                    .as_str()
-                    .is_some_and(|s| s.starts_with("mounted"))
+        .is_some_and(|(_, p)| {
+            p["state"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("mounted"))
         })
 }
 
@@ -956,7 +1028,12 @@ pub fn probe_again(config: &Config, key: &str) -> bool {
             return Ok(Probe::Failed);
         }
         let mount = mount_of(&top)?;
-        let d = DriveTop { part, top, mount };
+        let d = DriveTop {
+            part,
+            top,
+            mount,
+            just_held: Vec::new(),
+        };
         let Some(bin) = d.bin(true)? else {
             return Ok(Probe::Failed);
         };

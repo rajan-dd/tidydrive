@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 use tidydrive::config::Config;
 
-const KEY: &str = "7e57d71e7e57d71e";
+const KEY: &str = "7e57d71e7e57d71e_fde44e5888ba";
 
 struct Bench {
     place: Place,

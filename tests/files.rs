@@ -462,7 +462,7 @@ fn nothing_is_renamed_or_moved_under_a_running_copy_to_archive() {
     w.conn
         .execute(
             "INSERT INTO drive_copies(scan,drive,part,label,path,who,state,target,created,files,bytes)
-             VALUES(0,'7e57d71e','sdb1','Cam','/nowhere','Sam','running',?1,1,0,0)",
+             VALUES(0,'7e57d71e_fde44e5888ba','sdb1','Cam','/nowhere','Sam','running',?1,1,0,0)",
             [b"Photos/Trip 2019".to_vec()],
         )
         .unwrap();

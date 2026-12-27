@@ -105,7 +105,7 @@ impl Bench {
             .unwrap()
     }
     fn plan(&self, cookie: &str, extra: Value) -> Value {
-        let mut body = json!({"part": "7e57d71e"});
+        let mut body = json!({"part": "7e57d71e_fde44e5888ba"});
         for (k, v) in extra.as_object().unwrap() {
             body[k] = v.clone();
         }
@@ -399,7 +399,7 @@ fn the_shared_drives_list_holds_only_drive_facts() {
     let part = part_of(&shared);
     assert!(part.get("copy").is_none(), "{part}");
     assert!(part.get("copyTo").is_none(), "{part}");
-    assert_eq!(part["key"], "7e57d71e");
+    assert_eq!(part["key"], "7e57d71e_fde44e5888ba");
     // Each person's own answer.
     let of = |cookie: &str| part_of(&b.server.get("/api/drives", cookie).json());
     assert_eq!(of(&asha)["copy"]["id"], id);

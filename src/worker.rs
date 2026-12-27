@@ -85,6 +85,10 @@ impl Worker {
             tracing::warn!(note = %note, "file jobs at start");
         }
         for id in crate::safe::ops::unfinished(&conn)? {
+            // What it did could not be written down (`recover_files`): it does not go on over it.
+            if engine.job_is_waiting(id) {
+                continue;
+            }
             tracing::info!(job = id, "going on with the file job that was cut short");
             sender.send(Job::Files(id))?;
         }
@@ -157,6 +161,24 @@ fn work(
                         tracing::warn!(problem = %e, "jobs waiting for a drive were not looked at")
                     }
                     Ok(()) => {}
+                }
+                // Jobs that waited for their batch of the Safe Bin, which is finished since.
+                if engine.any_job_freed()
+                    && let Err(e) = db::open(&config.db_path()).and_then(|conn| {
+                        for id in engine.jobs_freed(&conn)? {
+                            match engine.run_files_job(&conn, gate, id) {
+                                Err(e) if e.is::<Stopped>() => return Err(e),
+                                Err(e) => tracing::error!(problem = %format!("{e:#}"), job = id, "a job that waited for its batch"),
+                                Ok(()) => {}
+                            }
+                        }
+                        Ok(())
+                    })
+                {
+                    if e.is::<Stopped>() {
+                        return;
+                    }
+                    tracing::error!(problem = %format!("{e:#}"), "a job that waited for its batch");
                 }
                 // History lines of shares that stopped answering, written even when no page
                 // asks (code round 1, SHOULD 5).

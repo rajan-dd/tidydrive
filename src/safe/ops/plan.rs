@@ -906,6 +906,7 @@ impl Engine {
         if !plan.problem.is_empty() {
             return Err(refused(&plan.problem));
         }
+        self.right_drives(conn, &job)?;
         let found = self.found_again(cx, &plan)?;
         if let Some(why) = self.overlap_of(conn, &plan, Some(id))? {
             return Err(refused(&why));

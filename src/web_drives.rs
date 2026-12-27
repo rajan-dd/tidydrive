@@ -419,10 +419,15 @@ async fn inside(
     Query(ask): Query<InsideAsk>,
 ) -> Answer {
     not_for_share(&ask.part, crate::shares::NO_SCAN)?;
-    with_db(&app, move |conn, _| {
+    with_db(&app, move |conn, app| {
         let who = who(conn, caller)?;
+        // Two drives that cannot be told apart, or a key of the version before: refused in
+        // words. A drive that is not plugged in is looked at by its last scan.
+        let listed = drives::fresh_list_to_look(conn, &app.config).map_err(answer)?;
+        let part = drives::the_part(&listed, &ask.part).map_err(answer)?;
         Ok(Json(
-            drives::browse(conn, &who, &ask.part, &ask.folder).map_err(answer)?,
+            drives::browse(conn, &who, &ask.part, part.map(|(_, p)| p), &ask.folder)
+                .map_err(answer)?,
         ))
     })
     .await

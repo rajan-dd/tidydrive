@@ -23,7 +23,7 @@ use tidydrive::config::Config;
 use tidydrive::drive_match::Archive;
 use tidydrive::safe::disk::Folder;
 
-const KEY: &str = "7e57d71e7e57d71e";
+const KEY: &str = "7e57d71e7e57d71e_fde44e5888ba";
 /// A file changed less than two seconds before its read gets no mark.
 const SETTLE: Duration = Duration::from_millis(2_100);
 

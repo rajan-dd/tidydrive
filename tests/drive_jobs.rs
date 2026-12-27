@@ -23,7 +23,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const KEY: &str = "7e57d71e";
+const KEY: &str = "7e57d71e_fde44e5888ba";
 
 struct Bench {
     place: Place,
@@ -337,6 +337,57 @@ fn a_drive_pulled_mid_copy_waits_and_goes_on_when_it_is_back() {
         .filter(|n| n.starts_with(".tidydrive-part"))
         .collect();
     assert!(left.is_empty(), "{left:?}");
+}
+
+/// Drive safety update, ruling 2: a drive that is plugged in while a job waits may be a clone of the one it waits for: the job writes nothing on it and ends in words.
+#[test]
+fn a_waiting_job_never_goes_on_on_a_drive_that_may_be_another() {
+    let b = bench(&[("TIDYDRIVE_SLOW", "drive_locked:400".into())], |_| {});
+    let id =
+        b.start(json!({"action": "copy", "things": [in_archive("Trip")], "to": on_drive("Cam")}));
+    b.wait_job(id, |j| {
+        j["done_files"].as_i64().unwrap_or(0) >= 1 || j["doneFiles"].as_i64().unwrap_or(0) >= 1
+    });
+    b.helper.set("state", json!("mounted-ro"));
+    b.wait_job(id, |j| j["state"] == "waiting");
+    let had = std::fs::read_dir(b.drive.join("Cam/Trip")).unwrap().count();
+    // As if it had been started on another plug-in, of a disk of another size.
+    let db = rusqlite::Connection::open(b.place.dir.path().join("data/tidydrive.db")).unwrap();
+    let n = db
+        .execute(
+            "UPDATE file_jobs SET marks=replace(replace(marks,'\"plug\":\"','\"plug\":\"other-'),'\"disk\":\"','\"disk\":\"other-') WHERE id=?1",
+            [id],
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(b.allow_changes().code, 200);
+    let job = b.wait_end(id);
+    assert_eq!(job["state"], "stopped", "{job}");
+    assert!(
+        job["message"].as_str().unwrap().contains("cannot be sure"),
+        "{job}"
+    );
+    assert_eq!(
+        std::fs::read_dir(b.drive.join("Cam/Trip")).unwrap().count(),
+        had
+    );
+    // Its History line is about the drive it was made for, so its Undo is refused on this one.
+    let (seq, kept): (i64, String) = db
+        .query_row(
+            "SELECT h.seq, json_extract(h.detail,'$.driveMarks') = j.marks FROM history h JOIN file_jobs j ON j.id=?1
+              WHERE json_extract(h.detail,'$.job')=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get::<_, i64>(1)?.to_string())),
+        )
+        .unwrap();
+    assert_eq!(kept, "1", "the marks of the job, not of the drive here now");
+    let r = b.server.post(
+        "/api/files/undo",
+        &b.owner,
+        &json!({"seq": seq}).to_string(),
+    );
+    assert_ne!(r.code, 200, "{}", text(&r));
+    assert!(text(&r).contains("cannot be sure"), "{}", text(&r));
 }
 
 /// (i) Stop ends a job that waits for its drive: what it copied stays and is said and in
@@ -1135,6 +1186,37 @@ fn a_copy_waiting_for_its_drive_is_a_plan_past_its_hour() {
     }
 }
 
+/// Drive safety update, ruling 2: a job of the version before waits for a drive by its number
+/// alone. A clone has the same number, so it never goes on by itself: it ends stopped, in words.
+#[test]
+fn a_job_waiting_for_a_drive_by_its_number_alone_ends_stopped() {
+    let b = bench(&[("TIDYDRIVE_SLOW", "drive_locked:400".into())], |_| {});
+    let id =
+        b.start(json!({"action": "copy", "things": [in_archive("Trip")], "to": on_drive("Cam")}));
+    b.wait_job(id, |j| j["doneFiles"].as_i64().unwrap_or(0) >= 1);
+    b.helper.set("state", json!("mounted-ro"));
+    b.wait_job(id, |j| j["state"] == "waiting");
+    let there = files_below(&b.drive).len();
+    db_of(&b)
+        .execute(
+            "UPDATE file_jobs SET drive_to='7e57d71e', place_to='drive:7e57d71e',
+                    result=json_set(result,'$.away.key','7e57d71e') WHERE id=?1",
+            [id],
+        )
+        .unwrap();
+    b.helper.set("state", json!("mounted-rw"));
+    let r = b.allow_changes();
+    assert_eq!(r.code, 200, "{}", text(&r));
+    let job = b.wait_job(id, |j| j["state"] == "stopped" || j["state"] == "done");
+    assert_eq!(job["state"], "stopped", "{job}");
+    let said = job["message"].as_str().unwrap();
+    assert!(said.contains("knew only by its number"), "{job}");
+    assert!(
+        files_below(&b.drive).len() <= there,
+        "nothing more was copied"
+    );
+}
+
 #[test]
 fn a_move_waiting_for_its_drive_is_a_plan_past_its_hour() {
     let b = bench(&[("TIDYDRIVE_SLOW", "across_bin:3500".into())], |d| {
@@ -1280,10 +1362,14 @@ fn a_drive_that_fails_its_probe_after_an_error_stops_the_job() {
     assert_eq!(changes(), "unsafe");
     // The drive stays unsafe until the owner allows changes again: a later change of the drive
     // never runs on a passing probe alone (DEPLOY-t8-lines.md).
+    let list = b.server.get("/api/drives", &b.owner).json();
+    let mark = list["drives"][0]["parts"][0]["mark"].clone();
+    assert!(mark.is_object(), "{list}");
     let r = b.server.post(
-        "/api/safebin/empty",
+        "/api/safebin/empty-shown",
         &b.owner,
-        &json!({"place": format!("bin:{KEY}"), "typed": "delete for good"}).to_string(),
+        &json!({"place": format!("bin:{KEY}"), "typed": "delete for good", "shown": [], "mark": mark.to_string()})
+            .to_string(),
     );
     assert_ne!(r.code, 200, "{}", text(&r));
     assert!(
@@ -1409,12 +1495,17 @@ fn no_helper_call_is_made_with_a_drive_lock_held() {
     std::thread::sleep(Duration::from_millis(2100));
     let del = b.drive_delete(&["Cam/a.jpg", "Cam/b.jpg"]);
     assert_eq!(b.wait_end(del)["state"], "done");
+    let page = b.server.get("/api/safebin", &b.owner).json();
+    let shown = page["drives"][0]["shown"].clone();
+    assert!(shown.as_array().is_some_and(|s| !s.is_empty()), "{page}");
     let r = b.server.post(
-        "/api/safebin/empty",
+        "/api/safebin/empty-shown",
         &b.owner,
-        &json!({"place": format!("bin:{KEY}"), "typed": "delete for good"}).to_string(),
+        &json!({"place": format!("bin:{KEY}"), "typed": "delete for good", "shown": shown, "mark": page["drives"][0]["mark"]})
+            .to_string(),
     );
     assert_eq!(r.code, 200, "{}", text(&r));
+    assert!(text(&r).contains("removed 2 items"), "{}", text(&r));
     let log = b.log();
     assert!(log.contains("drive probed again after an error"), "{log}");
     assert!(!log.contains(LOCK_HELD_CALL), "{log}");
@@ -1755,9 +1846,9 @@ fn a_stray_file_in_a_drive_bin_batch_stays_when_its_items_go() {
     let folder = b.drive.join(".tidydrive-safebin").join(&batch);
     std::fs::write(folder.join("notes.txt"), b"mine").unwrap();
     let r = b.server.post(
-        "/api/safebin/delete-now",
+        "/api/safebin/delete-shown",
         &b.owner,
-        &json!({"batch": batch, "n": row["n"], "place": format!("bin:{KEY}"),
+        &json!({"batch": batch, "n": row["n"], "place": format!("bin:{KEY}"), "mark": page["drives"][0]["mark"],
                 "typed": "delete for good"})
         .to_string(),
     );
@@ -2258,7 +2349,7 @@ fn a_copy_that_came_into_doubt_after_it_was_made_keeps_its_original() {
     use tidydrive::safe::disk::Folder;
     let dir = Folder::open_path(copy.parent().unwrap()).unwrap();
     let st = dir.stat(b"0.jpg").unwrap();
-    let place = tidydrive::places::Place::Drive("7e57d71e".into());
+    let place = tidydrive::places::Place::Drive("7e57d71e_fde44e5888ba".into());
     tidydrive::safe::unsaved::note(&db_of(&b), &place, &dir, b"Cam/0.jpg", &st).unwrap();
     let job = b.wait_end(id);
     assert!(at.exists(), "{job}");

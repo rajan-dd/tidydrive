@@ -851,7 +851,7 @@ fn a_zip_takes_a_stream_slot_and_eject_cuts_a_drive_zip() {
     );
     let owner = server.login();
     server.scan(&owner);
-    let thing = json!({"place": "drive:7e57d71e", "rel": hex_of(b"Big")});
+    let thing = json!({"place": "drive:7e57d71e_fde44e5888ba", "rel": hex_of(b"Big")});
     // Round 1, MUST 7: drives are not a viewer's to look into at all (`roles::role_allows`), so
     // a viewer's zip of a drive thing gets the one same answer as a thing that is not there;
     // family may look at drives, so theirs is counted.
@@ -861,7 +861,7 @@ fn a_zip_takes_a_stream_slot_and_eject_cuts_a_drive_zip() {
         let r = server.post("/api/zip", cookie, &json!({"things": [t]}).to_string());
         (r.code, String::from_utf8_lossy(&r.body).into_owned())
     };
-    let missing = json!({"place": "drive:7e57d71e", "rel": hex_of(b"None")});
+    let missing = json!({"place": "drive:7e57d71e_fde44e5888ba", "rel": hex_of(b"None")});
     let one = (404, json!({"error": NOT_SHOWN}).to_string());
     assert_eq!(ask(&viewer, &thing), one, "a viewer and a drive");
     assert_eq!(ask(&viewer, &missing), one, "a viewer and nothing");

@@ -43,7 +43,7 @@ pub fn helper_saying(socket: &Path, part_path: &Path, used: i64) -> FakeHelper {
                         "can_eject": true,
                         "parts": [{
                             "id": "sdb1", "uuid": "7E57D71E7E57D71E", "label": "Old Drive",
-                            "fstype": "ntfs", "size": 500_105_249_280i64, "free": 400_000_000_000i64,
+                            "fstype": "ntfs", "incomplete": false, "size": 500_105_249_280i64, "free": 400_000_000_000i64,
                             "used": used, "state": st, "message": "",
                             "path": part_path, "can_allow_changes": st == "mounted-ro",
                         }],
@@ -123,7 +123,7 @@ pub fn test_part(path: &Path, state: &str, fstype: &str) -> Value {
     json!({
         "id": "sdb1", "uuid": "7E57D71E", "label": "Test Drive", "fstype": fstype,
         "size": 64_000_000_000i64, "free": 60_000_000_000i64, "used": 4_000_000_000i64,
-        "state": state, "message": "", "path": path.display().to_string(),
+        "state": state, "message": "", "path": path.display().to_string(), "incomplete": false,
         "can_allow_changes": state == "mounted-ro",
     })
 }

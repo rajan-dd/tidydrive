@@ -274,6 +274,14 @@ impl Engine {
             )?;
             return Ok(format!("TidyDrive was stopped while this ran. {text}"));
         }
+        if let Some(batch) = now["batch"].as_str()
+            && state == State::Stopped
+            && self.batch_is_open(conn, batch)?
+        {
+            return Ok(format!(
+                "Stopped. What it moved is in the Safe Bin; batch {batch} could not be finished."
+            ));
+        }
         let spent = conn.execute(
             "UPDATE cleanup_plans SET state='stopped' WHERE id=?1 AND state=?2",
             params![plan_id, PRESSED],
@@ -292,7 +300,7 @@ impl Engine {
 }
 
 /// The History line of a batch: (number, words, detail).
-fn moved_line(conn: &Connection, batch: &str) -> Option<(i64, String, Value)> {
+pub(super) fn moved_line(conn: &Connection, batch: &str) -> Option<(i64, String, Value)> {
     conn.query_row(
         "SELECT seq,text,detail FROM history WHERE kind='moved' AND batch=?1 ORDER BY seq DESC LIMIT 1",
         [batch],

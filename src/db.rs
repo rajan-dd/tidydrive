@@ -255,7 +255,15 @@ pub fn index_changes(conn: &Connection) -> Result<(i64, Vec<u8>)> {
 }
 
 /// Columns that indexes made by an earlier version do not have yet.
-const ADDED: [(&str, &str, &str); 49] = [
+const ADDED: [(&str, &str, &str); 54] = [
+    // Drive safety update: why files of the drive may not have shown (NULL: not asked), and how
+    // many files were online only.
+    ("drive_scans", "incomplete", "TEXT"),
+    ("drive_scans", "online", "INTEGER NOT NULL DEFAULT 0"),
+    // Which drive, and which plug-in of it, the row is of (`drives/mark.rs`).
+    ("drive_scans", "mark", "TEXT"),
+    ("drive_copies", "mark", "TEXT"),
+    ("file_jobs", "marks", "TEXT"),
     ("sessions", "who", "INTEGER NOT NULL DEFAULT 0"),
     ("groups", "rule", "TEXT NOT NULL DEFAULT ''"),
     ("groups", "confidence", "TEXT NOT NULL DEFAULT ''"),
@@ -370,6 +378,7 @@ pub fn create(path: &Path) -> Result<Connection> {
                 .context("cannot bring the index up to date")?;
         }
     }
+    crate::drives::rekey(&conn).context("cannot bring the index up to date")?;
     Ok(conn)
 }
 

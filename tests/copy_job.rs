@@ -209,6 +209,8 @@ impl World {
 #[test]
 fn a_folder_is_copied_through_part_files_and_the_index_has_it_at_once() {
     let w = world();
+    // The fingerprint of a source is kept only when it changed more than 2 s before its read.
+    std::thread::sleep(std::time::Duration::from_millis(2100));
     let before = tree(&w.place);
     let id =
         w.copy(json!({"action": "copy", "things": [rel("Photos/Trip 2019")], "to": rel("Keep")}));

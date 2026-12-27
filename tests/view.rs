@@ -70,7 +70,10 @@ fn file_id(config: &Config, name: &[u8]) -> i64 {
 }
 
 fn drive_url(rel: &[u8]) -> String {
-    format!("/api/view?place=drive:7e57d71e&rel={}", hex_of(rel))
+    format!(
+        "/api/view?place=drive:7e57d71e_fde44e5888ba&rel={}",
+        hex_of(rel)
+    )
 }
 
 #[test]

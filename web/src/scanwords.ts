@@ -23,6 +23,20 @@ export interface ScanFacts {
   /** TidyDrive changed something on the drive after the scan began. */
   changed?: boolean;
   leftNames?: string[];
+  /** How many files it found. */
+  files?: number;
+  /** Files whose content is not on the drive (OneDrive). */
+  online?: number;
+  /** Why files on the drive may not show, in the server's words; "" when none are held back. */
+  mayMiss?: string;
+}
+
+/** A scan that found nothing is no word that the drive is empty, or that the Archive has it all. */
+export const NO_FILES = "No files were found on this drive. That does not show that it is empty: do not wipe it because of this check.";
+
+/** The words on files that are online only; "" when there are none. */
+export function onlineLine(n: number | undefined): string {
+  return n ? `${plural(n, "file or folder is", "files or folders are")} online only: the name is on this drive, but the content is not (OneDrive does this). TidyDrive could not check them, and a copy leaves them out.` : "";
 }
 
 export const SCAN_AGAIN = "Scan this drive again. The last check was made before TidyDrive read the Archive files to be sure.";
@@ -50,7 +64,7 @@ export function someNames(names: string[], all: number, most = 3): string {
 
 /** The heading when the scan found nothing to copy; null when it did, or cannot say so. */
 export function nothingNewHead(s: ScanFacts): string | null {
-  if (!s.nothingNew) return null;
+  if (!s.nothingNew || s.mayMiss || s.online || s.files === 0) return null;
   const at = when(s.finished);
   if (!s.haveFiles) return `${s.all ? "No file on this drive" : "No file TidyDrive read on this drive"} held anything (${at})`;
   if (!s.all) return `Every file TidyDrive read on this drive${s.emptyFiles ? " that holds anything" : ""} was in the Archive (${at})`;
@@ -58,25 +72,39 @@ export function nothingNewHead(s: ScanFacts): string | null {
   return `Everything on this drive was in the Archive (${at})`;
 }
 
-/** What the scan did not read or did not list, named; one line each. */
-export function notWhole(s: ScanFacts): string[] {
+/** What may make the check wrong, one line each: files that may not show, no files at all, files
+ *  that are online only, files that were not read. `above`: the box above says already why files
+ *  may not show. */
+export function warnLines(s: ScanFacts, above = false): string[] {
   const lines: string[] = [];
+  if (s.mayMiss) lines.push(above ? "Some files may not show: see above." : s.mayMiss);
+  if (s.files === 0) lines.push(NO_FILES);
+  if (s.online) lines.push(onlineLine(s.online));
   if (s.unread) {
     const names = s.notRead?.length ? `: ${someNames(s.notRead, s.unread)}` : "";
     lines.push(`${plural(s.unread, "file or folder", "files or folders")} could not be read, or changed while read${names}.`);
   }
-  if (s.leftOut) {
-    const names = s.leftNames?.length ? `: ${someNames(s.leftNames, s.leftOut)}` : "";
-    lines.push(`${plural(s.leftOut, "thing was", "things were")} not looked at (system folders, links, the drive's Safe Bin)${names}.`);
-  }
   return lines;
+}
+
+/** What the scan does not list by its rules, named. */
+export function leftLines(s: ScanFacts): string[] {
+  if (!s.leftOut) return [];
+  const names = s.leftNames?.length ? `: ${someNames(s.leftNames, s.leftOut)}` : "";
+  return [`${plural(s.leftOut, "thing was", "things were")} not looked at (system folders, links, the drive's Safe Bin)${names}.`];
+}
+
+/** Both of these. */
+export function notWhole(s: ScanFacts): string[] {
+  return [...warnLines(s), ...leftLines(s)];
 }
 
 /** A folder's chip in Look inside. "All" only when every file in it was matched and nothing on the
  *  drive was left out of the list (it could be in this folder). */
-export function folderChip(f: { files: number; new: number; have?: number; notRead?: number }, scan: { proved?: boolean; whole?: boolean }): { cls: string; text: string } {
+export function folderChip(f: { files: number; new: number; have?: number; notRead?: number; online?: number }, scan: { proved?: boolean; whole?: boolean }): { cls: string; text: string } {
+  const bad = [f.notRead ? `${count(f.notRead)} not read` : "", f.online ? `${count(f.online)} online only` : ""].filter(Boolean);
+  if (bad.length) return { cls: "bad", text: [f.new ? `${count(f.new)} new` : "", ...bad].filter(Boolean).join(" · ") };
   if (f.new) return { cls: "new", text: `${count(f.new)} new` };
-  if (f.notRead) return { cls: "bad", text: `${count(f.notRead)} not read` };
   if (!f.have) return { cls: "grey", text: "Empty files only" };
   if (!scan.proved) return { cls: "grey", text: "Matched" };
   return f.have === f.files && scan.whole ? { cls: "have", text: "All in the Archive" } : { cls: "have", text: `${count(f.have)} matched` };
@@ -90,5 +118,29 @@ export function proofLine(bytes: number | undefined): string {
 /** The words when a scan ends. */
 export function scanEnded(s: ScanFacts): string {
   const unread = s.unread ? ` ${plural(s.unread, "file or folder", "files or folders")} could not be read.` : "";
-  return `Scan finished: ${plural(s.newFiles, "file is", "files are")} new, ${plural(s.haveFiles, "is", "are")} in the Archive already.${unread}`;
+  if (s.files === 0) return `Scan finished. ${NO_FILES}`;
+  const more = [onlineLine(s.online), s.mayMiss ?? ""].filter(Boolean).map((w) => ` ${w}`).join("");
+  return `Scan finished: ${plural(s.newFiles, "file is", "files are")} new, ${plural(s.haveFiles, "is", "are")} in the Archive already.${unread}${more}`;
+}
+
+/** Whether the end of a scan is said as a warning: something on the drive was not seen. */
+export function scanWarns(s: ScanFacts): boolean {
+  return !!s.mayMiss || !!s.online || !!s.unread || s.files === 0;
+}
+
+/** What a details box says of a row's note. Only the server's own word "in the Archive" is said as
+ *  that; a file that is online only, or that cannot be read, is never taken for it. */
+export function noteFact(note: string | undefined): { term: string; is: "none" | "new" | "archive" | "other"; text: string } {
+  if (!note) return { term: "", is: "none", text: "" };
+  if (note === "new") return { term: "Archive", is: "new", text: "Not in the Archive, as of the drive's last scan." };
+  if (note === "in the Archive") return { term: "Archive", is: "archive", text: "" };
+  return { term: "On this drive", is: "other", text: `${note.slice(0, 1).toUpperCase()}${note.slice(1)}. TidyDrive did not check whether the Archive has it.` };
+}
+
+/** Said at the top of a drive's folders when files on it may not show. */
+export const MAY_NOT_SHOW = "Some files on this drive may not show. Do not wipe it.";
+
+/** An empty folder: on a drive whose files may not all show, that is no word that it is empty. */
+export function emptyFolder(plain: string, mayMiss: string | undefined): string {
+  return mayMiss ? "No files show in this folder. Some may be there that do not show." : plain;
 }

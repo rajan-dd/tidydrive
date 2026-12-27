@@ -73,7 +73,7 @@ impl Bench {
             .unwrap()
     }
     fn plan(&self, cookie: &str, extra: Value) -> Reply {
-        let mut body = json!({"part": "7e57d71e"});
+        let mut body = json!({"part": "7e57d71e_fde44e5888ba"});
         for (k, v) in extra.as_object().unwrap() {
             body[k] = v.clone();
         }
@@ -340,7 +340,11 @@ fn only_what_is_chosen_is_copied() {
     // After a real scan, the chosen part is counted from it.
     assert_eq!(
         b.server
-            .post("/api/drives/scan", &b.owner, r#"{"part":"7e57d71e"}"#)
+            .post(
+                "/api/drives/scan",
+                &b.owner,
+                r#"{"part":"7e57d71e_fde44e5888ba"}"#
+            )
             .code,
         200
     );
@@ -907,9 +911,11 @@ fn a_copy_of_a_choice_leaves_the_last_scan_standing() {
         put_on(drive, "Cam/a.jpg", &noise(5, 1000));
         put_on(drive, "Cam/b.jpg", &noise(6, 1000));
     });
-    let scan = b
-        .server
-        .post("/api/drives/scan", &b.owner, r#"{"part":"7e57d71e"}"#);
+    let scan = b.server.post(
+        "/api/drives/scan",
+        &b.owner,
+        r#"{"part":"7e57d71e_fde44e5888ba"}"#,
+    );
     assert_eq!(scan.code, 200);
     wait_scan(&b.server, &b.owner);
     assert_eq!(b.plan(&b.owner, json!({})).json()["scanned"], true);
@@ -1293,10 +1299,10 @@ fn audit_jobs_and_status_lines_name_no_other_persons_folder() {
 fn audit_looking_inside_a_drive_names_no_other_persons_folder() {
     let (b, _, ravi, _) = asha_copied();
     for path in [
-        "/api/drives/inside?part=7e57d71e&folder=Cam",
-        "/api/place/list?place=drive:7e57d71e&rel=",
+        "/api/drives/inside?part=7e57d71e_fde44e5888ba&folder=Cam",
+        "/api/place/list?place=drive:7e57d71e_fde44e5888ba&rel=",
         &format!(
-            "/api/place/list?place=drive:7e57d71e&rel={}",
+            "/api/place/list?place=drive:7e57d71e_fde44e5888ba&rel={}",
             hex_of(b"Cam")
         ),
     ] {
@@ -1358,7 +1364,7 @@ fn audit_stopped_failed_and_running_copies_name_no_other_persons_folder() {
     ] {
         conn.execute(
             "INSERT INTO drive_copies(scan,drive,part,label,path,who,who_key,state,target,created,files,bytes,message)
-             VALUES(0,'7e57d71e','sdb1','Test Drive','/x','Asha',?1,?2,CAST('Kids/Asha/From Test Drive 2026-12-11' AS BLOB),?3,0,0,?4)",
+             VALUES(0,'7e57d71e_fde44e5888ba','sdb1','Test Drive','/x','Asha',?1,?2,CAST('Kids/Asha/From Test Drive 2026-12-11' AS BLOB),?3,0,0,?4)",
             rusqlite::params![asha_key, state, tidydrive::db::now(), message],
         )
         .unwrap();

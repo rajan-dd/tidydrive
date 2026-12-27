@@ -133,6 +133,31 @@ pub fn resolve_for(cx: &Ctx, action: Action, things: &[Ref], to: Option<&Ref>) -
             )));
         }
     }
+    // A file that is online only is refused by `resolve`; a folder that holds one is refused
+    // here, as it would go with it (drive safety update). A copy leaves such files out by name.
+    if matches!(action, Action::Move | Action::Delete) {
+        for f in found.iter().filter(|f| matches!(f.place, Place::Drive(_))) {
+            let Thing::Folder(dir) = &f.thing else {
+                continue;
+            };
+            if let Some((here, path)) = crate::online::first_in(dir, f.dev) {
+                let at = crate::paths::join(&f.path, &path);
+                return Err(refused(&if here == crate::online::Here::No {
+                    format!(
+                        "{} is online only, not on this drive, so {} cannot be moved or deleted as a whole. Nothing was changed.",
+                        said(&at),
+                        said(&f.path)
+                    )
+                } else {
+                    format!(
+                        "TidyDrive cannot tell whether what is in {} is on this drive, so {} cannot be moved or deleted as a whole. Nothing was changed.",
+                        said(&at),
+                        said(&f.path)
+                    )
+                }));
+            }
+        }
+    }
     Ok(Found { things: found, to })
 }
 

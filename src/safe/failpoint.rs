@@ -76,6 +76,28 @@ pub fn fails(_step: &str) -> bool {
     false
 }
 
+/// In a test build, a thing of one of these names plays one that cannot be removed, which only
+/// root can make for real: a folder of another user, a locked file, something mounted there, or
+/// one whose removal is refused although it looked possible. While others may write to it (its
+/// mode's last write bit) it can be removed after all. Never in a release build.
+#[cfg(feature = "testing")]
+pub fn stuck(name: &[u8], mode: u32) -> Option<&'static str> {
+    let is = match name {
+        b"test-stuck-other-user" => "other user",
+        b"test-stuck-locked" => "locked",
+        b"test-stuck-mount" => "mount",
+        b"test-stuck-late" => "late",
+        _ => return None,
+    };
+    (mode & 0o002 == 0).then_some(is)
+}
+
+#[cfg(not(feature = "testing"))]
+#[inline(always)]
+pub fn stuck(_name: &[u8], _mode: u32) -> Option<&'static str> {
+    None
+}
+
 /// In a test build, TIDYDRIVE_SLOW=<step>:<ms> makes every pass through that step wait that
 /// long, so a test can act while a run is part-way (a client that goes away). Nothing in a
 /// release build.

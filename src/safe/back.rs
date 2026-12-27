@@ -84,17 +84,18 @@ pub fn all_batches(bin: &Folder) -> Result<Vec<BatchDir>> {
     Ok(out)
 }
 
-/// Batches of the Safe Bin that cannot be read, in plain sentences.
-pub fn batch_problems(bin: &Folder) -> Vec<String> {
+/// Batches of the Safe Bin that cannot be read, each with a plain sentence.
+pub fn batch_problems(bin: &Folder) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for name in bin.names().unwrap_or_default() {
         let Ok(id) = std::str::from_utf8(&name) else {
             continue;
         };
         if let Err(e) = BatchDir::open(bin, id) {
-            out.push(format!(
+            let words = format!(
                 "Batch {id} of the Safe Bin cannot be read: {e}. Its items stay where they are."
-            ));
+            );
+            out.push((id.to_string(), words));
         }
     }
     out
@@ -117,10 +118,22 @@ pub fn restored_name(name: &[u8], k: u32, folder: bool) -> Vec<u8> {
     crate::paths::with_tag(name, &tag, folder)
 }
 
+/// What a button for "all" left, as the page that was pressed never showed it.
+pub(crate) fn later_words(n: usize) -> String {
+    format!(
+        "{} deleted since this page was loaded {} in the Safe Bin.",
+        count(n as i64, "thing", "things"),
+        if n == 1 { "stays" } else { "stay" }
+    )
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum Target<'a> {
     Batch(&'a str),
     Item(&'a str, u32),
+    /// What of the batch a page showed: its items up to this number. A batch that is still being
+    /// filled gets higher ones.
+    UpTo(&'a str, u32),
     /// What of the batch is at or below one folder ("" is the top folder, so all of it): what
     /// the proof of that folder counts.
     Under(&'a str, &'a [u8]),
@@ -133,6 +146,9 @@ pub struct Returned {
     /// Where it is now, when its old name was taken.
     pub now_at: Option<String>,
     pub changed_in_bin: bool,
+    /// A part of it is gone: its removal was cut half way. The words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lost: Option<String>,
     /// It has its name again, but its folder could not be saved on the disk.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unsaved: bool,
@@ -177,7 +193,10 @@ impl Engine {
             return refuse("There is nothing in the Safe Bin.");
         };
         let id = match target {
-            Target::Batch(id) | Target::Item(id, _) | Target::Under(id, _) => id,
+            Target::Batch(id)
+            | Target::Item(id, _)
+            | Target::UpTo(id, _)
+            | Target::Under(id, _) => id,
         };
         // A removal that was cut in this batch is finished below: first what can be its kept copy.
         // Only then: a put back needs nothing from another batch.
@@ -197,6 +216,11 @@ impl Engine {
         }
         let wanted: Vec<u32> = match target {
             Target::Batch(_) => put_back_order(&bd.batch),
+            Target::UpTo(_, last) => {
+                let mut all = put_back_order(&bd.batch);
+                all.retain(|n| *n <= last);
+                all
+            }
             Target::Item(_, n) => {
                 if !bd.batch.items.contains_key(&n) {
                     return refuse("That item is not in this batch.");
@@ -262,6 +286,10 @@ impl Engine {
                     continue;
                 }
                 State::Moved => {}
+                State::Purging => {
+                    out.not_back.push(format!("{shown} is not put back: its removal was stopped, so a part of it may be gone. It is looked at again later."));
+                    continue;
+                }
                 _ => {
                     out.not_back.push(format!("{shown} was never moved."));
                     continue;
@@ -311,6 +339,15 @@ impl Engine {
                 self.ask_owner()
             ));
         }
+        if let Target::UpTo(_, last) = target {
+            let later = (bd.batch.items.values())
+                .filter(|s| s.item.n > last && s.state == State::Moved)
+                .filter(|s| who.may_touch(&s.item.path_bytes()))
+                .count();
+            if later > 0 {
+                out.not_back.push(later_words(later));
+            }
+        }
         out.batch_state = batch_state(&bd.batch);
         let renamed = out.back.iter().filter(|r| r.now_at.is_some()).count();
         out.text = if out.back.is_empty() {
@@ -326,8 +363,15 @@ impl Engine {
                     count(renamed as i64, "item", "items")
                 ));
             }
-            if out.back.iter().any(|r| r.changed_in_bin) {
+            if out
+                .back
+                .iter()
+                .any(|r| r.changed_in_bin && r.lost.is_none())
+            {
                 t.push_str(" Something changed while in the Safe Bin; it is marked.");
+            }
+            for lost in out.back.iter().filter_map(|r| r.lost.as_ref()) {
+                t.push_str(&format!(" Attention: {lost}."));
             }
             let unsaved: Vec<&[u8]> = (out.back.iter().filter(|r| r.unsaved))
                 .map(|r| r.now_at.as_ref().unwrap_or(&r.path).as_bytes())
@@ -397,6 +441,7 @@ impl Engine {
             Err(e) => return Ok(Err(format!("the Safe Bin could not be read ({e})"))),
         };
         // Changed while it was in the bin? It still comes back, but never silently.
+        let mut lost = None;
         let changed = if item.is_folder() {
             let look = Look {
                 now: self.now(),
@@ -406,8 +451,43 @@ impl Engine {
                 dev: None,
             };
             match verify::content(&items, &key, &in_bin, &look) {
-                Ok(c) => hex::encode(&c.hash) != item.hash,
-                Err(_) => true,
+                Ok(c) if hex::encode(&c.hash) == item.hash => false,
+                read => {
+                    if s.removal_begun {
+                        // Never offered as whole: while the kept copy has all of it, that one is
+                        // to be used; else what is left comes back, and it is said.
+                        let keeper = item.keeper_bytes().unwrap_or_default();
+                        match self.check_keeper(conn, root, &s, &items, &key) {
+                            // Something in it was added or changed since: that comes back too.
+                            Ok(()) if !self.is_part(root, &s, &items, &key).unwrap_or(false) => {}
+                            Ok(()) => {
+                                return Ok(Err(format!(
+                                    "a part of it is gone, as its removal was stopped. Its kept copy, {}, has all of it",
+                                    lossy(&keeper)
+                                )));
+                            }
+                            Err(why) if why.later => {
+                                return Ok(Err(format!(
+                                    "a part of it is gone, as its removal was stopped, and now {why}"
+                                )));
+                            }
+                            Err(_) => {}
+                        }
+                        lost = Some(match read {
+                            Ok(c) if c.files < item.files => format!(
+                                "only a part of {} is back: {} of its {}. The rest was removed for good",
+                                lossy(&item.path_bytes()),
+                                c.files,
+                                count(item.files, "file", "files")
+                            ),
+                            _ => format!(
+                                "a part of {} may be gone, as its removal was stopped",
+                                lossy(&item.path_bytes())
+                            ),
+                        });
+                    }
+                    true
+                }
             }
         } else {
             in_bin.size != item.size || in_bin.mtime_ns != item.mtime_ns
@@ -531,6 +611,7 @@ impl Engine {
                         path: lossy(&path),
                         now_at: (k > 0).then(|| lossy(&to_path)),
                         changed_in_bin: changed,
+                        lost,
                     }));
                 }
                 Err(Errno::EXIST) => {

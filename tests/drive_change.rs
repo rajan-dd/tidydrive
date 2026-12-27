@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const KEY: &str = "7e57d71e";
+const KEY: &str = "7e57d71e_fde44e5888ba";
 const README: &str = "TidyDrive keeps deleted files of this drive here so they can be put back. Empty it from TidyDrive, not by hand.\r\n";
 
 struct Bench {

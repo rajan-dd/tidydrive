@@ -553,42 +553,61 @@ impl Engine {
             .collect::<Result<_, _>>()?;
         let mut notes = Vec::new();
         for (id, plan, result) in rows {
-            let keep = serde_json::from_str::<CopyPlan>(&plan)?.target_bytes();
-            let mut result: Value = serde_json::from_str(&result)?;
-            let Some(now) = result["renamed"].as_str().and_then(|h| hex::decode(h).ok()) else {
-                continue;
-            };
-            let is = (
-                result["renamingBack"]["dev"].as_i64(),
-                result["renamingBack"]["ino"].as_i64(),
-            );
-            let back = crate::safe::verify::find(&self.root()?, &keep)
-                .is_ok_and(|f| (Some(f.stat.dev), Some(f.stat.ino)) == is);
-            if back {
-                let root_id = crate::scan::root_id(conn, &self.config)?;
-                self.note_rename(&now, &keep)?;
-                // Not a second time for one that had followed already.
-                if db::dir_at(conn, root_id, &now)?.is_some() {
-                    let _ = crate::safe::reindex::heard(
-                        conn,
-                        "merge_undo_rename",
-                        &keep,
-                        rename_everywhere(conn, &self.config, &now, &keep),
-                    );
-                }
-                if let Some(r) = result.as_object_mut() {
-                    r.remove("renamed");
-                }
-                notes.push(format!(
-                    "merge {id}: its Undo stopped after the old name was back"
-                ));
+            // One merge that cannot be settled never stops the others, or the program.
+            if let Err(e) = self.recover_undo_merge_one(conn, id, &plan, &result, &mut notes) {
+                let words = format!(
+                    "The Undo of merge {id} cannot be finished now: {e:#}. It is left as it is, and tried again at the next start of TidyDrive."
+                );
+                crate::safe::recover::note_waits(conn, &format!("merge {id}"), Some(&words))?;
+                notes.push(words);
             }
-            if let Some(r) = result.as_object_mut() {
-                r.remove("renamingBack");
-            }
-            self.set_result(conn, id, &result)?;
         }
         Ok(notes)
+    }
+
+    fn recover_undo_merge_one(
+        &self,
+        conn: &Connection,
+        id: i64,
+        plan: &str,
+        result: &str,
+        notes: &mut Vec<String>,
+    ) -> Result<()> {
+        let keep = serde_json::from_str::<CopyPlan>(plan)?.target_bytes();
+        let mut result: Value = serde_json::from_str(result)?;
+        let Some(now) = result["renamed"].as_str().and_then(|h| hex::decode(h).ok()) else {
+            return Ok(());
+        };
+        let is = (
+            result["renamingBack"]["dev"].as_i64(),
+            result["renamingBack"]["ino"].as_i64(),
+        );
+        let back = crate::safe::verify::find(&self.root()?, &keep)
+            .is_ok_and(|f| (Some(f.stat.dev), Some(f.stat.ino)) == is);
+        if back {
+            let root_id = crate::scan::root_id(conn, &self.config)?;
+            self.note_rename(&now, &keep)?;
+            // Not a second time for one that had followed already.
+            if db::dir_at(conn, root_id, &now)?.is_some() {
+                let _ = crate::safe::reindex::heard(
+                    conn,
+                    "merge_undo_rename",
+                    &keep,
+                    rename_everywhere(conn, &self.config, &now, &keep),
+                );
+            }
+            if let Some(r) = result.as_object_mut() {
+                r.remove("renamed");
+            }
+            notes.push(format!(
+                "merge {id}: its Undo stopped after the old name was back"
+            ));
+        }
+        if let Some(r) = result.as_object_mut() {
+            r.remove("renamingBack");
+        }
+        self.set_result(conn, id, &result)?;
+        Ok(())
     }
 
     /// While Undo merge can still rename the folder back, a Put back of the merge's batch waits

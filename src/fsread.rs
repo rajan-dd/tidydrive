@@ -132,6 +132,11 @@ pub fn plain_name(name: &[u8]) -> Option<CString> {
     CString::new(name).ok()
 }
 
+/// What a thing in an open folder is, by its plain name; a link is not followed.
+pub(crate) fn stat_name(dir: std::os::fd::BorrowedFd<'_>, name: &CStr) -> Result<Stat, Errno> {
+    rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
+}
+
 fn c_name(name: &[u8]) -> Result<CString, ReadError> {
     plain_name(name).ok_or(ReadError::Moved)
 }
@@ -351,6 +356,37 @@ impl Folder {
         })
     }
 
+    /// Whether files here can be online only: on an NTFS drive read here, never on a share.
+    pub fn may_hold_online(&self) -> bool {
+        self.guard.is_none() && crate::online::In::folder(self.fd.as_fd()).possible()
+    }
+
+    /// Whether what is in this folder is on the drive, by the folder's own mark.
+    pub fn here(&self) -> crate::online::Here {
+        match self.guard {
+            None => crate::online::of_open(&*self.fd),
+            Some(_) => crate::online::Here::Yes,
+        }
+    }
+
+    /// Whether the content of each of these files and folders is on the drive (`online`).
+    pub fn here_many(&self, names: Vec<Vec<u8>>) -> Vec<(Vec<u8>, crate::online::Here)> {
+        if self.guard.is_some() {
+            return names
+                .into_iter()
+                .map(|n| (n, crate::online::Here::Yes))
+                .collect();
+        }
+        let look = crate::online::In::folder(self.fd.as_fd());
+        names
+            .into_iter()
+            .map(|n| {
+                let here = look.name(&n);
+                (n, here)
+            })
+            .collect()
+    }
+
     /// Opens a folder by a path the config gives (the Archive's root, the drives' place).
     pub fn open_path(path: &Path) -> Result<Folder, ReadError> {
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
@@ -485,7 +521,16 @@ impl Folder {
             return Err(ReadError::Other(code));
         }
         let name = c_name(name)?;
-        let (fd, facts) = self.read(Limit::Op, move |fd| open_for_view(fd, &name))?;
+        // A share's files are read by the computer that shares them; here the drive is ours, and
+        // a file that is online only is refused, never read as zeros (`online`).
+        let ours = self.guard.is_none();
+        let (fd, facts) = self.read(Limit::Op, move |fd| {
+            let (fd, facts) = open_for_view(fd, &name)?;
+            if ours {
+                crate::online::of_open(&fd).or_refused()?;
+            }
+            Ok((fd, facts))
+        })?;
         Ok(View {
             fd: Arc::new(fd),
             facts,
@@ -496,8 +541,13 @@ impl Folder {
     fn open_file(&self, name: &[u8]) -> Result<OwnedFd, ReadError> {
         // NONBLOCK so that a file swapped for a pipe cannot hold us up.
         let name = c_name(name)?;
+        let ours = self.guard.is_none();
         self.read(Limit::Op, move |fd| {
-            Ok(open_quietly(fd, &name, OFlags::RDONLY | OFlags::NONBLOCK)?)
+            let fd = open_quietly(fd, &name, OFlags::RDONLY | OFlags::NONBLOCK)?;
+            if ours {
+                crate::online::of_open(&fd).or_refused()?;
+            }
+            Ok(fd)
         })
     }
 }

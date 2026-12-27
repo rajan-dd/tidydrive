@@ -190,6 +190,11 @@ pub struct Engine {
     holder: std::sync::Mutex<Option<&'static str>>,
     /// The uploads receiving files in this program (group 3 T5).
     pub(crate) uploads: std::sync::Arc<ops::upload::Uploads>,
+    /// The file jobs the start could not finish: the worker does not go on with them. With the
+    /// batch, for one that waits only for that (`jobs_freed`).
+    pub(crate) jobs_wait: std::sync::Mutex<std::collections::HashMap<i64, Option<String>>>,
+    /// The batches this program went through to their end since its start.
+    pub(crate) batches_done: std::sync::Mutex<std::collections::HashSet<String>>,
     /// The next pass does not wait `SETTLE_AFTER`: the marks of an action are behind.
     soon: std::sync::atomic::AtomicBool,
     /// Who asked for a check of folders, and when (`ask_check`).
@@ -247,6 +252,8 @@ impl Engine {
             acts: Default::default(),
             holder: std::sync::Mutex::new(None),
             uploads: Default::default(),
+            jobs_wait: Default::default(),
+            batches_done: Default::default(),
             soon: Default::default(),
             waiting: std::sync::Mutex::default(),
             asks: Default::default(),

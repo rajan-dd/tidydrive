@@ -21,7 +21,7 @@ stop(){ echo "STOPPED: $*"; exit 1; }
 # sha256 of every file this installs or runs, as its reviewers read them (brief 18 3 o, M7;
 # planning, round 1): checked before anything is sourced, run or installed. A file that
 # differs by one byte is refused: it has not been reviewed. Written at the hand-in.
-REVIEWED_SHAS='04b03cce7da0865336cb8141fe17ed5b36222de720444a8ed1521ea306677d58  tidydrive-drives.py
+REVIEWED_SHAS='ac10736e70e9026b8370303ff5b1ff542ef1f2c5f8596b8e04687e35fc6f87ed  tidydrive-drives.py
 f1c505775ca1494856e5e9098afeadd7afb027b7707764b1311e2c0d4c08de8e  tidydrive-drives.service
 45b5c9aebae1dd1c9822758d6eebb8b984c9f1cf0f5ec14ca2826e927a47c77f  conf-edit.sh
 12d899c425809fdbd4ddb34f026b1fd2737bdd128c30dd9d70175150362f53e4  ranges-check.py

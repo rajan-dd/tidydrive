@@ -418,10 +418,19 @@ impl Engine {
                 }
             )),
             // Read or write errors of a drive still there (planning, T8 part 4, B).
-            super::State::Stopped if why == super::drive_job::IO_WORDS => text.push_str(&format!(
-                " It stopped after {handled} of {total} files. {}",
-                super::drive_job::IO_WORDS
-            )),
+            // So does a job kept for a drive known by its number alone (drive safety update).
+            super::State::Stopped
+                if [
+                    super::drive_job::IO_WORDS,
+                    super::drive_job::NUMBER_ALONE,
+                    crate::drives::NOT_SURE,
+                ]
+                .contains(&why) =>
+            {
+                text.push_str(&format!(
+                    " It stopped after {handled} of {total} files. {why}"
+                ))
+            }
             super::State::Stopped => text.push_str(&format!(
                 " It was stopped after {handled} of {total} files{}.",
                 if made > 0 {

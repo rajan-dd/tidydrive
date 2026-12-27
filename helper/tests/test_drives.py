@@ -235,7 +235,11 @@ class TestFormats(Base):
         self.rec([disk(children=[part(fstype="ext4", uuid="e-1", label="Linux")])])
         r = tdd.handle({"op": "allow_changes", "part": PID})
         self.assertFalse(r["ok"]); self.assertEqual(r["error"], "read-only-type")
-        self.assertIn("noload", self.mounts()[0][5])
+        # Read-only on a device set read-only; without its journal only when it was not closed
+        # properly (test_incomplete.py).
+        self.assertEqual([c[1] for c in self.mounts()], ["-r"])
+        self.assertNotIn("noload", self.mounts()[0][5])
+        self.assertIn("/dev/sdi1", self.fake.ro_devs)
 
     def test_apfs_without_tool_says_so(self):
         tdd.shutil.which = lambda n: None

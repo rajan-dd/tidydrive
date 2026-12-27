@@ -19,8 +19,8 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const KEY: &str = "7e57d71e";
-const PLACE: &str = "bin:7e57d71e";
+const KEY: &str = "7e57d71e_fde44e5888ba";
+const PLACE: &str = "bin:7e57d71e_fde44e5888ba";
 
 struct Bench {
     place: Place,
@@ -165,7 +165,8 @@ fn every_new_or_opened_drive_route_by_role() {
         put_on(d, "Cam/b.jpg", b"bbbb");
     });
     b.delete(&["Cam/a.jpg"]);
-    let row = b.section(&b.owner).unwrap()["rows"][0].clone();
+    let section = b.section(&b.owner).unwrap();
+    let row = section["rows"][0].clone();
     let (batch, n) = (
         row["batch"].as_str().unwrap().to_string(),
         row["n"].as_i64().unwrap(),
@@ -178,8 +179,12 @@ fn every_new_or_opened_drive_route_by_role() {
     let del = json!({"ask": {"kind": "things", "things": [on_drive("Cam/b.jpg")]}, "days": 30})
         .to_string();
     let back = json!({"batch": batch, "n": n, "place": PLACE}).to_string();
-    let now = json!({"batch": batch, "n": n, "place": PLACE, "typed": "no"}).to_string();
-    let empty = json!({"place": PLACE, "typed": "no"}).to_string();
+    let now =
+        json!({"batch": batch, "n": n, "place": PLACE, "typed": "no", "mark": section["mark"]})
+            .to_string();
+    let empty =
+        json!({"place": PLACE, "typed": "no", "shown": section["shown"], "mark": section["mark"]})
+            .to_string();
     let part = json!({"part": KEY}).to_string();
     let words = format!("/api/safebin/delete-words/{batch}/{n}?place={PLACE}");
     // (route, body or GET, owner, family, viewer of everything, viewer of some folders)
@@ -189,6 +194,16 @@ fn every_new_or_opened_drive_route_by_role() {
         (&words, None, [200, 403, 403, 403]),
         ("/api/safebin/delete-now", Some(&now), [409, 403, 403, 403]),
         ("/api/safebin/empty", Some(&empty), [409, 403, 403, 403]),
+        (
+            "/api/safebin/delete-shown",
+            Some(&now),
+            [409, 403, 403, 403],
+        ),
+        (
+            "/api/safebin/empty-shown",
+            Some(&empty),
+            [409, 403, 403, 403],
+        ),
         ("/api/drives/read-only", Some(&part), [200, 403, 403, 403]),
         (
             "/api/drives/allow-changes",

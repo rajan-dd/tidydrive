@@ -73,7 +73,9 @@ ask() { curl -s -c "$dir/jar" -b "$dir/jar" -H "Origin: http://127.0.0.1:$port" 
 code() { curl -s -o "$dir/out" -w '%{http_code}' -c "$dir/jar" -b "$dir/jar" -H "Origin: http://127.0.0.1:$port" -H 'X-TidyDrive: 1' -H 'Content-Type: application/json' "$@"; }
 start() {
   # The pauses before the first original and after each one are long: on a busy disk the cut itself can take seconds.
-  env TIDYDRIVE_SLOW=drive_locked:400,across_bin:10000,across_bin_item:10000 "$tidy" serve --config "$dir/c.toml" 2>> "$dir/log" & pid=$!
+  # The pauses at each file copied and at each file put in the drive's Safe Bin are there for the same reason:
+  # without them all six small files can be done before the table is switched.
+  env TIDYDRIVE_SLOW=drive_locked:400,files_source_read:2000,drive_bin_move:2000,across_bin:10000,across_bin_item:10000 "$tidy" serve --config "$dir/c.toml" 2>> "$dir/log" & pid=$!
   for i in $(seq 100); do curl -s "http://127.0.0.1:$port/health" > /dev/null && break; sleep 0.1; done
   ask -d '{"password":"a good long password"}' "http://127.0.0.1:$port/api/login" > /dev/null
 }
@@ -138,12 +140,12 @@ for fs in ${TD_FORMATS:-ext4 vfat exfat ntfs3}; do
     ntfs3) mkfs.ntfs -q -F -f -L CAM "$img" > /dev/null 2>&1; mtype=ntfs3; opts="uid=$uid,gid=$gid,umask=0077,windows_names"; ftype=ntfs;;
   esac
   la=$(sudo -n losetup --show -f "$img"); echo "$la" >> "$dir/loops"
+  sudo -n blockdev --setrw "$la"      # a free loop device can still carry a read-only mark
   dm="td-dmerr-$$-$fs"
   sudo -n dmsetup create "$dm" --table "0 $sectors linear $la 0"; echo "$dm" >> "$dir/dms"
   dev="/dev/mapper/$dm"
   for i in $(seq 50); do [ -e "$dev" ] && break; sleep 0.1; done
   uuid=$(sudo -n blkid -s UUID -o value "$dev")
-  key=$(echo "$uuid" | tr 'A-Z' 'a-z')
   mnt="$dir/drives/CAM ($fs)"; mkdir -p "$mnt"
   # Six files of 3 MiB on the drive, for the move that reads them.
   mount_dev "$dev" "$mnt" rw
@@ -161,13 +163,16 @@ for fs in ${TD_FORMATS:-ext4 vfat exfat ntfs3}; do
 {"drives":[{"id":"usb-Test_$fs","model":"Test Model","vendor":"Test","size":100663296,
  "health":{"state":"good","text":"Healthy"},"can_eject":true,
  "parts":[{"id":"dma","uuid":"$uuid","label":"CAM","fstype":"$ftype","size":100663296,"free":50000000,
- "used":1000000,"state":"mounted-ro","message":"","path":"$mnt","can_allow_changes":true,
+ "used":1000000,"state":"mounted-ro","message":"","path":"$mnt","can_allow_changes":true,"incomplete":false,
  "image":"$dev","mount_type":"$mtype","opts":"$opts"}]}]}
 J
   # The move of each format goes to its own Archive folder (the formats before it left copies).
   mkdir -p "$dir/archive/From $fs" "$dir/archive/Bin $fs" "$dir/archive/Cut $fs"
   : > "$dir/log"; rm -f "$dir/jar"
   start
+  # The drive's key as the program gives it (its number and a mark of its serial).
+  key=$(ask "http://127.0.0.1:$port/api/drives" | jq -r '.drives[0].parts[0].key')
+  case "$key" in "$(echo "$uuid" | tr 'A-Z' 'a-z')"_*) ;; *) fail "the drive's key: $key";; esac
   allow
   # Mid-write: a copy from the Archive to the drive; after two files the table turns to errors.
   job=$(job_of copy "$(arc Big)" "$(on W)")

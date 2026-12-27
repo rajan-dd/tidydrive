@@ -647,6 +647,92 @@ fn private_files_have_private_modes_and_doctor_reports() {
     assert!(text.contains("can be written") && text.contains("a password is set"));
 }
 
+/// The self-check line of the restore point helper (drive safety update, ruling 5): a command
+/// that ends in a server's address is a right one, a really wrong set-up is still a problem, and
+/// no line says that restore points work, as nothing was run.
+#[test]
+fn doctor_knows_a_snapshot_helper_on_another_computer() {
+    use std::os::unix::fs::PermissionsExt;
+    let place = Place::new();
+    let dir = place.dir.path();
+    let file = |name: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, "made up").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        p.display().to_string()
+    };
+    let (key, hosts, helper) = (file("key"), file("known"), file("snap-helper"));
+    let line = |words: &[&str]| {
+        let text = format!(
+            "bind=['127.0.0.1:{}']\n{}\n[safety]\nsnapshots='required'\nsnapshot_helper={words:?}\n",
+            free_port(),
+            place.config_text("")
+        );
+        let path = dir.join("fresh.toml");
+        std::fs::write(&path, text).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_tidydrive"))
+            .args(["doctor", "--config"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        text.lines()
+            .find(|l| l.contains("snapshot helper"))
+            .unwrap_or_else(|| panic!("no line on the helper: {text}"))
+            .to_string()
+    };
+    // No program is run, so any file does for the way to the other computer.
+    let ssh = file("ssh");
+    let known = format!("UserKnownHostsFile={hosts}");
+    let right: [&[&str]; 4] = [
+        &[&ssh, "-i", &key, "root@192.0.2.7"],
+        &[
+            &ssh,
+            "-i",
+            &key,
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            &known,
+            "-p",
+            "22",
+            "root@192.0.2.7",
+        ],
+        &[&ssh, "-T", "backup-host"],
+        &[&helper],
+    ];
+    for words in right {
+        let l = line(words);
+        assert!(l.starts_with("[ok]"), "{words:?}: {l}");
+        assert!(
+            l.contains("was not checked"),
+            "it says what it does not prove: {l}"
+        );
+        assert!(
+            !l.contains("192.0.2.7"),
+            "no address in the self-check: {l}"
+        );
+    }
+    let gone = dir.join("nothing").display().to_string();
+    let gone_known = format!("UserKnownHostsFile={gone}");
+    let wrong: [&[&str]; 8] = [
+        &[&ssh, "-i", &gone, "root@192.0.2.7"],
+        &[&ssh, "-i", &key, "-o", &gone_known, "root@192.0.2.7"],
+        &[&ssh, "-i", &key],
+        &[&ssh, "-i", &key, &helper],
+        &[&gone, "-i", &key, "root@192.0.2.7"],
+        &["no-such-program-tidydrive", "root@192.0.2.7"],
+        &[&gone],
+        // An address with no program that goes to another computer.
+        &[&helper, "root@192.0.2.7"],
+    ];
+    for words in wrong {
+        let l = line(words);
+        assert!(l.starts_with("[PROBLEM]"), "{words:?}: {l}");
+        assert!(!l.contains("192.0.2.7"), "no address is said: {l}");
+    }
+}
+
 /// Stage 0 NIT: part-files a stopped copy could not prove its own stay hidden. `doctor` counts
 /// them and says where, so the owner can look; it removes nothing.
 #[test]

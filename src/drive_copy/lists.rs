@@ -100,7 +100,7 @@ pub(super) fn write_lists(conn: &Connection, lists: &Lists, own: i64, why: &Hash
     let rows = conn
         .prepare(
             "SELECT n,rel,size,hash,archive,state FROM drive_files
-              WHERE scan=?1 AND state IN ('copied','have','new','reserved','unread') ORDER BY n",
+              WHERE scan=?1 AND state IN ('copied','have','new','reserved','unread','online') ORDER BY n",
         )
         .and_then(|mut stmt| {
             stmt.query_map([own], |r| {
@@ -172,6 +172,8 @@ pub(super) fn write_lists(conn: &Connection, lists: &Lists, own: i64, why: &Hash
                 any_failed = true;
                 let reason = if state == "reserved" {
                     "its name is kept for TidyDrive's own use"
+                } else if state == crate::drives::scan::ONLINE {
+                    crate::online::ONLINE
                 } else if state == crate::drives::scan::UNREAD && !why.contains_key(&n) {
                     UNREAD_WHY
                 } else {

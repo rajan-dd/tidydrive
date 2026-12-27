@@ -1,6 +1,7 @@
 //! A scan of one drive against the Archive's index: every file listed, then matched by content.
 
 use super::*;
+use crate::online::Here;
 
 /// A new scan of one part of a drive, waiting for the worker. `who` is the person's name, for
 /// History; `who_key` says who may stop it.
@@ -14,8 +15,8 @@ pub fn new_scan(conn: &Connection, who: &str, who_key: &str, part: &Value) -> Re
         _ => return refuse("This drive is not open, so it cannot be scanned."),
     };
     conn.execute(
-        "INSERT INTO drive_scans(drive,part,label,path,who,who_key,state,created)
-         VALUES(?1,?2,?3,?4,?5,?6,'waiting',?7)",
+        "INSERT INTO drive_scans(drive,part,label,path,who,who_key,state,created,mark)
+         VALUES(?1,?2,?3,?4,?5,?6,'waiting',?7,?8)",
         params![
             key,
             part["id"].as_str().unwrap_or(""),
@@ -23,7 +24,8 @@ pub fn new_scan(conn: &Connection, who: &str, who_key: &str, part: &Value) -> Re
             path,
             who,
             who_key,
-            db::now()
+            db::now(),
+            mark::of(part)
         ],
     )?;
     Ok(conn.last_insert_rowid())
@@ -99,8 +101,8 @@ pub fn unfinished(conn: &Connection) -> Result<(Vec<i64>, Vec<i64>)> {
 /// Runs one scan: every file on the drive is listed, then each is matched by content against
 /// the Archive's index. Files of a size the Archive does not have are new without being read.
 pub fn run_scan(conn: &Connection, config: &Config, gate: &Gate, id: i64) -> Result<()> {
-    let (path, state): (String, String) = conn.query_row(
-        "SELECT path,state FROM drive_scans WHERE id=?1",
+    let (key, state): (String, String) = conn.query_row(
+        "SELECT drive,state FROM drive_scans WHERE id=?1",
         [id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -114,7 +116,7 @@ pub fn run_scan(conn: &Connection, config: &Config, gate: &Gate, id: i64) -> Res
     if !matches!(state.as_str(), "waiting" | "running") {
         return Ok(());
     }
-    let result = scan_steps(conn, config, gate, id, &path);
+    let result = scan_steps(conn, config, gate, id, &key);
     match result {
         Ok(true) => Ok(()),
         Ok(false) => {
@@ -144,13 +146,24 @@ pub(super) fn scan_steps(
     config: &Config,
     gate: &Gate,
     id: i64,
-    path: &str,
+    key: &str,
 ) -> Result<bool> {
     conn.execute(
-        "UPDATE drive_scans SET state='running', step='list', files=0, bytes=0, done_files=0, done_bytes=0, proved=0, proof_bytes=0, message='' WHERE id=?1",
+        "UPDATE drive_scans SET state='running', step='list', files=0, bytes=0, done_files=0, done_bytes=0, proved=0, proof_bytes=0, online=0, message='' WHERE id=?1",
         [id],
     )?;
-    let drive = open_drive(config, path)?;
+    // Where this very drive is open now, not where it was when the scan was asked for: another
+    // drive may be there (after a restart, or a clone plugged in since).
+    let kept: Option<String> =
+        conn.query_row("SELECT mark FROM drive_scans WHERE id=?1", [id], |r| {
+            r.get(0)
+        })?;
+    let (path, miss) = super::open_now(config, key, kept.as_deref())?;
+    conn.execute(
+        "UPDATE drive_scans SET path=?2, incomplete=?3 WHERE id=?1",
+        params![id, path, miss],
+    )?;
+    let drive = open_drive(config, &path)?;
     // 1. Every file, folder by folder.
     let listed = list_into(
         conn,
@@ -178,13 +191,16 @@ pub(super) fn scan_steps(
     let watch = Watch::new(&beat, 0);
     let mut archive = Archive::new(conn, root.as_ref())?.watched(&watch);
     let rows: Vec<(i64, Vec<u8>, i64)> = conn
-        .prepare("SELECT n,rel,size FROM drive_files WHERE scan=?1 AND state<>?2 ORDER BY n")?
-        .query_map(params![id, UNREAD], |r| {
+        .prepare(
+            "SELECT n,rel,size FROM drive_files WHERE scan=?1 AND state NOT IN (?2,?3) ORDER BY n",
+        )?
+        .query_map(params![id, UNREAD, ONLINE], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?
         .collect::<Result<_, _>>()?;
     let mut t = Tally::default();
-    // Names the list could not read keep their rows as they are, and are done.
+    // Names the list could not read, and files that are online only, keep their rows as they
+    // are, and are done.
     let listed_files: i64 =
         conn.query_row("SELECT files FROM drive_scans WHERE id=?1", [id], |r| {
             r.get(0)
@@ -308,7 +324,7 @@ pub(crate) fn list_into(
 ) -> Result<Option<(i64, i64, i64)>> {
     conn.execute("DELETE FROM drive_files WHERE scan=?1", [scan])?;
     let mut todo: Vec<Vec<u8>> = vec![Vec::new()];
-    let (mut n, mut bytes, mut unread) = (0i64, 0i64, 0i64);
+    let (mut n, mut bytes, mut unread, mut online) = (0i64, 0i64, 0i64, 0i64);
     let mut batch: Vec<(Vec<u8>, disk::Stat, &str)> = Vec::new();
     // What is not listed is counted, and the first of it named: a drive with such a thing is
     // never said to be in the Archive whole (ruling CL 3).
@@ -340,6 +356,7 @@ pub(crate) fn list_into(
         };
         // In name order, so of two same files on the drive the first by name is the one kept.
         names.sort();
+        let marks = folder.as_ref().map(|f| crate::online::In::folder(f.fd()));
         let mut below = Vec::new();
         for name in names {
             let child = if rel.is_empty() {
@@ -359,8 +376,27 @@ pub(crate) fn list_into(
                 unread_row(&mut batch, &child, &mut unread);
                 continue;
             };
+            // Content that is not on the drive is never taken for what a read of it gives. A
+            // folder with that mark is written down too, and what does show of it is looked at.
+            let here = match (&marks, st.kind) {
+                (Some(m), Kind::File | Kind::Folder) => m.name(&name),
+                _ => Here::Yes,
+            };
+            match here {
+                Here::Yes => {}
+                Here::No => {
+                    online += 1;
+                    let st = disk::Stat {
+                        size: if st.kind == Kind::File { st.size } else { 0 },
+                        ..st
+                    };
+                    batch.push((child.clone(), st, ONLINE));
+                }
+                Here::Unsure => unread_row(&mut batch, &child, &mut unread),
+            }
             match st.kind {
                 Kind::Folder => below.push(child),
+                Kind::File if here != Here::Yes => {}
                 Kind::File => {
                     bytes += st.size;
                     let state = if reserved(&child) {
@@ -397,8 +433,8 @@ pub(crate) fn list_into(
                 }
             }
             tx.execute(
-                "UPDATE drive_scans SET files=?2, bytes=?3, unread=?4 WHERE id=?1",
-                params![scan, n, bytes, unread],
+                "UPDATE drive_scans SET files=?2, bytes=?3, unread=?4, online=?5 WHERE id=?1",
+                params![scan, n, bytes, unread, online],
             )?;
             tx.commit()?;
             saved(n, bytes)?;
@@ -432,6 +468,8 @@ pub(crate) fn unread_row(
 
 /// The state of a listed thing that could not be read.
 pub const UNREAD: &str = "unread";
+/// The state of a listed thing whose content is not on the drive (`crate::online`).
+pub const ONLINE: &str = "online";
 
 /// What the list of a share for Copy to Archive found: files, bytes, names that could not be
 /// read, the folders passed by or never looked at (each with its reason, for the list of files

@@ -37,6 +37,9 @@ pub fn any_away() -> bool {
 pub const IO_WORDS: &str =
     "The drive gave read or write errors. Finished files are kept; check the drive.";
 
+/// The words of a job that waited for a drive known by its number alone.
+pub const NUMBER_ALONE: &str = "This job waited for a drive that the version before knew only by its number. A copy of the drive has the same number, so TidyDrive stopped the job. What was finished is kept; for the rest, start again on the drive you mean.";
+
 /// What became of a step's error on a drive that is still there (`io_error_on_drive`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IoNext {
@@ -81,12 +84,47 @@ fn io_error_keys(e: &anyhow::Error, from: &str, to: &str) -> Option<Vec<String>>
     (!keys.is_empty()).then_some(keys)
 }
 
+/// The marks (`drives/mark.rs`) of the drives a job is made for, to be kept with it.
+pub(super) fn marks_now(keys: &[&str]) -> Option<String> {
+    let marks: serde_json::Map<String, serde_json::Value> = keys
+        .iter()
+        .filter_map(|k| crate::drives::mark::seen(k).map(|m| (k.to_string(), m)))
+        .collect();
+    (!marks.is_empty()).then(|| serde_json::Value::Object(marks).to_string())
+}
+
 /// The words of a job waiting for its drive (BT.1 2).
 pub fn waiting_words(name: &str) -> String {
     format!("The drive is gone. Waiting for {name}. Plug it in and allow changes, or press Stop.")
 }
 
 impl Engine {
+    /// Refused when a drive of the job is not surely the one it was made for: a clone, or a drive
+    /// that gives no serial and was unplugged meanwhile. One that is away is not asked: the job
+    /// waits for it.
+    pub(super) fn right_drives(&self, conn: &Connection, job: &FileJob) -> Result<()> {
+        if job.drive_from.is_empty() && job.drive_to.is_empty() {
+            return Ok(());
+        }
+        let kept: Option<String> =
+            conn.query_row("SELECT marks FROM file_jobs WHERE id=?1", [job.id], |r| {
+                r.get(0)
+            })?;
+        let kept: serde_json::Value = kept
+            .and_then(|k| serde_json::from_str(&k).ok())
+            .unwrap_or(serde_json::Value::Null);
+        for key in [&job.drive_from, &job.drive_to] {
+            if !key.is_empty()
+                && crate::drives::change::part_now(&self.config, key, crate::drives::change::FRESH)
+                    .is_ok()
+                && !crate::drives::mark::key_is_of(kept.get(key), key)
+            {
+                return Err(Refusal::new(crate::drives::NOT_SURE).into());
+            }
+        }
+        Ok(())
+    }
+
     /// One step of a job that reads or writes a drive.
     pub(super) fn drive_job_step(
         &self,
@@ -298,7 +336,64 @@ impl Engine {
         for (id, state, key) in rows {
             if state == State::Stopping.word() {
                 out.push(id);
+            } else if crate::drives::number_alone(&key) {
+                // Made by a version that knew a drive by its number only: nobody can say which
+                // drive it waits for, as a copy of the drive has the same number.
+                let was = conn.execute(
+                    &format!(
+                        "UPDATE file_jobs SET state='stopping' WHERE id=?1 AND {}",
+                        super::AWAY_ROW
+                    ),
+                    [id],
+                )?;
+                if was == 1
+                    && let Some(job) = super::load(conn, id)?
+                {
+                    self.files_journal()
+                        .add(id, json!({"stopped": "number alone"}), self.now())?;
+                    self.finish_files_job_pub(conn, &job, State::Stopped, NUMBER_ALONE)?;
+                }
             } else if look && !away(&key) {
+                let wrong = match super::load(conn, id)? {
+                    Some(job) => match self.right_drives(conn, &job) {
+                        Ok(()) => false,
+                        Err(e) if e.is::<Refusal>() => true,
+                        Err(e) => {
+                            tracing::warn!(
+                                job = id,
+                                "the job's drive cannot be checked now: {e:#}"
+                            );
+                            continue;
+                        }
+                    },
+                    None => false,
+                };
+                if wrong {
+                    // Another drive with the same key, or one that cannot be told from it.
+                    let was = conn.execute(
+                        &format!(
+                            "UPDATE file_jobs SET state='stopping' WHERE id=?1 AND {}",
+                            super::AWAY_ROW
+                        ),
+                        [id],
+                    )?;
+                    if was == 1
+                        && let Some(job) = super::load(conn, id)?
+                    {
+                        self.files_journal().add(
+                            id,
+                            json!({"stopped": "another drive"}),
+                            self.now(),
+                        )?;
+                        self.finish_files_job_pub(
+                            conn,
+                            &job,
+                            State::Stopped,
+                            crate::drives::NOT_SURE,
+                        )?;
+                    }
+                    continue;
+                }
                 conn.execute(
                     &format!(
                         "UPDATE file_jobs SET state='waiting', result=json_remove(result,'$.away'), message=''

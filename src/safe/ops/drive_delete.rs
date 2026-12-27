@@ -599,37 +599,80 @@ impl Engine {
     }
 }
 
+/// Said before anything is removed from a drive's Safe Bin for good.
+pub const NOT_CHECKED: &str = "TidyDrive did not check whether another copy of it is anywhere, in the Archive or elsewhere: this may be the only one.";
 /// The words typed for Delete now and Empty of a drive's Safe Bin.
 pub const DELETE_WORDS: &str = "delete for good";
+/// The History kind of the line before an Empty of a drive's Safe Bin; its end is a `purged` one.
+pub const EMPTYING: &str = "emptying";
+/// Said to a page from before Empty and Delete now named what they showed.
+pub const OLD_PAGE: &str = "This page is old and does not say what it showed. Load the page again and press once more. Nothing was removed.";
 
 impl Engine {
+    /// The owner only, for every change on a drive.
+    pub fn only_owner_on_drives(&self, who: &Who) -> Result<()> {
+        if who.is_owner() {
+            return Ok(());
+        }
+        Err(Refusal::not_allowed(format!(
+            "Only {} can change things on a drive. Nothing was changed.",
+            self.owner()
+        ))
+        .into())
+    }
+
+    /// Before anything else is done for a page of a drive's Safe Bin: the drive is the one it
+    /// showed. Asked again under the drive's lock (`bin::as_shown`).
+    fn drive_as_shown(&self, key: &str, mark: &str) -> Result<()> {
+        let part = change::part_now(&self.config, key, change::FRESH)?;
+        if crate::drives::mark::same_here(mark, &part) {
+            Ok(())
+        } else {
+            Err(refused(crate::drives::mark::OTHER_PLUG))
+        }
+    }
+
+    /// The end line of a removal, and what is said when it cannot be written: the things are
+    /// gone all the same, so the count is never lost.
+    fn removal_told(&self, conn: &Connection, who: &Who, batch: &str, text: &mut String, d: Value) {
+        let name = who.name(self.owner());
+        let at = self.now();
+        if let Err(e) = (self.history).add(Some(conn), at, &name, "purged", batch, text, d) {
+            tracing::error!(problem = %format!("{e:#}"), said = %text, "a removal on a drive was not written to History");
+            text.push_str(" This could not be written to History.");
+        }
+    }
+
     /// One run on a drive's Safe Bin in the request (Put back, Delete now, Empty): the owner
     /// only, the helper asked first with no lock held, the bin marked busy for Eject and
     /// Read-only, the drive's lock and identity per item (BT.1 9: it runs to its end when the
-    /// page goes away, as the request's own thread goes on).
+    /// page goes away, as the request's own thread goes on). `mark`: of the drive the page showed,
+    /// compared before anything is changed.
     fn on_drive_bin<T>(
         &self,
         who: &Who,
         key: &str,
+        mark: Option<&str>,
         f: impl FnOnce(&crate::drives::change::DriveTop) -> Result<T>,
     ) -> Result<T> {
-        if !who.is_owner() {
-            return Err(Refusal::not_allowed(format!(
-                "Only {} can change things on a drive. Nothing was changed.",
-                self.owner()
-            ))
-            .into());
+        self.only_owner_on_drives(who)?;
+        match mark {
+            Some(mark) => self.drive_as_shown(key, mark)?,
+            None => change::part_now(&self.config, key, change::FRESH).map(|_| ())?,
         }
-        change::part_now(&self.config, key, change::FRESH)?;
         let _busy = change::bin_busy(key);
         let (_lock, top) = change::begin(&self.config, key, change::FRESH, None)?;
+        if let Some(mark) = mark {
+            bin::as_shown(&top, mark)?;
+        }
+        change::settle_removals(&self.config, key, &top);
         let out = f(&top);
-        bin::tidy(&top);
+        bin::tidy(crate::db::open(&self.config.db_path()).ok().as_ref(), &top);
         out
     }
 
     /// Put back of one item of a drive's Safe Bin, with its History line. Gives its words, and
-    /// whether what is back may not be saved on the drive.
+    /// whether what is back may not be saved on the drive. `mark`: of the drive the page showed.
     pub fn drive_put_back(
         &self,
         conn: &Connection,
@@ -637,9 +680,10 @@ impl Engine {
         key: &str,
         batch: &str,
         n: u32,
+        mark: Option<&str>,
     ) -> Result<(String, bool)> {
         let by = who.key();
-        let (words, unsaved) = self.on_drive_bin(who, key, |top| {
+        let (words, unsaved) = self.on_drive_bin(who, key, mark, |top| {
             bin::put_back(conn, top, key, batch, n, &by, self.now())
         })?;
         let name = self.drive_name(key);
@@ -656,7 +700,8 @@ impl Engine {
         Ok((words, unsaved))
     }
 
-    /// The words to type for Delete now of an item of a drive's Safe Bin, and the warning.
+    /// The words to type for Delete now of an item of a drive's Safe Bin, and the warning. Only
+    /// reads the Safe Bin: a removal that was cut off is not finished for a question.
     pub fn drive_delete_words(
         &self,
         who: &Who,
@@ -664,23 +709,24 @@ impl Engine {
         batch: &str,
         n: u32,
     ) -> Result<(String, String)> {
-        let path = self.on_drive_bin(who, key, |top| {
-            let bin = top.bin(false)?.ok_or_else(|| refused(bin::NOT_IN_BIN))?;
-            let (rows, _) = bin::rows(&bin)?;
-            rows.into_iter()
-                .find(|r| r.batch == batch && r.n == n)
-                .map(|r| crate::safe::lossy(&r.path))
-                .ok_or_else(|| refused(bin::NOT_IN_BIN))
-        })?;
+        self.only_owner_on_drives(who)?;
+        let (_lock, top) = change::begin(&self.config, key, change::FRESH, None)?;
+        let bin = (top.bin(false)?).ok_or_else(|| refused(bin::NOT_IN_BIN))?;
+        let (rows, _) = bin::rows(&bin)?;
+        let path = (rows.iter())
+            .find(|r| r.batch == batch && r.n == n && !r.purging)
+            .map(|r| crate::safe::lossy(&r.path))
+            .ok_or_else(|| refused(bin::NOT_IN_BIN))?;
         Ok((
             DELETE_WORDS.to_string(),
             format!(
-                "{path} will be removed from the drive for good. This cannot be undone. A drive's Safe Bin holds the only copy TidyDrive knows of."
+                "{path} will be removed from the drive for good. This cannot be undone. {NOT_CHECKED}"
             ),
         ))
     }
 
     /// Delete now of one item of a drive's Safe Bin, with its History line.
+    #[allow(clippy::too_many_arguments)]
     pub fn drive_delete_now(
         &self,
         conn: &Connection,
@@ -689,74 +735,181 @@ impl Engine {
         batch: &str,
         n: u32,
         typed: &str,
+        mark: Option<&str>,
     ) -> Result<String> {
+        self.only_owner_on_drives(who)?;
+        let mark = mark.ok_or_else(|| refused(OLD_PAGE))?;
+        self.drive_as_shown(key, mark)?;
         let (words, warning) = self.drive_delete_words(who, key, batch, n)?;
         if typed.trim() != words {
             return Err(refused(format!("{warning} To go on, type \"{words}\".")));
         }
         let by = who.key();
-        let (path, bytes) = self.on_drive_bin(who, key, |top| {
+        let gone = self.on_drive_bin(who, key, Some(mark), |top| {
             bin::delete_now(top, batch, n, &by, self.now())
         })?;
         let name = self.drive_name(key);
-        let text = format!(
-            "{} removed {path} ({}) for good from the Safe Bin of {name}.",
-            who.name(self.owner()),
-            size_words(bytes)
-        );
-        self.history.add(
-            Some(conn),
-            self.now(),
-            &who.name(self.owner()),
-            "purged",
-            batch,
-            &text,
-            json!({"place": format!("bin:{key}"), "n": n, "bytes": bytes}),
-        )?;
+        let (path, by) = (&gone.path, who.name(self.owner()));
+        let mut detail = json!({"place": format!("bin:{key}"), "n": n});
+        let mut text = match &gone.rest {
+            None if gone.not_found => {
+                detail["bytes"] = json!(0);
+                detail["not_found"] = json!(true);
+                format!(
+                    "{path} was not found on the drive; taken off the list of the Safe Bin of {name} by {by}. Nothing was removed."
+                )
+            }
+            None => {
+                detail["bytes"] = json!(gone.bytes);
+                let size = size_words(gone.bytes);
+                format!("{by} removed {path} ({size}) for good from the Safe Bin of {name}.")
+            }
+            Some(why) => {
+                detail["in_part"] = json!(true);
+                format!(
+                    "{by} removed a part of {path} for good from the Safe Bin of {name}. The rest stays there and cannot be removed now: {why}."
+                )
+            }
+        };
+        self.removal_told(conn, who, batch, &mut text, detail);
+        if gone.rest.is_some() {
+            return Err(refused(text));
+        }
         Ok(text)
     }
 
-    /// "Empty this drive's Safe Bin" (brief 18 q): every item TidyDrive moved there, for good,
-    /// with the words typed; what is not TidyDrive's stays, and the answer says how much.
+    /// "Empty this drive's Safe Bin" (brief 18 q): every item TidyDrive moved there that the page
+    /// showed (`shown`, and the `mark` of the drive; a page that does not say is refused), for good, with the words typed. What
+    /// was deleted since and what is not TidyDrive's stays, and the answer says how much.
     pub fn drive_empty(
         &self,
         conn: &Connection,
         who: &Who,
         key: &str,
         typed: &str,
+        shown: Option<&[bin::Shown]>,
+        mark: Option<&str>,
     ) -> Result<String> {
-        if !who.is_owner() {
-            return Err(Refusal::not_allowed(format!(
-                "Only {} can change things on a drive. Nothing was changed.",
-                self.owner()
-            ))
-            .into());
-        }
+        self.only_owner_on_drives(who)?;
+        let (Some(shown), Some(mark)) = (shown, mark) else {
+            return Err(refused(OLD_PAGE));
+        };
         if typed.trim() != DELETE_WORDS {
             return Err(refused(format!(
-                "Everything in this drive's Safe Bin will be removed for good. This cannot be undone. To go on, type \"{DELETE_WORDS}\"."
+                "Everything the page showed in this drive's Safe Bin will be removed for good. This cannot be undone. {NOT_CHECKED} To go on, type \"{DELETE_WORDS}\"."
             )));
         }
-        change::part_now(&self.config, key, change::FRESH)?;
+        self.drive_as_shown(key, mark)?;
         let _busy = change::bin_busy(key);
-        let out = bin::empty(
-            &self.config,
-            key,
-            &who.key(),
-            self.now(),
-            super::refs::MOST_THINGS,
-        )?;
         let name = self.drive_name(key);
-        let mut text = format!(
-            "{} removed {} ({}) for good from the Safe Bin of {name}.",
-            who.name(self.owner()),
-            count(out.items as i64, "item", "items"),
-            size_words(out.bytes)
-        );
+        let press = bin::Press {
+            by: &who.key(),
+            now: self.now(),
+            most: super::refs::MOST_THINGS,
+            shown,
+            mark,
+        };
+        // A line first: what a stop of the program cuts off is then still told, as the batches
+        // that were emptied leave nothing on the drive.
+        let mut begun = false;
+        let out = bin::empty(&self.config, conn, key, &press, &mut |items, bytes| {
+            begun = true;
+            let text = format!(
+                "{} began to empty the Safe Bin of {name}: {} ({}) to remove for good.",
+                who.name(self.owner()),
+                count(items as i64, "item", "items"),
+                size_words(bytes)
+            );
+            let detail = json!({"place": format!("bin:{key}"), "items": items, "bytes": bytes});
+            let who = who.name(self.owner());
+            (self.history)
+                .add(Some(conn), self.now(), &who, EMPTYING, "", &text, detail)
+                .map(|_| ())
+                .map_err(|e| {
+                    tracing::error!(problem = %format!("{e:#}"), "Empty of a drive's Safe Bin did not begin: no History line");
+                    refused("History cannot be written now, so nothing was removed. Look whether the server's disk is full.")
+                })
+        })?;
+        let mut text = if out.items == 0 && out.in_part {
+            format!("Emptying the Safe Bin of {name} did not end.")
+        } else if out.items == 0 && out.parts > 0 {
+            format!("No whole item was removed from the Safe Bin of {name}.")
+        } else if out.items == 0 && out.cut.removed > 0 {
+            format!("A removal begun before was finished in the Safe Bin of {name}.")
+        } else if out.items == 0
+            && (out.stuck > 0 || out.missing > 0 || out.before > 0 || out.stopped.is_some())
+        {
+            format!("Nothing was removed from the Safe Bin of {name}.")
+        } else if out.items == 0 {
+            format!(
+                "Nothing was removed: what this page showed is not in the Safe Bin of {name} any more."
+            )
+        } else {
+            format!(
+                "{} removed {} ({}) for good from the Safe Bin of {name}.",
+                who.name(self.owner()),
+                count(out.items as i64, "item", "items"),
+                size_words(out.bytes)
+            )
+        };
+        if let Some(e) = &out.stopped {
+            tracing::warn!(problem = %format!("{e:#}"), "Empty of a drive's Safe Bin stopped part-way");
+            text.push_str(&format!(" Then it stopped: {}", why_stopped(e)));
+            if out.in_part {
+                text.push_str(" 1 more item may be removed in part.");
+            }
+        }
+        if let Some((path, why)) = &out.first_part {
+            text.push_str(&if out.parts == 1 {
+                format!(" 1 item was removed in part, the rest stays: {path}: {why}.")
+            } else {
+                format!(
+                    " {} items were removed in part, the rest of each stays; the reason is with each. The first is {path}: {why}.",
+                    out.parts
+                )
+            });
+        }
+        if out.cut.removed > 0 {
+            text.push_str(&format!(
+                " {} ({}) of a removal begun before went for good.",
+                count(out.cut.removed as i64, "item", "items"),
+                size_words(out.cut.bytes)
+            ));
+        }
+        if out.before > 0 {
+            text.push_str(&format!(
+                " {} whose removal was begun before {} not taken now and stayed; the reason is with each.",
+                count(out.before as i64, "item", "items"),
+                if out.before == 1 { "was" } else { "were" }
+            ));
+        }
         if out.left > 0 {
             text.push_str(&format!(
-                " {} are left; press Empty again.",
-                count(out.left as i64, "item", "items")
+                " {} {} left; press Empty again{}.",
+                count(out.left as i64, "item", "items"),
+                if out.left == 1 { "is" } else { "are" },
+                if out.stopped.is_some() {
+                    " when the drive can be changed"
+                } else {
+                    ""
+                }
+            ));
+        }
+        if out.later > 0 {
+            text.push(' ');
+            text.push_str(&crate::safe::back::later_words(out.later));
+        }
+        if out.missing > 0 {
+            text.push_str(&format!(
+                " {} that this page showed {} not found on the drive: check the drive. If they are gone, Delete now takes each off the list.",
+                count(out.missing as i64, "thing", "things"),
+                if out.missing == 1 { "was" } else { "were" }
+            ));
+        }
+        if out.stuck > 0 {
+            text.push_str(&format!(
+                " {} cannot be removed now and stayed; the reason is with each.",
+                count(out.stuck as i64, "item", "items")
             ));
         }
         if out.foreign > 0 {
@@ -771,17 +924,28 @@ impl Engine {
                 }
             ));
         }
-        self.history.add(
-            Some(conn),
-            self.now(),
-            &who.name(self.owner()),
-            "purged",
-            "",
-            &text,
-            json!({"place": format!("bin:{key}"), "items": out.items, "bytes": out.bytes, "left": out.left, "foreign": out.foreign}),
-        )?;
+        if !begun {
+            return Ok(text);
+        }
+        let detail = json!({"place": format!("bin:{key}"), "items": out.items, "bytes": out.bytes, "left": out.left, "later": out.later, "stuck": out.stuck, "parts": out.parts, "before": out.before, "foreign": out.foreign,
+                   "stopped": out.stopped.is_some(), "in_part": out.in_part, "missing": out.missing});
+        self.removal_told(conn, who, "", &mut text, detail);
+        if out.stopped.is_some() {
+            return Err(refused(text));
+        }
         Ok(text)
     }
+}
+
+/// Why a run on a drive's Safe Bin stopped, for words said after some of it was done.
+fn why_stopped(e: &anyhow::Error) -> String {
+    if let Some(r) = e.downcast_ref::<Refusal>() {
+        return r.text.replace(" Nothing was changed.", "");
+    }
+    if e.downcast_ref::<bin::Gone>().is_some() {
+        return "The drive is gone, or it gave an error.".into();
+    }
+    "The drive refused it.".into()
 }
 
 /// Why a thing of a delete on a drive is not as its Plan showed it: a file whose size or

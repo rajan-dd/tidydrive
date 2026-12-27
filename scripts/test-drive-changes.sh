@@ -137,12 +137,15 @@ move_job() {
 # Every file below $1 (relative names) has the same bytes below $2.
 same_tree() { (cd "$1" && find . -type f) | while read -r f; do cmp -s "$1/$f" "$2/$f" || { echo "$f"; return 1; }; done; }
 section() { ask "http://127.0.0.1:$port/api/safebin" | jq -c ".drives[] | select(.key==\"$key\")"; }
+# What the Safe Bin page sends for Empty: the list it was given (none when the bin is empty).
+empty_ask() { section | jq -cs --arg place "bin:$key" '{place: $place, typed: "delete for good", shown: (.[0].shown // []), mark: (.[0].mark // "")}'; }
 mount_img() { # image-loop mountpoint rw|ro
   o="$2"; [ -n "$opts" ] && o="$o,$opts"
   [ "$mtype" = ext4 ] && [ "$2" = ro ] && o="$o,noload"
   sudo -n mount -t "$mtype" -o "$o" "$1" "$3"
 }
-newloop() { l=$(sudo -n losetup --show -f "$1"); echo "$l" >> "$dir/loops"; echo "$l"; }
+# A free loop device can still carry the read-only mark of what was on it before.
+newloop() { l=$(sudo -n losetup --show -f "$1"); echo "$l" >> "$dir/loops"; sudo -n blockdev --setrw "$l"; echo "$l"; }
 set_state() { # field value (JSON) for the one part
   jq ".drives[0].parts[0].$1 = $2" "$dir/state.json" > "$dir/state.tmp" && mv "$dir/state.tmp" "$dir/state.json"
 }
@@ -163,7 +166,6 @@ for fs in ${TD_FORMATS:-ext4 vfat exfat ntfs3}; do
   esac
   la=$(newloop "$img"); lb=$(newloop "$imgb")
   uuid=$(sudo -n blkid -s UUID -o value "$la"); uuidb=$(sudo -n blkid -s UUID -o value "$lb")
-  key=$(echo "$uuid" | tr 'A-Z' 'a-z')
   mnt="$dir/drives/CAM ($fs)"; mkdir -p "$mnt"
   # The files, written while the image is mounted for the test, then read-only as plugged in.
   mount_img "$la" rw "$mnt"
@@ -178,11 +180,14 @@ for fs in ${TD_FORMATS:-ext4 vfat exfat ntfs3}; do
 {"drives":[{"id":"usb-Test_$fs","model":"Test Model","vendor":"Test","size":100663296,
  "health":{"state":"good","text":"Healthy"},"can_eject":true,
  "parts":[{"id":"loopa","uuid":"$uuid","label":"CAM","fstype":"$ftype","size":100663296,"free":50000000,
- "used":1000000,"state":"mounted-ro","message":"","path":"$mnt","can_allow_changes":true,
+ "used":1000000,"state":"mounted-ro","message":"","path":"$mnt","can_allow_changes":true,"incomplete":false,
  "image":"$la","mount_type":"$mtype","opts":"$opts"}]}]}
 J
   : > "$dir/log"; rm -f "$dir/jar"
   start ""
+  # The drive's key as the program gives it (its number and a mark of its serial).
+  key=$(ask "http://127.0.0.1:$port/api/drives" | jq -r '.drives[0].parts[0].key')
+  case "$key" in "$(echo "$uuid" | tr 'A-Z' 'a-z')"_*) ;; *) fail "the drive's key: $key";; esac
   # a: Allow changes probes the new mount at once.
   c=$(code -d "{\"part\":\"$key\"}" "http://127.0.0.1:$port/api/drives/allow-changes")
   [ "$c" = 200 ] || fail "allow changes: $(cat "$dir/out")"
@@ -214,10 +219,26 @@ J
   [ "$c" = 200 ] || fail "put back after a remount: $(cat "$dir/out")"
   grep -q 'changed in the Safe Bin' "$dir/out" && fail "put back said changed: $(cat "$dir/out")"
   [ "$(sha256sum < "$mnt/Cam/c.jpg")" = "$csum" ] || fail "put back content differs"
-  row=$(section | jq -c '.rows[] | select(.path=="Cam/Sub")')
-  c=$(code -d "$(echo "$row" | jq -c "{batch: .batch, n: .n, place: \"bin:$key\", typed: \"delete for good\"}")" "http://127.0.0.1:$port/api/safebin/delete-now")
+  c=$(code -d "$(section | jq -c '{place: .place, mark: .mark, typed: "delete for good"} + (.rows[] | select(.path=="Cam/Sub") | {batch, n})')" "http://127.0.0.1:$port/api/safebin/delete-shown")
   [ "$c" = 200 ] || fail "delete now: $(cat "$dir/out")"
   [ -z "$(section)" ] || fail "bin not empty: $(section)"
+  # Something mounted inside an item: it waits with its reason, the other item goes, nothing of
+  # what is mounted is touched; once it is unmounted, Empty takes the item.
+  mkdir -p "$mnt/Cam/Held/inner"; echo keep > "$mnt/Cam/Held/a.txt"; echo go > "$mnt/Cam/goes.txt"
+  s=$(delete "$(on Cam/Held),$(on Cam/goes.txt)")
+  [ "$s" = done ] || fail "delete for the mount test: $s"
+  inner=$(find "$mnt/.tidydrive-safebin" -type d -name inner)
+  sudo -n mount -t tmpfs -o "uid=$uid,gid=$gid,mode=0700,size=1M" none "$inner"
+  echo other > "$inner/other.txt"
+  c=$(code -d "$(section | jq -c '{place: .place, mark: .mark, typed: "delete for good"} + (.rows[] | select(.path=="Cam/Held") | {batch, n})')" "http://127.0.0.1:$port/api/safebin/delete-shown")
+  [ "$c" = 409 ] && grep -q 'cannot be removed now: something is mounted' "$dir/out" || fail "delete now with a mount inside: $c $(cat "$dir/out")"
+  c=$(code -d "$(empty_ask)" "http://127.0.0.1:$port/api/safebin/empty-shown")
+  [ "$c" = 200 ] && grep -q '1 item cannot be removed now' "$dir/out" || fail "empty with a mount inside: $c $(cat "$dir/out")"
+  [ "$(section | jq -r '[.rows[].path] | join(",")')" = Cam/Held ] || fail "after empty with a mount inside: $(section)"
+  [ "$(cat "$inner/other.txt")" = other ] && [ -f "$(dirname "$inner")/a.txt" ] || fail "a part went of an item with a mount inside"
+  sudo -n umount "$inner"
+  c=$(code -d "$(empty_ask)" "http://127.0.0.1:$port/api/safebin/empty-shown")
+  [ "$c" = 200 ] && [ -z "$(section)" ] || fail "empty after the unmount: $c $(cat "$dir/out")"
   # Read-only while a big delete runs: refused while it runs; nothing is lost.
   t0=$(date +%s%N)
   job=$(delete "$(on Cam/Many)" nowait)
@@ -245,7 +266,7 @@ J
   sudo -n umount "$mnt"; mount_img "$la" rw "$mnt"; set_state uuid "\"$uuid\""; sleep 1.2
   # BT.1 9: Empty cut off by a stop of the program is finished at the next mount.
   stop; start "TIDYDRIVE_FAILPOINT=purge_unlink:50"
-  ask -d "{\"place\":\"bin:$key\",\"typed\":\"delete for good\"}" "http://127.0.0.1:$port/api/safebin/empty" > "$dir/out" 2>&1 || true
+  ask -d "$(empty_ask)" "http://127.0.0.1:$port/api/safebin/empty-shown" > "$dir/out" 2>&1 || true
   for i in $(seq 100); do kill -0 $pid 2>/dev/null || break; sleep 0.1; done
   kill -0 $pid 2>/dev/null && fail "the failpoint was not reached: $(cat "$dir/out")"
   pid=
@@ -256,8 +277,11 @@ J
   purged=$(cat "$mnt"/.tidydrive-safebin/*/manifest.jsonl 2>/dev/null | grep -c '"t":"purged"' || true)
   [ "$purging" = "$purged" ] || fail "a cut Empty was not finished: $purging begun, $purged done"
   [ -z "$(find "$mnt/.tidydrive-safebin" -name 'f*.txt' | head -1)" ] || fail "a cut Empty left files of its item"
-  c=$(code -d "{\"place\":\"bin:$key\",\"typed\":\"delete for good\"}" "http://127.0.0.1:$port/api/safebin/empty")
-  [ "$c" = 200 ] || fail "empty: $(cat "$dir/out")"
+  # What still waits goes with Empty. With nothing left the page has no list and no Empty button.
+  if [ -n "$(section)" ]; then
+    c=$(code -d "$(empty_ask)" "http://127.0.0.1:$port/api/safebin/empty-shown")
+    [ "$c" = 200 ] || fail "empty: $(cat "$dir/out")"
+  fi
   [ -z "$(section)" ] || fail "bin not empty after Empty"
   [ "$(ls -A "$mnt/.tidydrive-safebin")" = "READ ME.txt" ] || fail "Empty left: $(ls -A "$mnt/.tidydrive-safebin")"
   # i, BT.1 1: a copy from the Archive to the drive; the drive is pulled in the middle (the

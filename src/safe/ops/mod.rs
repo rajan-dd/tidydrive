@@ -413,8 +413,8 @@ impl Engine {
         )?;
         conn.execute(
             "INSERT INTO file_jobs(action,who,state,body,place_from,place_to,drive_from,drive_to,
-                                   created,expires,files,bytes)
-             VALUES(?1,?2,'planned',?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                                   created,expires,files,bytes,marks)
+             VALUES(?1,?2,'planned',?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
             params![
                 job.action.word(),
                 serde_json::to_string(&save_who(who, self.owner()))?,
@@ -427,6 +427,7 @@ impl Engine {
                 now + PLAN_LIFE,
                 job.files,
                 job.bytes,
+                drive_job::marks_now(&[job.drive_from, job.drive_to]),
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -442,6 +443,18 @@ impl Engine {
             return Err(Refusal::not_allowed("That job was started by someone else.").into());
         }
         let away = job.result.get("away").is_some_and(|a| !a.is_null());
+        // One the start could not finish is not run by the worker: it ends here, with what it did
+        // said. When that still cannot be written down, the next start ends it.
+        if matches!(job.state, State::Waiting | State::Running | State::Stopping)
+            && self.job_is_waiting(id)
+        {
+            match self.finish_files_job_pub(conn, &job, State::Stopped, job::STOPPED) {
+                Ok(()) => return self.job_ended(conn, id),
+                Err(e) => {
+                    tracing::warn!(problem = %format!("{e:#}"), job = id, "a job that waits could not be ended")
+                }
+            }
+        }
         let changed = match job.state {
             // A job waiting for its drive (brief 18 i): the worker ends it at its next idle
             // look, with what it did said and kept; never undone blind.

@@ -82,6 +82,8 @@ pub fn plain(e: rustix::io::Errno) -> String {
         Errno::XDEV => "it is on another disk".into(),
         Errno::EXIST => "that name is taken".into(),
         Errno::NOENT => "it is not there any more".into(),
+        crate::online::E_ONLINE => format!("it is {}", crate::online::ONLINE),
+        crate::online::E_UNSURE => format!("it {}", crate::online::UNSURE),
         e => {
             tracing::warn!(problem = %e, "a disk step was refused");
             "the disk refused it".into()

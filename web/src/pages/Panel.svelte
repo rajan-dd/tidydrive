@@ -7,7 +7,7 @@
   import type { Mode, Panels, SortBy } from "../panels.svelte";
   import { archiveKey, hexKey, selection, type TickRef } from "../selection.svelte";
   import { leftWords, places, stateWords } from "../places.svelte";
-  import { wasIn } from "../scanwords";
+  import { emptyFolder, MAY_NOT_SHOW, wasIn } from "../scanwords";
   import { LABELS, place, plural, size, when } from "../words";
   import Badge from "./Badge.svelte";
   import Chip from "./Chip.svelte";
@@ -694,6 +694,7 @@
     {/if}
   </div>
 
+  {#if here?.mayMiss}<p class="notice" role="status">{MAY_NOT_SHOW} <a href="#/drives">Drives and shares</a> says why.</p>{/if}
   {#if note}<p class="notice" role="status">{note}</p>{/if}
   {#if problem}<p class="notice" role="alert">{problem}</p>{/if}
   {#if binWords && me.mode === "list"}<p class="bin-hidden muted fine" role="status">{binWords}</p>{/if}
@@ -713,7 +714,7 @@
       {@attach dropOn(() => hereRef, drop)}
     >
       {#if head && total === 0}
-        <p class="empty-line muted">{me.name || me.only ? "Nothing here with these filters." : me.place === "bin" && !me.bin ? "Nothing is in the Safe Bin that you may see." : "Nothing is in this folder."}</p>
+        <p class="empty-line muted">{me.name || me.only ? "Nothing here with these filters." : me.place === "bin" && !me.bin ? "Nothing is in the Safe Bin that you may see." : emptyFolder("Nothing is in this folder.", here?.mayMiss)}</p>
       {/if}
       <div class="spacer" style:height={`${total * ROW}px`} style:--row={`${ROW}px`}>
         {#each { length: last - first } as _, n (first + n)}

@@ -45,11 +45,14 @@ say "tests"; cargo test --locked --features testing
 # re-probe test runs in both passes; its hook fails only the probe made again after an error.)
 say "drive tests without a unique mount id"; TIDYDRIVE_NO_MOUNT_ID=1 cargo test --locked --features testing --test drive_jobs --test drive_bin --test drive_change -- --skip the_mount_check_is_picked_at_run_time_and_shown
 say "a release build has no test clock and no failpoints"
-if grep -qa 'TIDYDRIVE_FAILPOINT\|TIDYDRIVE_FAKE_NOW_FILE\|TIDYDRIVE_FAKE_FREE\|TIDYDRIVE_FAKE_MOUNT\|TIDYDRIVE_TEST_ABORT\|TIDYDRIVE_NO_CLONE\|TIDYDRIVE_FAILSTEP\|TIDYDRIVE_BLOCK\|TIDYDRIVE_POWER_COPY\|TIDYDRIVE_SLOW\|TIDYDRIVE_UPLOAD_STALL_MS\|TIDYDRIVE_ZIP_MOST\|TIDYDRIVE_NO_MOUNT_ID\|TIDYDRIVE_FAKE_SIZE\|TIDYDRIVE_SHARE\|failpoint ' target/release/tidydrive; then echo "PROBLEM: test hooks in the release build"; exit 1; fi
+if grep -qa 'TIDYDRIVE_FAILPOINT\|TIDYDRIVE_FAKE_NOW_FILE\|TIDYDRIVE_FAKE_FREE\|TIDYDRIVE_FAKE_MOUNT\|TIDYDRIVE_TEST_ABORT\|TIDYDRIVE_NO_CLONE\|TIDYDRIVE_FAILSTEP\|TIDYDRIVE_BLOCK\|TIDYDRIVE_POWER_COPY\|TIDYDRIVE_SLOW\|TIDYDRIVE_UPLOAD_STALL_MS\|TIDYDRIVE_ZIP_MOST\|TIDYDRIVE_NO_MOUNT_ID\|TIDYDRIVE_FAKE_SIZE\|TIDYDRIVE_SHARE\|tidydrive_test_ntfs\|failpoint ' target/release/tidydrive; then echo "PROBLEM: test hooks in the release build"; exit 1; fi
 echo "release build: ok"
 say "snapshot helper"; sh scripts/test-snapshot-helper.sh deploy/tidydrive-snap
 say "read-only mount"; scripts/test-ro-mount.sh target/release/examples/plant target/release/tidydrive
 say "Safe Bin on real mounts"; scripts/test-safebin-mounts.sh target/release/tidydrive
+say "Safe Bin: what cannot be removed"
+STUCK_RC=0; scripts/test-bin-stuck.sh target/debug/tidydrive || STUCK_RC=$?
+case $STUCK_RC in 0) ;; 3) not_run "Safe Bin stuck test" "no sudo";; *) exit 1;; esac
 say "Download zip on real mounts"; scripts/test-zip-mounts.sh target/release/tidydrive
 # T8: changes on drives, on loop images of every format, with the test build (its failpoints).
 say "drive changes on loop images"; scripts/test-drive-changes.sh target/debug/tidydrive

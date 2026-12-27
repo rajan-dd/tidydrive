@@ -55,6 +55,58 @@ pub struct Check {
     pub problems: Vec<String>,
 }
 
+/// The drives a line is about, by the keys of its places.
+pub fn drives_in(detail: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for k in ["place", "fromPlace", "toPlace"] {
+        if let Some(key) = detail[k].as_str().and_then(|p| p.strip_prefix("drive:"))
+            && !out.iter().any(|o| o == key)
+        {
+            out.push(key.to_string());
+        }
+    }
+    out
+}
+
+/// The field with the mark of each such drive (`drives/mark.rs`): Undo asks whether the drive
+/// plugged in then is that very one.
+pub const DRIVE_MARKS: &str = "driveMarks";
+
+/// A line of a job has the marks the job was made with, never those of what is plugged in now:
+/// the job may just have ended because that is another drive.
+fn note_drives(conn: Option<&Connection>, detail: &mut Value) {
+    let keys = drives_in(detail);
+    if keys.is_empty() {
+        return;
+    }
+    let of_job: Option<Value> = detail["job"].as_i64().map(|job| {
+        conn.and_then(|c| {
+            c.query_row("SELECT marks FROM file_jobs WHERE id=?1", [job], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .ok()
+            .flatten()
+        })
+        .and_then(|m| serde_json::from_str(&m).ok())
+        .unwrap_or(Value::Null)
+    });
+    let marks: serde_json::Map<String, Value> = keys
+        .into_iter()
+        .filter_map(|key| {
+            let mark = match &of_job {
+                Some(marks) => marks.get(&key).cloned(),
+                None => crate::drives::mark::seen(&key),
+            };
+            mark.map(|m| (key, m))
+        })
+        .collect();
+    if let Some(o) = detail.as_object_mut()
+        && !marks.is_empty()
+    {
+        o.insert(DRIVE_MARKS.into(), Value::Object(marks));
+    }
+}
+
 impl History {
     pub fn new(data_dir: &Path) -> History {
         History {
@@ -77,8 +129,9 @@ impl History {
         kind: &str,
         batch: &str,
         text: &str,
-        detail: Value,
+        mut detail: Value,
     ) -> Result<Line> {
+        note_drives(conn, &mut detail);
         let mut file = OpenOptions::new()
             .append(true)
             .read(true)

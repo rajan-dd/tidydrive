@@ -761,7 +761,7 @@ impl Engine {
         let plan: Plan = serde_json::from_value(job.body.clone())?;
         let lines = self.files_journal().lines(job.id);
         let r = Replay::of(&lines);
-        let binned = lines
+        let mut binned = lines
             .iter()
             .rev()
             .find_map(|l| l.get(BINNED).cloned())
@@ -771,6 +771,18 @@ impl Engine {
                     .flatten()
             })
             .unwrap_or(Value::Null);
+        // Cut in the bin step of the Archive: its batch says what is known of what went.
+        let cut = match super::load(conn, job.id)?.map(|j| j.result["batch"].clone()) {
+            Some(Value::String(batch)) if binned.is_null() && job.place_from == "archive" => {
+                Some(batch)
+            }
+            _ => None,
+        };
+        if let Some(batch) = &cut {
+            let (files, bytes) = self.archive_batch_size(conn, batch);
+            binned = json!({"batch": batch, "place": "bin", "files": files, "bytes": bytes,
+                            "binned": self.archive_batch_paths(conn, Some(batch))});
+        }
         // The bin step did not end: what went is said by count, and the rest stayed.
         let part = binned["part"].as_bool().unwrap_or(false);
         let checked = lines
@@ -816,7 +828,16 @@ impl Engine {
             said(&to),
             on(&job.place_to)
         );
-        if went > 0 && part {
+        if let Some(batch) = &cut {
+            text.push_str(&format!(
+                " What went of the originals is in the Archive's Safe Bin; batch {batch} {}.",
+                if self.batch_is_open(conn, batch)? {
+                    "could not be finished"
+                } else {
+                    "has it"
+                }
+            ));
+        } else if went > 0 && part {
             text.push_str(&format!(
                 " The originals of {} are in the drive's own Safe Bin, kept until they are deleted by hand{}.",
                 count(went, "thing", "things"),
@@ -872,8 +893,15 @@ impl Engine {
             )),
             // Read or write errors of a drive still there (planning, T8 part 4, B): nothing
             // more went to a Safe Bin.
-            State::Stopped if why == super::drive_job::IO_WORDS => {
-                text.push_str(&format!(" It stopped. {}", super::drive_job::IO_WORDS))
+            State::Stopped
+                if [
+                    super::drive_job::IO_WORDS,
+                    super::drive_job::NUMBER_ALONE,
+                    crate::drives::NOT_SURE,
+                ]
+                .contains(&why) =>
+            {
+                text.push_str(&format!(" It stopped. {why}"))
             }
             State::Stopped => text.push_str(&format!(
                 " It was stopped{}.",
@@ -1148,7 +1176,7 @@ impl Engine {
                         // was done (safety review round 1 SHOULD 5).
                         let (mut back, mut stays) = (0usize, Vec::new());
                         for n in in_bin {
-                            match self.drive_put_back(conn, who, &key, &batch, n) {
+                            match self.drive_put_back(conn, who, &key, &batch, n, None) {
                                 Ok((words, unsaved)) => {
                                     back += 1;
                                     if unsaved {
