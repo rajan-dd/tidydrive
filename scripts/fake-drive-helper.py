@@ -53,7 +53,8 @@ def answer(req):
             for p in d["parts"]:
                 parts.append({k: p[k] for k in (
                     "id", "uuid", "label", "fstype", "size", "free", "used", "state", "message",
-                    "path", "can_allow_changes", "incomplete") if k in p})
+                    "path", "can_allow_changes", "incomplete",
+                    "format", "inside", "unlock", "partuuid", "set", "unused", "hides", "time_offset_min") if k in p})
             drives.append({**{k: d[k] for k in ("id", "model", "vendor", "size", "health", "can_eject")},
                            "parts": parts})
         return {"ok": True, "drives": drives}
@@ -69,10 +70,23 @@ def answer(req):
                     save(state)
                     return {"ok": True}
         return {"ok": False, "error": "unknown", "message": "No such part."}
+    if op == "unlock":
+        # A part of the state file with "opens_with" (the password) and "holds" (the parts inside).
+        for d in state["drives"]:
+            for i, p in enumerate(d["parts"]):
+                if p["id"] == req.get("part") and p["state"] == "needs-password":
+                    if req.get("secret") != p["opens_with"]:
+                        return {"ok": False, "error": "wrong-password",
+                                "message": "That is not the right password. Nothing was changed."}
+                    p.update(state="volumes", unlock=[])
+                    d["parts"][i + 1:i + 1] = p.pop("holds", [])
+                    save(state)
+                    return {"ok": True}
+        return {"ok": False, "error": "not-locked", "message": "This drive isn't waiting for a password."}
     if op == "eject":
         for d in state["drives"]:
             if d["id"] == req.get("disk"):
-                for p in d["parts"]:
+                for p in (p for p in d["parts"] if p.get("path")):
                     subprocess.run(["sudo", "-n", "umount", p["path"]], capture_output=True)
                 state["drives"].remove(d)
                 save(state)

@@ -60,17 +60,19 @@
     if (!leaving) return;
     busy = true;
     said = "";
+    // Said after the list is read again, which empties the line.
+    let refused = "";
     try {
       const answer = await send<ProtectAnswer>(`/api/leave-alone/${leaving.id}/remove`, { confirm: true });
       said = `${place(leaving.path)} is no longer left alone. ${answer.settled ? "" : LATER}`;
-      problem = "";
     } catch (e) {
-      problem = problemText(e);
+      refused = problemText(e);
     }
     dialog?.close();
     busy = false;
     trees += 1;
     await load();
+    if (refused) problem = refused;
   }
 </script>
 

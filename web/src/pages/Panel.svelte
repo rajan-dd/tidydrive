@@ -5,10 +5,10 @@
   import { get, placeQuery, problemText, type CopiesOf, type PanelRow, type PanelSlice, type PlaceList, type PlaceRow } from "../api";
   import { flash } from "../live";
   import type { Mode, Panels, SortBy } from "../panels.svelte";
-  import { archiveKey, hexKey, selection, type TickRef } from "../selection.svelte";
+  import { archiveKey, hexKey, relName, selection, type TickRef } from "../selection.svelte";
   import { leftWords, places, stateWords } from "../places.svelte";
   import { emptyFolder, MAY_NOT_SHOW, wasIn } from "../scanwords";
-  import { LABELS, place, plural, size, when } from "../words";
+  import { LABELS, count, place, plural, size, when } from "../words";
   import Badge from "./Badge.svelte";
   import Chip from "./Chip.svelte";
   import Crumbs from "./Crumbs.svelte";
@@ -26,11 +26,15 @@
   import { clip } from "../clipboard.svelte";
   import { isCut } from "../clipboard";
   import { hiddenWords, tickAllWay } from "../hidebin";
+  import { folderWords } from "../words";
+  import { ops } from "../ops.svelte";
 
-  let { p, i, counts = false, labels = false, hideBin = false, menuFor, dragFor, dropTo }: {
+  let { p, i, counts = false, labels = false, hideBin = false, menuFor, dragFor, dropTo, headRead }: {
     /** Hide Safe Bin folders: the Archive's rows that wait in the Safe Bin are left out by the
      *  server; a drive and the Safe Bin itself are not touched. */
     hideBin?: boolean;
+    /** Said when a list asked with `hideBin` has come: whether its folder is in the Safe Bin. */
+    headRead?: (i: 0 | 1, dir: number, binned: boolean) => void;
     /** What dragging a row carries (the ticks when it is ticked), and what a drop does: it
      *  opens the dialog, always (05 section 2.5). */
     dragFor?: (target: RowTarget) => Dragging | null;
@@ -367,7 +371,7 @@
       return { key: hexKey(row.live.rel), ref: { kind, rel: row.live.rel, name: row.name } };
     }
     if (folderKey === null) return null;
-    return { key: archiveKey(folderKey, row.name), ref: { kind, id: row.id, name: row.name } };
+    return { key: archiveKey(folderKey, row.name), ref: { kind, id: row.id, dir: head?.id, name: row.name } };
   }
 
   function tickState(row: PanelRow) {
@@ -386,12 +390,61 @@
    *  shown, one by one, so nothing hidden is ticked. */
   const binHidden = $derived(archive && hideBin && head?.binHidden ? head.binHidden : null);
   const binWords = $derived(binHidden ? hiddenWords(binHidden.folders, binHidden.files) : "");
+  // The head is of this folder (0 asks for the top, which answers with its own id).
+  $effect(() => {
+    if (archive && hideBin && head?.binHidden && (!me.dir || head.id === me.dir)) headRead?.(i, me.dir, !!head.binnedHere);
+  });
   // Rows left out by Hide Safe Bin folders are not a filter: Tick all still ticks the folder as
   // one (`tickAllWay`); the server never takes a Safe Bin item with it.
   const filtered = $derived(!!me.name || (archive && me.only));
-  function tickAll() {
+  /** As many things as one request takes (`refs::MOST_THINGS`). */
+  const MOST = 10_000;
+  let ticking = false;
+  /** Which list this is: another folder, place or filter is another list; the same one read
+   *  again is not. */
+  const listId = () => `${me.place}|${me.dir}|${me.rel}|${me.mode}|${me.name}|${me.only}`;
+  const NOT_TICKED = "The list changed while it was read: nothing was ticked. Press Tick all again.";
+  /** Every row of the list, also the ones not loaded yet; false when they cannot all be had.
+   *  When the same list was read again meanwhile, it is tried once more, and then said. */
+  async function loadAll(): Promise<boolean> {
+    const list = listId();
+    for (let tries = 0; tries < 2; tries += 1) {
+      // Read again just now: its first rows are waited for, ten seconds at most.
+      for (let left = 100; !head && left > 0 && list === listId(); left -= 1) await new Promise((done) => setTimeout(done, 100));
+      // Another folder or filter: that list was not asked for.
+      if (list !== listId()) return false;
+      if (!head) break;
+      const mine = version;
+      if (total > MOST) {
+        ops.last = { text: `More than ${count(MOST)} rows: nothing was ticked. Narrow the filter, then tick all.`, seq: null };
+        return false;
+      }
+      try {
+        for (let start = 0; start < total && mine === version; start += SLICE) {
+          if (rows[start]) continue;
+          let got: PanelRow[];
+          if (archive) got = (await archiveSlice(start)).rows;
+          else got = (await get<PlaceList>(url(start, ""))).rows.map((r, n) => fromLive(r, start + n));
+          if (mine === version) got.forEach((r, n) => (rows[start + n] = r));
+        }
+      } catch (e) {
+        if (mine === version) {
+          ops.last = { text: `Nothing was ticked: ${problemText(e)}`, seq: null };
+          return false;
+        }
+      }
+      if (mine === version) return true;
+    }
+    if (list === listId()) ops.last = { text: NOT_TICKED, seq: null };
+    return false;
+  }
+  async function tickAll() {
     if (tickAllWay(filtered, me.place === "bin") === "each") {
-      if (me.bin) return;
+      if (me.bin || ticking) return;
+      ticking = true;
+      const all = await loadAll();
+      ticking = false;
+      if (!all) return;
       let dropped = false;
       for (const row of Object.values(rows)) {
         const t = tickOf(row);
@@ -400,8 +453,9 @@
       if (dropped) flash(".action-bar", "swapped");
       return;
     }
-    if (folderKey === null) return;
-    const ref: TickRef = archive ? { kind: "folder", id: head?.id ?? me.dir, name: head?.path ?? "" } : { kind: "folder", rel: me.rel, name: places.name(me.place) };
+    // While the folder loads (or could not be read) its name is not known: nothing is ticked.
+    if (folderKey === null || (archive && !head)) return;
+    const ref: TickRef = archive ? { kind: "folder", id: head?.id ?? me.dir, name: head?.path ?? "" } : { kind: "folder", rel: me.rel, name: me.rel ? relName(me.rel) : places.name(me.place) };
     if (selection.set(me.place, folderKey, ref, true)) flash(".action-bar", "swapped");
   }
   const mayTick = $derived(me.place !== "bin" || !me.bin);
@@ -411,12 +465,15 @@
   async function tickTree() {
     const o = them;
     if (o.place === "bin") return;
+    const { place, dir, rel } = o;
     let key: string;
     let ref: TickRef;
     if (o.place === "archive") {
       if (o.dir) {
         try {
           const f = await get<import("../api").Folder>(`/api/folders/${o.dir}`);
+          // Another folder was opened there meanwhile: nothing is ticked out of sight.
+          if (o.place !== place || o.dir !== dir || o.rel !== rel) return;
           key = f.path;
           ref = { kind: "folder", id: f.id, name: f.path };
         } catch (e) {
@@ -429,9 +486,9 @@
       }
     } else {
       key = hexKey(o.rel);
-      ref = { kind: "folder", rel: o.rel, name: places.name(o.place) };
+      ref = { kind: "folder", rel: o.rel, name: o.rel ? relName(o.rel) : places.name(o.place) };
     }
-    if (selection.set(o.place, key, ref, true)) flash(".action-bar", "swapped");
+    if (selection.set(place, key, ref, true)) flash(".action-bar", "swapped");
   }
 
   /** A row as the row menu sees it: an Archive row by its id, a drive row by its path; a Safe
@@ -563,6 +620,19 @@
   function where(row: PanelRow): string {
     return [row.where, row.text].filter(Boolean).join(" · ");
   }
+
+  /** A press beside the box, inside its 44px label, ticks and does nothing else to the row. */
+  function tapOnly(label: HTMLElement) {
+    const stop = (e: Event) => {
+      if (e.target === label) e.stopPropagation();
+    };
+    label.addEventListener("click", stop);
+    label.addEventListener("dblclick", stop);
+    return () => {
+      label.removeEventListener("click", stop);
+      label.removeEventListener("dblclick", stop);
+    };
+  }
 </script>
 
 <style>
@@ -601,7 +671,7 @@
   class={["panel", active && "active"]}
   data-panel
   data-side={i}
-  data-words={archive ? (head?.path ? place(head.path) : places.name("archive")) : me.place.startsWith("drive:") ? (live?.crumbs ?? []).map((c) => c.name).join(" > ") || places.name(me.place) : ""}
+  data-words={archive ? (me.mode === "list" && head && (!me.dir || head.id === me.dir) ? folderWords(head.crumbs ?? [], places.name("archive")) : "") : me.mode === "list" && me.place.startsWith("drive:") ? (live?.crumbs ?? []).map((c) => c.name).join(" > ") || (me.rel ? relName(me.rel) : places.name(me.place)) : ""}
   data-active={active ? "" : undefined}
   aria-label={`Panel ${i + 1}: ${archive ? (head?.path ? place(head.path) : "Archive") : places.name(me.place)}`}
   onfocusin={() => (p.active = i)}
@@ -736,7 +806,7 @@
             {@attach dropOn(() => folderRef(at), drop)}
           >
             {#if row}
-              {#if tickOf(row)}{@const st = tickState(row)}<input type="checkbox" tabindex="-1" {@attach tri(() => tickState(row))} aria-label={`Tick ${row.name}`} title={st === "some" ? "Some inside are ticked" : undefined} onclick={(e) => { e.stopPropagation(); toggle(row); }} />{:else}<span></span>{/if}
+              {#if tickOf(row)}{@const st = tickState(row)}<label class="ptap" {@attach tapOnly}><input type="checkbox" tabindex="-1" {@attach tri(() => tickState(row))} aria-label={`Tick ${row.name}`} title={st === "some" ? "Some inside are ticked" : undefined} onclick={(e) => { e.stopPropagation(); toggle(row); }} /></label>{:else}<span></span>{/if}
               <span class="pname" title={where(row)}>
                 <Icon name={row.live?.kind === "link" ? "link" : row.live?.kind === "other" ? "warn" : row.kind} />
                 {#if row.only}<span class="only-mark" title="Everything inside is an only copy"><Icon name="one" /><span class="offscreen">Everything inside is an only copy.</span></span>{/if}

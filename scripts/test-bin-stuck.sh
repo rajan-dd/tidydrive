@@ -83,7 +83,11 @@ want=2; is_locked && want=3
 cat > "$dir/round.sh" <<'T'
 dir=$1; tidy=$2; now=$3
 export TIDYDRIVE_FAKE_NOW_FILE="$dir/now"
-for d in 29 30; do echo $((now + d * 86400)) > "$dir/now"; "$tidy" safebin purge-due --config "$dir/c.toml"; done > "$dir/round" 2>&1
+# A round each day, as at a server that is on: after a clock that jumps by more than 2 days
+# nothing goes for 7 days (safe/purge.rs, clock_wait).
+round() { echo $((now + $1 * 86400)) > "$dir/now"; "$tidy" safebin purge-due --config "$dir/c.toml"; }
+for d in $(seq 1 29); do round $d; done > "$dir/before" 2>&1
+round 30 > "$dir/round" 2>&1
 sh "$dir/start.sh" "$dir" "$tidy" "" && echo up > "$dir/up"
 "$tidy" safebin list --config "$dir/c.toml" > "$dir/list"
 T
@@ -93,6 +97,7 @@ sudo -n unshare -m sh -c "mount --bind '$mount/sub' '$mount/sub' && exec $me sh 
 bad=0
 no() { echo "FAILED: $1"; bad=1; }
 [ -e "$dir/up" ] || no "the program did not start after the round: $(tail -3 "$dir/log")"
+[ "$(grep -c "removed 0 .* held 0" "$dir/before")" = 29 ] && tail -1 "$dir/before" | grep -q "announced 5 " || no "the rounds before their day: $(cat "$dir/before")"
 grep -q "removed $((5 - want)) .* held $want" "$dir/round" || no "the round: $(cat "$dir/round")"
 [ ! -e "$bits" ] || no "the folder without the write bit stayed"
 [ ! -e "$plain" ] || no "the whole item stayed"

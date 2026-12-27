@@ -54,6 +54,8 @@ The rules, exactly:
 
 ## Every feature, in detail
 
+How to use them is in the [user guide](user-guide.md).
+
 - Exact duplicate files and exact duplicate folders, with only the top folder of a copied tree shown
 - A suggested copy to keep, decided by ordered rules, with the reason in one sentence and how sure it is: Sure, Probably
   or Please check. What no rule settles is left to you, and nothing of it is called extra
@@ -132,7 +134,7 @@ One command runs everything, and a change is not done until it passes:
 | `src/keeper.rs`, `src/scan/plan.rs`, `src/scan/sets.rs` | The rules for which copy stays, and how the findings agree |
 | `src/homes.rs`, `src/leave.rs`, `src/marks.rs`, `src/trust.rs` | What the owner decides, and the files it is kept in |
 | `src/findings.rs`, `src/explore.rs`, `src/preview.rs`, `src/export.rs` | What the pages show, the Plan, the export |
-| `src/safe/` | The safety engine: the Plan, moves, put back, removal, History, restore points. `safe/disk.rs` is the only file that changes the tree |
+| `src/safe/` | The safety engine: the Plan, moves, put back, removal, History, restore points. `safe/disk.rs` is the only file that changes a tree |
 | `src/places/`, `src/view.rs` | Places (Archive, drives, Safe Bin), naming a thing in one, preview and download; both only read |
 | `src/web.rs`, `src/web_safe.rs`, `src/web_files.rs`, `src/auth.rs` | HTTP, the Safe Bin's JSON, places and the view route, logins |
 | `web/` | The Svelte pages |

@@ -4,10 +4,11 @@
 
 use crate::config::{Config, RootConfig};
 use crate::db::{self, Paths};
+use crate::findings::View;
 use crate::keeper::{self, Label};
 use crate::paths::below;
 use crate::scan::groups::{self, Scope, Touched};
-use crate::scan::sets::content_key;
+use crate::scan::sets::{content_key, inode_key};
 use crate::shield::{Shield, folder_word, parent, upwards};
 use crate::{beside, marks};
 use anyhow::{Result, bail};
@@ -302,16 +303,34 @@ fn put(tx: &Connection, path: &[u8], label: Label, set_by: &str) -> Result<()> {
 
 // ---- Two folders that are the same folder twice ----
 
+/// Every different content at or below a folder. The names of one file are one content, also of
+/// a file that was never read as no other file has its size (backlog 17): two folders joined by
+/// second names compare as two folders joined by copies do.
 pub fn contents_below(conn: &Connection, dir: i64, generation: i64) -> Result<HashSet<u128>> {
+    contents_seen(conn, dir, generation, "")
+}
+
+/// `only`: what the query adds for one reader (`View::not_hidden`).
+pub fn contents_seen(
+    conn: &Connection,
+    dir: i64,
+    generation: i64,
+    only: &str,
+) -> Result<HashSet<u128>> {
     let mut out = HashSet::new();
-    let mut stmt = conn.prepare_cached(
+    let mut stmt = conn.prepare_cached(&format!(
         "WITH RECURSIVE b(id) AS (SELECT ?1 UNION ALL SELECT d.id FROM dirs d JOIN b ON d.parent_id=b.id)
-         SELECT id,full_hash FROM files WHERE dir_id IN (SELECT id FROM b) AND generation>=?2
-            AND size>0 AND status<>'gone'",
-    )?;
+         SELECT id,full_hash,nlink,dev,ino FROM files WHERE dir_id IN (SELECT id FROM b) AND generation>=?2
+            AND size>0 AND status<>'gone'{only}"
+    ))?;
     let mut rows = stmt.query(params![dir, generation])?;
     while let Some(r) = rows.next()? {
-        out.insert(content_key(r.get_ref(1)?.as_blob_or_null()?, r.get(0)?));
+        let hash = r.get_ref(1)?.as_blob_or_null()?;
+        out.insert(if hash.is_none() && r.get::<_, i64>(2)? > 1 {
+            inode_key(r.get(3)?, r.get(4)?)
+        } else {
+            content_key(hash, r.get(0)?)
+        });
     }
     Ok(out)
 }
@@ -385,6 +404,9 @@ fn same_homes(conn: &Connection, root_id: i64) -> Result<Vec<(Vec<u8>, Vec<u8>)>
 
 // ---- Proposals ----
 
+/// The one reason of a proposal that says nothing of any other folder.
+pub const NAME_WHY: &str = "Its name looks like a backup or a second copy.";
+
 #[derive(Default, Clone)]
 struct Tally {
     /// Copies in findings, and their bytes.
@@ -399,6 +421,95 @@ pub fn propose_once(tx: &Connection, root: &RootConfig, root_id: i64) -> Result<
         propose(tx, root, root_id, generation_done(tx, root_id)?)?;
     }
     Ok(())
+}
+
+/// The second names of files that are in no finding, as they have no copy: (folder, size, whether
+/// this is the name to keep, by the names, depth and time that choose among copies too). They
+/// join two folders as copies do, so they count for the proposals (backlog 17). Not what is
+/// hidden, and not what waits in the Safe Bin.
+fn named_apart(
+    conn: &Connection,
+    root_id: i64,
+    generation: i64,
+    paths: &mut Paths,
+) -> Result<Vec<(i64, i64, bool)>> {
+    type Row = (i64, i64, i64, i64, Vec<u8>, i64, i64);
+    let rows: Vec<Row> = conn
+        .prepare(
+            "SELECT dev,ino,id,dir_id,name,size,mtime_ns FROM files f
+              WHERE nlink>1 AND status='ok' AND size>0 AND generation>=?1
+                AND NOT EXISTS(SELECT 1 FROM group_members m JOIN groups g ON g.id=m.group_id
+                                WHERE m.item_id=f.id AND g.kind='file')
+              ORDER BY dev,ino,id",
+        )?
+        .query_map([generation], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })?
+        .collect::<Result<_, _>>()?;
+    let mut out = Vec::new();
+    if rows.is_empty() {
+        return Ok(out);
+    }
+    // Nothing else of a candidate says which name is the better one.
+    const PLAIN: keeper::Candidate = keeper::Candidate {
+        path: Vec::new(),
+        mtime_ns: 0,
+        is_folder: false,
+        label: None,
+        home: 0,
+        protected: None,
+        in_kept: false,
+        can_keep: true,
+        can_go: true,
+        inode: (0, 0),
+    };
+    let labels = Labels::load(conn)?;
+    let hidden = db::hidden_keys(conn)?;
+    let (bin_dirs, bin_files) = crate::safe::mirror::in_bin_ids(conn, root_id)?;
+    for names in rows.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+        let mut places = Vec::new();
+        for (_, _, id, dir, name, size, mtime_ns) in names {
+            let path = paths.bytes(conn, *dir, Some(name))?;
+            if bin_files.contains(id)
+                || db::under_prefix(&path, &hidden)
+                || paths
+                    .chain(conn, *dir)?
+                    .iter()
+                    .any(|d| bin_dirs.contains(d))
+            {
+                continue;
+            }
+            places.push((*dir, *size, path, *mtime_ns));
+        }
+        if places.len() < 2 {
+            continue;
+        }
+        let list: Vec<keeper::Candidate> = places
+            .iter()
+            .map(|(_, _, path, mtime_ns)| keeper::Candidate {
+                path: path.clone(),
+                mtime_ns: *mtime_ns,
+                label: labels.of(path, false),
+                ..PLAIN
+            })
+            .collect();
+        let best = keeper::best_among(&list, &(0..list.len()).collect::<Vec<_>>());
+        out.extend(
+            places
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p.0, p.1, i == best)),
+        );
+    }
+    Ok(out)
 }
 
 /// Looks for folders that are likely Homes or Old copies. Called at the end of a scan.
@@ -423,6 +534,14 @@ pub fn propose(tx: &Connection, root: &RootConfig, root_id: i64, generation: i64
             t.kept += kept;
         }
     }
+    for (dir, size, kept) in named_apart(tx, root_id, generation, &mut paths)? {
+        for id in paths.chain(tx, dir)? {
+            let t = tally.entry(id).or_default();
+            t.files += 1;
+            t.bytes += size;
+            t.kept += i64::from(kept);
+        }
+    }
     let shield = Shield::load(tx, root)?;
     let mut found: Vec<(Vec<u8>, Label, &str, Tally, Option<Vec<u8>>)> = Vec::new();
 
@@ -439,8 +558,7 @@ pub fn propose(tx: &Connection, root: &RootConfig, root_id: i64, generation: i64
             && !above.iter().any(|n| keeper::is_dump_name(n))
             && !shield.whole_folder(&path).stays()
         {
-            let why = "Its name looks like a backup or a second copy.";
-            found.push((path, Label::Old, why, tally[id].clone(), None));
+            found.push((path, Label::Old, NAME_WHY, tally[id].clone(), None));
         }
     }
 
@@ -508,11 +626,8 @@ pub fn propose(tx: &Connection, root: &RootConfig, root_id: i64, generation: i64
 // ---- The Homes page ----
 
 /// `hidden`: true for a folder that is never shown.
-pub fn list(
-    conn: &Connection,
-    root_id: i64,
-    hidden: impl Fn(&[u8]) -> Result<bool>,
-) -> Result<Value> {
+pub fn list(view: &View, hidden: impl Fn(&[u8]) -> Result<bool>) -> Result<Value> {
+    let (conn, root_id) = (view.conn, view.root_id);
     let labels: Vec<(Vec<u8>, String, String, i64)> = conn
         .prepare("SELECT path,label,set_by,created FROM folder_labels ORDER BY label,path")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
@@ -525,7 +640,7 @@ pub fn list(
         if hidden(&path)? {
             continue;
         }
-        let (there, files, bytes) = marks::there(conn, root_id, &path)?;
+        let (there, files, bytes) = marks::there(view, &path)?;
         rows.push(json!({
             "path": folder_word(&path), "dir": db::dir_at(conn, root_id, &path)?, "label": label,
             "setBy": set_by, "created": created, "there": there, "files": files, "bytes": bytes,
@@ -565,11 +680,13 @@ pub fn list(
             "files": files, "bytes": bytes, "twin": twin.map(|t| folder_word(&t)),
         }));
     }
-    let same: Vec<Value> = same
-        .iter()
-        .map(|(a, b)| json!([folder_word(a), folder_word(b)]))
-        .collect();
-    Ok(json!({"rows": rows, "offers": offers, "same": same, "totals": Totals::read(conn)?.json()}))
+    let mut pairs: Vec<Value> = Vec::new();
+    for (a, b) in &same {
+        if !hidden(a)? && !hidden(b)? {
+            pairs.push(json!([folder_word(a), folder_word(b)]));
+        }
+    }
+    Ok(json!({"rows": rows, "offers": offers, "same": pairs, "totals": Totals::read(conn)?.json()}))
 }
 
 /// A short text that changes when a label that decides something does.

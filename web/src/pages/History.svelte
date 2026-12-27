@@ -1,11 +1,19 @@
 <script lang="ts">
-  import { get, problemText, send, type HistoryLine, type PutBackOutcome } from "../api";
+  import { follow } from "../filejobs.svelte";
+  import { undoJob } from "../undo";
+  import { putBackSaid } from "../safebin";
+  import { get, problemText, send, type HistoryLine, type Me, type PutBackOutcome } from "../api";
+  import { mayAct } from "../may";
   import { plural, when } from "../words";
   import Empty from "./Empty.svelte";
   import Icon, { type IconName } from "./Icon.svelte";
   import Loading from "./Loading.svelte";
   import Notice from "./Notice.svelte";
 
+  let { me = null }: { me?: Me | null } = $props();
+
+  /** Undo is for whoever has the file actions; which lines are theirs, the server says. */
+  const acts = $derived(mayAct(me));
   let lines = $state<HistoryLine[] | null>(null);
   let problems = $state<string[]>([]);
   let problem = $state("");
@@ -35,7 +43,7 @@
   async function putBack(batch: string) {
     try {
       const out = await send<PutBackOutcome>("/api/safebin/put-back", { batch });
-      said = out.text;
+      said = putBackSaid(out);
       tries += 1;
     } catch (e) {
       said = problemText(e);
@@ -54,12 +62,26 @@
     }
   }
 
+  /** The job a big move's Undo runs as: linked, and followed until its end is said. */
+  let undoRuns = $state<number | null>(null);
+
   /** Undo of a file action (04 I): the same Undo as in the bar below, while it can still act. */
   async function undo(seq: number) {
+    undoRuns = null;
     try {
-      const out = await send<{ ok: boolean; text: string }>("/api/files/undo", { seq });
+      const out = await send<{ ok: boolean; text: string; job?: number | null }>("/api/files/undo", { seq });
       said = out.text;
       tries += 1;
+      const job = undoJob(out);
+      if (job != null) {
+        undoRuns = job;
+        follow(job, (j) => {
+          if (undoRuns !== job) return;
+          undoRuns = null;
+          said = j.message;
+          tries += 1;
+        });
+      }
     } catch (e) {
       said = problemText(e);
     }
@@ -77,7 +99,7 @@
 <p class="lead">Every move, copy, merge, put back, removal, hold and refusal, one plain sentence each. Lines are only ever added. Press a line to read it in full.</p>
 {#if problem}<Notice text={problem} again={() => (tries += 1)} />{/if}
 {#each problems as p, i (i)}<p class="proof bad" role="alert"><Icon name="warn" /><span>{p}</span></p>{/each}
-<p class="said" role="status">{said}</p>
+<p class="said" role="status">{said}{#if undoRuns !== null} It runs on the <a href="#/jobs">Jobs</a> page.{/if}</p>
 {#if lines && lines.length === 0}
   <Empty icon="clock" title="Nothing yet">The first clean-up starts the History.</Empty>
 {:else if lines}
@@ -92,13 +114,13 @@
           <span class="tools">
             {#if l.kind === "merged" && l.open}
               <button class="quiet small" title="Rename back, then put back the folder that went to the Safe Bin" onclick={(e) => { e.stopPropagation(); void undoMerge(l.detail); }}><Icon name="undo" /><span class="word">Undo merge</span></button>
-            {:else if l.undo}
+            {:else if l.undo && acts}
               <button class="quiet small" disabled={!l.undo.can} title={l.undo.can ? "Put this back as it was before" : l.undo.why} onclick={(e) => { e.stopPropagation(); void undo(l.undo!.seq); }}><Icon name="undo" /><span class="word">Undo</span></button>
             {:else if l.kind === "moved" && l.batch && l.open}
               <button class="quiet small" title="Put back everything this line moved to the Safe Bin" onclick={(e) => { e.stopPropagation(); void putBack(l.batch); }}><Icon name="undo" /><span class="word">Put back</span></button>
             {/if}
           </span>
-          {#if l.undo && !l.undo.can && l.undo.why}<span class="why-not muted fine">{l.undo.why}</span>{/if}
+          {#if acts && l.undo && !l.undo.can && l.undo.why}<span class="why-not muted fine">{l.undo.why}</span>{/if}
         </li>
       {/each}
     </ol>

@@ -2,7 +2,7 @@
   import { tick } from "svelte";
   import { keyWords } from "../keytable";
   import { rowMenu } from "../menu.svelte";
-  import type { MenuId } from "../rowmenu";
+  import { saidOnce, type MenuId } from "../rowmenu";
   import Icon from "./Icon.svelte";
 
   // The row menu (05 section 7): one small popover at the pointer. Esc and a click away close
@@ -11,6 +11,7 @@
   let box = $state<HTMLElement>();
   let at = $state({ left: 0, top: 0 });
   const menu = $derived(rowMenu.open);
+  const once = $derived(saidOnce(menu?.items ?? []));
 
   // Placed after it is drawn, so that it stays inside the window.
   $effect(() => {
@@ -63,17 +64,19 @@
 {#if menu}
   <div bind:this={box} class="row-menu" role="menu" aria-label={`Actions for ${menu.words}`} style:left={`${at.left}px`} style:top={`${at.top}px`} {onkeydown} tabindex="-1">
     <p class="row-menu-on muted fine">{menu.words}</p>
+    {#if once}<p id="row-menu-why" class="row-menu-why muted fine">{once}</p>{/if}
     {#each menu.items as it (it.id)}
       {#if it.apart}<hr />{/if}
       <button
         role="menuitem"
         class={["row-menu-item", "quiet", it.danger && "danger"]}
         aria-disabled={it.why ? "true" : undefined}
+        aria-describedby={it.why && it.why === once ? "row-menu-why" : undefined}
         title={it.why || undefined}
         onclick={() => press(it.id, it.why)}
       >
         <Icon name={it.icon} />
-        <span class="row-menu-text"><span>{it.label}</span>{#if it.why}<small class="muted">{it.why}</small>{/if}</span>
+        <span class="row-menu-text"><span>{it.label}</span>{#if it.why && it.why !== once}<small class="muted">{it.why}</small>{/if}</span>
         {#if it.key}<kbd class="row-menu-key">{keyWords(it.key)}</kbd>{/if}
       </button>
     {/each}
@@ -83,6 +86,7 @@
 <style>
   .row-menu { position: fixed; z-index: 40; min-width: 15rem; max-width: min(24rem, calc(100vw - 1rem)); padding: 0.3rem; border: 1px solid var(--line); border-radius: 12px; background: var(--card); color: var(--ink); box-shadow: var(--shadow-up); }
   .row-menu-on { margin: 0.2rem 0.6rem 0.3rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row-menu-why { margin: 0 0.6rem 0.3rem; }
   hr { border: 0; border-top: 1px solid var(--line); margin: 0.25rem 0; }
   .row-menu-item { display: flex; align-items: center; gap: 0.6rem; width: 100%; min-height: 2.25rem; padding: 0.3rem 0.6rem; border: 0; border-radius: 8px; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
   .row-menu-item:hover:not([aria-disabled="true"]), .row-menu-item:focus-visible { background: var(--accent-soft); }

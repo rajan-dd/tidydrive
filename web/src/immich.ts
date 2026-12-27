@@ -70,9 +70,24 @@ export function copiesLine(r: ImmichReady): string {
     r.copies > 0
       ? "The last scan found another copy outside this list; the Delete Plan says which copy stays."
       : "The only copy the last scan knows of, outside this list.";
-  return r.motion ? `${copies} Its motion video is a separate file and stays.` : copies;
+  return r.motion ? `${copies} Its motion video is a separate file and stays in the Archive.` : copies;
 }
 
+/** What a read of the album found, in one line. */
+export function albumWords(list: ImmichList): string {
+  if (!list.album.items) return "The 'To delete' album is empty.";
+  const left = list.refused.length ? ` · ${list.refused.length} TidyDrive leaves alone (why below)` : "";
+  return `${list.album.items} in the album: ${list.ready.length} ready to delete${left}`;
+}
+
+/** Immich's paths begin with "/"; without one the server can only name the file. */
+export function shownLabel(shown: string): string {
+  return shown.startsWith("/") ? "Immich path" : "Immich file name";
+}
+
+export const ASKING = "Asking Immich…";
+export const MAKE_A_KEY =
+  "Make a key in Immich (Account settings, API keys) with only album.read and asset.read, paste it here, Save, then Test.";
 export const AFTER_RUN =
   "Immich will show these as offline after its next library scan. Take them out of the 'To delete' album in Immich.";
 export const UNENCRYPTED =

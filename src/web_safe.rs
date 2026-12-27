@@ -29,6 +29,21 @@ pub enum Access {
     },
 }
 
+/// What a person may do as the People list says it now; None when they are not on it any more.
+pub fn access_now(conn: &Connection, caller: Caller) -> anyhow::Result<Option<Access>> {
+    if caller.0 == 0 {
+        return Ok(Some(Access::Owner));
+    }
+    Ok(
+        crate::auth::person(conn, caller.0)?.map(|(_, folders, role)| match role {
+            crate::auth::Role::Family => Access::Family,
+            crate::auth::Role::Viewer => Access::Viewer {
+                everything: folders.is_empty(),
+            },
+        }),
+    )
+}
+
 /// The only addresses a family member may use.
 pub fn family_may_use(path: &str) -> bool {
     !path.starts_with("/api/")
@@ -45,9 +60,13 @@ pub fn family_may_use(path: &str) -> bool {
                 | "/api/history"
                 | "/api/main/preview"
                 | "/api/main/set"
+                // What is ticked, counted inside their own view (`View::selection`).
+                | "/api/selection"
                 // Labels by the one path of every label, under today's rule of who decides
                 // (handover 12 section Y, corrected): family in their own folders.
                 | "/api/homes/set"
+                // The folders that share files with one: what they are shown, no more (backlog 17).
+                | "/api/folders/linked"
                 | "/api/copy/plan"
                 | "/api/copy/run"
                 | "/api/copy/jobs"
@@ -64,6 +83,7 @@ pub fn family_may_use(path: &str) -> bool {
                 | "/api/drives/copy"
                 | "/api/drives/inside"
                 | "/api/drives/eject"
+                | "/api/drives/reconnect"
                 // Places (12 G: family may look at drives too); the role check per place is
                 // `places::query_allows`.
                 | "/api/places"
@@ -71,14 +91,22 @@ pub fn family_may_use(path: &str) -> bool {
                 | "/api/place/tree"
                 | "/api/view"
                 // The zip of what a person chose (group 3 T5): what they are shown, no more.
-                | "/api/zip" // Not the file actions (/api/files/*, `web_ops::ROUTES`): they are the owner's
-                             // until family write access comes in its own stage (03 section 10).
+                | "/api/zip"
+                // The file actions (T10, 03 section 10), one by one: in their own folders only,
+                // asked of every thing by the engine (`Seen::may_change`, `may_write_into`).
+                | "/api/files/plan"
+                | "/api/files/upload"
+                | "/api/files/run"
+                | "/api/files/undo"
+                | "/api/files/jobs"
+                | "/api/files/jobs/stop"
         )
         || path.starts_with("/api/history/kept/")
         || path.starts_with("/api/tree/")
         || path.starts_with("/api/copy/jobs/")
         || path.starts_with("/api/drives/copy/")
         || path.starts_with("/api/zip/")
+        || path.starts_with("/api/files/jobs/")
 }
 
 /// A viewer looks and changes nothing: only reading, and never a download of a list or a look
@@ -86,7 +114,8 @@ pub fn family_may_use(path: &str) -> bool {
 pub fn viewer_may_use(path: &str, get: bool, everything: bool) -> bool {
     if path == "/api/logout"
         || path == "/api/main/preview"
-        || (everything && path == "/api/selection")
+        // What is ticked: it only counts, inside the viewer's own view.
+        || path == "/api/selection"
         // Asking for a zip changes nothing: it only counts what the viewer may see (T5).
         || path == "/api/zip"
     {
@@ -121,6 +150,11 @@ pub fn viewer_may_use(path: &str, get: bool, everything: bool) -> bool {
     // The Immich list and its settings are the owner's (T15; planning's MUST on the plan):
     // without this a viewer of everything would GET the settings.
     if path.starts_with("/api/immich/") {
+        return false;
+    }
+    // The shares are the owner's to add and connect: a route added there later that forgets to
+    // ask is no viewer's either (group 4, security NIT 1).
+    if path.starts_with("/api/shares/") {
         return false;
     }
     everything || family_may_use(path)
@@ -231,6 +265,8 @@ async fn safebin(
               WHERE i.state IN ('in_bin','purging','put_back','purged') AND (?1='' OR i.state=?1)
               ORDER BY b.created DESC, i.batch, i.n",
         )?;
+        // After a jump of the clock what is due stays longer: the day shown is the true one.
+        let wait = crate::safe::purge::waits_until(conn, app.engine.now()).unwrap_or(0);
         let only = if q.only == "in_bin" { "in_bin" } else { "" };
         let mut rows = stmt.query([only])?;
         let mut items = Vec::new();
@@ -262,14 +298,16 @@ async fn safebin(
             }
             let to: Option<Vec<u8>> = r.get(14)?;
             let keeper: Option<Vec<u8>> = r.get(21)?;
+            let held: Option<String> = r.get(16)?;
+            let held = held.map(|h| seen.held_words(&h, keeper.as_deref()).to_string());
             items.push(json!({
                 "batch": r.get::<_, String>(0)?, "n": r.get::<_, i64>(1)?, "kind": r.get::<_, String>(2)?,
                 "path": String::from_utf8_lossy(&path), "size": r.get::<_, i64>(4)?,
                 "modified": r.get::<_, i64>(5)? / 1_000_000_000, "files": r.get::<_, i64>(6)?, "bytes": r.get::<_, i64>(7)?,
                 "onlyCopy": r.get::<_, bool>(8)?, "retentionDays": r.get::<_, i64>(9)?, "state": r.get::<_, String>(10)?,
-                "movedAt": r.get::<_, Option<i64>>(11)?, "purgeAfter": r.get::<_, Option<i64>>(12)?,
+                "movedAt": r.get::<_, Option<i64>>(11)?, "purgeAfter": r.get::<_, Option<i64>>(12)?.map(|p| p.max(wait)),
                 "putBackAt": r.get::<_, Option<i64>>(13)?, "putBackTo": to.map(|t| seen.path_words(&t)),
-                "purgedAt": r.get::<_, Option<i64>>(15)?, "held": r.get::<_, Option<String>>(16)?,
+                "purgedAt": r.get::<_, Option<i64>>(15)?, "held": held,
                 "changedInBin": r.get::<_, bool>(17)?, "batchCreated": r.get::<_, i64>(19)?, "by": r.get::<_, String>(20)?,
                 "keeper": keeper.map(|k| seen.path_words(&k)),
                 "canAct": can_act,
@@ -354,19 +392,24 @@ async fn make_plan(
             .days
             .unwrap_or(app.config.safety.default_retention_days);
         // A delete on a drive goes to the drive's own Safe Bin (T8): its own Plan.
-        if let Ask::Things { things, pick, .. } = &form.ask
+        if let Ask::Things {
+            things,
+            pick,
+            listed,
+        } = &form.ask
             && crate::safe::ops::drive_delete::names_a_drive(things, pick.as_ref().map(|p| &p.base))
         {
-            let (list, partly) = match pick {
-                None => (things.clone(), false),
-                Some(p) => (
-                    p.include.clone(),
-                    !p.exclude.is_empty() || p.include.is_empty(),
-                ),
-            };
+            // What a list showed is of files of the Archive, and nothing on a drive is checked
+            // against it (group 4, code 1).
+            if !listed.is_empty() {
+                return Err(problem(
+                    StatusCode::CONFLICT,
+                    "This list is of files in the Archive, and something on a drive was chosen with it. Delete the things on the drive by themselves. Nothing was changed.",
+                ));
+            }
             let plan = app
                 .engine
-                .drive_delete_plan(conn, who, &list, partly, days)
+                .drive_delete_plan(conn, who, things, pick.as_ref(), days)
                 .map_err(answer)?;
             return Ok(Json(plan));
         }
@@ -418,6 +461,7 @@ pub fn plan_json(seen: &crate::access::Seen, plan: &crate::safe::plan::PlanAnswe
         "groups": plan.body.groups.len(), "retentionDays": plan.body.retention_days,
         "onlyCopy": plan.body.only_copy, "needsDialog": plan.body.needs_dialog, "button": plan.body.button,
         "typed": plan.body.typed, "typedWhy": plan.body.typed_why, "keptIn": plan.body.kept_in, "ask": plan.body.ask, "notes": plan.body.notes,
+        "secondNames": plan.body.groups.iter().flat_map(|g| g.extras.iter()).filter(|t| t.role == crate::safe::plan::SECOND_NAME).count(),
         "folder": plan.body.folder.as_deref().and_then(|h| hex::decode(h).ok()).map(|p| String::from_utf8_lossy(&p).into_owned()),
         "leftOut": plan.body.left_out.iter().take(50).collect::<Vec<_>>(), "leftOutCount": plan.body.left_out.len(),
         "items": items, "itemsCount": plan.body.groups.iter().map(|g| g.extras.len()).sum::<usize>(),
@@ -454,6 +498,7 @@ async fn run_plan(
             return Ok(Json(json!({"job": id, "text": text})));
         }
         if let Some((_, _, body)) = crate::safe::plan::load(conn, &form.plan)?
+            && body.by == who.key()
             && body.typed
             && form.typed.trim() != "MOVE"
         {
@@ -508,11 +553,11 @@ async fn put_back(
             let n = form.n.ok_or_else(|| {
                 problem(StatusCode::BAD_REQUEST, "Choose one item of the drive's Safe Bin.")
             })?;
-            let (text, _) = app
+            let back = app
                 .engine
                 .drive_put_back(conn, &who, &key, &form.batch, n, form.mark.as_deref())
                 .map_err(answer)?;
-            return Ok(Json(json!({"ok": true, "text": text})));
+            return Ok(Json(json!({"ok": true, "text": back.words})));
         }
         if app.engine.merge_holding(conn, &form.batch)?.is_some() {
             return Err(problem(
@@ -550,32 +595,6 @@ async fn put_back(
             }
             None => None,
         };
-        // Hidden prefixes are the owner's when acting too (ruling I, J): a non-owner never puts
-        // back an item below one, even inside their own folders.
-        if !who.is_owner() {
-            let seen = crate::access::seen(conn, caller, access)?;
-            let paths: Vec<(i64, Vec<u8>)> = conn
-                .prepare("SELECT n,path FROM bin_items WHERE batch=?1 AND state='in_bin'")?
-                .query_map([&form.batch], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<Result<_, _>>()?;
-            let hidden = paths.iter().any(|(n, p)| {
-                form.n.is_none_or(|want| want as i64 == *n)
-                    && (form.n.is_some() || form.up_to.is_none_or(|last| *n <= last as i64))
-                    && folder.as_ref().is_none_or(|f| crate::paths::in_folders([f.as_slice()], p, crate::paths::Top::Everything))
-                    && who.may_touch(p)
-                    && seen.hidden_for_me(p)
-            });
-            if hidden {
-                return Err(problem(
-                    StatusCode::FORBIDDEN,
-                    &format!(
-                        "This is in a folder kept for {}. {}",
-                        app.engine.owner(),
-                        app.engine.ask_owner()
-                    ),
-                ));
-            }
-        }
         let target = match (form.n, &folder) {
             (Some(n), _) => Target::Item(&form.batch, n),
             (None, Some(f)) => Target::Under(&form.batch, f),
@@ -648,6 +667,9 @@ struct DeleteForm {
     /// Of a drive's Safe Bin: the section's `mark`.
     #[serde(default)]
     mark: Option<String>,
+    /// Of a held item there: its row's `heldMark`.
+    #[serde(default)]
+    held: Option<String>,
 }
 
 async fn delete_now(
@@ -702,10 +724,19 @@ async fn delete_shown(
                 "Only things in a drive's Safe Bin are removed here. Nothing was changed.",
             ));
         };
-        let mark = form.mark.as_deref();
+        let (mark, held) = (form.mark.as_deref(), form.held.as_deref());
         let text = app
             .engine
-            .drive_delete_now(conn, &who, &key, &form.batch, form.n, &form.typed, mark)
+            .drive_delete_now(
+                conn,
+                &who,
+                &key,
+                &form.batch,
+                form.n,
+                &form.typed,
+                mark,
+                held,
+            )
             .map_err(answer)?;
         Ok(Json(json!({"ok": true, "text": text})))
     })
@@ -763,28 +794,31 @@ struct HistoryQuery {
 async fn history_page(
     State(app): Shared,
     Extension(caller): Extension<Caller>,
+    Extension(access): Extension<Access>,
     Query(q): Query<HistoryQuery>,
 ) -> Answer {
     with_db(&app, move |conn, app| {
-        let who = who(conn, caller)?;
-        let name = who.name(app.engine.owner());
-        let mut lines = history::page(conn, q.before, 500)?;
-        if !who.is_owner() {
-            // Lines are kept by name, so a person added later under an old name must not see
-            // the lines of the one who had it before.
-            let since: i64 = conn
-                .query_row("SELECT created FROM people WHERE id=?1", [caller.0], |r| r.get(0))
-                .unwrap_or(i64::MAX);
-            lines.retain(|l| l.who == name && l.at >= since);
-        }
-        lines.truncate(100);
+        let seen = crate::access::seen(conn, caller, access)?;
+        let who = &seen.who;
+        let lines = history::page_of(conn, who, q.before, 100)?;
+        let told = crate::safe::told::Told::new(conn, &seen)?;
         let check = if who.is_owner() { app.engine.history.read_all().map(|r| r.1.problems).unwrap_or_default() } else { Vec::new() };
         let mut out = Vec::new();
         let done = crate::safe::ops::undo::undone_map(conn)?;
-        let undo = app.engine.undo_states(conn, &who, &lines, &done);
+        let undo = app.engine.undo_states(conn, who, &lines, &done);
         for (l, st) in lines.iter().zip(undo) {
+            // A line that names what the person may not see any more says only that.
+            if !told.may_read(l)? {
+                out.push(json!({
+                    "seq": l.seq, "at": l.at, "who": l.who, "kind": l.kind, "batch": "",
+                    "text": crate::safe::told::NOT_YOURS_NOW, "detail": {}, "open": false,
+                }));
+                continue;
+            }
+            // The facts of a line are the owner's to read: the page needs only a merge's number.
+            let detail = if who.is_owner() { l.detail.clone() } else { json!({"job": l.detail["job"]}) };
             let mut row = json!({
-                "seq": l.seq, "at": l.at, "who": l.who, "kind": l.kind, "batch": l.batch, "text": l.text, "detail": l.detail,
+                "seq": l.seq, "at": l.at, "who": l.who, "kind": l.kind, "batch": l.batch, "text": l.text, "detail": detail,
                 "open": still_open(conn, l)?,
             });
             // Undo of a file action (04 I): whether it can be pressed now, and why not.
@@ -822,7 +856,22 @@ fn still_open(conn: &Connection, line: &history::Line) -> Result<bool, Problem> 
             let result: Value = result
                 .and_then(|r| serde_json::from_str(&r).ok())
                 .unwrap_or_default();
-            Ok(result.get("undone").is_none())
+            if result.get("undone").is_some() {
+                return Ok(false);
+            }
+            // Once nothing of it waits in the Safe Bin any more, there is nothing to undo
+            // (MERGE-10); a merge that moved nothing there has only its name to give back.
+            let Some(batch) = result.get("batch").and_then(Value::as_str) else {
+                return Ok(true);
+            };
+            Ok(conn
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM bin_items WHERE batch=?1
+                              AND state NOT IN ('planned','not_moved','put_back','purged'))
+                         OR NOT EXISTS(SELECT 1 FROM bin_items WHERE batch=?1
+                              AND state IN ('put_back','purged'))",
+                )?
+                .query_row([batch], |r| r.get(0))?)
         }
         _ => Ok(false),
     }

@@ -349,6 +349,42 @@ fn a_drive_that_is_not_really_there_is_refused() {
     assert_eq!(d["message"], "This drive is locked with a password.");
 }
 
+/// While the wait after a jump of the clock runs, the pages say the later day, and why (BIN-6).
+#[test]
+fn the_safe_bin_says_that_removal_waits_after_the_clock_jumped() {
+    let place = Place::new();
+    place.put("Kids/a.txt", b"words");
+    place.put("Keep/a.txt", b"words");
+    plant_binned(&place, &[b"Kids/a.txt"], &[Some(b"Keep/a.txt")], 30, T0);
+    let (server, config, _drive, _helper) = drive_server(&place, "mounted-ro", "exfat");
+    let owner = server.login();
+    let look = || {
+        let days = server.get("/api/place/list?place=bin", &owner).json();
+        let bin = server.get("/api/safebin", &owner).json();
+        (
+            days["rows"][0]["binned"]["daysLeft"].clone(),
+            bin["items"][0]["purgeAfter"].as_i64().unwrap(),
+            bin["line"]["text"].as_str().unwrap().to_string(),
+        )
+    };
+    let (days, _, text) = look();
+    assert_eq!(days, 0);
+    assert!(!text.contains("the clock jumped"), "{text}");
+    let conn = tidydrive::db::open(&config.db_path()).unwrap();
+    let now = tidydrive::db::now();
+    for (key, value) in [("purge_round_at", now), ("purge_wait_left", 5 * 86_400)] {
+        tidydrive::db::set_setting(&conn, key, &value.to_string()).unwrap();
+    }
+    let (days, after, text) = look();
+    assert_eq!(days, 5);
+    assert_eq!(after, now + 5 * 86_400);
+    let want = format!(
+        "nothing goes for good before {}, as the clock jumped or TidyDrive was off for days",
+        tidydrive::safe::date_words(after)
+    );
+    assert!(text.ends_with(&want), "{text}");
+}
+
 #[test]
 fn the_safe_bin_is_a_place_with_each_persons_items() {
     let place = Place::new();

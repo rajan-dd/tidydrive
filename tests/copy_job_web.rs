@@ -92,7 +92,7 @@ fn copy_lines(config: &tidydrive::config::Config, id: i64) -> usize {
 }
 
 #[test]
-fn the_copy_routes_are_the_owners_against_every_role() {
+fn a_copy_of_the_owners_is_nobody_elses_to_see_stop_or_undo() {
     let place = planted();
     let (server, config) = serve(&place, "data", "", &safety_extra(""));
     let owner = server.login();
@@ -101,7 +101,7 @@ fn the_copy_routes_are_the_owners_against_every_role() {
     let viewer_all = server.person(&owner, "Tara", "viewer", &[]);
     let viewer_some = server.person(&owner, "Neha", "viewer", &["Kids"]);
     for route in tidydrive::web_ops::ROUTES {
-        assert!(!family_may_use(route), "{route}");
+        assert!(family_may_use(&route.replace("{id}", "1")), "{route}");
         for everything in [true, false] {
             assert!(!viewer_may_use(route, false, everything), "{route}");
             assert!(!viewer_may_use(route, true, everything), "{route}");
@@ -116,8 +116,24 @@ fn the_copy_routes_are_the_owners_against_every_role() {
         json!({"action": "copy", "things": [rel("Kids/Asha/b.jpg")], "to": rel("Kids/Asha")})
             .to_string();
     let before = tree(&place);
+    // To a family member the owner's job and its line answer as ones that are not there (T10).
+    let text = |r: &Reply| (r.code, String::from_utf8_lossy(&r.body).into_owned());
+    for (route, its, none) in [
+        ("run", json!({"id": id}), json!({"id": 9999})),
+        ("jobs/stop", json!({"id": id}), json!({"id": 9999})),
+        ("undo", json!({"seq": seq}), json!({"seq": 9999})),
+    ] {
+        let ask = |body: &Value| {
+            text(&server.post(&format!("/api/files/{route}"), &family, &body.to_string()))
+        };
+        assert_eq!(ask(&its), ask(&none), "{route}");
+        assert_eq!(ask(&its).0, 409, "{route}");
+    }
+    let one = |id: i64| text(&server.get(&format!("/api/files/jobs/{id}"), &family));
+    assert_eq!(one(id), one(9999));
+    let list = server.get("/api/files/jobs", &family).json();
+    assert_eq!(list["jobs"], json!([]), "{list}");
     for (who, cookie) in [
-        ("family", &family),
         ("viewer of everything", &viewer_all),
         ("viewer of some", &viewer_some),
     ] {
@@ -540,4 +556,56 @@ fn a_made_line_that_cannot_be_written_still_counts_the_named_copy() {
         assert!(Instant::now() < end, "Undo left a copy");
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// A copy that failed, and the program stopped dead between its History line and its row: it
+/// ends failed at the next start and copies nothing more, which no line would name.
+#[test]
+fn a_failed_copy_cut_after_its_line_does_not_go_on() {
+    let place = planted();
+    let port = free_port();
+    let (path, config) = config_file(&place, "data", port, "", &safety_extra(""));
+    let up = || {
+        let end = Instant::now() + Duration::from_secs(20);
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(Instant::now() < end, "the server did not start");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let env = [
+        ("TIDYDRIVE_FAILSTEP", "files_made_write:2".into()),
+        ("TIDYDRIVE_FAILPOINT", "files_logged:1".into()),
+    ];
+    let mut server = launch(&path, port, &env);
+    up();
+    let owner = server.login();
+    server.scan(&owner);
+    let id = start(&server, &owner);
+    let end = Instant::now() + Duration::from_secs(30);
+    while server.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end, "the failpoint was not reached");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(server);
+    let server = launch(&path, port, &[]);
+    up();
+    let owner = server.login();
+    let j = wait_ended(&server, &owner, id);
+    assert_eq!(j["state"], "failed", "{j}");
+    let there = COPIES
+        .iter()
+        .filter(|p| place.root().join(p).exists())
+        .count();
+    assert_eq!(there, 2, "nothing more was copied");
+    let conn = tidydrive::db::open(&config.db_path()).unwrap();
+    let lines: Vec<(i64, String)> = conn
+        .prepare("SELECT seq,text FROM history WHERE kind='copied_to'")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].1.contains("2 files"), "{lines:?}");
+    assert_eq!(j["seq"], lines[0].0, "{j}");
 }

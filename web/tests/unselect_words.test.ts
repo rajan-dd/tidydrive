@@ -10,7 +10,7 @@ test("the action bar, Help, the mouse list and both palettes say Unselect all, n
     assert.ok(!src(f).includes("Clear ticks"), `${f} still says Clear ticks`);
   }
   assert.match(src("keytable.ts"), /"clear-marks": \{ keys: \["Alt\+U"\], what: "Unselect all/);
-  assert.match(src("pages/ActionBar.svelte"), /<Icon name="close" \/>Unselect all<\/button>/);
+  assert.match(src("pages/ActionBar.svelte"), /<Icon name="close" \/><span class="word">Unselect all<\/span><\/button>/);
   assert.match(src("pages/Folders.svelte"), /name: "Unselect all", key: keyWords\("clear-marks"\)/);
   assert.match(src("pages/TwoPanels.svelte"), /name: "Unselect all", key: keyWords\("clear-marks"\)/);
 });

@@ -170,6 +170,23 @@ impl Bench {
     }
 }
 
+/// Group 4, code 1: a list (what the Immich page showed of its files) says nothing of things on
+/// a drive. A delete that names both is refused, never planned with the list unread.
+#[test]
+fn a_delete_on_a_drive_with_a_list_is_refused() {
+    let b = bench(&[], |d| put_on(d, "Cam/a.jpg", b"aaaa"));
+    let ask = |listed: Value| {
+        let things = [on_drive("Cam/a.jpg")];
+        let ask = json!({"kind": "things", "things": things, "listed": listed});
+        let body = json!({"ask": ask, "days": 30}).to_string();
+        b.server.post("/api/cleanup/plan", &b.owner, &body)
+    };
+    let r = ask(json!([{"id": "f1", "size": 4, "mtime_ns": "1", "ino": "1"}]));
+    assert_eq!(r.code, 409, "{}", text(&r));
+    assert!(text(&r).contains("Nothing was changed."), "{}", text(&r));
+    assert_eq!(ask(json!([])).code, 200);
+}
+
 /// (e, f, q, r) A delete on a drive: a job, typed MOVE for an only copy of more than one file,
 /// the Plan's words; the things wait in the drive's own Safe Bin, which the Safe Bin page shows
 /// in a section of its own; the READ ME is never an item; the Archive is untouched.
@@ -943,4 +960,343 @@ fn a_delete_naming_a_share_and_a_drive_is_refused_in_the_shares_words() {
     }
     assert!(b.drive.join("Cam/a.jpg").exists());
     assert!(!b.bin().exists(), "no Safe Bin was made on the drive");
+}
+
+/// Put back, Delete now and Empty on a drive are done on the drive first; their History line
+/// comes after. Stopped dead before the line: the first change of the next mount writes it,
+/// once, naming the person and what it was.
+#[test]
+fn a_drive_bin_action_stopped_before_its_history_line_gets_it_at_the_next_mount() {
+    let delete = "delete for good";
+    for (path, kind, says) in [
+        ("put-back", "put_back", "put back on Test Drive: Cam/a.jpg"),
+        ("delete-shown", "purged", "removed Cam/a.jpg ("),
+        ("empty-shown", "purged", "removed Cam/a.jpg ("),
+    ] {
+        let point = ("TIDYDRIVE_FAILPOINT", "drive_bin_line:1".to_string());
+        let mut b = bench(&[point], |d| {
+            put_on(d, "Cam/a.jpg", b"aaaa");
+            put_on(d, "Cam/b.jpg", b"bbbb");
+        });
+        b.delete(&["Cam/a.jpg", "Cam/b.jpg"]);
+        let a = row_of(&b, "Cam/a.jpg");
+        let mark = b.section(&b.owner).unwrap()["mark"].clone();
+        let ask = match path {
+            "empty-shown" => b.empty_ask(),
+            _ => {
+                json!({"batch": a["batch"], "n": a["n"], "place": PLACE, "typed": delete, "mark": mark})
+            }
+        };
+        let s = post_and_leave(&b, &format!("/api/safebin/{path}"), &ask);
+        b.restart_after_crash();
+        drop(s);
+        let of_kind = |b: &Bench| -> Vec<Value> {
+            b.server.get("/api/history", &b.owner).json()["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|l| l["kind"] == kind)
+                .cloned()
+                .collect()
+        };
+        for name in ["Trip", "New"] {
+            let ask = json!({"action": "new_folder", "to": on_drive(""), "name": hex_of(name.as_bytes())});
+            let plan = b.server.post("/api/files/plan", &b.owner, &ask.to_string());
+            let plan = plan.json();
+            let run = json!({"id": plan["id"], "confirm": plan["button"]}).to_string();
+            let r = b.server.post("/api/files/run", &b.owner, &run);
+            assert_eq!(r.code, 200, "{path}: {}", text(&r));
+            let lines = of_kind(&b);
+            assert_eq!(lines.len(), 1, "{path}: {lines:?}");
+            let said = lines[0]["text"].as_str().unwrap();
+            assert!(said.starts_with("Sam ") && said.contains(says), "{said}");
+        }
+        // One that goes to its end after that has its own line, and only that one.
+        let r = b.server.post(
+            "/api/safebin/empty-shown",
+            &b.owner,
+            &b.empty_ask().to_string(),
+        );
+        assert_eq!(r.code, 200, "{path}: {}", text(&r));
+        assert!(b.section(&b.owner).is_none());
+        let want = if kind == "purged" { 2 } else { 1 };
+        assert_eq!(of_kind(&b).len(), want, "{path}");
+    }
+}
+
+/// The save of a drive's folder failed as a thing went from it to the drive's Safe Bin: another
+/// program's file that came into that folder may have been in the same save.
+#[test]
+fn a_failed_save_as_a_thing_leaves_a_drives_folder_is_a_doubt_about_its_other_files() {
+    let b = bench(
+        &[("TIDYDRIVE_FAILSTEP", "drive_bin_move_sync:1".into())],
+        |d| {
+            put_on(d, "Cam/a.jpg", &noise(5, 1000));
+            put_on(d, "Cam/theirs.jpg", &noise(6, 1000));
+        },
+    );
+    let job = b.delete(&["Cam/a.jpg"]);
+    assert_eq!(job["state"], "done", "{job}");
+    // Who asks next, or the worker's regular look, writes it down.
+    let end = Instant::now() + Duration::from_secs(20);
+    let noted = || -> i64 {
+        let sql = "SELECT count(*) FROM unsaved WHERE path=CAST('Cam/theirs.jpg' AS BLOB)";
+        let db = b.place.dir.path().join("data/tidydrive.db");
+        tidydrive::db::open(&db)
+            .unwrap()
+            .query_row(sql, [], |r| r.get(0))
+            .unwrap()
+    };
+    while noted() == 0 {
+        assert!(Instant::now() < end, "it was not noted");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// A folder put back on a drive to a path where one in doubt was, with a folder on its way that
+/// is made again and was in doubt too: they are other ones, and take things in.
+#[test]
+fn a_folder_put_back_where_one_in_doubt_was_takes_things_in() {
+    let b = bench(&[], |d| put_on(d, "Cam/Sub/a.jpg", &noise(5, 1000)));
+    b.delete(&["Cam/Sub"]);
+    // Others were at both paths, may not be saved, and are gone.
+    let place = tidydrive::places::Place::Drive(KEY.into());
+    let conn = tidydrive::db::open(&b.place.dir.path().join("data/tidydrive.db")).unwrap();
+    std::fs::rename(b.drive.join("Cam"), b.drive.join("Old Cam")).unwrap();
+    std::fs::create_dir_all(b.drive.join("Cam/Sub")).unwrap();
+    let is = |path: &str| -> bool {
+        let (up, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let dir = tidydrive::safe::disk::Folder::open_path(&b.drive.join(up)).unwrap();
+        let st = dir.stat(name.as_bytes()).unwrap();
+        tidydrive::safe::unsaved::is(&conn, &place, &dir, path.as_bytes(), &st).unwrap()
+    };
+    for path in ["Cam/Sub", "Cam"] {
+        let (up, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let dir = tidydrive::safe::disk::Folder::open_path(&b.drive.join(up)).unwrap();
+        let st = dir.stat(name.as_bytes()).unwrap();
+        tidydrive::safe::unsaved::note_unsure(&conn, &place, &dir, path.as_bytes(), &st).unwrap();
+        assert!(is(path));
+    }
+    // Kept elsewhere, so that no new folder gets their numbers.
+    std::fs::rename(b.drive.join("Cam"), b.drive.join("Others")).unwrap();
+    let a = row_of(&b, "Cam/Sub");
+    let ask = json!({"batch": a["batch"], "n": a["n"], "place": PLACE});
+    let r = b
+        .server
+        .post("/api/safebin/put-back", &b.owner, &ask.to_string());
+    assert_eq!(r.code, 200, "{}", text(&r));
+    assert!(b.drive.join("Cam/Sub/a.jpg").exists());
+    assert!(!is("Cam"), "the folder made on the way");
+    assert!(!is("Cam/Sub"), "the folder put back");
+    assert!(is("Others"), "the one noted");
+}
+
+/// A put back on a drive stopped dead right after its rename, and the thing holds something else
+/// at the next start: it is in doubt, and the other files of its folder are not, as nobody saw a
+/// save fail.
+#[test]
+fn a_cut_put_back_with_other_content_is_a_doubt_about_itself_only() {
+    let point = ("TIDYDRIVE_FAILPOINT", "drive_put_back_done:1".to_string());
+    let mut b = bench(&[point], |d| {
+        put_on(d, "Cam/a.jpg", b"aaaa");
+        put_on(d, "Cam/theirs.jpg", b"bbbb");
+    });
+    b.delete(&["Cam/a.jpg"]);
+    let a = row_of(&b, "Cam/a.jpg");
+    let ask = json!({"batch": a["batch"], "n": a["n"], "place": PLACE});
+    let s = post_and_leave(&b, "/api/safebin/put-back", &ask);
+    let end = Instant::now() + Duration::from_secs(20);
+    while b.server.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end, "the failpoint was not reached");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    put_on(&b.drive, "Cam/a.jpg", b"another");
+    b.env.retain(|(k, _)| *k != "TIDYDRIVE_FAILPOINT");
+    b.restart_after_crash();
+    drop(s);
+    let ask = json!({"action": "new_folder", "to": on_drive(""), "name": hex_of(b"Trip")});
+    let plan = (b.server)
+        .post("/api/files/plan", &b.owner, &ask.to_string())
+        .json();
+    let run = json!({"id": plan["id"], "confirm": plan["button"]}).to_string();
+    let r = b.server.post("/api/files/run", &b.owner, &run);
+    assert_eq!(r.code, 200, "{}", text(&r));
+    let conn = tidydrive::db::open(&b.place.dir.path().join("data/tidydrive.db")).unwrap();
+    let noted: String = conn
+        .query_row(
+            "SELECT group_concat(CAST(path AS TEXT)) FROM unsaved",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(noted, "Cam/a.jpg");
+}
+
+/// A thing that is in the drive's Safe Bin counts as moved, also when the error came after its
+/// rename: its "moved" line was refused, or its folder could not be saved.
+#[test]
+fn a_delete_whose_error_came_after_the_move_says_that_it_moved() {
+    for step in ["drive_bin_moved_line:1", "drive_bin_move_sync:1"] {
+        let env = [("TIDYDRIVE_FAILSTEP", step.to_string())];
+        let b = bench(&env, |d| {
+            put_on(d, "Cam/a.jpg", b"aaaa");
+            put_on(d, "Cam/b.jpg", b"bbbb");
+        });
+        let job = b.delete(&["Cam/a.jpg", "Cam/b.jpg"]);
+        assert!(!b.drive.join("Cam/a.jpg").exists(), "{step}");
+        assert_eq!(job["state"], "done", "{step}: {job}");
+        assert_eq!(job["doneFiles"], 2, "{step}: {job}");
+        let lines = b.server.get("/api/history", &b.owner).json()["lines"].clone();
+        let mut lines = lines.as_array().unwrap().iter();
+        let line = lines.find(|l| l["kind"] == "moved").expect("a line");
+        let said = line["text"].as_str().unwrap();
+        assert!(said.contains("moved 2 files"), "{step}: {said}");
+        assert_eq!(b.section(&b.owner).unwrap()["items"], 2, "{step}");
+    }
+}
+
+impl Bench {
+    /// One batch per thing, and its row on the Safe Bin page.
+    fn batches_of(&self, paths: &[&str]) -> Vec<Value> {
+        let one = |p: &&str| {
+            self.delete(&[p]);
+            let rows = self.section(&self.owner).unwrap()["rows"].clone();
+            let mut rows = rows.as_array().unwrap().iter();
+            rows.find(|r| r["path"] == **p).unwrap().clone()
+        };
+        paths.iter().map(one).collect()
+    }
+
+    fn delete_now(&self, row: &Value) -> Reply {
+        let mark = self.section(&self.owner).unwrap()["mark"].clone();
+        let body = json!({"batch": row["batch"], "n": row["n"], "typed": "delete for good", "place": PLACE, "mark": mark});
+        self.server
+            .post("/api/safebin/delete-shown", &self.owner, &body.to_string())
+    }
+
+    fn empty(&self) -> Reply {
+        let body = self.empty_ask().to_string();
+        self.server
+            .post("/api/safebin/empty-shown", &self.owner, &body)
+    }
+
+    /// The batches that lines of History name as removed for good, oldest first.
+    fn told_gone(&self) -> Vec<String> {
+        let lines = self.server.get("/api/history", &self.owner).json()["lines"].clone();
+        let mut out = Vec::new();
+        for l in lines.as_array().unwrap().iter().rev() {
+            if l["kind"] == "purged" {
+                match l["detail"]["gone"].as_array() {
+                    Some(gone) => out.extend(gone.iter().map(|g| g["batch"].clone())),
+                    None => out.push(l["batch"].clone()),
+                }
+            }
+        }
+        out.iter().map(|b| b.as_str().unwrap().into()).collect()
+    }
+
+    /// Whether the History file can be written (a folder stands in its place meanwhile).
+    fn history_takes_lines(&self, yes: bool) {
+        let data = self.place.dir.path().join("data");
+        let (file, aside) = (data.join("history.log"), data.join("aside.log"));
+        if yes {
+            std::fs::remove_dir(&file).unwrap();
+            std::fs::rename(aside, file).unwrap();
+        } else {
+            std::fs::rename(&file, aside).unwrap();
+            std::fs::create_dir(file).unwrap();
+        }
+    }
+}
+
+/// A removal for good whose History line could not be written is told before the batch that
+/// knows of it goes, whatever action comes next.
+#[test]
+fn a_batch_goes_only_after_its_removal_is_in_history() {
+    for next in ["delete now", "empty", "put back"] {
+        let b = bench(&[], |d| {
+            put_on(d, "Cam/a.jpg", b"aaaa");
+            put_on(d, "Cam/b.jpg", b"bbbb");
+        });
+        let rows = b.batches_of(&["Cam/a.jpg", "Cam/b.jpg"]);
+        let id = |i: usize| rows[i]["batch"].as_str().unwrap().to_string();
+        b.history_takes_lines(false);
+        let r = b.delete_now(&rows[0]);
+        // It is gone, and the answer says that History does not have it yet.
+        assert_eq!(r.code, 200, "{}", text(&r));
+        assert!(
+            text(&r).contains("could not be written to History now"),
+            "{}",
+            text(&r)
+        );
+        assert!(b.bin().join(id(0)).exists(), "the batch waits for its line");
+        assert!(b.told_gone().is_empty());
+        b.history_takes_lines(true);
+        let mut want = vec![id(1), id(0)];
+        let r = match next {
+            "delete now" => b.delete_now(&rows[1]),
+            "empty" => b.empty(),
+            _ => {
+                want.remove(0);
+                let body = json!({"batch": rows[1]["batch"], "n": rows[1]["n"], "place": PLACE});
+                b.server
+                    .post("/api/safebin/put-back", &b.owner, &body.to_string())
+            }
+        };
+        assert_eq!(r.code, 200, "{}", text(&r));
+        let mut told = b.told_gone();
+        want.sort();
+        told.sort();
+        assert_eq!(told, want, "{next}");
+        assert!(
+            !b.bin().join(id(0)).exists(),
+            "{next}: it is told, so it goes"
+        );
+    }
+}
+
+/// One item of an Empty cannot be removed: it is held, the rest goes, and the next Empty takes
+/// it. History says each time what went, and nothing else.
+#[test]
+fn an_empty_that_ends_in_an_error_says_what_went() {
+    let env = [("TIDYDRIVE_FAILSTEP", "drive_bin_remove:2".to_string())];
+    let b = bench(&env, |d| {
+        for n in ["a", "b", "c"] {
+            put_on(d, &format!("Cam/{n}.jpg"), b"aaaa");
+        }
+    });
+    let rows = b.batches_of(&["Cam/a.jpg", "Cam/b.jpg", "Cam/c.jpg"]);
+    // As Empty goes through them.
+    let mut order: Vec<&str> = rows.iter().map(|r| r["batch"].as_str().unwrap()).collect();
+    order.sort();
+    let newest = || -> String {
+        let lines = b.server.get("/api/history", &b.owner).json()["lines"].clone();
+        lines[0]["text"].as_str().unwrap().to_string()
+    };
+    let r = b.empty();
+    assert_eq!(r.code, 200, "{}", text(&r));
+    for said in [newest(), text(&r)] {
+        assert!(said.contains("removed 2 items (8 bytes)"), "{said}");
+        assert!(
+            said.contains("1 item cannot be removed now and stayed"),
+            "{said}"
+        );
+    }
+    assert_eq!(
+        b.told_gone(),
+        [order[0], order[2]],
+        "not the one that stayed"
+    );
+    let section = b.section(&b.owner).unwrap();
+    assert_eq!(section["items"], 1, "{section}");
+    assert_eq!(section["rows"][0]["batch"], order[1], "{section}");
+    assert!(b.bin().join(order[1]).exists());
+    let r = b.empty();
+    assert_eq!(r.code, 200, "{}", text(&r));
+    for said in [newest(), text(&r)] {
+        assert!(said.contains("removed 1 item (4 bytes)"), "{said}");
+        assert!(!said.contains("stayed"), "{said}");
+    }
+    assert_eq!(b.told_gone(), [order[0], order[2], order[1]]);
+    assert!(b.section(&b.owner).is_none());
 }

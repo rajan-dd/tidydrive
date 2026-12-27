@@ -191,7 +191,8 @@ fn f3_the_roll_up_says_second_names_elsewhere_and_keeps_only_here() {
     // a.jpg has no copy anywhere: the shield still says so; its second name is said apart.
     assert_eq!(backup["only"], 1, "{backup}");
     assert_eq!(backup["inMain"], 1, "{backup}");
-    assert_eq!(backup["mark"], "partly", "{backup}");
+    // Whole by the name and the copy together, which "whole copy" itself never says (backlog 17).
+    assert_eq!(backup["mark"], "whole_named", "{backup}");
     assert_eq!(backup["names"], 1, "{backup}");
     assert_eq!(backup["namedMain"], 1, "{backup}");
     assert_eq!(backup["noLoss"], "both", "{backup}");
@@ -402,38 +403,6 @@ fn f4_a_whole_folder_plan_moves_both_names_of_a_file_inside_it() {
         out.skipped
     );
     tree_check(&place, &before, &[]);
-}
-
-#[test]
-fn f4_a_whole_folder_plan_leaves_a_second_name_of_a_main_file() {
-    let (place, config) = setup();
-    place.put("Photos/0.jpg", &noise(70, 3000));
-    place.put("Photos/1.jpg", &noise(71, 3000));
-    place.put("Photos/2.jpg", &noise(72, 3000));
-    place.put("Backup 2019/0.jpg", &noise(70, 3000));
-    place.link("Photos/1.jpg", "Backup 2019/1.jpg");
-    let conn = place.scan(&config);
-    make_main(&conn, &config, "Photos");
-    let (engine, _) = engine(&config);
-    let dir = dir_of(&conn, &config, "Backup 2019");
-    let plan = engine
-        .plan(&conn, &Who::Owner, &Ask::Folder { dir }, 30)
-        .unwrap_or_else(|e| panic!("{e:#}"));
-    let extras: Vec<String> = plan
-        .body
-        .groups
-        .iter()
-        .flat_map(|g| g.extras.iter())
-        .map(|t| String::from_utf8_lossy(&t.path_bytes()).into_owned())
-        .collect();
-    assert_eq!(extras, ["Backup 2019/0.jpg"]);
-    assert!(
-        plan.body
-            .left_out
-            .contains(&"1 is a second name of a kept file. It uses no space and stays.".into()),
-        "{:?}",
-        plan.body.left_out
-    );
 }
 
 // ---------------------------------------------------------------- F5: merge

@@ -8,7 +8,7 @@ pub(super) struct Lists<'a> {
     pub(super) parts: &'a Parts<'a>,
     pub(super) root: &'a Folder,
     /// The folder the copy goes into, below the root.
-    pub(super) target: &'a [u8],
+    pub(super) target: Vec<u8>,
     pub(super) paths: ArchivePaths,
     /// For a picked folder: the lists go to this folder of the data folder instead, so nothing
     /// unexpected appears among the person's files (03 section 13).
@@ -16,14 +16,24 @@ pub(super) struct Lists<'a> {
     /// Where the lists go when the copy made no folder, as nothing arrived (3a must-fix d):
     /// the same folder of the data folder, offered on the Drives page.
     pub(super) kept: std::path::PathBuf,
+    /// The copy's own new folder while it is not made (`Maker::to_make`): a folder that is there
+    /// all the same is someone else's, and no list goes into it (review R1).
+    pub(super) to_make: Option<&'a std::cell::RefCell<Option<Vec<u8>>>>,
     /// The copy, for its second names (file 15 D and E).
     pub(super) copy: i64,
     /// Whether second names were asked for: then skipped.csv holds only what was left out,
     /// with the reason, and linked.csv lists the second names made.
     pub(super) names: bool,
+    /// Whether it is a copy from a share, for the words.
+    pub(super) share: bool,
     /// Folders of a share passed by or never looked at, and folders or names that could not be
     /// read, with the reason (safety round 1, MUST 2; round 2, MUST 3). A folder ends in "/".
     pub(super) left: std::cell::RefCell<Vec<(Vec<u8>, String)>>,
+    /// Files with long parts of zeros (`ended::Gaps`), all of them: named in the list of files not
+    /// copied, with these words, as they may not be whole.
+    pub(super) gaps: std::cell::RefCell<Vec<Vec<u8>>>,
+    /// What the person ticked and nothing was found of, each with the reason.
+    pub(super) ticks: std::cell::RefCell<Vec<(Vec<u8>, String)>>,
 }
 
 /// Where the lists of a copy into a picked folder are kept: `<data_dir>/drive-copies/<id>/`.
@@ -38,9 +48,19 @@ fn put(lists: &Lists, name: &str, text: &str) -> Result<()> {
         std::fs::write(dir.join(name), text)?;
         Ok(())
     };
+    // No folder was made, as nothing arrived: the lists are not a reason to make one.
+    let keep = || -> Result<()> {
+        in_data(&lists.kept)?;
+        lists.parts.conn.execute(
+            "UPDATE drive_copies SET lists_kept=1 WHERE id=?1",
+            [lists.parts.job],
+        )?;
+        Ok(())
+    };
     match &lists.data {
         Some(dir) => in_data(dir),
-        None => match lists.root.open_names(&split_all(lists.target)) {
+        None if lists.to_make.is_some_and(|t| t.borrow().is_some()) => keep(),
+        None => match lists.root.open_names(&split_all(&lists.target)) {
             Ok(target) => {
                 // Lists kept before a restart, when the folder was not made yet, no longer hold.
                 lists.parts.conn.execute(
@@ -49,15 +69,7 @@ fn put(lists: &Lists, name: &str, text: &str) -> Result<()> {
                 )?;
                 write_list(lists.parts, &target, name, text)
             }
-            // No folder was made, as nothing arrived: the lists are not a reason to make one.
-            Err(rustix::io::Errno::NOENT) => {
-                in_data(&lists.kept)?;
-                lists.parts.conn.execute(
-                    "UPDATE drive_copies SET lists_kept=1 WHERE id=?1",
-                    [lists.parts.job],
-                )?;
-                Ok(())
-            }
+            Err(rustix::io::Errno::NOENT) => keep(),
             Err(e) => Err(anyhow!("cannot open the folder of the copy: {e}")),
         },
     }
@@ -78,15 +90,38 @@ pub(super) fn archive_paths_for(conn: &Connection, who_key: &str) -> Result<Arch
 /// Why a folder or a name that could not be read is in the list of what was not copied.
 pub const UNREAD_WHY: &str = "could not be read; not copied";
 
+/// Said of a copied file whose original is not on the drive as it was copied.
+const CHANGED_SINCE: &str = "copied before TidyDrive was started again; the original changed since, or was not found there under its name";
+
+/// Why something the person ticked is in the list of what was not copied: nothing was found of it,
+/// which is all that is known.
+pub const TICK_NOTHING: &str =
+    "you ticked this, but nothing to copy was found there: it may be empty, or not there any more";
+/// The same, when a folder above it could not be read.
+pub const TICK_UNREAD: &str =
+    "you ticked this, but a folder it is in could not be read; not copied";
+
 pub(super) fn write_lists(conn: &Connection, lists: &Lists, own: i64, why: &HashMap<i64, String>) {
-    let mut copied = String::from("drive path,size,blake3,copied to\n");
+    // Files brought before a restart whose originals changed or went: in the list all the same,
+    // named by what the copy wrote down, with a column that says it.
+    let before = super::listed::brought_before(conn, lists.root, lists.copy).unwrap_or_default();
+    let mut copied = String::from(if before.is_empty() {
+        "drive path,size,blake3,copied to\n"
+    } else {
+        "drive path,size,blake3,copied to,note\n"
+    });
+    // The name on the drive, from where the file is below the copy's folder.
+    let below = |path: &[u8]| -> String {
+        let rel = path.strip_prefix(lists.target.as_slice()).unwrap_or(path);
+        lossy(rel.strip_prefix(b"/").unwrap_or(rel))
+    };
     let mut skipped = String::from(if lists.names {
         "drive path,size,blake3,already in the Archive at,why it was left out\n"
     } else {
         "drive path,size,blake3,already in the Archive at\n"
     });
     let mut linked = String::from("drive path,second name made,a second name of\n");
-    let links: HashMap<i64, (String, Vec<u8>, Option<Vec<u8>>, Option<String>)> = conn
+    let mut links: HashMap<i64, (String, Vec<u8>, Option<Vec<u8>>, Option<String>)> = conn
         .prepare("SELECT n,state,path,named,why FROM drive_copy_links WHERE copy=?1")
         .and_then(|mut stmt| {
             stmt.query_map([lists.copy], |r| {
@@ -143,14 +178,20 @@ pub(super) fn write_lists(conn: &Connection, lists: &Lists, own: i64, why: &Hash
             }
         };
         match state.as_str() {
-            "copied" => line(&mut copied),
-            "have" if lists.names => match links.get(&n) {
+            "copied" => {
+                line(&mut copied);
+                if !before.is_empty() {
+                    copied.pop();
+                    copied.push_str(",\n");
+                }
+            }
+            "have" if lists.names => match links.remove(&n) {
                 Some((s, made, Some(named), _)) if s == "linked" => {
                     linked.push_str(&format!(
                         "{},{},{}\n",
                         csv_field(&lossy(&rel)),
-                        csv_field(&said(made)),
-                        csv_field(&said(named))
+                        csv_field(&said(&made)),
+                        csv_field(&said(&named))
                     ));
                 }
                 other => {
@@ -173,7 +214,11 @@ pub(super) fn write_lists(conn: &Connection, lists: &Lists, own: i64, why: &Hash
                 let reason = if state == "reserved" {
                     "its name is kept for TidyDrive's own use"
                 } else if state == crate::drives::scan::ONLINE {
-                    crate::online::ONLINE
+                    if lists.share {
+                        crate::online::ONLINE_SHARE
+                    } else {
+                        crate::online::ONLINE
+                    }
                 } else if state == crate::drives::scan::UNREAD && !why.contains_key(&n) {
                     UNREAD_WHY
                 } else {
@@ -189,12 +234,55 @@ pub(super) fn write_lists(conn: &Connection, lists: &Lists, own: i64, why: &Hash
             }
         }
     }
-    for (folder, reason) in lists.left.borrow().iter() {
+    let said = |p: &[u8]| {
+        if lists.paths.shows(p) {
+            lossy(p)
+        } else {
+            "in the Archive".to_string()
+        }
+    };
+    for b in &before {
+        copied.push_str(&format!(
+            "{},{},{},{},{}\n",
+            csv_field(&below(&b.path)),
+            b.size,
+            hex::encode(&b.hash),
+            csv_field(&said(&b.path)),
+            csv_field(CHANGED_SINCE)
+        ));
+    }
+    // Second names made before a restart for files that are not in the list as that any more.
+    let mut others: Vec<_> = links.into_iter().collect();
+    others.sort_by_key(|(n, _)| *n);
+    for (_, (state, made, named, _)) in others {
+        if let ("linked", Some(named)) = (state.as_str(), named) {
+            linked.push_str(&format!(
+                "{},{},{}\n",
+                csv_field(&below(&made)),
+                csv_field(&said(&made)),
+                csv_field(&said(&named))
+            ));
+        }
+    }
+    for (folder, reason) in lists
+        .left
+        .borrow()
+        .iter()
+        .chain(lists.ticks.borrow().iter())
+    {
         any_failed = true;
         failed.push_str(&format!(
             "{},{}\n",
             csv_field(&lossy(folder)),
             csv_field(reason)
+        ));
+    }
+    for rel in lists.gaps.borrow().iter() {
+        any_failed = true;
+        failed.push_str(&format!(
+            "{},{}\n",
+            csv_field(&lossy(rel)),
+            csv_field(crate::online::GAPS_SHARE)
         ));
     }
     let _ = put(lists, "copied.csv", &copied);

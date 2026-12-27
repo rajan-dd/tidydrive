@@ -5,13 +5,17 @@
 //! stopped. What a step wrote of its own goes on from the journal at its step.
 
 use super::job::STOPPED;
+use super::new_number::same_numbers;
 use super::{BUSY, State};
 use crate::places::Place;
 use crate::safe::Engine;
+use crate::safe::disk::{Folder, Kind, Stat};
 use crate::safe::transfer::Part;
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
+use rustix::io::Errno;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 /// The journal line written before a part-file gets anything: where it is and which file it is.
 pub fn making(place: &Place, dir: &[u8], part: &Part) -> Value {
@@ -27,13 +31,13 @@ pub fn made(part: &Part) -> Value {
 }
 
 /// A part-file named in a `making` line with no `made` or `dropped` line after it.
-struct Open {
+pub(in crate::safe) struct Open {
     place: String,
-    dir: Vec<u8>,
-    part: Part,
+    pub(in crate::safe) dir: Vec<u8>,
+    pub(in crate::safe) part: Part,
 }
 
-fn open_parts(lines: &[Value]) -> Vec<Open> {
+pub(in crate::safe) fn open_parts(lines: &[Value]) -> Vec<Open> {
     let mut out: Vec<Open> = Vec::new();
     for line in lines {
         if let Some(m) = line.get("making") {
@@ -66,6 +70,22 @@ fn open_parts(lines: &[Value]) -> Vec<Open> {
     out
 }
 
+/// Whether no part-file of these journal lines is still open.
+pub(super) fn nothing_open(lines: &[Value]) -> bool {
+    open_parts(lines).is_empty()
+}
+
+/// An upload that is over and has no open part-file: no start reads its journal again
+/// (`recover_files`). Kept in its row's `result`.
+pub(super) fn upload_settled(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE file_jobs SET result=json_set(CASE WHEN json_valid(result) THEN result ELSE '{}' END,'$.settled',1)
+          WHERE id=?1",
+        [id],
+    )?;
+    Ok(())
+}
+
 impl Engine {
     /// Cleans up after file jobs that were busy when the program stopped. Returns notes for the
     /// log. A part-file on a place that cannot be opened now (a drive away) stays named in the
@@ -73,6 +93,8 @@ impl Engine {
     pub fn recover_files(&self, conn: &Connection) -> Result<Vec<String>> {
         self.ids_stay_new(conn)?;
         crate::safe::recover::forget_waits(conn, true)?;
+        self.pay_owed(conn)?;
+        self.pay_owed_actions(conn)?;
         let mut notes = self.recover_instant(conn)?;
         notes.extend(self.recover_undo_merge(conn)?);
         let ids: Vec<i64> = conn
@@ -85,15 +107,22 @@ impl Engine {
         // while a file was still coming leaves that file's part-file to its writer, and a stop
         // of the program before the writer took it away leaves it open in the journal. Nothing
         // writes at this start, so every open part of an upload goes, by name, device and inode.
+        // Not those that ended with nothing open (`upload_settled`): their journals are not read.
         let busy: Vec<(i64, String, String)> = conn
             .prepare(&format!(
-                "SELECT id,state,action FROM file_jobs WHERE state IN {BUSY} OR action=?1 ORDER BY id"
+                "SELECT id,state,action FROM file_jobs WHERE state IN {BUSY}
+                    OR (action=?1 AND state<>'planned' AND coalesce(CASE WHEN json_valid(result)
+                        THEN json_extract(result,'$.settled') END,0)=0) ORDER BY id"
             ))?
             .query_map([super::Action::Upload.word()], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?
             .collect::<Result<_, _>>()?;
+        let waiting = self.ends_waiting();
         for (id, state, action) in busy {
+            if waiting.contains(&id) || self.runs_now(id) {
+                continue;
+            }
             let done = self.recover_job(conn, id, &state, &action, &mut notes);
             self.job_waits(conn, id, done, &mut notes)?;
         }
@@ -177,6 +206,35 @@ impl Engine {
         {
             return Err(BatchWaits(batch.to_string()).into());
         }
+        // Its last line was written before the stop of the program: it ended as that says.
+        if state == State::Stopping.word()
+            && let Some(job) = super::load(conn, id)?
+            && let Some(e) = self.ended_in_history(conn, &job)?
+        {
+            self.finish_files_job_pub(conn, &job, e.state, &e.message)?;
+            return Ok(());
+        }
+        // A move between a drive and the Archive asked to stop ends as a stop of it does
+        // while the program runs: what was copied, and what went, is in History.
+        if state == State::Stopping.word()
+            && let Some(job) = super::load(conn, id)?
+            && super::move_across::is_across(&job)
+        {
+            // A drive that is away: the lines of the journal say what went.
+            if let Err(e) = self.note_binned_before_kill(conn, &job) {
+                notes.push(format!(
+                    "file job {id}: the drive was not asked what went: {e:#}"
+                ));
+            }
+            self.finish_files_job_pub(conn, &job, State::Stopped, STOPPED)?;
+            return Ok(());
+        }
+        if action == super::Action::Upload.word()
+            && State::parse(state).is_some_and(State::ended)
+            && nothing_open(&journal.lines(id))
+        {
+            upload_settled(conn, id)?;
+        }
         // A copy asked to stop gets its one History line of what was copied, then stops.
         if state == State::Stopping.word()
             && action == super::Action::Copy.word()
@@ -218,12 +276,14 @@ impl Engine {
             )?;
             return Ok(());
         }
-        // A move between a drive and the Archive asked to stop: the same.
+        // A move inside one drive asked to stop ends as a stop of it does while the program
+        // runs.
         if state == State::Stopping.word()
             && let Some(job) = super::load(conn, id)?
-            && super::move_across::is_across(&job)
+            && super::drive_move::is_on_one_drive(&job)
         {
-            return self.finish_files_job_pub(conn, &job, State::Stopped, STOPPED);
+            self.finish_files_job_pub(conn, &job, State::Stopped, STOPPED)?;
+            return Ok(());
         }
         // A delete on a drive asked to stop ends as a stop of it does while the program
         // runs: what went is said and in History, its line written once (T8 part 6; before,
@@ -418,37 +478,99 @@ impl Engine {
     }
 
     pub fn recover_instant(&self, conn: &Connection) -> Result<Vec<String>> {
-        let rows: Vec<(i64, String, String, i64)> = conn
+        self.recover_instants(conn, None)
+    }
+
+    /// The ends of instant actions that wait (`ends_wait`): tried again by the worker's idle look
+    /// and written from the journal, as at a start. Until then the row is `running`, so nothing
+    /// else touches these things. The rest of the time nothing is opened.
+    pub fn finish_ends(&self, open: impl FnOnce() -> Result<Connection>) -> Result<()> {
+        let waiting = self.ends_waiting();
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        // Under the lock no action is in the middle of its work: these are over on the disk.
+        let Some(_lock) = self.try_lock()? else {
+            return Ok(());
+        };
+        let _holding = self.holding("the end of a change");
+        let conn = open()?;
+        let notes = self.recover_instants(&conn, Some(&waiting))?;
+        // Said once, not at every look.
+        if self.ends_waiting() != waiting {
+            for note in notes {
+                tracing::warn!(note = %note, "the end of an action");
+            }
+            self.changed_now();
+        }
+        Ok(())
+    }
+
+    fn recover_instants(
+        &self,
+        conn: &Connection,
+        only: Option<&BTreeSet<i64>>,
+    ) -> Result<Vec<String>> {
+        let rows: Vec<CutRow> = conn
             .prepare(
-                "SELECT id,who,body,coalesce(started,created) FROM file_jobs WHERE state='running' ORDER BY id",
+                "SELECT id,who,body,coalesce(started,created) FROM file_jobs
+                  WHERE state IN ('running','stopping') ORDER BY id",
             )?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .query_map([], |r| {
+                Ok(CutRow {
+                    id: r.get(0)?,
+                    who: r.get(1)?,
+                    body: r.get(2)?,
+                    started: r.get(3)?,
+                })
+            })?
             .collect::<Result<_, _>>()?;
+        let why = match only {
+            None => "the program stopped",
+            Some(_) => "its end could not be written down at once",
+        };
         let mut notes = Vec::new();
         let mut history: Option<Vec<crate::safe::history::Line>> = None;
         for row in rows {
-            let id = row.0;
-            let done = self.recover_instant_one(conn, row, &mut history, &mut notes);
-            self.job_waits(conn, id, done, &mut notes)?;
+            // At a late start (`begin_late`): not one that began since and runs.
+            if only.is_some_and(|ids| !ids.contains(&row.id))
+                || (only.is_none() && self.runs_now(row.id))
+            {
+                continue;
+            }
+            let Ok(plan) = serde_json::from_str::<super::plan::Plan>(&row.body) else {
+                continue;
+            };
+            if !plan.instant {
+                continue;
+            }
+            // One whose end cannot be written now keeps neither the program from starting nor
+            // the others from ending: its row stays `running`, and it is tried again.
+            match self.end_cut(conn, &row, &plan, why, &mut history, &mut notes) {
+                Ok(true) => self.end_came(row.id),
+                Ok(false) => self.end_waits(row.id),
+                Err(e) => {
+                    notes.push(format!("file action {}: its end waits: {e:#}", row.id));
+                    self.end_waits(row.id);
+                }
+            }
         }
         Ok(notes)
     }
 
-    fn recover_instant_one(
+    /// The end of one instant action cut part-way. False when its records could not follow yet.
+    fn end_cut(
         &self,
         conn: &Connection,
-        (id, who, body, started): (i64, String, String, i64),
+        row: &CutRow,
+        plan: &super::plan::Plan,
+        why: &str,
         history: &mut Option<Vec<crate::safe::history::Line>>,
         notes: &mut Vec<String>,
-    ) -> Result<()> {
-        let Ok(plan) = serde_json::from_str::<super::plan::Plan>(&body) else {
-            return Ok(());
-        };
-        if !plan.instant {
-            return Ok(());
-        }
-        let who_name = serde_json::from_str::<crate::safe::copy::WhoSaved>(&who)
-            .map(|w| w.name)
+    ) -> Result<bool> {
+        let (id, started) = (row.id, row.started);
+        let who_name = serde_json::from_str::<crate::safe::copy::WhoSaved>(&row.who)
+            .map(|w| w.name_now(conn))
             .unwrap_or_else(|_| self.owner().to_string());
         // Its journal, without lines older than this action (another action's of the same
         // number, before the index was made again).
@@ -483,7 +605,7 @@ impl Engine {
             conn.execute(
                 "UPDATE file_jobs SET state=?4, finished=?2, seq=coalesce(seq,?3),
                    message=CASE WHEN ?4='failed' THEN ?5 ELSE message END
-                  WHERE id=?1 AND state='running'",
+                  WHERE id=?1 AND state IN ('running','stopping')",
                 params![
                     id,
                     self.now(),
@@ -492,9 +614,10 @@ impl Engine {
                     written.map(|l| l.text.clone()).unwrap_or_default()
                 ],
             )?;
-            return Ok(());
+            super::instant::set_followed(conn, id, None)?;
+            return Ok(true);
         }
-        let root = self.root()?;
+        let spot = self.spot(&Place::Archive)?;
         // An action on a drive (T8): its steps are `doing_at` / `did_at`, its paths the
         // drive's. Nothing of the Archive follows them; a step begun and not written as
         // done is not looked for (the drive may be away), so it is not counted.
@@ -517,54 +640,101 @@ impl Engine {
                 doing = None;
             }
         }
+        // The path of a step begun of which nobody can say whether it was made.
+        let mut unknown = None;
         if drive.is_none()
             && let Some(step) = &doing
-            && let Some(d) = made_meanwhile(&root, step)
         {
-            done.push(d);
+            match made_meanwhile(&spot.root, spot.dev, step) {
+                Meanwhile::Made(d) => done.push(d),
+                Meanwhile::NotMade => {}
+                Meanwhile::Unknown(at) => unknown = Some(at),
+            }
         }
         if done.is_empty() {
             // On a drive a step begun may have been done: the words do not say it was not.
             let words = if drive.is_some() && doing.is_some() {
-                "The program stopped in the middle of a change on the drive. Look at the drive to see whether it was made."
+                "The program stopped in the middle of a change on the drive. Look at the drive to see whether it was made.".to_string()
+            } else if let Some(at) = &unknown {
+                format!(
+                    "The program stopped in the middle of this change, and it cannot be shown whether it was made. Look at {} to see.",
+                    super::refs::said(at)
+                )
             } else {
-                "The program stopped before anything was changed."
+                "The program stopped before anything was changed.".to_string()
             };
             conn.execute(
                 "UPDATE file_jobs SET state='failed', finished=?2, message=?3
-                  WHERE id=?1 AND state='running'",
+                  WHERE id=?1 AND state IN ('running','stopping')",
                 params![id, self.now(), words],
             )?;
-            return Ok(());
+            return Ok(true);
         }
         // The records kept by path follow each rename and move that was done, as the run
         // would have done next (design review 3a round 2, R2-1): the index row keeps its id,
-        // marks, labels and Safe Bin records name the new place. Safe to repeat for a step
-        // whose records had followed already: nothing is kept at the old path any more.
-        for d in &done {
+        // marks, labels and Safe Bin records name the new place. Each step exactly once: in a
+        // chain (1 to 2, 2 to 3) the old path of one step is the new one of another, so a
+        // step repeated would take the wrong thing's records along. The index says how many
+        // had followed, in the same transaction as the records. (Its line beside the Safe
+        // Bin can be written twice, for the step the stop was in; the second one finds
+        // nothing at the old path, as no step came after it.)
+        let ours = lines
+            .iter()
+            .any(|l| l.get(super::instant::COUNTED).is_some());
+        let had = match super::instant::followed(conn, id)? {
+            // An action of a program before this one, which did not count: every step but
+            // its last had followed before the next one began.
+            0 if !ours => done.len() - 1,
+            n => n,
+        };
+        for (n, d) in done.iter().enumerate() {
             let Some(from) = &d.from else { continue };
             if let Some(place) = &drive {
-                if let Err(e) = self.follows_in(conn, place, from, &d.to, None, None) {
+                if let Err(e) = self.follows_in(conn, place, from, &d.to, None, None, None) {
                     notes.push(format!("file action {id}: {e:#}"));
                 }
                 continue;
             }
+            if n < had {
+                continue;
+            }
             // Nothing says a file was not changed around the stop, so its row keeps no
             // fingerprint (ruling CK, A2); the next scan reads it.
-            if let Err(e) = self.follows(conn, from, &d.to, None, None) {
+            let step = super::instant::StepOf { id, n };
+            if let Err(e) = self.follows(conn, from, &d.to, None, None, Some(step)) {
                 notes.push(format!(
                     "file action {id}: the records of a rename could not follow: {e:#}"
                 ));
+                // The index was not edited: the steps after it would take the wrong things
+                // along. The next look or start goes on here.
+                if super::instant::followed(conn, id)? <= n {
+                    return Ok(false);
+                }
             }
         }
-        let (text, said) = super::lines::part_way(&plan, &who_name, &done, "the program stopped");
-        self.end_instant(conn, id, &plan, &who_name, &text, &said, &done, false)?;
+        let mut why = why.to_string();
+        if let Some(at) = &unknown {
+            why.push_str(&format!(
+                ", and it cannot be shown whether the last step was made (look at {})",
+                super::refs::said(at)
+            ));
+        }
+        let (text, said) = super::lines::part_way(plan, &who_name, &done, &why);
+        self.end_instant(conn, id, plan, &who_name, &text, &said, &done, false)?;
         notes.push(format!(
             "file action {id}: {} things done before the stop are in History",
             done.len()
         ));
-        Ok(())
+        Ok(true)
     }
+}
+
+/// The row of an instant action that was cut part-way.
+struct CutRow {
+    id: i64,
+    who: String,
+    body: String,
+    started: i64,
 }
 
 /// The batch of a job was not gone through since the program started.
@@ -600,43 +770,75 @@ fn done_of(v: &Value) -> Option<super::instant::Done> {
             ino: num("ino")?,
             ..Default::default()
         },
+        mount: text("mount").map(str::to_string),
     })
 }
 
-/// A step the program was in when it stopped, when the disk shows it was made: a rename or a
-/// move whose very thing (device, inode) is at its new place, or a new folder or empty file at
-/// its name that holds nothing (taken as made by the step; its Undo only puts it in the Safe
-/// Bin, and only while it is still empty).
-fn made_meanwhile(root: &crate::safe::disk::Folder, step: &Value) -> Option<super::instant::Done> {
-    use crate::safe::disk::Kind;
-    let to = hex::decode(step.get("to")?.as_str()?).ok()?;
-    let (above, name) = crate::safe::verify::split(&to);
-    let dir = root.open_names(&above).ok()?;
-    let st = dir.stat(&name).ok()?;
-    match step.get("dev").and_then(Value::as_i64) {
-        Some(dev) => {
-            let ino = step.get("ino").and_then(Value::as_i64)?;
-            ((st.dev, st.ino) == (dev, ino)).then(|| super::instant::Done {
-                from: step
-                    .get("from")
-                    .and_then(Value::as_str)
-                    .and_then(|h| hex::decode(h).ok()),
-                to,
-                stat: st,
-            })
-        }
-        None => {
+/// What the disk shows of a step the program was in when it stopped.
+enum Meanwhile {
+    Made(super::instant::Done),
+    NotMade,
+    /// Neither can be shown; the path to look at.
+    Unknown(Vec<u8>),
+}
+
+/// Whether the step was made: a rename or a move whose very thing is at its new place, or a new
+/// folder or empty file at its name that holds nothing (taken as made by the step; its Undo only
+/// puts it in the Safe Bin, and only while it is still empty). The thing is known by its device
+/// and inode; under another device number since a restart (`root_dev`), by the inode and a
+/// file's size and time too. When it is at neither place, nobody can say.
+fn made_meanwhile(root: &Folder, root_dev: i64, step: &Value) -> Meanwhile {
+    let path = |k: &str| {
+        let hexed = step.get(k).and_then(Value::as_str)?;
+        hex::decode(hexed).ok()
+    };
+    let num = |k: &str| step.get(k).and_then(Value::as_i64);
+    let Some(to) = path("to") else {
+        return Meanwhile::NotMade;
+    };
+    let at = |p: &[u8]| crate::safe::verify::find(root, p).map(|f| f.stat);
+    let (Some(dev), Some(ino)) = (num("dev"), num("ino")) else {
+        let (above, name) = crate::safe::verify::split(&to);
+        let seen = root.open_names(&above).and_then(|dir| {
+            let st = dir.stat(&name)?;
             let empty = match st.kind {
-                Kind::Folder => dir.open(&name).ok()?.names().ok()?.is_empty(),
+                Kind::Folder => dir.open(&name)?.names()?.is_empty(),
                 Kind::File => st.size == 0,
                 _ => false,
             };
-            empty.then_some(super::instant::Done {
+            Ok((st, empty))
+        });
+        return match seen {
+            Ok((stat, true)) => Meanwhile::Made(super::instant::Done {
                 from: None,
                 to,
-                stat: st,
-            })
-        }
+                stat,
+                mount: None,
+            }),
+            Err(Errno::NOENT) => Meanwhile::NotMade,
+            _ => Meanwhile::Unknown(to),
+        };
+    };
+    let is_it = |st: &Stat| {
+        same_numbers(dev, ino, st, root_dev)
+            && (dev == st.dev
+                || st.kind == Kind::Folder
+                || (Some(st.size), Some(st.mtime_ns)) == (num("size"), num("mtime")))
+    };
+    if let Ok(stat) = at(&to)
+        && is_it(&stat)
+    {
+        let from = path("from");
+        return Meanwhile::Made(super::instant::Done {
+            from,
+            to,
+            stat,
+            mount: None,
+        });
+    }
+    match path("from").map(|from| at(&from)) {
+        Some(Ok(st)) if is_it(&st) => Meanwhile::NotMade,
+        _ => Meanwhile::Unknown(to),
     }
 }
 

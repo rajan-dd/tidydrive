@@ -2,15 +2,18 @@
 
 use super::*;
 
+/// The one answer for a change anywhere but in the person's own folders.
+pub const ONLY_YOURS: &str = "Only your own folders can be changed.";
+
 /// Whether this person may do `need` with the Archive thing at `path` (03 section 10).
 fn archive_access(cx: &Ctx, path: &[u8], folder: bool, need: Need) -> Result<()> {
     let seen = cx.seen;
-    if seen.hidden_for_me(path) {
-        return Err(not_allowed("That folder is kept for the owner."));
-    }
+    // A hidden folder is one of the folders that are not the person's: the one answer below,
+    // which tells of none (T10).
     let ok = match need {
         // A folder may be listed when it is inside what the person sees or on the way to it;
         // a file may be shown only inside.
+        Need::See if seen.hidden_for_me(path) => false,
         Need::See if folder => seen.may_see(path),
         Need::See => seen.inside(path),
         Need::Change => seen.may_change(path),
@@ -19,7 +22,7 @@ fn archive_access(cx: &Ctx, path: &[u8], folder: bool, need: Need) -> Result<()>
     if ok {
         Ok(())
     } else if need != Need::See {
-        Err(not_allowed("Only your own folders can be changed."))
+        Err(not_allowed(ONLY_YOURS))
     } else {
         Err(not_allowed("That is outside your folders."))
     }
@@ -59,6 +62,15 @@ fn open_one(dir: &fsread::Folder, name: &[u8], dev: i64, parts: bool) -> Result<
     }
 }
 
+/// Every chosen folder is held open while it is asked about, and the system gives us only so many.
+pub const TOO_MANY_OPEN: &str =
+    "That is more folders than TidyDrive can hold open at once. Choose fewer at a time.";
+
+fn out_of_files(code: i32) -> bool {
+    code == rustix::io::Errno::MFILE.raw_os_error()
+        || code == rustix::io::Errno::NFILE.raw_os_error()
+}
+
 /// A read that did not work, in words.
 pub(super) fn read_refusal(e: ReadError) -> anyhow::Error {
     match e {
@@ -67,6 +79,7 @@ pub(super) fn read_refusal(e: ReadError) -> anyhow::Error {
         ReadError::Other(code) if crate::online::words_of(code).is_some() => {
             refused(crate::online::words_of(code).unwrap_or_default())
         }
+        ReadError::Other(code) if out_of_files(code) => refused(TOO_MANY_OPEN),
         // A device that stopped answering: a drive pulled out, most of the time.
         ReadError::Other(code)
             if code == rustix::io::Errno::IO.raw_os_error()
@@ -166,8 +179,10 @@ pub fn resolve(cx: &Ctx, r: &Ref, need: Need) -> Result<Open> {
 pub const NO_DRIVE_BIN: &str = "TidyDrive has made no Safe Bin on this drive.";
 
 fn archive_top(config: &Config) -> Result<(fsread::Folder, i64, bool)> {
-    let top = fsread::Folder::open_path(&config.root.path)
-        .map_err(|_| refused("The Archive cannot be opened now."))?;
+    let top = fsread::Folder::open_path(&config.root.path).map_err(|e| match e {
+        ReadError::Other(code) if out_of_files(code) => refused(TOO_MANY_OPEN),
+        _ => refused("The Archive cannot be opened now."),
+    })?;
     let dev = dev_of(&top)?;
     let writable = !top.is_read_only().map_err(read_refusal)?;
     Ok((top, dev, writable))
@@ -214,6 +229,10 @@ fn resolve_id(cx: &Ctx, file: bool, id: i64, need: Need) -> Result<Open> {
         (paths.names(cx.conn, dir)?, None)
     };
     let path = names.join(&b'/');
+    // The number of a thing they may not see answers as one that is not there.
+    if cx.seen.hidden_for_me(&path) || !(cx.seen.inside(&path) || !file && cx.seen.may_see(&path)) {
+        return Err(refused(NOT_HERE));
+    }
     archive_access(cx, &path, !file, need)?;
     let (top, dev, writable) = archive_top(cx.config)?;
     let thing = walk(top, &names, false)?;
@@ -244,12 +263,13 @@ pub struct Part {
 
 /// Finds the part with this key in the helper's list (at most a second old, `drives::fresh_list`).
 /// It must be mounted, and its folder must be one name inside the place for drives.
-pub fn find_part(conn: &Connection, config: &Config, key: &str) -> Result<Part> {
-    let info = drives::listed_part(conn, config, key)?;
+pub fn find_part(cx: &Ctx, key: &str) -> Result<Part> {
+    let config = cx.config;
+    let info = drives::listed_part(cx.conn, config, key)?;
     let state = info["state"].as_str().unwrap_or("").to_string();
     if state != "mounted-ro" && state != "mounted-rw" {
         let message = info["message"].as_str().unwrap_or("").trim();
-        return Err(refused(if message.is_empty() {
+        return Err(refused(if message.is_empty() || !cx.seen.is_owner() {
             "That drive is not open."
         } else {
             message
@@ -273,7 +293,7 @@ pub fn open_drive_top(config: &Config, part: &Part) -> Result<(fsread::Folder, i
 }
 
 fn resolve_drive(cx: &Ctx, key: &str, names: &[Vec<u8>], need: Need) -> Result<Open> {
-    let part = find_part(cx.conn, cx.config, key)?;
+    let part = find_part(cx, key)?;
     if need != Need::See {
         if part.state != "mounted-rw" {
             return Err(refused(
@@ -355,12 +375,13 @@ pub(crate) fn share_words(name: &str, e: anyhow::Error) -> anyhow::Error {
     if let Some(r) = e.downcast_ref::<ReadError>() {
         return crate::shares::read_refusal(name, *r);
     }
-    if e.downcast_ref::<Refusal>()
-        .is_some_and(|r| r.text == UNREADABLE)
-    {
-        return refused(&crate::shares::stopped_words(name));
+    match e.downcast_ref::<Refusal>().map(|r| r.text.as_str()) {
+        Some(UNREADABLE) => refused(&crate::shares::stopped_words(name)),
+        // A file whose content is not there: the words for a share.
+        Some(crate::online::ONLINE_WORDS) => refused(crate::online::ONLINE_SHARE_WORDS),
+        Some(crate::online::UNSURE_WORDS) => refused(crate::online::UNSURE_SHARE_WORDS),
+        _ => e,
     }
-    e
 }
 
 /// An item in the Archive's Safe Bin, by batch and number, as the Safe Bin page lists it.

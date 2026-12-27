@@ -15,7 +15,8 @@
 //! a name whose file keeps another name outside this delete and outside the Safe Bin is a second
 //! name, an ordinary item that frees no space; a file whose every name goes is one file.
 //!
-//! The owner's only in this version. Every check of an action holds: the person may change it
+//! The owner's anywhere; family's in their own folders since T10, and never of an only copy
+//! (`family_delete.rs`). Every check of an action holds: the person may change it
 //! (`places::resolve`), the overlap rule, rulings S and T (`guard::Rules::bin`), protect and
 //! leave-alone marks also of anything inside a folder, a file open for writing, the Archive
 //! writable. The 24-hour rule does not hold (the person points at these very things, and can
@@ -143,6 +144,19 @@ impl Engine {
         ))
     }
 
+    /// The view of the person an action or a job is for, as they are now (T10): the owner's, or a
+    /// family member's own folders of this moment. Someone made a viewer, gone, or left without
+    /// folders since a Plan was made or a job began gets no more than they may do today.
+    pub(crate) fn seen_for(&self, conn: &Connection, who: &Who) -> Result<(Seen, i64)> {
+        let root_id = crate::scan::root_id(conn, &self.config)?;
+        let seen = match who {
+            Who::Family { .. } => Seen::of_key(conn, &who.key())?
+                .ok_or_else(|| Refusal::not_allowed(super::job::GONE))?,
+            Who::Owner | Who::System => Seen::of(conn, Who::Owner, Access::Owner)?,
+        };
+        Ok((seen, root_id))
+    }
+
     /// The Plan of a delete (`Ask::Things`), made and checked, not kept.
     pub(crate) fn things_body(
         &self,
@@ -151,11 +165,25 @@ impl Engine {
         wires: &[RefWire],
         retention_days: i64,
     ) -> Result<PlanBody> {
-        self.things_body_for(conn, who, wires, retention_days, None)
+        self.things_body_for(conn, who, wires, retention_days, None, false)
+    }
+
+    /// As `things_body`, of what the person made themselves (the Undo of a new folder or file, a
+    /// copy or an upload, already checked to be as it was made): a family member may take it back
+    /// also when it is an only copy (T10).
+    pub(crate) fn things_body_made(
+        &self,
+        conn: &Connection,
+        who: &Who,
+        wires: &[RefWire],
+        retention_days: i64,
+    ) -> Result<PlanBody> {
+        self.things_body_for(conn, who, wires, retention_days, None, true)
     }
 
     /// As `things_body`; `except`: a job whose own hold on these things does not count (the
-    /// bin step of a move between a drive and the Archive runs this Plan inside its job).
+    /// bin step of a move between a drive and the Archive runs this Plan inside its job); `made`:
+    /// `things_body_made`.
     pub(crate) fn things_body_for(
         &self,
         conn: &Connection,
@@ -163,16 +191,14 @@ impl Engine {
         wires: &[RefWire],
         retention_days: i64,
         except: Option<i64>,
+        made: bool,
     ) -> Result<PlanBody> {
-        if !who.is_owner() {
-            return Err(self.owner_only());
-        }
         if !manifest::CHOICES.contains(&retention_days) {
             return Err(refused(
                 "Keep in the Safe Bin for 30, 90, 180 or 365 days, or until you delete it.",
             ));
         }
-        let (seen, root_id) = self.owner_seen(conn)?;
+        let (seen, root_id) = self.seen_for(conn, who)?;
         let cx = Ctx {
             conn,
             config: &self.config,
@@ -194,7 +220,7 @@ impl Engine {
         // F6: every file with more than one name at or below what is chosen, on the disk.
         let root = self.root()?;
         let in_bin = mirror::in_bin_paths(conn, &self.config.root.path)?;
-        let names = super::names::names_at_plan(conn, &root, &chosen, &in_bin)?;
+        let names = super::names::names_at_plan(conn, &root, &chosen, &in_bin, &seen)?;
         let by_inode: HashMap<(i64, i64), &super::names::NamesFact> =
             names.iter().map(|f| ((f.dev, f.ino), f)).collect();
         let fact_of = |dev: i64, ino: i64| by_inode.get(&(dev, ino)).copied();
@@ -312,7 +338,7 @@ impl Engine {
                                         == (f.size, f.mtime_ns, f.ino) =>
                             {
                                 self.as_extra(
-                                    conn, &mut paths, &row, p, &is_chosen, &in_bin, &away,
+                                    conn, &seen, &mut paths, &row, p, &is_chosen, &in_bin, &away,
                                 )?
                             }
                             // Not checked yet, changed since the scan, empty: an only copy.
@@ -359,7 +385,7 @@ impl Engine {
                 }
                 places::Thing::Folder(_) => {
                     let whole = match db::dir_at(conn, root_id, path)? {
-                        Some(dir) => match self.whole_copy(conn, who, dir, None) {
+                        Some(dir) => match self.whole_copy(conn, who, dir, None, false) {
                             Ok(w) => Some(w),
                             // Not a whole copy, in the words of the folder rules: an only copy.
                             Err(e) if e.downcast_ref::<Refusal>().is_some() => None,
@@ -453,6 +479,12 @@ impl Engine {
             held.push(super::held::look(
                 conn, root_id, &root, &path, &apart, &own,
             )?);
+        }
+        crate::safe::failpoint::slow("things_held");
+        // After what each folder holds was written down: a file that lands in between is met here,
+        // and one that lands later changes what is held, which refuses the run.
+        if !who.is_owner() && !made {
+            self.never_an_only_copy(&root, &extras, &only_files, &only_folders, &names)?;
         }
         // The Plan a job makes for what it moved to another disk is seen by nobody: the job looks
         // through each folder itself for what it did not copy (`across_archive_bin`).
@@ -619,7 +651,7 @@ impl Engine {
                     self.thing_writable(open)?;
                     let chosen = std::slice::from_ref(&open.path);
                     self.things_rules(conn, &cx, chosen, None)?;
-                    super::names::names_at_plan(conn, &root, chosen, &in_bin)?;
+                    super::names::names_at_plan(conn, &root, chosen, &in_bin, &seen)?;
                     self.thing_open(conn, &cx, &shield, &away, done, open)
                 };
                 match one() {
@@ -723,7 +755,7 @@ impl Engine {
     }
 
     /// At the run of a delete, under the lock (run.rs), and at the press of a delete that runs
-    /// as a job: the owner's, and `things_rules` again. `except`: the delete's own job.
+    /// as a job: the person's rights as they are now, and `things_rules` again. `except`: the delete's own job.
     pub(crate) fn things_again(
         &self,
         conn: &Connection,
@@ -731,10 +763,7 @@ impl Engine {
         body: &PlanBody,
         except: Option<i64>,
     ) -> Result<()> {
-        if !who.is_owner() {
-            return Err(self.owner_only());
-        }
-        let (seen, root_id) = self.owner_seen(conn)?;
+        let (seen, root_id) = self.seen_for(conn, who)?;
         let cx = Ctx {
             conn,
             config: &self.config,
@@ -751,9 +780,19 @@ impl Engine {
                 "This Plan does not say what was chosen. Make a new one.",
             ));
         }
+        // The person as they are now: each thing still theirs to change, each copy that stays still
+        // in their sight (T10).
+        if chosen.iter().any(|c| !seen.may_change(c)) {
+            return Err(Refusal::not_allowed(places::ONLY_YOURS).into());
+        }
+        let kept_in_sight = |g: &PlanGroup| g.keepers.iter().all(|k| seen.sees(&k.path_bytes()));
+        let names_in_sight = |c: &Vec<u8>| super::names::kept_in_sight(&body.names, c, &seen);
+        if !body.groups.iter().all(kept_in_sight) || !chosen.iter().all(names_in_sight) {
+            return Err(refused(CHANGED_SINCE));
+        }
         self.things_rules(conn, &cx, &chosen, except)?;
         // F6, under the lock: every file with more than one name is as the Plan found it.
-        super::names::names_as_planned(conn, &self.root()?, &chosen, &body.names)?;
+        super::names::names_as_planned(conn, &self.root()?, &chosen, &body.names, &seen)?;
         // Section Z (security 1): every chosen thing is the very thing of the Plan.
         let root = self.root()?;
         if body.facts.len() != chosen.len() {
@@ -818,16 +857,6 @@ impl Engine {
         Ok(())
     }
 
-    /// The owner's words for anyone else, the same at the Plan and at the run (design NIT 10).
-    fn owner_only(&self) -> anyhow::Error {
-        Refusal::not_allowed(format!(
-            "Only {} can move chosen files and folders to the Safe Bin in this version. {}",
-            self.owner(),
-            self.ask_owner()
-        ))
-        .into()
-    }
-
     /// A file of a finding whose other copies are not chosen: the finding, its content, and the
     /// copies that may stay, best first (the same rules as every clean-up: checked, the same
     /// content, not another name of this file, not in the Safe Bin, not on a removable drive).
@@ -835,6 +864,7 @@ impl Engine {
     fn as_extra(
         &self,
         conn: &Connection,
+        seen: &Seen,
         paths: &mut Paths,
         row: &Row,
         path: &[u8],
@@ -889,6 +919,8 @@ impl Engine {
             if other == path
                 || is_chosen(&other)
                 || in_bin.contains(&other)
+                // A copy out of the person's sight keeps nothing for them (T10).
+                || !seen.sees(&other)
                 || status != "ok"
                 || hash.as_deref() != Some(&key[..])
                 || (dev, ino) == (row.dev, row.ino)

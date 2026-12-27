@@ -711,6 +711,14 @@ impl Plan {
         let Some(keep) = keep.map(|k| members[k].dir_id) else {
             return Ok(false);
         };
+        if !self.holds_linked(conn, keep)? || !self.holds_linked(conn, dir)? {
+            return Ok(false);
+        }
+        share_a_file(conn, self.generation, keep, dir)
+    }
+
+    /// Whether a file at or below this folder has more than one name.
+    pub(super) fn holds_linked(&mut self, conn: &Connection, dir: i64) -> Result<bool> {
         if self.linked.is_none() {
             let dirs: Vec<i64> = conn
                 .prepare(
@@ -724,11 +732,11 @@ impl Plan {
             }
             self.linked = Some(linked);
         }
-        let linked = self.linked.as_ref().unwrap();
-        if !linked.contains(&keep) || !linked.contains(&dir) {
-            return Ok(false);
-        }
-        share_a_file(conn, self.generation, keep, dir)
+        Ok(self.linked.as_ref().is_some_and(|l| l.contains(&dir)))
+    }
+
+    pub(super) fn generation(&self) -> i64 {
+        self.generation
     }
 }
 

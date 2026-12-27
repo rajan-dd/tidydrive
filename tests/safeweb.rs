@@ -253,8 +253,12 @@ fn owner_and_family(normal: bool) {
         &json!({"batch": batch, "n": 0, "typed": "delete for good"}).to_string(),
     );
     assert_eq!(r.code, 403);
-    // In her own folder she may clean up and put back.
+    // In her own folder she may clean up and put back, once a copy she can see stays.
     let mine = pairs(&place, &owner, &server, "Kids/Asha/1.bin");
+    let ask = json!({"ask": {"kind": "members", "members": mine}}).to_string();
+    assert_eq!(server.post("/api/cleanup/plan", &asha, &ask).code, 403);
+    let shared = server.post("/api/people/shared", &owner, r#"{"folders": ["Home"]}"#);
+    assert_eq!(shared.code, 200);
     let plan = server.post(
         "/api/cleanup/plan",
         &asha,
@@ -387,7 +391,7 @@ fn family_cannot_take_main_away_from_a_folder_outside_theirs() {
         &json!({"dir": copy, "main": true}).to_string(),
     );
     let body = String::from_utf8_lossy(&r.body).into_owned();
-    assert_eq!(r.code, 403, "{body}");
+    assert_eq!(r.code, 409, "{body}");
     assert!(!body.contains("Owner"), "{body}");
     assert_eq!(
         mains(&server, &owner),
@@ -443,14 +447,16 @@ fn family_plans_and_safe_bin_name_no_kept_copy_outside_their_folders() {
         "the owner sees it all"
     );
     let asha = family_login(&server, "Asha", "asha's own password");
+    // Its only other copy is out of her sight: hers is not taken by her, and she is not told why.
     let plan = server.post("/api/cleanup/plan", &asha, &ask);
     let body = String::from_utf8_lossy(&plan.body).into_owned();
-    assert_eq!(plan.code, 200, "{body}");
+    assert_eq!(plan.code, 403, "{body}");
     assert!(!body.contains("Owner"), "{body}");
-    let plan = plan.json();
+    // The owner takes it.
+    let plan = server.post("/api/cleanup/plan", &owner, &ask).json();
     let run = server.post(
         "/api/cleanup/run",
-        &asha,
+        &owner,
         &json!({"plan": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
     );
     assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));
@@ -985,14 +991,14 @@ fn proof_lists(normal: bool) {
         &json!({"plan": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
     );
     assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));
-    // Asha bins her own copy.
+    // The owner bins Asha's copy (its kept one is out of her sight).
     let mine = pairs(&place, &owner, &server, "Kids/Asha/holiday.jpg");
     let ask = json!({"ask": {"kind": "members", "members": mine}}).to_string();
     let asha = family_login(&server, "Asha", "asha's own password");
-    let plan = server.post("/api/cleanup/plan", &asha, &ask).json();
+    let plan = server.post("/api/cleanup/plan", &owner, &ask).json();
     let run = server.post(
         "/api/cleanup/run",
-        &asha,
+        &owner,
         &json!({"plan": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
     );
     assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));
@@ -1197,19 +1203,19 @@ fn the_safety_line_counts_what_each_person_may_see() {
         &json!({"plan": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
     );
     assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));
-    // Asha bins her own copy: 1 file of 3,000 bytes.
+    // The owner bins Asha's copy (its kept one is out of her sight): 1 file of 3,000 bytes.
     let mine = pairs(&place, &owner, &server, "Kids/Asha/holiday.jpg");
     let asha = family_login(&server, "Asha", "asha's own password");
     let plan = server
         .post(
             "/api/cleanup/plan",
-            &asha,
+            &owner,
             &json!({"ask": {"kind": "members", "members": mine}}).to_string(),
         )
         .json();
     let run = server.post(
         "/api/cleanup/run",
-        &asha,
+        &owner,
         &json!({"plan": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
     );
     assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));
@@ -1405,19 +1411,19 @@ fn safe_bin_rows_add_up_to_the_line_and_only_own_rows_can_be_acted_on() {
         &json!({"plan": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
     );
     assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));
-    // Asha bins her own copy.
+    // The owner bins Asha's copy (its kept one is out of her sight).
     let mine = pairs(&place, &owner, &server, "Kids/Asha/holiday.jpg");
     let asha = family_login(&server, "Asha", "asha's own password");
     let plan = server
         .post(
             "/api/cleanup/plan",
-            &asha,
+            &owner,
             &json!({"ask": {"kind": "members", "members": mine}}).to_string(),
         )
         .json();
     let run = server.post(
         "/api/cleanup/run",
-        &asha,
+        &owner,
         &json!({"plan": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
     );
     assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));

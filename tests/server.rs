@@ -636,15 +636,31 @@ fn private_files_have_private_modes_and_doctor_reports() {
     let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&data), 0o700);
     assert_eq!(mode(&data.join("tidydrive.db")), 0o600);
+    // Changes are allowed and the root can be written: nothing is wrong (backlog 7).
     let out = run(&["doctor"], "");
     let text = String::from_utf8(out.stdout).unwrap();
-    assert!(!out.status.success());
-    assert_eq!(
-        text.matches("[PROBLEM]").count(),
-        1,
-        "only the writable root: {text}"
+    assert!(out.status.success(), "{text}");
+    assert!(!text.contains("[PROBLEM]"), "{text}");
+    assert!(
+        text.contains("can be written, as clean-ups need") && text.contains("a password is set"),
+        "{text}"
     );
-    assert!(text.contains("can be written") && text.contains("a password is set"));
+    // Run as root, or as the files' owner: the ownership line says which was looked at.
+    if rustix::process::geteuid().is_root() {
+        assert!(text.contains("ownership was not checked"), "{text}");
+    } else {
+        assert!(text.contains("can write in the root folder"), "{text}");
+    }
+    // The config says read-only, but the mount can be written: that is wrong.
+    let strict = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("require_read_only=false", "require_read_only=true");
+    std::fs::write(&path, strict).unwrap();
+    let out = run(&["doctor"], "");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(!out.status.success(), "{text}");
+    assert_eq!(text.matches("[PROBLEM]").count(), 1, "{text}");
+    assert!(text.contains("but require_read_only = true"), "{text}");
 }
 
 /// The self-check line of the restore point helper (drive safety update, ruling 5): a command

@@ -1,7 +1,7 @@
 // The widths of the three sections of the Folders screen. Run: npm run -s test
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DEFAULT_WIDTHS, GAP, MIN_LIST, MIN_PANEL, MIN_TREE, STEP, clampWidth, fit, keyWidths, readWidths, setWidth, widthsKey, writeWidths } from "../src/widths.ts";
+import { DEFAULT_WIDTHS, GAP, MIN_LIST, MIN_PANEL, MIN_TREE, STEP, clampWidth, fit, keyWidths, maxOf, readWidths, setWidth, widthNow, widthsKey, writeWidths } from "../src/widths.ts";
 
 const mem = () => { const m = new Map<string, string>(); return { m, getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => { m.set(k, v); } }; };
 
@@ -58,4 +58,14 @@ test("a storage that throws, or holds rubbish, gives the default", () => {
   s.m.set(widthsKey({ name: "Sam" }), '{"tree":"x","panel":-3}');
   assert.deepEqual(readWidths({ name: "Sam" }, s), DEFAULT_WIDTHS);
   assert.deepEqual(readWidths({ name: "Sam" }, null), DEFAULT_WIDTHS);
+});
+
+test("a held key steps from the width set last, not from the late measured one (hotfix-ui3 3)", () => {
+  assert.equal(widthNow({ tree: 400, panel: null }, "tree", 416), 400);
+  assert.equal(widthNow({ tree: null, panel: null }, "tree", 416), 416);
+});
+
+test("End makes a section the widest (hotfix-ui3 7)", () => {
+  const w = keyWidths(DEFAULT_WIDTHS, "tree", "End", 400, 1896, true, 500);
+  assert.equal(w?.tree, maxOf("tree", 1896, true, 500));
 });

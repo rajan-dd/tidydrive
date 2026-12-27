@@ -184,12 +184,18 @@ fn a_dropped_connection_neither_stops_nor_loses_the_run() {
         .unwrap();
     assert_eq!(state, "ran");
     // It ran as a delete job (T1b-1), which ended done.
-    let job: String = conn()
-        .query_row(
-            "SELECT state FROM file_jobs WHERE action='delete' AND json_extract(result,'$.plan')=?1",
-            [plan["id"].as_str().unwrap()],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(job, "done");
+    // Its row ends just after its History line is written.
+    let job = || -> String {
+        conn()
+            .query_row(
+                "SELECT state FROM file_jobs WHERE action='delete' AND json_extract(result,'$.plan')=?1",
+                [plan["id"].as_str().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    while job() == "running" && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(job(), "done");
 }

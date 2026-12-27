@@ -20,6 +20,12 @@ export function copyingFiles(files: number, label: string, target: string): stri
   return `Copying ${files.toLocaleString("en-US")} ${files === 1 ? "file" : "files"} from ${label} into ${into(target)}.`;
 }
 
+/** After the words of a copy that was started, when the folder named in the Plan was taken by
+ *  then (two drives of one name) and the server gave the copy the next free one. */
+export function otherFolderWords(otherFolder: boolean | undefined): string {
+  return otherFolder ? " The folder named in the Plan was taken by then, so this copy gets a new folder of its own." : "";
+}
+
 /** The Copy dialog's words when the person may copy into no Main folder (planning BD; the
  *  roll-up's offer and /api/copy/mains give one answer). */
 export function noMainWords(owner: string, isOwner: boolean): string {

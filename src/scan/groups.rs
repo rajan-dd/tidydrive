@@ -235,7 +235,7 @@ pub fn settle(
             }
         }
     }
-    let moved = changed_places(tx, &plan, &open)?;
+    let moved = changed_places(tx, &mut plan, &open)?;
     fill_moved(tx, root_id, &scope, &moved)?;
     if let Scope::Part(Some(most)) = scope {
         let files: i64 = tx.query_row(
@@ -247,7 +247,11 @@ pub fn settle(
             return Err(TooMuch.into());
         }
     }
-    add_folder_space(tx, generation, if all { None } else { Some(&folders) })?;
+    let most = match scope {
+        Scope::Part(most) => most,
+        _ => None,
+    };
+    add_folder_space(tx, &mut plan, (!all).then_some(&folders), most)?;
     tx.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS touched(id INTEGER PRIMARY KEY); DELETE FROM touched;",
     )?;
@@ -290,78 +294,110 @@ pub fn settle(
     db::set_setting(tx, "settled", &settle_stamp(tx, root)?)
 }
 
-/// What the folder findings settled, and which folders are open, compared with the last time.
-struct Moved {
-    /// Everything below these can have changed.
-    below: Vec<i64>,
-    /// Only what is directly in these.
-    inside: Vec<i64>,
+const OPEN: i64 = 8;
+/// The folder is a finding and not open: a finding whose copies are all in such folders only
+/// repeats them (`find_dup_dirs`).
+const REPEATS: i64 = 128;
+
+/// What a file finding goes by of the folders above a copy, from the bits of each of them, the
+/// top one last: the nearest folder that goes, and whether any stays or waits (`plan::Place`).
+fn seen_from_inside(states: impl DoubleEndedIterator<Item = i64>) -> i64 {
+    let mut seen = 0;
+    for state in states.rev() {
+        if state & 1 != 0 {
+            seen = (seen & !17) | (state & 17);
+        }
+        seen |= state & 6;
+    }
+    seen
 }
 
-const OPEN: i64 = 8;
-/// Kept for the next time only (`plan::find_by_file`): they change nothing by themselves.
-const KNOWN: i64 = super::plan::IN_HOMES | super::plan::NOT_IN_HOMES;
-
-fn changed_places(tx: &Connection, plan: &Plan, open: &HashSet<i64>) -> Result<Moved> {
+/// Writes down what the folder findings settled and gives the folders whose own files can say
+/// something else now than the last time. A change far above often changes nothing for a file:
+/// a big folder that is no whole copy any more has findings of its own in it, and most files go
+/// or stay as they did. So each folder is compared by what its files see, not by what changed
+/// above it: reading the folders is quick, and working out their files is not.
+fn changed_places(tx: &Connection, plan: &mut Plan, open: &HashSet<i64>) -> Result<Vec<i64>> {
     let mut now = plan.states();
     for id in open {
         *now.entry(*id).or_insert(0) |= OPEN;
     }
-    let mut before: HashMap<i64, i64> = tx
+    let repeats: Vec<i64> = tx
+        .prepare("SELECT id FROM temp.dup_dirs")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for id in repeats {
+        *now.entry(id).or_insert(0) |= REPEATS;
+    }
+    let before: HashMap<i64, i64> = tx
         .prepare("SELECT dir_id,state FROM plan_dirs")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
-    let mut moved = Moved {
-        below: Vec::new(),
-        inside: Vec::new(),
-    };
-    let mut note = |id: i64, change: i64| {
-        if change & !(OPEN | KNOWN) != 0 {
-            moved.below.push(id);
-        }
-        if change & OPEN != 0 {
-            moved.inside.push(id);
-        }
-    };
+    let of = |states: &HashMap<i64, i64>, id: &i64| states.get(id).copied().unwrap_or(0);
     let mut put = tx.prepare(
         "INSERT INTO plan_dirs(dir_id,state) VALUES(?1,?2) ON CONFLICT(dir_id) DO UPDATE SET state=?2",
     )?;
-    for (id, state) in now {
-        let was = before.remove(&id).unwrap_or(0);
-        if was != state {
-            note(id, was ^ state);
-            put.execute([id, state])?;
+    let mut drop = tx.prepare("DELETE FROM plan_dirs WHERE dir_id=?1")?;
+    let (mut moved, mut look) = (Vec::new(), Vec::new());
+    for id in now
+        .keys()
+        .chain(before.keys().filter(|id| !now.contains_key(id)))
+    {
+        let (was, is) = (of(&before, id), of(&now, id));
+        if was == is {
+            continue;
+        }
+        if now.contains_key(id) {
+            put.execute([*id, is])?;
+        } else {
+            drop.execute([id])?;
+        }
+        if (was ^ is) & (OPEN | REPEATS) != 0 {
+            moved.push(*id);
+        }
+        if (was ^ is) & (1 | 2 | 4 | 16) != 0 {
+            look.push(*id);
         }
     }
-    let mut drop = tx.prepare("DELETE FROM plan_dirs WHERE dir_id=?1")?;
-    for (id, was) in before {
-        note(id, was);
-        drop.execute([id])?;
+    // Down from each folder that changed, as far as the files see a change.
+    let mut looked: HashSet<i64> = HashSet::new();
+    let mut inside = tx.prepare("SELECT id FROM dirs WHERE parent_id=?1")?;
+    let mut there = tx.prepare("SELECT 1 FROM dirs WHERE id=?1")?;
+    while let Some(id) = look.pop() {
+        // A folder of the last time can have no row any more.
+        if !looked.insert(id) || !there.exists([id])? {
+            continue;
+        }
+        let above = plan.paths.chain(tx, id)?;
+        let seen = |states| seen_from_inside(above.iter().map(|id| of(states, id)));
+        if seen(&before) != seen(&now) {
+            moved.push(id);
+            for below in inside.query_map([id], |r| r.get(0))? {
+                look.push(below?);
+            }
+        }
     }
     Ok(moved)
 }
 
 /// Fills `moved` with the folders whose files can say something else now.
-fn fill_moved(tx: &Connection, root_id: i64, scope: &Scope, moved: &Moved) -> Result<()> {
+fn fill_moved(tx: &Connection, root_id: i64, scope: &Scope, moved: &[i64]) -> Result<()> {
     tx.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS moved(id INTEGER PRIMARY KEY); DELETE FROM moved;",
     )?;
     let mut add = tx.prepare("INSERT OR IGNORE INTO temp.moved VALUES(?1)")?;
-    for id in &moved.below {
-        add.execute([id])?;
-    }
     if let Scope::Touched(touched) = scope {
         for path in &touched.trees {
             if let Some(id) = db::dir_at(tx, root_id, path)? {
                 add.execute([id])?;
             }
         }
+        tx.execute_batch(
+            "INSERT OR IGNORE INTO moved WITH RECURSIVE b(id) AS (SELECT id FROM moved
+               UNION SELECT d.id FROM dirs d JOIN b ON d.parent_id=b.id) SELECT id FROM b;",
+        )?;
     }
-    tx.execute_batch(
-        "INSERT OR IGNORE INTO moved WITH RECURSIVE b(id) AS (SELECT id FROM moved
-           UNION SELECT d.id FROM dirs d JOIN b ON d.parent_id=b.id) SELECT id FROM b;",
-    )?;
-    for id in &moved.inside {
+    for id in moved {
         add.execute([id])?;
     }
     Ok(())
@@ -528,8 +564,14 @@ const BELOW_EXTRAS: &str = "WITH RECURSIVE below(id) AS (
    UNION ALL SELECT d.id FROM dirs d JOIN below b ON d.parent_id=b.id WHERE d.generation=?2)";
 
 /// The space a folder finding could free: each physical file once, never one the kept folder
-/// also uses, and never one that has a name outside the extra folders.
-fn add_folder_space(tx: &Connection, generation: i64, only: Option<&HashSet<i64>>) -> Result<()> {
+/// also uses, and never one that has a name outside the extra folders. `only`: these findings.
+/// `most`: `TooMuch` when more files than that have to be read for one of them.
+fn add_folder_space(
+    tx: &Connection,
+    plan: &mut Plan,
+    only: Option<&HashSet<i64>>,
+    most: Option<i64>,
+) -> Result<()> {
     let groups: Vec<i64> = tx
         .prepare("SELECT id FROM groups WHERE kind='folder' AND nested=0")?
         .query_map([], |r| r.get(0))?
@@ -539,13 +581,32 @@ fn add_folder_space(tx: &Connection, generation: i64, only: Option<&HashSet<i64>
            SELECT max(size) AS size FROM files WHERE generation=?2 AND +status<>'gone' AND dir_id IN (SELECT id FROM below)
             GROUP BY dev,ino HAVING max(nlink)<=count(*))"
     ))?;
+    let mut extras = tx.prepare(
+        "SELECT d.id,d.total_size,d.file_count FROM group_members m CROSS JOIN dirs d ON d.id=m.item_id
+          WHERE m.group_id=?1 AND m.role IN ('extra','link')",
+    )?;
+    let mut read = 0;
     // A file the keeper shares has a name outside the extras, so its link count already
     // keeps it out.
     for group in groups {
         if only.is_some_and(|only| !only.contains(&group)) {
             continue;
         }
-        let bytes: i64 = space.query_row(params![group, generation], |r| r.get(0))?;
+        let (mut linked, mut bytes, mut files) = (false, 0, 0);
+        for row in extras.query_map([group], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
+            let (dir, size, count): (i64, i64, i64) = row?;
+            linked |= plan.holds_linked(tx, dir)?;
+            bytes += size;
+            files += count;
+        }
+        // Without second names, all that the folders hold can go; only else the files are read.
+        if linked {
+            read += files;
+            if most.is_some_and(|most| read > most) {
+                return Err(TooMuch.into());
+            }
+            bytes = space.query_row(params![group, plan.generation()], |r| r.get(0))?;
+        }
         tx.execute(
             "UPDATE groups SET reclaimable=?2, waiting=unit_size*max(0,
                (SELECT count(*) FROM group_members m WHERE m.group_id=?1 AND m.role='check')
@@ -570,7 +631,7 @@ fn stored_hidden(conn: &Connection, root_id: i64) -> Result<Vec<String>> {
 /// Saves the hidden folders from the config and marks every finding that touches them.
 /// Called at start, before any page is served.
 pub fn refresh_hidden(conn: &mut Connection, root_id: i64, hidden: &[String]) -> Result<()> {
-    let tx = conn.transaction()?;
+    let tx = db::begin_write(conn)?;
     tx.execute(
         "UPDATE roots SET hidden_prefixes=?2 WHERE id=?1",
         params![root_id, serde_json::to_string(hidden)?],

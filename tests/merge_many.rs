@@ -278,7 +278,7 @@ fn three_folders_into_one_each_merge_planned_again_and_the_name_with_the_last() 
     // The card of the set.
     let card = w.card(set.0)["set"].clone();
     assert_eq!(
-        card["words"], "Merging 3 folders into Album: 3 done.",
+        card["words"], "Merged 3 folders into Album: 3 done.",
         "{card}"
     );
     assert_eq!(card["nameWords"], "K is now called Album.", "{card}");
@@ -636,4 +636,34 @@ fn a_later_merge_whose_folder_changed_after_the_plan_is_skipped_and_copies_nothi
         assert_eq!(w.places_of(99, 2700), ["A/x.jpg", "B/x.jpg"]);
         assert_eq!(w.places_of(79, 1500), ["A/in K.jpg"]);
     }
+}
+
+#[test]
+fn a_set_or_a_merge_of_one_is_worded_for_one() {
+    let w = world();
+    let (_, set) = w.set(&Who::Owner, "K", &["C"], None);
+    let lines = set.lines.join("\n");
+    assert!(
+        lines.contains("K stays. 1 folder goes into it: C."),
+        "{lines}"
+    );
+    assert!(
+        lines.contains("1 file it holds that K lacks (2.90 KB) is copied into it, in the same folder as where it was."),
+        "{lines}"
+    );
+    assert!(
+        lines.contains("Then the folder goes to the Safe Bin"),
+        "{lines}"
+    );
+    let (_, one) = w
+        .engine
+        .plan_merge(&w.conn, &Who::Owner, w.dir("K"), w.dir("C"), None, 30)
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    let lines = one.lines.join("\n");
+    assert!(
+        lines.contains(
+            "K stays. 1 file it lacks (2.90 KB) is copied into it, in the same folder as in C."
+        ),
+        "{lines}"
+    );
 }

@@ -6,6 +6,14 @@ import type { BackAsk } from "./binshown";
 
 const HARMLESS = " already; nothing to do.";
 
+/** One Put back in words: what came back, then what stayed and why. */
+export function putBackSaid(out: PutBackOutcome): string {
+  const stayed = out.not_back.filter((line) => !line.endsWith(HARMLESS));
+  const words = [out.back.length ? out.text : "", ...stayed.slice(0, 3)].filter(Boolean);
+  if (stayed.length > 3) words.push(`And ${stayed.length - 3} more stayed in the Safe Bin.`);
+  return words.join(" ") || out.text;
+}
+
 export async function putBackItems(items: BackAsk[]): Promise<string> {
   const texts: string[] = [];
   const problems: string[] = [];

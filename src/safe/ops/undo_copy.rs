@@ -7,11 +7,13 @@
 //! the delete's run (`undo_by_delete`): marks, in use, read-only, the overlap rule, the keeper.
 
 use super::copy_list::Replay;
+use super::new_number::{print_at, same_numbers};
 use super::plan::RefWire;
 use super::refs::{self, ToChange, said};
 use super::undo::{Item, refused, rel};
+use crate::drives::bin::Times;
 use crate::places::Ctx;
-use crate::safe::disk::{Folder, Kind};
+use crate::safe::disk::{Folder, Kind, Stat};
 use crate::safe::history::Line;
 use crate::safe::plan::PlanBody;
 use crate::safe::{Engine, count};
@@ -20,16 +22,62 @@ use rusqlite::Connection;
 use serde_json::Value;
 use std::collections::HashMap;
 
-/// What the copy made, by path: a file (device, inode, size, time) or a folder (device, inode).
+/// What the copy made, by path: a file (device, inode, size, time, fingerprint) or a folder
+/// (device, inode).
 struct MadeSet {
-    files: HashMap<Vec<u8>, (i64, i64, i64, i64)>,
+    files: HashMap<Vec<u8>, (i64, i64, i64, i64, String)>,
     folders: HashMap<Vec<u8>, (i64, i64)>,
-    /// False on a drive (brief 18 rule 1): device and inode are not compared, a file's size and
-    /// modified time are, and a folder by its path.
-    by_inode: bool,
+    /// On a drive (brief 18 rule 1), how it keeps times: a file with other numbers is known by its
+    /// size, its modified time and its fingerprint, and a folder by its path. None in the Archive.
+    on_drive: Option<Times>,
+    /// Whether the fingerprint is asked on a drive: at the press, not for a list, which asks
+    /// often and changes nothing.
+    prints: bool,
+    /// The device number of the Archive now: a thing written down with another one is taken as
+    /// made only by its inode, size, time and fingerprint (`new_number`).
+    root_dev: i64,
+    /// The files whose fingerprint was compared, with their facts then: not read again while
+    /// these are the same.
+    read: Option<Read>,
 }
 
+/// The five facts of files whose fingerprint fitted, by path: filled before the engine lock is
+/// taken, so nothing big is read while it is held.
+pub(super) type Read = std::rc::Rc<std::cell::RefCell<HashMap<Vec<u8>, (i64, i64, i64, i64, i64)>>>;
+
 impl MadeSet {
+    /// Whether the file `name` in `dir`, at `path` and seen as `st`, is one the copy made.
+    fn is_made_file(&self, dir: &Folder, name: &[u8], path: &[u8], st: &Stat) -> bool {
+        let Some((dev, ino, size, mtime, hash)) = self.files.get(path) else {
+            return false;
+        };
+        let very_same = (*dev, *ino, *mtime) == (st.dev, st.ino, st.mtime_ns);
+        if let Some(times) = self.on_drive {
+            return *size == st.size
+                && times.same(*mtime, st.mtime_ns)
+                && (very_same || !self.prints || print_at(dir, name).is_some_and(|h| h == *hash));
+        }
+        if (*size, *mtime) != (st.size, st.mtime_ns) {
+            return false;
+        }
+        if very_same {
+            return true;
+        }
+        if !same_numbers(*dev, *ino, st, self.root_dev) {
+            return false;
+        }
+        let known = self.read.as_ref().map(|r| r.borrow());
+        if known.is_some_and(|r| r.get(path) == Some(&st.five_facts())) {
+            return true;
+        }
+        let fits = print_at(dir, name).is_some_and(|h| h == *hash);
+        if fits && let Some(read) = &self.read {
+            let facts = st.five_facts();
+            read.borrow_mut().insert(path.to_vec(), facts);
+        }
+        fits
+    }
+
     /// Everything at and below the folder `path` (open as `dir`) was made by the copy;
     /// otherwise the words name the first thing that was not.
     fn holds_only_made(&self, dir: &Folder, path: &[u8]) -> Result<(), String> {
@@ -37,17 +85,10 @@ impl MadeSet {
         for name in names {
             let p = crate::paths::join(path, &name);
             let st = dir.stat(&name).map_err(super::instant::plain)?;
-            let file_made = self.files.get(&p).is_some_and(|f| {
-                if self.by_inode {
-                    *f == (st.dev, st.ino, st.size, st.mtime_ns)
-                } else {
-                    (f.2, f.3) == (st.size, st.mtime_ns)
-                }
+            let file_made = st.kind == Kind::File && self.is_made_file(dir, &name, &p, &st);
+            let folder_made = self.folders.get(&p).is_some_and(|f| {
+                self.on_drive.is_some() || same_numbers(f.0, f.1, &st, self.root_dev)
             });
-            let folder_made = self
-                .folders
-                .get(&p)
-                .is_some_and(|f| !self.by_inode || *f == (st.dev, st.ino));
             match st.kind {
                 Kind::File if file_made => {}
                 Kind::Folder if folder_made => {
@@ -61,15 +102,61 @@ impl MadeSet {
     }
 }
 
+/// The digest the folder `path` (open as `dir`) must read as (`verify::content`) when every file
+/// still in it holds what the copy or the upload made (`made`, by path). Names and sizes are the
+/// folder's own now; no file is read. None: something in it was not made, or cannot be looked at.
+pub(super) fn digest_as_made(
+    dir: &Folder,
+    path: &[u8],
+    made: &HashMap<Vec<u8>, String>,
+) -> Option<Vec<u8>> {
+    let mut digest = crate::safe::verify::FolderDigest::new();
+    for name in dir.names().ok()? {
+        let p = crate::paths::join(path, &name);
+        let st = dir.stat(&name).ok()?;
+        let hash = match st.kind {
+            Kind::File => hex::decode(made.get(&p)?).ok()?,
+            Kind::Folder => digest_as_made(&dir.open(&name).ok()?, &p, made)?,
+            _ => return None,
+        };
+        digest.add(&name, st.kind, st.size, &hash);
+    }
+    Some(digest.end())
+}
+
 impl Engine {
+    /// The fingerprints of the files a copy or an upload made, by path, for the run of its Undo
+    /// on a drive: a file that reads otherwise now is not the one that was made, whatever its
+    /// size and time say, and stays.
+    pub(super) fn made_hashes(
+        &self,
+        conn: &Connection,
+        seq: i64,
+    ) -> Result<HashMap<Vec<u8>, String>> {
+        let Some(job) = crate::safe::history::one(conn, seq)?
+            .and_then(|l| l.detail.get("job").and_then(Value::as_i64))
+        else {
+            return Ok(HashMap::new());
+        };
+        let r = Replay::of(&self.files_journal().lines(job));
+        Ok(r.made
+            .into_iter()
+            .chain(r.unsaved)
+            .filter(|m| !m.hash.is_empty())
+            .map(|m| (m.to, m.hash))
+            .collect())
+    }
+
     /// The checks of an Undo of a copy, at the Plan of the Undo and again under the lock.
-    /// Gives the delete's Plan of what the copy made, not kept.
+    /// Gives the delete's Plan of what the copy made, not kept. `read`: what an earlier call
+    /// for the same press read already.
     pub(super) fn copy_made_checks(
         &self,
         conn: &Connection,
         cx: &Ctx,
         line: &Line,
         list: &[Item],
+        read: Option<Read>,
     ) -> Result<PlanBody> {
         let job = line
             .detail
@@ -82,7 +169,12 @@ impl Engine {
                 .made
                 .iter()
                 .chain(&r.unsaved)
-                .map(|m| (m.to.clone(), (m.dev, m.ino, m.size, m.mtime)))
+                .map(|m| {
+                    (
+                        m.to.clone(),
+                        (m.dev, m.ino, m.size, m.mtime, m.hash.clone()),
+                    )
+                })
                 .collect(),
             folders: r
                 .folders
@@ -90,10 +182,27 @@ impl Engine {
                 .filter(|f| f.made)
                 .map(|f| (f.to.clone(), (f.dev, f.ino)))
                 .collect(),
-            by_inode: true,
+            on_drive: None,
+            prints: true,
+            root_dev: self.spot(&crate::places::Place::Archive)?.dev,
+            read,
         };
+        // What a setting names in it is said before anything it holds is.
+        let rules = super::guard::Rules::load(cx.conn)?;
         for item in list {
+            if !cx.seen.is_owner() {
+                rules.bin(cx, &item.to)?;
+            }
             let tc = self.copy_top(cx, item)?;
+            if item.kind == Kind::File
+                && item.dev != tc.stat.dev
+                && !set.is_made_file(&tc.parent, &tc.name, &item.to, &tc.stat)
+            {
+                return Err(refused(format!(
+                    "{} Nothing was changed.",
+                    self.new_number_words(&item.to)
+                )));
+            }
             if item.kind == Kind::Folder {
                 let dir = tc.folder()?;
                 if let Err(what) = set.holds_only_made(&dir, &item.to) {
@@ -114,7 +223,7 @@ impl Engine {
         // check of a delete: marks, in use, read-only, the overlap rule, rulings S and T. The
         // keeper rule decides: a copy whose source is still there goes as an extra.
         let wires: Vec<RefWire> = list.iter().map(|i| rel(&i.to)).collect();
-        self.things_body(
+        self.things_body_made(
             conn,
             &cx.seen.who,
             &wires,
@@ -123,18 +232,23 @@ impl Engine {
     }
     /// The checks of an Undo of a copy onto a drive (brief 18 l), at the Plan and again under
     /// the drive's lock: each top thing is still at its place; a file has the size and time it
-    /// was made with; a folder holds nothing the copy did not make. Never by inode.
+    /// was made with, and with `press` its fingerprint when its numbers are others (the drive was
+    /// taken out since); a folder holds nothing the copy did not make.
     pub(super) fn drive_copy_made_checks(
         &self,
         cx: &Ctx,
         place: &str,
         line: &Line,
         list: &[Item],
+        press: bool,
     ) -> Result<()> {
         let job = line
             .detail
             .get("job")
             .and_then(Value::as_i64)
+            .ok_or_else(|| refused("This line does not say enough to undo it."))?;
+        let times = self
+            .times_at(place)?
             .ok_or_else(|| refused("This line does not say enough to undo it."))?;
         let r = Replay::of(&self.files_journal().lines(job));
         let set = MadeSet {
@@ -142,7 +256,12 @@ impl Engine {
                 .made
                 .iter()
                 .chain(&r.unsaved)
-                .map(|m| (m.to.clone(), (m.dev, m.ino, m.size, m.mtime)))
+                .map(|m| {
+                    (
+                        m.to.clone(),
+                        (m.dev, m.ino, m.size, m.mtime, m.hash.clone()),
+                    )
+                })
                 .collect(),
             folders: r
                 .folders
@@ -150,7 +269,10 @@ impl Engine {
                 .filter(|f| f.made)
                 .map(|f| (f.to.clone(), (f.dev, f.ino)))
                 .collect(),
-            by_inode: false,
+            on_drive: Some(times),
+            prints: press,
+            root_dev: 0,
+            read: None,
         };
         for item in list {
             let gone = || {
@@ -168,8 +290,7 @@ impl Engine {
             };
             match item.kind {
                 Kind::File => {
-                    let made = set.files.get(&item.to).ok_or_else(changed)?;
-                    if (made.2, made.3) != (tc.stat.size, tc.stat.mtime_ns) {
+                    if !set.is_made_file(&tc.parent, &tc.name, &item.to, &tc.stat) {
                         return Err(changed());
                     }
                 }

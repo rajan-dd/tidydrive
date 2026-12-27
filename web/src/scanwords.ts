@@ -29,6 +29,10 @@ export interface ScanFacts {
   online?: number;
   /** Why files on the drive may not show, in the server's words; "" when none are held back. */
   mayMiss?: string;
+  /** The label of the part it was of, and how many other parts of the drive hold files: they are
+   *  not in it. */
+  of?: string;
+  otherParts?: number;
 }
 
 /** A scan that found nothing is no word that the drive is empty, or that the Archive has it all. */
@@ -66,14 +70,15 @@ export function someNames(names: string[], all: number, most = 3): string {
 export function nothingNewHead(s: ScanFacts): string | null {
   if (!s.nothingNew || s.mayMiss || s.online || s.files === 0) return null;
   const at = when(s.finished);
-  if (!s.haveFiles) return `${s.all ? "No file on this drive" : "No file TidyDrive read on this drive"} held anything (${at})`;
-  if (!s.all) return `Every file TidyDrive read on this drive${s.emptyFiles ? " that holds anything" : ""} was in the Archive (${at})`;
-  if (s.emptyFiles) return `Every file on this drive that holds anything was in the Archive (${at})`;
-  return `Everything on this drive was in the Archive (${at})`;
+  const drive = s.otherParts ? s.of?.trim() || "this part of the drive" : "this drive";
+  if (!s.haveFiles) return `${s.all ? `No file on ${drive}` : `No file TidyDrive read on ${drive}`} held anything (${at})`;
+  if (!s.all) return `Every file TidyDrive read on ${drive}${s.emptyFiles ? " that holds anything" : ""} was in the Archive (${at})`;
+  if (s.emptyFiles) return `Every file on ${drive} that holds anything was in the Archive (${at})`;
+  return `Everything on ${drive} was in the Archive (${at})`;
 }
 
 /** What may make the check wrong, one line each: files that may not show, no files at all, files
- *  that are online only, files that were not read. `above`: the box above says already why files
+ *  that are online only, files that were not read, other parts of the drive. `above`: the box above says already why files
  *  may not show. */
 export function warnLines(s: ScanFacts, above = false): string[] {
   const lines: string[] = [];
@@ -84,6 +89,7 @@ export function warnLines(s: ScanFacts, above = false): string[] {
     const names = s.notRead?.length ? `: ${someNames(s.notRead, s.unread)}` : "";
     lines.push(`${plural(s.unread, "file or folder", "files or folders")} could not be read, or changed while read${names}.`);
   }
+  if (s.otherParts) lines.push(s.otherParts === 1 ? "The other part of this drive is not in this check." : `The other ${s.otherParts} parts of this drive are not in this check.`);
   return lines;
 }
 

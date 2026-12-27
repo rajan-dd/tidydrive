@@ -20,6 +20,7 @@ fn changed() -> anyhow::Error {
 /// arrives numbered or goes inside the folder that is there. None when the folder cannot be
 /// read.
 pub(super) fn copy_arrivals(
+    cx: &Ctx,
     dir: &crate::fsread::Folder,
     plan: &Plan,
 ) -> Option<(Vec<Vec<u8>>, Vec<Clash>, Vec<String>)> {
@@ -32,14 +33,14 @@ pub(super) fn copy_arrivals(
         .iter()
         .map(|(n, k)| (crate::db::name_key(n), *k))
         .collect();
-    let mut names: Vec<Vec<u8>> = there.into_iter().map(|(n, _)| n).collect();
+    let mut names: std::collections::HashSet<String> = kinds.keys().cloned().collect();
     let (mut arrive, mut clashes, mut lines) = (Vec::new(), Vec::new(), Vec::new());
     for t in things {
         let path = t.path_bytes();
         let name = path.rsplit(|b| *b == b'/').next().unwrap_or(&[]).to_vec();
         let key = crate::db::name_key(&name);
         let Some(kind) = kinds.get(&key) else {
-            names.push(name.clone());
+            names.insert(key);
             arrive.push(name);
             continue;
         };
@@ -67,12 +68,15 @@ pub(super) fn copy_arrivals(
                 (None, false)
             }
             _ => {
-                let free = super::instant::first_free_name(&names, &name, t.folder).ok()?;
+                let may = |n: &[u8]| {
+                    super::guard::may_land(cx, &path, &crate::paths::join(&to, n)).is_ok()
+                };
+                let free = super::guard::free_name(&names, &name, t.folder, may).ok()?;
                 lines.push(format!(
                     "{q} is taken there: it arrives as {}.",
                     super::instant::quoted(&free)
                 ));
-                names.push(free.clone());
+                names.insert(crate::db::name_key(&free));
                 (Some(free), false)
             }
         };
@@ -122,13 +126,23 @@ impl Engine {
             return Err(Refusal::new(NO_REST).into());
         }
         let r = Replay::of(&self.files_journal().lines(id));
+        // By the number the Archive has now, when the folder is the same one (`new_number`).
+        let spot = self.spot(&crate::places::Place::Archive)?;
+        let dev_now = |f: &super::copy_list::FolderDone| {
+            crate::safe::verify::find(&spot.root, &f.to)
+                .ok()
+                .filter(|_| job.place_to == "archive")
+                .filter(|a| a.stat.kind == crate::safe::disk::Kind::Folder)
+                .filter(|a| super::new_number::same_numbers(f.dev, f.ino, &a.stat, spot.dev))
+                .map_or(f.dev, |a| a.stat.dev)
+        };
         let own = r
             .folders
             .values()
             .filter(|f| f.made)
             .map(|f| OwnFolder {
                 path: hex::encode(&f.to),
-                dev: f.dev,
+                dev: dev_now(f),
                 ino: f.ino,
             })
             .collect();

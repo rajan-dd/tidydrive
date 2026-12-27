@@ -99,16 +99,32 @@ impl Engine {
         done: &super::undo::Undone,
     ) -> Result<Value> {
         let plan: Option<Plan> = serde_json::from_value(job.body.clone()).ok();
+        // A family member's job that names a folder they have lost since says only that (T10).
+        let told = !matches!(who, Who::Family { .. })
+            || plan.as_ref().is_some_and(|p| {
+                self.seen_for(conn, who).is_ok_and(|(seen, _)| {
+                    let below = super::overlap::arrivals(p);
+                    (p.things.iter().chain(&p.to)).all(|t| seen.sees(&t.path_bytes()))
+                        && (p.things.iter().map(|t| (&t.place, t.path_bytes())))
+                            .chain(below.iter().map(|(_, to, place)| (place, to.clone())))
+                            .all(|(place, path)| place != "archive" || seen.sees_whole(&path))
+                })
+            });
+        let plan = plan.filter(|_| told);
         let from: Vec<String> = plan
             .as_ref()
             .map(|p| p.things.iter().map(|t| said(&t.path_bytes())).collect())
             .unwrap_or_default();
+        let folders = plan
+            .as_ref()
+            .map_or(0, |p| p.things.iter().filter(|t| t.folder).count());
         let to = plan
             .as_ref()
             .and_then(|p| p.to.as_ref())
             .map(|t| said(&t.path_bytes()))
             .unwrap_or_default();
         let (can, why) = match job.seq {
+            Some(_) if !told => (false, crate::safe::told::NOT_YOURS_NOW.to_string()),
             Some(seq) => match history::one(conn, seq)? {
                 Some(line) => {
                     let st = self.undo_state(conn, who, &line, done);
@@ -120,7 +136,7 @@ impl Engine {
         };
         let mut out = json!({
             "id": job.id, "action": job.action, "by": job.who.name, "state": job.state.word(),
-            "step": job.step, "from": from, "to": to, "files": job.files, "bytes": job.bytes,
+            "step": job.step, "from": from, "folders": folders, "to": to, "files": job.files, "bytes": job.bytes,
             "doneFiles": job.done_files, "doneBytes": job.done_bytes, "skipped": job.skipped,
             "message": job.message, "seq": job.seq, "canUndo": can, "undoWhy": why,
             "started": job.started, "finished": job.finished,
@@ -128,6 +144,16 @@ impl Engine {
             // of group 2, SHOULD 5).
             "undoOf": job.body.get("undo_of").and_then(serde_json::Value::as_i64),
         });
+        if !told {
+            out["message"] = json!(crate::safe::told::NOT_YOURS_NOW);
+            if let Some(page) = lists {
+                out["lists"] = json!({
+                    "offset": page.offset, "limit": page.limit, "copied": [], "skipped": [],
+                    "total": {"copied": 0, "skipped": 0},
+                });
+            }
+            return Ok(out);
+        }
         if let Some(n) = job.result.get("unsaved").and_then(Value::as_i64) {
             out["unsaved"] = json!(n);
         }
@@ -136,6 +162,8 @@ impl Engine {
         let away = job.result.get("away").is_some_and(|a| !a.is_null());
         if job.state == State::Waiting
             && !away
+            // What else runs may be another person's (T10).
+            && who.is_owner()
             && let Some(what) = self.waiting_for(conn, job.id)?
         {
             out["waitingFor"] = json!(what);

@@ -1,7 +1,7 @@
 //! Planning AX 3(a) (safety review of group 2, SHOULD 3(a)): a rename can answer an error after
 //! it was done, when the folder sync after it fails. The thing is then at its new name and not
 //! at its old one: that is the rename done, and it is written as done, with its records. One
-//! helper (`disk::rename_new_known`) for the instant move, the instant rename and Rename many;
+//! helper (`disk::rename_new_told`) for the instant move, the instant rename and Rename many;
 //! the move job has its own test in move_job_web.rs. A copy's naming is known too, but such a copy
 //! is not finished (ruling CY 2, which narrowed AX 3(b)): unsaved.rs, drive_jobs.rs. Made-up names
 //! only (file 13).

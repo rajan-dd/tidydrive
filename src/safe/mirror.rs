@@ -3,12 +3,13 @@
 
 use super::disk::Folder;
 use super::manifest::{Batch, ItemState, State};
+use crate::fsread::{Facts, folder_seen};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use rustix::io::Errno;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 fn rank(state: &str) -> i32 {
     match state {
@@ -54,7 +55,9 @@ pub fn disagreements(conn: &Connection, batch: &Batch) -> Result<Vec<(u32, Strin
         let Some(row) = row else { continue };
         let i = &s.item;
         let mut diff = Vec::new();
-        if row.path != i.path_bytes() {
+        // The place the program before took it to is no disagreement, only an older rule: the
+        // index learns the manifest's at the next write.
+        if row.path != i.path_bytes() && s.path_before.as_ref() != Some(&row.path) {
             diff.push("its old place");
         }
         // An index row of a thing not yet moved holds the Plan's facts; the move writes what it
@@ -166,8 +169,7 @@ fn insert(conn: &Connection, batch: &str, by: &str, s: &ItemState) -> Result<()>
 /// Looking each binned path up in the index takes long for a big Safe Bin, and the Overview
 /// and the Plan ask on every load (Stage 0 panel, design 5). So the answer is kept, and worked
 /// out again as soon as anything it comes from may have changed: the binned paths themselves
-/// (read every time, with the disk looked at for each, so any change of the Safe Bin and any new
-/// thing at a binned path counts), and the change count of `dirs` and
+/// (`in_bin_kept`, so any change of the Safe Bin and any new thing at a binned path counts), and the change count of `dirs` and
 /// `files` that SQLite keeps by triggers (`db::index_changes`), so a rename, a delete or a new
 /// row by any connection counts. The paths, the count and the rows are read in one read
 /// transaction: an old snapshot reads its own count and never keeps or gets the answer of
@@ -175,6 +177,7 @@ fn insert(conn: &Connection, batch: &str, by: &str, s: &ItemState) -> Result<()>
 /// rollback could take back.
 pub fn in_bin_ids(conn: &Connection, root_id: i64) -> Result<(HashSet<i64>, HashSet<i64>)> {
     // One snapshot for everything below; the caller's own transaction when it has one.
+    // It only reads, so it takes no write lock.
     let own = if conn.is_autocommit() {
         Some(conn.unchecked_transaction()?)
     } else {
@@ -183,11 +186,11 @@ pub fn in_bin_ids(conn: &Connection, root_id: i64) -> Result<(HashSet<i64>, Hash
     let root: String = conn.query_row("SELECT path FROM roots WHERE id=?1", [root_id], |r| {
         r.get(0)
     })?;
-    let paths = in_bin_paths(conn, Path::new(&root))?;
+    let in_bin = in_bin_kept(conn, Path::new(&root))?;
     // An index in memory has no name to tell it from another one: nothing is kept for it.
     let db = match conn.path() {
         Some(p) if !p.is_empty() => p.to_string(),
-        _ => return look_up_ids(conn, root_id, &paths),
+        _ => return look_up_ids(conn, root_id, &in_bin.paths),
     };
     let (changes, made) = crate::db::index_changes(conn)?;
     let key = BinnedKey {
@@ -195,14 +198,14 @@ pub fn in_bin_ids(conn: &Connection, root_id: i64) -> Result<(HashSet<i64>, Hash
         root_id,
         changes,
         made,
-        paths,
+        paths: in_bin.stamp,
     };
     if let Some((k, ids)) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
         && *k == key
     {
         return Ok(ids.clone());
     }
-    let ids = look_up_ids(conn, root_id, &key.paths)?;
+    let ids = look_up_ids(conn, root_id, &in_bin.paths)?;
     // Only a read with no change of its own pending may be kept: a change a transaction made
     // and then rolls back would leave its count to the next change, with other rows.
     let clean =
@@ -222,7 +225,8 @@ struct BinnedKey {
     /// The change count of `dirs` and `files`, and the index file's stamp.
     changes: i64,
     made: Vec<u8>,
-    paths: HashSet<Vec<u8>>,
+    /// The binned paths (`InBin::stamp`).
+    paths: blake3::Hash,
 }
 
 type BinnedIds = (HashSet<i64>, HashSet<i64>);
@@ -270,21 +274,114 @@ fn look_up_ids(
     Ok((dirs, files))
 }
 
+fn binned_rows() -> String {
+    format!(
+        "SELECT path FROM bin_items WHERE state IN ('{}','{}','{}')",
+        State::Moved.word(),
+        State::Moving.word(),
+        State::PuttingBack.word()
+    )
+}
+
 /// Paths now in the Safe Bin, so a new Plan leaves them out. THE rule for every page and Plan
 /// (hotfix-ui item 1, planning BU): a path counts as in the Safe Bin only while nothing stands at
 /// that path on the disk. A new file or folder made where a binned one was is a new thing, never
 /// the binned one. `root` is the Archive's top folder.
 pub fn in_bin_paths(conn: &Connection, root: &Path) -> Result<HashSet<Vec<u8>>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT path FROM bin_items WHERE state IN ('{}','{}','{}')",
-        State::Moved.word(),
-        State::Moving.word(),
-        State::PuttingBack.word()
-    ))?;
+    let mut stmt = conn.prepare(&binned_rows())?;
     let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
     let listed: Vec<Vec<u8>> = rows.collect::<Result<_, _>>()?;
+    // A test build can make this look long (TIDYDRIVE_SLOW=bin_look:ms).
+    super::failpoint::slow("bin_look");
     let mut disk = Standing::new(root);
     Ok(listed.into_iter().filter(|p| !disk.stands(p)).collect())
+}
+
+/// The answer of `in_bin_paths`, for the pages.
+pub struct InBin {
+    pub paths: HashSet<Vec<u8>>,
+    /// The same for the same paths.
+    pub stamp: blake3::Hash,
+}
+
+/// What a kept `InBin` was worked out from.
+struct Looked {
+    db: String,
+    root: PathBuf,
+    /// The change count of the Safe Bin's rows, with the index file's stamp.
+    rows: (i64, Vec<u8>),
+    /// The folder of each binned path as it was just before the look; None: not there.
+    folders: Vec<(Vec<u8>, Option<Facts>)>,
+    in_bin: Arc<InBin>,
+}
+
+static LOOKED: Mutex<Option<Looked>> = Mutex::new(None);
+
+/// `in_bin_paths` for the pages, which ask on every load: with a big Safe Bin a look at the disk
+/// for each binned path takes long. A name can only come into a folder with a new change time of
+/// that folder, so while the rows are the same and each folder of a binned path is the same with
+/// the same change time, the answer is the one before. It is kept only when every folder had
+/// been at rest for a while when it was looked at (`proved::settled`). A Plan and a move look at each path
+/// (`in_bin_paths`).
+pub fn in_bin_kept(conn: &Connection, root: &Path) -> Result<Arc<InBin>> {
+    let look = || -> Result<Arc<InBin>> {
+        let paths = in_bin_paths(conn, root)?;
+        let mut sorted: Vec<&Vec<u8>> = paths.iter().collect();
+        sorted.sort_unstable();
+        let mut all = blake3::Hasher::new();
+        for path in sorted {
+            all.update(&(path.len() as u64).to_le_bytes());
+            all.update(path);
+        }
+        let stamp = all.finalize();
+        Ok(Arc::new(InBin { paths, stamp }))
+    };
+    let Some(db) = conn.path().filter(|p| !p.is_empty()).map(str::to_string) else {
+        return look();
+    };
+    // The count and the rows as of one moment.
+    let own = match conn.is_autocommit() {
+        true => Some(conn.unchecked_transaction()?),
+        false => None,
+    };
+    let rows = crate::db::bin_changes(conn)?;
+    if let Some(k) = LOOKED.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && (k.db == db && k.root == root && k.rows == rows)
+        && (k.folders.iter()).all(|(f, was)| folder_seen(root, f).is_ok_and(|is| is == *was))
+    {
+        return Ok(k.in_bin.clone());
+    }
+    // Rows that a rollback could take back are kept for nobody.
+    if own.is_none() && conn.transaction_state(Some("main"))? == rusqlite::TransactionState::Write {
+        return look();
+    }
+    let mut folders: Vec<Vec<u8>> = (conn.prepare(&binned_rows())?)
+        .query_map([], |r| {
+            let path = r.get_ref(0)?.as_blob()?;
+            let cut = path.iter().rposition(|b| *b == b'/').unwrap_or(0);
+            Ok(path[..cut].to_vec())
+        })?
+        .collect::<Result<_, _>>()?;
+    folders.sort_unstable();
+    folders.dedup();
+    // Before the look: what comes into a folder after this is seen the next time.
+    let folders: Option<Vec<_>> = (folders.into_iter())
+        .map(|f| {
+            let is = folder_seen(root, &f).ok()?;
+            is.is_none_or(|st| crate::proved::settled(st.ctime_ns))
+                .then_some((f, is))
+        })
+        .collect();
+    let in_bin = look()?;
+    let looked = folders.map(|folders| Looked {
+        db,
+        root: root.to_path_buf(),
+        rows,
+        folders,
+        in_bin: in_bin.clone(),
+    });
+    *LOOKED.lock().unwrap_or_else(|e| e.into_inner()) = looked;
+    Ok(in_bin)
 }
 
 /// The folders that went to the Safe Bin since the last whole scan, or the last pass that listed
@@ -312,6 +409,9 @@ pub(crate) fn folders_binned_since_scan(
 pub fn still_binned(root: &Path, path: &[u8]) -> bool {
     !Standing::new(root).stands(path)
 }
+
+/// The most folders `Standing` holds open at a time.
+const MOST_OPEN: usize = 64;
 
 /// Looks at the Archive's disk, one name at a time and never through a link, for whether
 /// anything stands at a path. When the disk cannot answer (the top cannot be opened, or a
@@ -352,6 +452,10 @@ impl Standing {
                 Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => None,
                 Err(_) => return false,
             };
+            // Not one open folder for each of a very long list.
+            if self.folders.len() >= MOST_OPEN {
+                self.folders.clear();
+            }
             self.folders.insert(above.to_vec(), opened);
         }
         match self.folders.get(above) {

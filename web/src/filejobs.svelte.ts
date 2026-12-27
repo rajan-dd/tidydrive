@@ -2,14 +2,45 @@
  *  the one job that is going on, which the dialog, the bar and the Jobs page all show. One
  *  poller, as copyjob.svelte.ts has for the old copies: once a second while a job is not over,
  *  never faster. */
-import { get, send, problemText, type FileJob } from "./api";
+import { get, notThere, send, problemText, type FileJob } from "./api";
 import { isLive, mergeJobs } from "./jobwords";
 
 export const fjobs = $state<{ live: FileJob | null; list: FileJob[]; problem: string; end: boolean }>({ live: null, list: [], problem: "", end: false });
 
 let timer: ReturnType<typeof setTimeout> | null = null;
 let following = 0;
-const ends: ((job: FileJob) => void)[] = [];
+/** Who waits for the end of which job. */
+const ends = new Map<number, ((job: FileJob) => void)[]>();
+const waiting = new Set<number>();
+
+function tell(job: FileJob): void {
+  const list = ends.get(job.id) ?? [];
+  ends.delete(job.id);
+  for (const f of list) f(job);
+}
+
+/** A job someone waits for, no longer the one shown, is still looked at until it is over. */
+async function awaitEnd(id: number): Promise<void> {
+  if (waiting.has(id)) return;
+  waiting.add(id);
+  while (ends.has(id) && following !== id) {
+    try {
+      const j = await get<FileJob>(`/api/files/jobs/${id}`, true);
+      if (!isLive(j)) {
+        window.dispatchEvent(new CustomEvent("td:changed"));
+        tell(j);
+        break;
+      }
+    } catch (e) {
+      if (notThere(e)) {
+        ends.delete(id);
+        break;
+      }
+    }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  waiting.delete(id);
+}
 
 /** The last 20 started jobs, newest first. */
 export async function loadJobs(): Promise<void> {
@@ -41,9 +72,11 @@ export async function older(): Promise<void> {
 
 /** Follows job `id` once a second until it is over; `then` hears the end once. */
 export function follow(id: number, then?: (job: FileJob) => void): void {
-  if (then) ends.push(then);
+  if (then) ends.set(id, [...(ends.get(id) ?? []), then]);
   if (following === id && timer) return;
+  const left = following;
   following = id;
+  if (left !== id && ends.has(left)) void awaitEnd(left);
   if (timer) clearTimeout(timer);
   const look = async () => {
     timer = null;
@@ -56,7 +89,7 @@ export function follow(id: number, then?: (job: FileJob) => void): void {
       if (!isLive(j)) {
         window.dispatchEvent(new CustomEvent("td:changed"));
         void loadJobs();
-        for (const f of ends.splice(0)) f(j);
+        tell(j);
         return;
       }
     } catch {

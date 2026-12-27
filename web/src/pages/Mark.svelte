@@ -7,11 +7,17 @@
   const CROWN = "M4.2 19 3 7.8l5.2 4.2L12 4.8l3.8 7.2L21 7.8 19.8 19z";
   const SHIELD = "M12 3 19.3 5.7v6.1c0 4.5-3 7.5-7.3 8.9-4.3-1.4-7.3-4.4-7.3-8.9V5.7z";
 
+  // The second-name sign (two links of a chain) on the front folder.
+  const LINK_A = "M13.4 12.6h-1.300a2.100 2.100 0 0 0 0 4.200h1.300";
+  const LINK_B = "M15 12.600h1.300a2.100 2.100 0 0 1 0 4.200h-1.300M12.800 14.700h2.800";
+
   export type MarkName =
     | "main"
     | "main-q"
     | "whole"
     | "whole-q"
+    | "whole-named"
+    | "whole-named-q"
     | "part"
     | "part-q"
     | "only"
@@ -28,6 +34,8 @@
     "main-q": "could be the Main folder",
     whole: "whole copy",
     "whole-q": "would be a whole copy",
+    "whole-named": "whole copy, by second names",
+    "whole-named-q": "would be a whole copy, by second names",
     part: "partly a copy",
     "part-q": "would be partly a copy",
     only: "only here",
@@ -64,6 +72,14 @@
   {:else if name === "whole-q"}
     <path d={BACK} class="dash" />
     <g transform="translate(4.6 4.6) scale(.8)" stroke-width="2.2"><path d={F} class="dash2" /><path d={F} class="haze" /></g>
+  {:else if name === "whole-named"}
+    <path d={BACK} />
+    <g transform="translate(4.6 4.6) scale(.8)" stroke-width="2.2"><path d={F} class="fill" /><path d={F} /></g>
+    <g class="names"><path d={LINK_A} /><path d={LINK_B} /></g>
+  {:else if name === "whole-named-q"}
+    <path d={BACK} class="dash" />
+    <g transform="translate(4.6 4.6) scale(.8)" stroke-width="2.2"><path d={F} class="dash2" /><path d={F} class="haze" /></g>
+    <path d={LINK_A} /><path d={LINK_B} />
   {:else if name === "inside"}
     <path d={BACK} />
     <g transform="translate(4.6 4.6) scale(.8)" stroke-width="2.2"><path d={F} /></g>
@@ -94,6 +110,7 @@
   .amber { color: var(--extra-solid); }
   .grey { color: var(--muted); }
   .fill { fill: currentColor; stroke: currentColor; }
+  .names { stroke: var(--card); stroke-width: 1.7; }
   .dash { stroke-dasharray: 3.2 2.9; }
   .dash2 { stroke-dasharray: 3.6 3.6; }
   .haze { fill: currentColor; fill-opacity: 0.3; stroke: none; }

@@ -164,6 +164,34 @@ fn key_never_sent_back() {
     }
 }
 
+/// Security NIT 2 of group 4: a body of the wrong shape, with the key in a wrong place, is
+/// answered in fixed words; the parser's own text can quote what was sent.
+#[test]
+fn a_key_sent_in_a_wrong_place_never_comes_back() {
+    let (_place, server, owner, fake) = world();
+    let field: Value = serde_json::from_str(&format!("{{\"{KEY}\": 1}}")).unwrap();
+    for body in [
+        json!(KEY).to_string(),
+        field.to_string(),
+        json!({"address": fake.address(), "key": [KEY]}).to_string(),
+        format!("{{\"key\": \"{KEY}\""),
+        String::new(),
+    ] {
+        let r = server.post("/api/immich/settings", &owner, &body);
+        assert_eq!(r.code, 400, "{body}: {}", String::from_utf8_lossy(&r.body));
+        assert_eq!(
+            error_of(&r),
+            "The Immich settings could not be read. Nothing was changed.",
+            "{body}"
+        );
+        assert!(!String::from_utf8_lossy(&r.body).contains(&KEY[..8]));
+    }
+    assert_eq!(
+        server.get("/api/immich/settings", &owner).json()["keySet"],
+        false
+    );
+}
+
 #[test]
 fn settings_file_private() {
     let (place, server, owner, fake) = world();

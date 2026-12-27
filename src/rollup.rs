@@ -5,6 +5,9 @@
 //! The rules, from the design that was agreed:
 //! - A folder is a whole copy only when every file in it, hidden files included, has a copy in a
 //!   Main folder. Never rounded: 4,252 of 4,253 is "partly a copy".
+//! - Where every file has a copy or another name of itself in a Main folder, and at least one has
+//!   only the name, the folder is a whole copy "by second names" (backlog 17): a mark of its own,
+//!   so "whole copy" keeps meaning real copies.
 //! - A Main folder, a folder inside one and a folder that holds one are never marked as a copy.
 //! - Two names of one file (hard links) are one copy, not two. A file whose only other place
 //!   is another name of itself stays "only here" (the shield tells the truth about real
@@ -43,6 +46,13 @@ pub struct Count {
     /// Files with no copy in a Main folder but another name of themselves in one (not the one
     /// they are in): already there for a merge into that folder (file 15 F5).
     pub named_main: i64,
+    pub named_main_bytes: i64,
+    /// Files with a copy or another name, but none outside this folder: they go with it.
+    pub inside: i64,
+    /// Of these, the ones with a real copy: they count in `copies` too, but for this folder the
+    /// copies are no reason to say that they are kept elsewhere (file 15 F3).
+    pub twins: i64,
+    pub twin_bytes: i64,
     /// Files not read yet, changed, or unreadable.
     pub unchecked: i64,
     /// Empty files, not in the Safe Bin. They say nothing about copies, but a person counts them.
@@ -50,7 +60,8 @@ pub struct Count {
     /// Files that wait in the Safe Bin.
     pub binned: i64,
     pub binned_bytes: i64,
-    /// Which Main folders hold the copies, and for how many files.
+    /// Which Main folders hold the copies or, for a file with no copy in one, its other name; and
+    /// for how many files.
     pub mains: Vec<(u32, i64)>,
 }
 
@@ -67,6 +78,10 @@ impl Count {
         self.names += o.names;
         self.names_bytes += o.names_bytes;
         self.named_main += o.named_main;
+        self.named_main_bytes += o.named_main_bytes;
+        self.inside += o.inside;
+        self.twins += o.twins;
+        self.twin_bytes += o.twin_bytes;
         self.unchecked += o.unchecked;
         self.empty += o.empty;
         self.binned += o.binned;
@@ -95,11 +110,13 @@ pub enum Mark {
     HoldsMain,
     /// Every file has a copy in a Main folder.
     Whole,
-    /// Some files are copies, some exist only here.
+    /// Every file has a copy or another name of itself in a Main folder, and some only the name.
+    WholeNamed,
+    /// Some files are kept outside this folder too, some only in it.
     Partly,
-    /// Nothing in it exists anywhere else.
+    /// Nothing in it exists anywhere else; a file can be in it more than once.
     Only,
-    /// Every file has a copy, but not every one in a Main folder: to decide.
+    /// Every file has a copy outside this folder, but not every one in a Main folder: to decide.
     Copies,
     /// Files not checked yet stand in the way of any claim.
     Unchecked,
@@ -109,12 +126,18 @@ pub enum Mark {
 }
 
 impl Mark {
+    /// Everything in the folder is in a Main folder too, as copies or as second names.
+    pub fn is_copy(self) -> bool {
+        matches!(self, Mark::Whole | Mark::WholeNamed)
+    }
+
     pub fn word(self) -> &'static str {
         match self {
             Mark::Main => "main",
             Mark::InMain => "in_main",
             Mark::HoldsMain => "holds_main",
             Mark::Whole => "whole",
+            Mark::WholeNamed => "whole_named",
             Mark::Partly => "partly",
             Mark::Only => "only",
             Mark::Copies => "copies",
@@ -152,12 +175,18 @@ pub struct Rollup {
     /// For a folder that is a Main folder or inside one: which one.
     main_of: HashMap<i64, u32>,
     holds_main: HashSet<i64>,
+    /// Those that hold a Main folder this scope may show: the rest are said to nobody but the
+    /// owner (`shown_mark`).
+    holds_shown: HashSet<i64>,
     parent: HashMap<i64, i64>,
     in_scope: HashMap<i64, bool>,
     /// What each folder holds directly, and what else the next count can go on from.
     own: HashMap<i64, Count>,
+    within: Within,
     binned_files: HashSet<i64>,
     binned_below: HashSet<i64>,
+    /// Single files at a hidden prefix: left out of every count, as what is in a hidden folder.
+    hidden_files: HashSet<i64>,
     seq: Seq,
 }
 
@@ -187,6 +216,11 @@ impl Rollup {
         self.in_scope.get(&dir).copied().unwrap_or(false)
     }
 
+    /// Whether a file of the folder `dir` is in the counts at all: in scope and not hidden.
+    pub fn counts_file(&self, file: i64, dir: i64) -> bool {
+        self.visible(dir) && !self.hidden_files.contains(&file)
+    }
+
     pub fn main_index(&self, dir: i64) -> Option<u32> {
         self.main_of.get(&dir).copied()
     }
@@ -195,7 +229,18 @@ impl Rollup {
         self.main_dirs.get(i as usize).copied().flatten()
     }
 
+    /// The mark that every rule goes by: a folder that holds any Main folder is never a copy.
     pub fn mark(&self, dir: i64) -> Mark {
+        self.mark_by(dir, &self.holds_main)
+    }
+
+    /// The mark as a person who is not the owner is told it: a Main folder they may not see
+    /// says nothing, not even that a folder of theirs holds one.
+    pub fn shown_mark(&self, dir: i64) -> Mark {
+        self.mark_by(dir, &self.holds_shown)
+    }
+
+    fn mark_by(&self, dir: i64, holds_main: &HashSet<i64>) -> Mark {
         if let Some(i) = self.main_of.get(&dir) {
             return if self.main_dirs[*i as usize] == Some(dir) {
                 Mark::Main
@@ -203,10 +248,12 @@ impl Rollup {
                 Mark::InMain
             };
         }
-        if self.holds_main.contains(&dir) {
+        if holds_main.contains(&dir) {
             return Mark::HoldsMain;
         }
         let c = self.count(dir);
+        // Copies of each other inside this folder are not kept elsewhere: they are only here.
+        let (here, kept) = (c.only + c.twins, c.copies - c.twins);
         if c.files == 0 {
             return if c.binned > 0 {
                 Mark::Binned
@@ -216,11 +263,13 @@ impl Rollup {
         }
         if c.unchecked == 0 && c.in_main == c.files {
             Mark::Whole
-        } else if c.unchecked == 0 && c.only == c.files {
+        } else if c.unchecked == 0 && c.in_main + c.named_main == c.files {
+            Mark::WholeNamed
+        } else if c.unchecked == 0 && here == c.files {
             Mark::Only
-        } else if c.only > 0 && c.copies > 0 {
+        } else if here > 0 && kept > 0 {
             Mark::Partly
-        } else if c.unchecked == 0 && c.copies == c.files {
+        } else if c.unchecked == 0 && kept == c.files {
             Mark::Copies
         } else {
             // Files not read yet stand in the way of a claim about the whole folder.
@@ -237,12 +286,35 @@ impl Rollup {
             .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
     }
 
+    /// Every file is kept elsewhere too, but not every one in a Main folder: it waits for a
+    /// decision, whether copies or second names join it to the other folder. A name inside this
+    /// very folder is no reason (snapshots of one folder that share their files): it goes too.
+    /// `mark`: the folder's mark as the reader is told it.
+    pub fn undecided(&self, dir: i64, mark: Mark) -> bool {
+        match mark {
+            Mark::Copies => true,
+            Mark::Only | Mark::Partly => {
+                let c = self.count(dir);
+                c.unchecked == 0 && c.only == c.names && c.inside == 0
+            }
+            _ => false,
+        }
+    }
+
     /// The highest folder, from this one up, that is a whole copy: where a move should start.
-    pub fn top_of_copy(&self, dir: i64) -> Option<i64> {
+    /// `owner`: by the mark the owner is told, otherwise by `shown_mark`.
+    pub fn top_of_copy(&self, dir: i64, owner: bool) -> Option<i64> {
+        let mark = |d| {
+            if owner {
+                self.mark(d)
+            } else {
+                self.shown_mark(d)
+            }
+        };
         let mut best = None;
         let mut at = Some(dir);
         while let Some(d) = at {
-            if self.mark(d) == Mark::Whole {
+            if mark(d).is_copy() {
                 best = Some(d);
             } else if best.is_some() {
                 break;
@@ -254,11 +326,20 @@ impl Rollup {
 
     /// The facts the pages show for a folder.
     pub fn json(&self, dir: i64) -> Value {
+        self.json_by(dir, Rollup::mark)
+    }
+
+    /// The same for a person who is not the owner (`shown_mark`).
+    pub fn shown_json(&self, dir: i64) -> Value {
+        self.json_by(dir, Rollup::shown_mark)
+    }
+
+    fn json_by(&self, dir: i64, mark_of: fn(&Rollup, i64) -> Mark) -> Value {
         let c = self.count(dir);
-        let mark = self.mark(dir);
+        let mark = mark_of(self, dir);
         let chief = self.chief_main(dir);
         let main_path = |i: u32| self.mains.get(i as usize).map(|p| db::lossy(p));
-        let whole_of = if mark == Mark::Whole {
+        let whole_of = if mark.is_copy() {
             match c.mains.len() {
                 1 => chief.and_then(|(i, _)| main_path(i)),
                 _ => None,
@@ -268,10 +349,10 @@ impl Rollup {
         };
         let parent_whole = self
             .parent_of(dir)
-            .is_some_and(|p| self.mark(p) == Mark::Whole);
+            .is_some_and(|p| mark_of(self, p).is_copy());
         // Would removing this folder lose nothing, and why: every file has a real copy, or
-        // another name of itself, elsewhere. Both facts stay visible (file 15 F3).
-        let no_loss = if c.files > 0 && c.unchecked == 0 && c.only == c.names {
+        // another name of itself, outside this folder. Both facts stay visible (file 15 F3).
+        let no_loss = if c.files > 0 && c.unchecked == 0 && c.only == c.names && c.inside == 0 {
             Some(match (c.copies > 0, c.names > 0) {
                 (true, true) => "both",
                 (false, true) => "names",
@@ -288,8 +369,10 @@ impl Rollup {
             "chiefMain": chief.and_then(|(i, _)| main_path(i)),
             "chiefMainDir": chief.and_then(|(i, _)| self.main_dir(i)),
             "mainOf": self.main_of.get(&dir).and_then(|i| main_path(*i)),
-            "partOfCopy": parent_whole && mark == Mark::Whole,
+            "partOfCopy": parent_whole && mark.is_copy(),
             "names": c.names, "namesBytes": c.names_bytes, "namedMain": c.named_main,
+            "namedMainBytes": c.named_main_bytes, "undecided": self.undecided(dir, mark), "inside": c.inside,
+            "twins": c.twins, "twinBytes": c.twin_bytes,
             "noLoss": no_loss,
         })
     }
@@ -325,6 +408,7 @@ fn count_from(
     before: Option<&Rollup>,
 ) -> Result<Rollup> {
     // One snapshot: the notes and the rows they are about. The caller's own when it has one.
+    // It only reads, so it takes no write lock.
     let _one = if conn.is_autocommit() {
         Some(conn.unchecked_transaction()?)
     } else {
@@ -336,15 +420,22 @@ fn count_from(
         None => None,
     };
     now.part = again.is_some();
-    now.own = match (again, before) {
+    (now.own, now.within) = match (again, before) {
         (Some(again), Some(b)) => {
-            let mut own = b.own.clone();
+            let (mut own, mut within) = (b.own.clone(), b.within.clone());
             own.retain(|d, _| !again.contains(d) && now.parent.contains_key(d));
-            own.extend(own_counts(conn, &now, Some(&again))?);
-            own
+            within.retain(|d, _| !again.contains(d) && now.parent.contains_key(d));
+            let new = own_counts(conn, &now, Some(&again))?;
+            own.extend(new.0);
+            within.extend(new.1);
+            (own, within)
         }
         _ => own_counts(conn, &now, None)?,
     };
+    let mut inside: HashMap<i64, Inside> = HashMap::new();
+    for (top, more) in now.within.values().flatten() {
+        inside.entry(*top).or_default().add(more);
+    }
 
     // Up the tree, the deepest folders first.
     let mut counts: HashMap<i64, Count> = HashMap::with_capacity(dirs.len());
@@ -353,6 +444,11 @@ fn count_from(
             let c = counts.entry(*id).or_default();
             if let Some(own) = now.own.get(id) {
                 c.add(own);
+            }
+            if let Some(i) = inside.get(id) {
+                c.inside += i.files;
+                c.twins += i.twins;
+                c.twin_bytes += i.twin_bytes;
             }
             c.mains.sort_unstable();
             c.clone()
@@ -392,11 +488,34 @@ fn count_again(conn: &Connection, before: &Rollup, now: &Rollup) -> Result<Optio
             first.insert(*d);
         }
     }
+    // A folder that is in another one now: how far up its files' copies are changed with it, for
+    // all below it.
+    let moved: Vec<i64> = now
+        .parent
+        .iter()
+        .filter(|(d, up)| before.parent.get(d).is_some_and(|b| b != *up))
+        .map(|(d, _)| *d)
+        .collect();
+    if !moved.is_empty() {
+        let mut below: HashMap<i64, Vec<i64>> = HashMap::new();
+        for (d, up) in &now.parent {
+            below.entry(*up).or_default().push(*d);
+        }
+        let mut open = moved;
+        while let Some(d) = open.pop() {
+            first.insert(d);
+            open.extend(below.get(&d).into_iter().flatten());
+        }
+    }
     // A folder that is gone: what had a copy in it has lost it.
     first.extend(before.parent.keys().filter(|d| !now.parent.contains_key(d)));
     {
         let mut dir_of = conn.prepare_cached("SELECT dir_id FROM files WHERE id=?1")?;
-        for id in before.binned_files.symmetric_difference(&now.binned_files) {
+        for id in before
+            .binned_files
+            .symmetric_difference(&now.binned_files)
+            .chain(before.hidden_files.symmetric_difference(&now.hidden_files))
+        {
             first.extend(dir_of.query_row([id], |r| r.get::<_, i64>(0)).optional()?);
         }
     }
@@ -488,6 +607,10 @@ fn shape(
         .prepare("SELECT id FROM hidden_dirs")?
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
+    let hidden_files: HashSet<i64> = conn
+        .prepare("SELECT id FROM hidden_files")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
 
     // The folders, from the top down.
     let mut dirs: Dirs = conn
@@ -547,6 +670,13 @@ fn shape(
             };
         in_scope.insert(*id, open);
     }
+    let mut holds_shown: HashSet<i64> = HashSet::new();
+    for d in own_main.keys().filter(|d| in_scope.get(d) == Some(&true)) {
+        let mut at = parent.get(d).copied().unwrap_or(0);
+        while at != 0 && !main_of.contains_key(&at) && holds_shown.insert(at) {
+            at = parent.get(&at).copied().unwrap_or(0);
+        }
+    }
 
     // What waits in the Safe Bin: whole folders, and single files.
     let (binned_dirs, binned_files) = mirror::in_bin_ids(conn, root_id)?;
@@ -566,23 +696,72 @@ fn shape(
             main_dirs,
             main_of,
             holds_main,
+            holds_shown,
             parent,
             in_scope,
             own: HashMap::new(),
+            within: HashMap::new(),
             binned_files,
             binned_below,
+            hidden_files,
             seq,
         },
         dirs,
     ))
 }
 
-/// What each of these folders holds directly, or every folder.
+/// Files whose copies and names are all inside one folder; of these, the ones with a real copy.
+#[derive(Debug, Clone, Copy, Default)]
+struct Inside {
+    files: i64,
+    twins: i64,
+    twin_bytes: i64,
+}
+
+impl Inside {
+    fn add(&mut self, o: &Inside) {
+        self.files += o.files;
+        self.twins += o.twins;
+        self.twin_bytes += o.twin_bytes;
+    }
+}
+
+/// For the files each folder holds directly: from which folder up all their copies and names are
+/// inside, and how many files these are.
+type Within = HashMap<i64, Vec<(i64, Inside)>>;
+
+/// The folders from the top down to `dir`.
+fn line_of(parent: &HashMap<i64, i64>, dir: i64) -> Vec<i64> {
+    let mut line = vec![dir];
+    let mut at = dir;
+    while let Some(up) = parent.get(&at).copied().filter(|p| *p != 0) {
+        line.push(up);
+        at = up;
+    }
+    line.reverse();
+    line
+}
+
+/// The deepest folder that holds both, for two folders in one tree.
+fn above_both(parent: &HashMap<i64, i64>, a: i64, b: i64) -> i64 {
+    if a == b {
+        return a;
+    }
+    line_of(parent, a)
+        .into_iter()
+        .zip(line_of(parent, b))
+        .take_while(|(x, y)| x == y)
+        .last()
+        .map_or(0, |(x, _)| x)
+}
+
+/// What each of these folders holds directly, or every folder; and how far up the copies and
+/// names of these files are all inside.
 fn own_counts(
     conn: &Connection,
     roll: &Rollup,
     only: Option<&HashSet<i64>>,
-) -> Result<HashMap<i64, Count>> {
+) -> Result<(HashMap<i64, Count>, Within)> {
     let (done, in_scope, main_of) = (roll.done, &roll.in_scope, &roll.main_of);
     let (binned_files, binned_below) = (&roll.binned_files, &roll.binned_below);
     // `count_dirs`: these folders. `count_files`: their files, all copies of these and all names.
@@ -619,7 +798,7 @@ fn own_counts(
 
     let mut files: HashMap<i64, FileRow> = HashMap::new();
     let off = crate::scan::owed::off_known(conn, done, None, |file, dir| {
-        Ok(roll.visible(dir) && !roll.binned(file, dir))
+        Ok(roll.counts_file(file, dir) && !roll.binned(file, dir))
     })?;
     {
         let mut stmt = conn.prepare(&format!(
@@ -635,6 +814,9 @@ fn own_counts(
             let status: String = r.get(3)?;
             let generation: i64 = r.get(4)?;
             let id: i64 = r.get(0)?;
+            if roll.hidden_files.contains(&id) {
+                continue;
+            }
             let known = status == "ok" || (status == "off" && off.contains_key(&id));
             files.insert(
                 id,
@@ -657,6 +839,10 @@ fn own_counts(
         if f.nlink > 1 && f.ok {
             names_of.entry((f.dev, f.ino)).or_default().push(*id);
         }
+    }
+    // In one order, as the copies below.
+    for names in names_of.values_mut() {
+        names.sort_unstable();
     }
 
     // Each file's copies, by finding.
@@ -688,6 +874,35 @@ fn own_counts(
         members.sort_unstable();
     }
 
+    // The deepest folder that holds every member of a finding, and every name of a file. Each two
+    // folders are looked up once: the files of a folder have their copies in the same few.
+    let mut known: HashMap<(i64, i64), i64> = HashMap::new();
+    let mut both = |a: i64, b: i64| {
+        if a == b {
+            return a;
+        }
+        *known
+            .entry((a.min(b), a.max(b)))
+            .or_insert_with(|| above_both(&roll.parent, a, b))
+    };
+    let mut deepest = |members: &[i64]| {
+        members
+            .iter()
+            .map(|m| (m, &files[m]))
+            .filter(|(m, f)| f.ok && !binned(**m, f))
+            .map(|(_, f)| f.dir)
+            .reduce(&mut both)
+    };
+    let top_of_group: HashMap<i64, i64> = groups
+        .iter()
+        .filter_map(|(g, m)| Some((*g, deepest(m)?)))
+        .collect();
+    let top_of_names: HashMap<(i64, i64), i64> = names_of
+        .iter()
+        .filter_map(|(k, m)| Some((*k, deepest(m)?)))
+        .collect();
+    let mut within: Within = HashMap::new();
+
     let mut own: HashMap<i64, Count> = HashMap::new();
     // The empty files, counted apart so that every screen gives the same number of files.
     {
@@ -698,6 +913,7 @@ fn own_counts(
         while let Some(r) = rows.next()? {
             let (id, dir): (i64, i64) = (r.get(0)?, r.get(1)?);
             if in_scope.get(&dir).copied().unwrap_or(false)
+                && !roll.hidden_files.contains(&id)
                 && !binned_files.contains(&id)
                 && !binned_below.contains(&dir)
             {
@@ -745,7 +961,7 @@ fn own_counts(
         // Another name of this very file, not in the Safe Bin: nothing is lost when this
         // name goes, but it is not a copy.
         let mut named = false;
-        let mut named_in_main = false;
+        let mut named_in_main: Option<u32> = None;
         for other in names_of.get(&(f.dev, f.ino)).into_iter().flatten() {
             let o = &files[other];
             if other == id || binned(*other, o) {
@@ -755,7 +971,7 @@ fn own_counts(
             if let Some(m) = main_of.get(&o.dir)
                 && main_of.get(&f.dir) != Some(m)
             {
-                named_in_main = true;
+                named_in_main = Some(*m);
                 break;
             }
         }
@@ -770,8 +986,29 @@ fn own_counts(
                 c.names_bytes += f.size;
             }
         }
-        if main.is_none() && named_in_main {
+        if copy || named {
+            let tops = [
+                group_of.get(id).and_then(|g| top_of_group.get(g)),
+                top_of_names.get(&(f.dev, f.ino)).filter(|_| f.nlink > 1),
+            ];
+            // Each of the two holds this file's own folder already.
+            let top = tops
+                .into_iter()
+                .flatten()
+                .copied()
+                .reduce(&mut both)
+                .unwrap_or(f.dir);
+            let one = Inside {
+                files: 1,
+                twins: copy as i64,
+                twin_bytes: if copy { f.size } else { 0 },
+            };
+            add_top(within.entry(f.dir).or_default(), top, one);
+        }
+        if let (None, Some(m)) = (main, named_in_main) {
             c.named_main += 1;
+            c.named_main_bytes += f.size;
+            add_main(&mut c.mains, m, 1);
         }
         if let Some(m) = main {
             c.in_main += 1;
@@ -780,7 +1017,14 @@ fn own_counts(
         }
     }
 
-    Ok(own)
+    Ok((own, within))
+}
+
+fn add_top(list: &mut Vec<(i64, Inside)>, top: i64, one: Inside) {
+    match list.iter_mut().find(|(t, _)| *t == top) {
+        Some(x) => x.1.add(&one),
+        None => list.push((top, one)),
+    }
 }
 
 // ---- Kept for a while: counting a large tree takes a moment ----
@@ -788,8 +1032,13 @@ fn own_counts(
 type Key = (String, Vec<Vec<u8>>, Scope, String);
 static KEPT: Mutex<Vec<(Key, Arc<Rollup>)>> = Mutex::new(Vec::new());
 
-/// A short text that changes whenever the roll-up could.
+/// A short text that changes whenever the roll-up could. What counts as in the Safe Bin goes by
+/// the disk too (`mirror::in_bin_kept`): a new thing at a binned path is not the binned one.
 fn stamp(conn: &Connection, root_id: i64) -> Result<String> {
+    let root: String = conn.query_row("SELECT path FROM roots WHERE id=?1", [root_id], |r| {
+        r.get(0)
+    })?;
+    let paths = mirror::in_bin_kept(conn, std::path::Path::new(&root))?.stamp;
     let (done, groups, top, bin, version): (i64, i64, i64, String, String) = conn.query_row(
         "SELECT (SELECT coalesce(max(generation),0) FROM runs WHERE state='done' AND root_id=?1),
                 (SELECT count(*) FROM groups), (SELECT coalesce(max(id),0) FROM groups),
@@ -798,7 +1047,7 @@ fn stamp(conn: &Connection, root_id: i64) -> Result<String> {
         [root_id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
-    Ok(format!("{done}/{groups}/{top}/{bin}/{version}"))
+    Ok(format!("{done}/{groups}/{top}/{bin}/{version}/{paths}"))
 }
 
 /// The roll-up for these Main folders and this scope, counted again only when something changed.
@@ -903,25 +1152,47 @@ pub fn main_paths(conn: &Connection) -> Result<Vec<Vec<u8>>> {
         .collect::<Result<_, _>>()?)
 }
 
-/// What setting (or unsetting) a Main folder would change: the highest folders whose mark changes.
-pub fn changes(before: &Rollup, after: &Rollup, most: usize) -> Vec<(i64, Mark, Mark)> {
+/// The files that have a copy or another name in a Main folder, and their bytes.
+fn in_mains(c: &Count) -> (i64, i64) {
+    (
+        c.in_main + c.named_main,
+        c.in_main_bytes + c.named_main_bytes,
+    )
+}
+
+/// What setting (or unsetting) a Main folder would change: the highest folders whose mark changes,
+/// by the marks the owner is told, or anyone else (`shown_mark`).
+pub fn changes(
+    before: &Rollup,
+    after: &Rollup,
+    most: usize,
+    owner: bool,
+) -> Vec<(i64, Mark, Mark)> {
+    let mark = |roll: &Rollup, d: i64| {
+        if owner {
+            roll.mark(d)
+        } else {
+            roll.shown_mark(d)
+        }
+    };
     let mut changed: Vec<(i64, Mark, Mark)> = Vec::new();
     let mut ids: Vec<&i64> = after.counts.keys().collect();
     ids.sort();
     let changed_set: HashSet<i64> = ids
         .iter()
         .filter(|d| {
-            before.mark(***d) != after.mark(***d)
-                || before.count(***d).in_main != after.count(***d).in_main
+            mark(before, ***d) != mark(after, ***d)
+                || in_mains(&before.count(***d)).0 != in_mains(&after.count(***d)).0
         })
         .map(|d| **d)
         .collect();
     for d in &changed_set {
         // Only the highest folder of a changed branch with the same change.
-        let (b, a) = (before.mark(*d), after.mark(*d));
+        let (b, a) = (mark(before, *d), mark(after, *d));
         let up = after.parent_of(*d);
-        if up.is_some_and(|p| changed_set.contains(&p) && before.mark(p) == b && after.mark(p) == a)
-        {
+        if up.is_some_and(|p| {
+            changed_set.contains(&p) && mark(before, p) == b && mark(after, p) == a
+        }) {
             continue;
         }
         if !after.visible(*d) {
@@ -931,7 +1202,7 @@ pub fn changes(before: &Rollup, after: &Rollup, most: usize) -> Vec<(i64, Mark, 
     }
     // Bigger changes first.
     changed.sort_by_key(|(d, _, _)| {
-        -(after.count(*d).in_main_bytes - before.count(*d).in_main_bytes).abs()
+        -(in_mains(&after.count(*d)).1 - in_mains(&before.count(*d)).1).abs()
     });
     changed.truncate(most);
     changed

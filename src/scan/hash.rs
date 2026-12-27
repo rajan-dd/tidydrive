@@ -4,9 +4,10 @@
 
 use super::{Scan, set_phase};
 use crate::db::{self, Paths};
-use crate::fsread::{Facts, HashKind, HashOutcome, Kind, SMALL, hash_file};
+use crate::fsread::{Facts, HashKind, HashOutcome, Kind, ReadError, SMALL, hash_file};
 use anyhow::Result;
 use rusqlite::{Connection, params};
+use std::collections::HashSet;
 
 /// Sizes that two or more different physical files share. Empty files never count.
 const SHARED_SIZES: &str = "SELECT size FROM (SELECT DISTINCT size,dev,ino FROM files
@@ -97,6 +98,7 @@ pub fn partial_pass(scan: &mut Scan, cursor: i64) -> Result<()> {
 
 pub fn full_pass(scan: &mut Scan, cursor: i64) -> Result<()> {
     pass(scan, cursor, HashKind::Full)?;
+    super::walk::changed_since(scan)?;
     let run_id = scan.run_id;
     scan.commit(|tx| {
         tx.execute("DELETE FROM queue", [])?;
@@ -111,12 +113,12 @@ struct Job {
     facts: Facts,
 }
 
-fn next_jobs(conn: &Connection, after: i64) -> Result<Vec<Job>> {
+fn next_jobs(conn: &Connection, after: i64, most: i64) -> Result<Vec<Job>> {
     let mut stmt = conn.prepare_cached(
         "SELECT q.seq,f.dir_id,f.name,f.size,f.mtime_ns,f.ctime_ns,f.dev,f.ino,f.nlink
-           FROM queue q JOIN files f ON f.id=q.file_id WHERE q.seq>?1 ORDER BY q.seq LIMIT 500",
+           FROM queue q JOIN files f ON f.id=q.file_id WHERE q.seq>?1 ORDER BY q.seq LIMIT ?2",
     )?;
-    let rows = stmt.query_map([after], |r| {
+    let rows = stmt.query_map([after, most], |r| {
         Ok(Job {
             seq: r.get(0)?,
             dir_id: r.get(1)?,
@@ -135,22 +137,51 @@ fn next_jobs(conn: &Connection, after: i64) -> Result<Vec<Job>> {
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// The next file as its row has it now, and its place: a rename or move by TidyDrive since the
+/// row was read gives both another one.
+fn now_at(scan: &Scan, seq: i64) -> Result<Option<(Job, Vec<Vec<u8>>)>> {
+    let job = next_jobs(&scan.conn, seq - 1, 1)?
+        .pop()
+        .filter(|j| j.seq == seq);
+    Ok(match job {
+        Some(job) => {
+            let names = Paths::default().names(&scan.conn, job.dir_id)?;
+            Some((job, names))
+        }
+        None => None,
+    })
+}
+
 fn pass(scan: &mut Scan, cursor: i64, kind: HashKind) -> Result<()> {
     let mut at = cursor;
-    let mut paths = Paths::default();
+    let mut noted = HashSet::new();
     let mut results: Vec<(Facts, HashOutcome, bool)> = Vec::new();
     // A whole read of a file is a proof of what it holds (`proved.rs`): the scan's reads leave
     // their marks too. `hash_file` looked at the open file before and after the read.
     let marks = kind == HashKind::Full && !scan.tree.times_untrusted();
     loop {
-        let jobs = next_jobs(&scan.conn, at)?;
+        let jobs = next_jobs(&scan.conn, at, 500)?;
         if jobs.is_empty() {
             return Ok(());
         }
-        for job in jobs {
-            let names = paths.names(&scan.conn, job.dir_id)?;
+        for mut job in jobs {
+            let mut names = Paths::default().names(&scan.conn, job.dir_id)?;
+            let mut outcome =
+                hash_file(&scan.tree, &names, &job.name, &job.facts, kind, scan.gate)?;
+            // Renamed or moved just now: once more, where it is by now.
+            if !matches!(outcome, HashOutcome::Hashed(_))
+                && let Some((now, place)) = now_at(scan, job.seq)?
+                && (&place, &now.name, &now.facts) != (&names, &job.name, &job.facts)
+            {
+                (job, names) = (now, place);
+                outcome = hash_file(&scan.tree, &names, &job.name, &job.facts, kind, scan.gate)?;
+            }
+            if outcome == HashOutcome::Changed
+                && scan.tree.folder(&names).err() == Some(ReadError::Moved)
+            {
+                super::walk::not_at_its_place(scan, job.dir_id, &names, &mut noted)?;
+            }
             let mark = marks && crate::proved::settled(job.facts.ctime_ns);
-            let outcome = hash_file(&scan.tree, &names, &job.name, &job.facts, kind, scan.gate)?;
             results.push((job.facts, outcome, mark));
             at = job.seq;
             if scan.batch_due(results.len()) {

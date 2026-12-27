@@ -2,8 +2,11 @@
 //! file, writing down what became of each, and goes on after a restart where it was.
 
 use super::ended::{End, end};
-use super::file::{Maker, clean_parts, deepest_there, one_file};
+use super::file::{
+    FolderTaken, Maker, clean_at_end, clean_parts, deepest_there, one_file, part_noted,
+};
 use super::landing::Landing;
+use super::listed::{aside, brought_before, drop_aside, keep_chosen, take_place, ticks_words};
 use super::lists::{Lists, archive_paths_for, list_path, write_lists};
 use super::*;
 
@@ -85,17 +88,24 @@ pub fn run_copy(conn: &Connection, engine: &Engine, gate: &Gate, id: i64) -> Res
         row.pick = Some(p.read()?);
     }
     if state == "stopping" {
-        conn.execute(
-            "UPDATE drive_copies SET state='stopped', finished=?2, message='Stopped before it began.' WHERE id=?1",
-            params![id, db::now()],
-        )?;
-        end_own_scan(conn, id, "stopped")?;
-        return Ok(false);
+        let began = super::ended::stop_waiting(conn, engine, id)?;
+        // A list that was being made again when TidyDrive was stopped.
+        drop_aside(conn)?;
+        super::plan::forget_other_folder(conn, id)?;
+        return Ok(began);
     }
     if !matches!(state.as_str(), "waiting" | "running") {
         return Ok(false);
     }
     let first = state == "waiting";
+    // The folder named in the Plan may be taken since the press, also while TidyDrive was
+    // stopped: then the next free name, as long as nothing of this copy is in it.
+    if !row.picked
+        && let Ok(root) = engine.root()
+        && !super::plan::has_begun(conn, &root, id, &row.target)?
+    {
+        row.target = super::plan::settle_target(conn, &root, id, row.target)?;
+    }
     conn.execute(
         "UPDATE drive_copies SET state='running', started=coalesce(started,?2) WHERE id=?1",
         params![id, db::now()],
@@ -114,6 +124,7 @@ pub fn run_copy(conn: &Connection, engine: &Engine, gate: &Gate, id: i64) -> Res
             copy_detail(id, &row),
         )?;
     }
+    let part = part_noted(conn, id)?;
     let result = copy_steps(conn, engine, gate, id, &row);
     // A share copy is never resumed (file 12 P 9): when TidyDrive stops in the middle of one,
     // it ends stopped now, so no deploy or undo busy check waits on it (ruling BT.2.9).
@@ -122,7 +133,7 @@ pub fn run_copy(conn: &Connection, engine: &Engine, gate: &Gate, id: i64) -> Res
         && e.is::<Stopped>()
     {
         if let Ok(root) = engine.root() {
-            let _ = clean_parts(conn, &root, id, &row.target);
+            let _ = clean_at_end(conn, &root, id, &row.target, &part);
         }
         // Its History line ends too: a share copy never goes on later (code round 1, SHOULD 5).
         end(
@@ -140,23 +151,31 @@ pub fn run_copy(conn: &Connection, engine: &Engine, gate: &Gate, id: i64) -> Res
     }
     // A part-file that cannot be taken away now keeps its note: the next start tries again.
     if let Ok(root) = engine.root()
-        && let Err(e) = clean_parts(conn, &root, id, &row.target)
+        && let Err(e) = clean_at_end(conn, &root, id, &row.target, &part)
     {
         tracing::warn!(copy = id, "{e}");
     }
     // A stop of the program is no end: the next start goes on, and has to know.
     if row.on_share() || !matches!(&result, Err(e) if e.is::<Stopped>()) {
-        super::file::forget_cut(conn, id)?;
+        super::cut::at_end(conn, engine, id);
+        // A list that was made beside the old one, when an error ended its making.
+        drop_aside(conn)?;
     }
     let copied: i64 = conn.query_row("SELECT copied FROM drive_copies WHERE id=?1", [id], |r| {
-        r.get(0)
+        r.get::<_, i64>(0)
     })?;
+    // Files brought before a restart count too, also when their originals changed since.
+    let copied = match engine.root() {
+        Ok(root) if copied == 0 => brought_before(conn, &root, id)?.len() as i64,
+        _ => copied,
+    };
     let after = if copied == 0 {
         "Nothing was copied."
     } else {
         "The files copied so far stay in the Archive."
     };
-    let (state, text) = match result {
+    let ran_to_its_end = matches!(&result, Ok(Some(_)));
+    let (state, mut text) = match result {
         // A walk on a share stopped at a cap: what was copied stays, and the job is stopped at
         // a limit, never done (file 12 P 7).
         Ok(Some((text, true))) => ("stopped", text),
@@ -185,6 +204,11 @@ pub fn run_copy(conn: &Connection, engine: &Engine, gate: &Gate, id: i64) -> Res
             )
         }
     };
+    // Where the files are, when that is not where the Plan said (a copy at its end said it).
+    if !ran_to_its_end && copied > 0 && super::plan::other_folder(conn, id)? {
+        text.push_str(super::plan::OTHER_FOLDER);
+    }
+    super::plan::forget_other_folder(conn, id)?;
     end(
         conn,
         engine,
@@ -321,6 +345,8 @@ pub(super) struct Tally {
     /// Files whose content is not on the drive: left out, named in the list, in no other count.
     pub(super) online: i64,
     pub(super) how: HowDecided,
+    /// Files of a share with long parts of zeros.
+    pub(super) gaps: super::ended::Gaps,
 }
 
 impl Tally {
@@ -359,6 +385,8 @@ pub(super) struct Outcome {
     pub(super) archive: Option<Vec<u8>>,
     /// How it was told apart from the Archive's files, or found among them.
     pub(super) how: Option<Decided>,
+    /// Copied or there already, but long parts of it came as zeros (`SrcFile::has_gaps`).
+    pub(super) gaps: bool,
 }
 
 pub(super) fn copy_steps(
@@ -368,7 +396,8 @@ pub(super) fn copy_steps(
     id: i64,
     row: &CopyRow,
 ) -> Result<Option<(String, bool)>> {
-    let (source, miss) = Source::open(conn, engine, row)?;
+    // `others`: other parts of the drive that hold files, which this copy is not of.
+    let (source, miss, others) = Source::open(conn, engine, row)?;
     let root = engine.root()?;
     if root.is_read_only().unwrap_or(true) {
         return refuse(format!("{} is mounted read-only", engine.config.root.name));
@@ -387,7 +416,7 @@ pub(super) fn copy_steps(
     crate::safe::failpoint::slow("drive_copy_begins");
     // A picked folder is found again by its index id (3a must-fix b): followed when TidyDrive
     // renamed or moved it, refused when it is gone; never made again at its old path.
-    let target_path = if row.picked {
+    let mut target_path = if row.picked {
         super::plan::refind_target(conn, engine, id)?
     } else {
         row.target.clone()
@@ -415,34 +444,33 @@ pub(super) fn copy_steps(
         root: &root,
         top: None,
         had: None,
+        to_make: std::cell::RefCell::new(
+            (!row.picked && !super::plan::has_begun(conn, &root, id, &target_path)?)
+                .then(|| target_path.clone()),
+        ),
     };
     let parts = Parts { conn, job: id };
     let mut lists = Lists {
         parts: &parts,
         root: &root,
-        target: &target_path,
+        target: target_path.clone(),
         paths: archive_paths_for(conn, &row.who_key)?,
         data: row.picked.then(|| list_path(&engine.config, id)),
         kept: list_path(&engine.config, id),
+        to_make: Some(&maker.to_make),
         copy: id,
         names: row.names,
+        share: row.on_share(),
         left: Default::default(),
+        gaps: Default::default(),
+        ticks: Default::default(),
     };
     // A walk on a share stopped at a cap: its words, said at the end (file 12 P 7).
     let mut cap: Option<String> = None;
     // Second names asked for, but not made because the walk passed a folder by for depth.
     let mut no_names = false;
-    // Between blocks of a share's file and folders of its walk: the job's Stop, and an upload
-    // that waits for its files ends by its idle rule (safety round 1, SHOULD 5).
-    let beat = || -> Result<bool> {
-        if row.on_share()
-            && engine.uploads_receiving()
-            && let Err(e) = engine.upload_idle(conn)
-        {
-            tracing::warn!(problem = %e, "an idle upload could not be ended");
-        }
-        stopping(conn, "drive_copies", id, gate)
-    };
+    // Between blocks of a share's file and folders of its walk: the job's Stop.
+    let beat = || -> Result<bool> { stopping(conn, "drive_copies", id, gate) };
     // What is read of the Archive to be sure is written down for the card, with the words of a
     // wait, and the job's Stop is asked for between blocks.
     let read_before: i64 = conn.query_row(
@@ -503,12 +531,26 @@ pub(super) fn copy_steps(
         [own],
         |r| r.get(0),
     )?;
-    if row.step != "copy" {
+    // A copy that goes on after a restart lists the drive again: files may have come, gone or
+    // changed since, and the old list would call the drive copied without them. The new list is
+    // made beside the old one and takes its place whole, so a cut in between loses nothing.
+    // (A share copy never goes on.)
+    let again = row.step == "copy" && !row.on_share();
+    let rows = if again { aside(own) } else { own };
+    {
+        drop_aside(conn)?;
         conn.execute(
-            "UPDATE drive_copies SET step='list', files=0, bytes=0, done_files=0, done_bytes=0 WHERE id=?1",
+            if again {
+                "UPDATE drive_copies SET message='TidyDrive was started again: the drive is listed once more.' WHERE id=?1"
+            } else {
+                "UPDATE drive_copies SET step='list', files=0, bytes=0, done_files=0, done_bytes=0 WHERE id=?1"
+            },
             [id],
         )?;
         let saved = |files, bytes| {
+            if again {
+                return Ok(());
+            }
             conn.execute(
                 "UPDATE drive_copies SET files=?2, bytes=?3 WHERE id=?1",
                 params![id, files, bytes],
@@ -516,10 +558,11 @@ pub(super) fn copy_steps(
             Ok(())
         };
         let listed = match &source {
-            Source::Drive(drive) => list_into(
+            Source::Drive(drive, _) => list_into(
                 conn,
                 drive,
                 own,
+                rows,
                 || stopping(conn, "drive_copies", id, gate),
                 saved,
             )?,
@@ -556,36 +599,29 @@ pub(super) fn copy_steps(
             }
         };
         let Some((mut files, mut bytes, _)) = listed else {
+            if again {
+                drop_aside(conn)?;
+                write_lists(conn, &lists, own, &HashMap::new());
+            }
             return Ok(None);
         };
         if let Some(chosen) = &row.pick {
-            // Only what is chosen stays in the job's list (10 B). These are rows of the job's
-            // own list of the drive, never of the Archive's index.
-            let all: Vec<(i64, Vec<u8>, i64)> = conn
-                .prepare("SELECT n,rel,size FROM drive_files WHERE scan=?1")?
-                .query_map([own], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                .collect::<Result<_, _>>()?;
-            let tx = conn.unchecked_transaction()?;
-            (files, bytes) = (0, 0);
-            for (n, rel, size) in all {
-                if chosen.holds(&rel) {
-                    files += 1;
-                    bytes += size;
-                } else {
-                    tx.execute(
-                        "DELETE FROM drive_files WHERE scan=?1 AND n=?2",
-                        params![own, n],
-                    )?;
-                }
-            }
-            tx.execute(
+            (files, bytes) = keep_chosen(conn, &lists, rows, chosen)?;
+            conn.execute(
                 "UPDATE drive_scans SET files=?2, bytes=?3 WHERE id=?1",
                 params![own, files, bytes],
             )?;
-            tx.commit()?;
+        }
+        if again {
+            let stop = || stopping(conn, "drive_copies", id, gate);
+            if !take_place(conn, &root, id, own, source.times_untrusted(), stop)? {
+                drop_aside(conn)?;
+                write_lists(conn, &lists, own, &HashMap::new());
+                return Ok(None);
+            }
         }
         conn.execute(
-            "UPDATE drive_copies SET step='copy', files=?2, bytes=?3 WHERE id=?1",
+            "UPDATE drive_copies SET step='copy', files=?2, bytes=?3, message='' WHERE id=?1",
             params![id, files, bytes],
         )?;
         conn.execute("UPDATE drive_scans SET step='copy' WHERE id=?1", [own])?;
@@ -618,17 +654,35 @@ pub(super) fn copy_steps(
             seen.insert(r.get(0)?, known);
         }
     }
-    let known: HashMap<Vec<u8>, Known> = seen
+    let mut known: HashMap<Vec<u8>, Known> = seen
         .into_iter()
         .filter_map(|(rel, k)| Some((rel, k?)))
         .collect();
+    // Files the Archive had before a restart, to be done again (`take_place`): the same hint.
+    {
+        let mut stmt = conn.prepare(
+            "SELECT rel,size,mtime_ns,ctime_ns,ino FROM drive_files
+              WHERE scan=?1 AND state='listed' AND hash IS NOT NULL",
+        )?;
+        let mut rows = stmt.query([own])?;
+        while let Some(r) = rows.next()? {
+            let hint = Known {
+                size: r.get(1)?,
+                mtime_ns: r.get(2)?,
+                ctime_ns: r.get(3)?,
+                ino: r.get(4)?,
+                have: true,
+            };
+            known.insert(r.get(0)?, hint);
+        }
+    }
     // A copy that an earlier version began: what it matched by a stored fingerprint alone is done
     // again, by reads (ruling CL 1), so every match below was made by this version.
     conn.execute(
         "UPDATE drive_files SET state='listed' WHERE scan=?1 AND state='have' AND proved=0",
         [own],
     )?;
-    let items: Vec<Item> = conn
+    let mut items: Vec<Item> = conn
         .prepare(
             "SELECT n,rel,size,mtime_ns,ctime_ns,ino,state FROM drive_files WHERE scan=?1 ORDER BY n",
         )?
@@ -659,6 +713,34 @@ pub(super) fn copy_steps(
                 continue;
             };
             archive.add(size, hash, at);
+        }
+    }
+    // So are those whose originals went or changed: a file or folder renamed on the drive while
+    // TidyDrive was stopped is found by its content, and not copied a second time. One with the
+    // size and time of such a copy is read before it is copied, and needs no room; that is a
+    // hint only, as after a scan.
+    let mut brought: HashMap<(i64, i64), i64> = HashMap::new();
+    for b in brought_before(conn, &root, id)? {
+        *brought.entry((b.size, b.mtime_ns)).or_default() += 1;
+        archive.add(b.size, b.hash, b.path);
+    }
+    if !brought.is_empty() {
+        for it in items.iter().filter(|it| todo(it)) {
+            let Some(left) = brought
+                .get_mut(&(it.size, it.mtime_ns))
+                .filter(|left| **left > 0)
+            else {
+                continue;
+            };
+            *left -= 1;
+            let hint = Known {
+                size: it.size,
+                mtime_ns: it.mtime_ns,
+                ctime_ns: it.ctime_ns,
+                ino: it.ino,
+                have: true,
+            };
+            known.insert(it.rel.clone(), hint);
         }
     }
     for it in items.iter().filter(|it| !todo(it)) {
@@ -704,27 +786,49 @@ pub(super) fn copy_steps(
     // 4. Each file, read once.
     let mut kept_by_name = 0i64;
     let mut why: HashMap<i64, String> = HashMap::new();
+    // Files macOS compressed have words of their own in the list of files not copied.
+    for it in items
+        .iter()
+        .filter(|it| it.state == crate::drives::scan::UNREAD)
+    {
+        if let Some(words) = source.why_unread(&it.rel) {
+            why.insert(it.n, words.into());
+        }
+    }
     let mut pending: Vec<Outcome> = Vec::new();
+    // When the program itself stops: a copy from a share ends there, so it has its lists too. One
+    // from a drive goes on at the next start, and writes them at its end.
+    let lists_at_a_stop = |lists: &Lists, why: &HashMap<i64, String>| {
+        if row.on_share() {
+            write_lists(conn, lists, own, why);
+        }
+    };
     let mut since = Instant::now();
-    for it in items.iter().filter(|it| todo(it)) {
+    for it in items.iter_mut().filter(|it| todo(it)) {
         let mut laps = super::Laps::new(it.n);
         if since.elapsed() > Duration::from_millis(700) {
             save(conn, id, own, &mut pending, &t)?;
-            if stopping(conn, "drive_copies", id, gate)? {
-                write_lists(conn, &lists, own, &why);
-                return Ok(None);
-            }
-            // A long share copy holds the one worker: an upload that waits for its files still
-            // ends by its idle rule (the plan's section 6 A 3).
-            if row.on_share()
-                && engine.uploads_receiving()
-                && let Err(e) = engine.upload_idle(conn)
-            {
-                tracing::warn!(problem = %e, "an idle upload could not be ended");
+            match stopping(conn, "drive_copies", id, gate) {
+                Ok(false) => {}
+                Ok(true) => {
+                    write_lists(conn, &lists, own, &why);
+                    return Ok(None);
+                }
+                Err(e) => {
+                    lists_at_a_stop(&lists, &why);
+                    return Err(e);
+                }
             }
             since = Instant::now();
         }
         laps.lap("saved and asked for stop");
+        // The folder came while the drive was listed, or while files the Archive has were read:
+        // it is not this copy's, and no part-file waits in it.
+        let to_make = maker.to_make.borrow().clone();
+        if to_make.is_some_and(|t| super::plan::on_disk(&root, &t)) {
+            save(conn, id, own, &mut pending, &t)?;
+            move_target(conn, id, &landing, &maker, &mut lists, &mut target_path)?;
+        }
         // Every file is checked where it arrives: never below a hidden prefix for anyone but
         // the owner, never in a protected or left-alone folder (MUST 1).
         if let Some((reason, by_name)) = landing.file(&crate::paths::join(&target_path, &it.rel)) {
@@ -748,24 +852,46 @@ pub(super) fn copy_steps(
             )?;
             (park, park_path) = (there, path);
         }
-        let outcome = one_file(
-            &source,
-            &park,
-            &target_path,
-            &maker,
-            &parts,
-            it,
-            known.get(&it.rel),
-            &mut archive,
-            gate,
-            row.picked,
-            &beat,
-        );
+        let listed = (it.size, it.mtime_ns, it.ctime_ns, it.ino);
+        let mut tries = 0;
+        let outcome = loop {
+            let got = one_file(
+                &source,
+                &park,
+                &target_path,
+                &maker,
+                &parts,
+                it,
+                known.get(&it.rel),
+                &mut archive,
+                gate,
+                row.picked,
+                &beat,
+            );
+            // Taken while this file was read: once more, for the next free folder.
+            match got {
+                Err(e) if e.is::<FolderTaken>() && tries < 5 => {
+                    tries += 1;
+                    save(conn, id, own, &mut pending, &t)?;
+                    move_target(conn, id, &landing, &maker, &mut lists, &mut target_path)?;
+                }
+                got => break got,
+            }
+        };
         laps.lap("one file in all");
-        let outcome = match outcome {
+        // It changed since the drive was listed: the list and the figures have it as it was read.
+        if listed != (it.size, it.mtime_ns, it.ctime_ns, it.ino) {
+            conn.execute(
+                "UPDATE drive_files SET size=?3, mtime_ns=?4, ctime_ns=?5, ino=?6 WHERE scan=?1 AND n=?2",
+                params![own, it.n, it.size, it.mtime_ns, it.ctime_ns, it.ino],
+            )?;
+        }
+        // A drive that is gone is not a file that cannot be read: the copy ends there.
+        let outcome = match outcome.or_else(|e| source.still_here().and(Err(e))) {
             Ok(o) => o,
             Err(e) if e.is::<Stopped>() => {
                 save(conn, id, own, &mut pending, &t)?;
+                lists_at_a_stop(&lists, &why);
                 return Err(e);
             }
             // Stop pressed in the middle of a share's file, or of a read of the Archive's: the
@@ -810,10 +936,22 @@ pub(super) fn copy_steps(
             && let Some(linker) = linker.as_mut()
             && let (Some(h), Some(at)) = (&outcome.hash, &outcome.archive)
         {
-            match linker.link(&maker, &target_path, it.n, &it.rel, it.size, h, at) {
+            let mut tries = 0;
+            let linked = loop {
+                match linker.link(&maker, &target_path, it.n, &it.rel, it.size, h, at) {
+                    Err(e) if e.is::<FolderTaken>() && tries < 5 => {
+                        tries += 1;
+                        save(conn, id, own, &mut pending, &t)?;
+                        move_target(conn, id, &landing, &maker, &mut lists, &mut target_path)?;
+                    }
+                    got => break got,
+                }
+            };
+            match linked {
                 Ok(_) => {}
                 Err(e) if e.is::<Stopped>() => {
                     save(conn, id, own, &mut pending, &t)?;
+                    lists_at_a_stop(&lists, &why);
                     return Err(e);
                 }
                 Err(e) if e.is::<StopAsked>() => {
@@ -831,6 +969,10 @@ pub(super) fn copy_steps(
                 }
             }
         }
+        if outcome.gaps {
+            t.gaps.add(&it.rel);
+            lists.gaps.borrow_mut().push(it.rel.clone());
+        }
         t.count(outcome.state, it.size);
         if let Some(how) = outcome.how {
             t.how.add(how);
@@ -840,6 +982,22 @@ pub(super) fn copy_steps(
     save(conn, id, own, &mut pending, &t)?;
     watch.flush();
     write_lists(conn, &lists, own, &why);
+    let decided_once = t.how.size + t.how.quick + t.how.full <= t.copied + t.skipped;
+    if !decided_once {
+        t.how = HowDecided::default();
+        save(conn, id, own, &mut pending, &t)?;
+    }
+    // Is it still that drive, and could the kernel read all of it (DRIVES-2, DRIVES-4)?
+    let miss = match source.miss_at_end(engine, row)? {
+        now if miss.is_empty() && !now.is_empty() => {
+            conn.execute(
+                "UPDATE drive_scans SET incomplete=?2 WHERE id=?1",
+                params![own, now],
+            )?;
+            now.to_string()
+        }
+        _ => miss,
+    };
     // The job's list now stands for a scan of the drive.
     conn.execute(
         "UPDATE drive_scans SET done_files=files, done_bytes=bytes, new_files=?2, new_bytes=?3,
@@ -859,17 +1017,45 @@ pub(super) fn copy_steps(
             watch.bytes()
         ],
     )?;
+    // Files brought before a restart whose originals are not as they were: brought all the same,
+    // but nothing is said of the drive by them (the figures above are without them).
+    let brought = brought_before(conn, &root, id)?;
+    let (before, before_bytes) = (
+        brought.len() as i64,
+        brought.iter().map(|b| b.size).sum::<i64>(),
+    );
+    if before > 0 {
+        t.copied += before;
+        t.copied_bytes += before_bytes;
+        conn.execute(
+            "UPDATE drive_copies SET copied=?2, copied_bytes=?3 WHERE id=?1",
+            params![id, t.copied, t.copied_bytes],
+        )?;
+    }
     // A copy that brought nothing made no folder (3a must-fix d); its lists are kept by
-    // TidyDrive and offered on the Drives page.
-    let made = super::plan::on_disk(&root, &target_path) || target_path.is_empty();
-    let linked: i64 = conn.query_row(
-        "SELECT count(*) FROM drive_copy_links WHERE copy=?1 AND state='linked'",
-        [id],
-        |r| r.get(0),
+    // TidyDrive and offered on the Drives page. One that came under its name is not its own.
+    let made = target_path.is_empty()
+        || (maker.to_make.borrow().is_none() && super::plan::on_disk(&root, &target_path));
+    // Every second name this copy made, as the page counts them; and those of files in the list,
+    // for what was left out (after a restart some may be of files that changed or went).
+    let (linked, linked_here): (i64, i64) = conn.query_row(
+        "SELECT count(*), coalesce(sum(EXISTS(SELECT 1 FROM drive_files f
+                 WHERE f.scan=?2 AND f.n=l.n AND f.state='have')),0)
+           FROM drive_copy_links l WHERE l.copy=?1 AND l.state='linked'",
+        [id, own],
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     // "Nothing new" is said only of a drive that was looked at whole.
-    let whole = miss.is_empty() && t.online == 0 && t.unread == 0 && t.failed == 0;
-    let mut text = if items.is_empty() && lists.left.borrow().is_empty() {
+    let ticks = lists.ticks.borrow();
+    let whole =
+        miss.is_empty() && t.online == 0 && t.unread == 0 && t.failed == 0 && ticks.is_empty();
+    let mut text = if items.is_empty() && !ticks.is_empty() && before == 0 {
+        format!(
+            "Nothing was copied from {}: nothing to copy was found in what you ticked.{}",
+            row.label,
+            if made { "" } else { " No folder was made." }
+        )
+    } else if items.is_empty() && lists.left.borrow().is_empty() && before == 0 {
         format!(
             "No files were found on {}, so nothing was copied{}. That does not show that it is empty: do not wipe it because of this.",
             row.label,
@@ -883,7 +1069,7 @@ pub(super) fn copy_steps(
             row.label,
             target_words(engine, &target_path),
             count(linked, "file", "files"),
-            count(t.skipped - linked, "file", "files"),
+            count(t.skipped - linked_here, "file", "files"),
         )
     } else if made {
         format!(
@@ -907,24 +1093,44 @@ pub(super) fn copy_steps(
             count(t.skipped, "file was", "files were"),
         )
     };
-    text.push(' ');
-    text.push_str(&drive_match::words(&t.how));
+    let from = if row.on_share() { "share" } else { "drive" };
+    if made && super::plan::other_folder(conn, id)? {
+        text.push_str(super::plan::OTHER_FOLDER);
+    }
+    // Files done again after a restart were decided twice: no figures then that do not add up.
+    if decided_once {
+        text.push(' ');
+        text.push_str(&drive_match::words(&t.how));
+    }
     if t.unread > 0 {
         text.push_str(&format!(
-            " {} on the drive could not be read; not copied.",
+            " {} on the {from} could not be read; not copied.",
             count(t.unread, "folder or name", "folders or names")
+        ));
+    }
+    text.push_str(&ticks_words(&ticks));
+    if before > 0 {
+        text.push_str(&format!(
+            " {} copied before TidyDrive was started again: the original changed on the drive since, or was not found there again under its name. What was copied stays in the Archive.",
+            count(before, "file was", "files were")
         ));
     }
     if t.online > 0 {
         text.push_str(&format!(
-            " {} online only, not on this drive; not copied. {} in the list of files not copied.",
+            " {} online only, not on this {}; not copied. {} in the list of files not copied.",
             count(t.online, "file is", "files are"),
+            source.word(),
             if t.online == 1 { "It is" } else { "They are" }
         ));
     }
+    text.push_str(&super::ended::Gaps::words_of(conn, id)?);
     if !miss.is_empty() {
         text.push(' ');
         text.push_str(crate::drives::past_words(&miss, true, ""));
+    }
+    if others > 0 {
+        text.push(' ');
+        text.push_str(&crate::drives::others_words(others, "copy"));
     }
     if t.failed > t.unread {
         text.push_str(&format!(
@@ -950,7 +1156,8 @@ pub(super) fn copy_steps(
     };
     let unlooked = with(crate::shares::NOT_LOOKED_AT);
     let unread = with(crate::shares::UNREAD).len() as i64;
-    let passed = left.len() as i64 - unread;
+    // Counted by themselves below, not here too (T9 code R3-N1).
+    let passed = left.len() as i64 - unread - unlooked.len() as i64;
     // Folders or names that could not be read: never passed by in silence (safety round 2,
     // MUST 3), and said first: such a copy is not whole (planning, 20 Dec 12:32, ruling 1).
     if unread > 0 {
@@ -967,7 +1174,7 @@ pub(super) fn copy_steps(
     }
     if passed > 0 {
         text.push_str(&format!(
-            " {} passed by or not looked at: too deep (it may be a loop on that computer), on another disk, or after the limit. They are in the list of files not copied; tick a smaller folder to copy them.",
+            " {} passed by: too deep (it may be a loop on that computer) or on another disk.",
             count(passed, "folder was", "folders were")
         ));
     }
@@ -979,6 +1186,14 @@ pub(super) fn copy_steps(
             count(unlooked.len() as i64, "folder was", "folders were"),
             crate::shares::first_names(&unlooked)
         ));
+    }
+    match passed + unlooked.len() as i64 {
+        0 => {}
+        1 => text
+            .push_str(" It is in the list of files not copied; tick a smaller folder to copy it."),
+        _ => text.push_str(
+            " They are in the list of files not copied; tick a smaller folder to copy them.",
+        ),
     }
     drop(left);
     if no_names {
@@ -996,11 +1211,30 @@ pub(super) fn copy_steps(
             ],
         )?;
         text.push_str(&format!(
-            " This copy is not whole: {} went into folders left alone because of their name (such as .git) and stayed out. To bring the rest, copy this drive to the Archive again into a new folder.",
+            " This copy is not whole: {} went into folders left alone because of their name (such as .git) and stayed out. To bring the rest, copy this {from} to the Archive again into a new folder.",
             count(kept_by_name, "file", "files")
         ));
     }
     Ok(Some((text, capped)))
+}
+
+/// The copy's new folder was taken before the copy made it: from here on it goes to the next free
+/// one, asked by the same rules.
+fn move_target(
+    conn: &Connection,
+    id: i64,
+    landing: &Landing,
+    maker: &Maker,
+    lists: &mut Lists,
+    target: &mut Vec<u8>,
+) -> Result<()> {
+    let now = super::plan::settle_target(conn, maker.root, id, target.clone())?;
+    landing.target(&now, true)?;
+    crate::safe::reindex::want(conn, &[(&now, true)])?;
+    *maker.to_make.borrow_mut() = Some(now.clone());
+    lists.target = now.clone();
+    *target = now;
+    Ok(())
 }
 
 /// The first line of a share copy that could not read some folders or files: it is not whole
@@ -1033,6 +1267,7 @@ pub(super) fn failed(n: i64) -> Outcome {
         hash: None,
         archive: None,
         how: None,
+        gaps: false,
     }
 }
 
@@ -1044,7 +1279,7 @@ pub(super) fn save(
     pending: &mut Vec<Outcome>,
     t: &Tally,
 ) -> Result<()> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = db::begin_write(conn)?;
     {
         let mut set = tx.prepare_cached(
             "UPDATE drive_files SET state=?3, hash=?4, archive=?5, proved=(?3='have') WHERE scan=?1 AND n=?2",
@@ -1055,7 +1290,8 @@ pub(super) fn save(
     }
     tx.execute(
         "UPDATE drive_copies SET done_files=?2, done_bytes=?3, copied=?4, skipped=?5, failed=?6,
-                copied_bytes=?7, by_size=?8, by_quick=?9, by_full=?10 WHERE id=?1",
+                copied_bytes=?7, by_size=?8, by_quick=?9, by_full=?10, gaps=COALESCE(?11,gaps)
+          WHERE id=?1",
         params![
             id,
             t.done_files,
@@ -1066,7 +1302,8 @@ pub(super) fn save(
             t.copied_bytes,
             t.how.size,
             t.how.quick,
-            t.how.full
+            t.how.full,
+            t.gaps.kept()?
         ],
     )?;
     tx.commit()?;

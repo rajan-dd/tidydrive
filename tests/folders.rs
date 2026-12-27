@@ -122,8 +122,10 @@ fn marks_roll_up_and_a_main_folder_changes_them_live() {
         "the hidden file has no copy in Main: {b}"
     );
     assert_eq!(child(&b, "Misc")["roll"]["inMain"], 1);
-    // A hard link in a Main folder is not a copy of the file it is.
-    assert_eq!(mark(&top, "Linked"), "only");
+    // A hard link in a Main folder is not a copy of the file it is; the folder has a mark of its
+    // own for that (backlog 17).
+    assert_eq!(mark(&top, "Linked"), "whole_named");
+    assert_eq!(child(&top, "Linked")["roll"]["inMain"], 0);
     // The History says it, and that nothing moved.
     let hist = server.get("/api/history", &owner).json();
     assert!(
@@ -580,4 +582,85 @@ fn folders_count_empty_files_apart() {
         )
         .json();
     assert_eq!(panel["total"], 3, "{panel}");
+}
+
+/// While a finding is off the pages (`groups_off`, after a large change), its files are not
+/// checked yet: the tree does not mark their folder as holding only copies that are alone.
+#[test]
+fn a_finding_that_is_off_the_pages_makes_no_folder_an_only_copy() {
+    let place = Place::new();
+    place.put("Photos/a.jpg", &noise(3, 5000));
+    place.put("Trip 2019/a.jpg", &noise(3, 5000));
+    place.put("Keep/own.jpg", &noise(4, 5000));
+    let (server, config) = serve(&place, "data", "", "");
+    let owner = server.login();
+    server.scan(&owner);
+    let conn = tidydrive::db::open(&config.db_path()).unwrap();
+    let root = tidydrive::scan::root_id(&conn, &config).unwrap();
+    let top = tidydrive::db::dir_at(&conn, root, b"").unwrap().unwrap();
+    let only = |name: &str| {
+        let tree = server.get(&format!("/api/folders/{top}"), &owner).json();
+        child(&tree, name)["only"].clone()
+    };
+    assert_eq!(only("Photos"), false);
+    assert_eq!(only("Keep"), true, "own.jpg is nowhere else");
+    conn.execute_batch("INSERT INTO groups_off(id) SELECT id FROM groups")
+        .unwrap();
+    assert_eq!(only("Photos"), false, "a.jpg has a copy in Trip 2019");
+    assert_eq!(only("Keep"), true, "own.jpg is in no finding");
+}
+
+#[test]
+fn counts_of_one_are_worded_for_one() {
+    let place = Place::new();
+    place.put("Main/a.bin", &noise(1, 3000));
+    place.put("Partly/a.bin", &noise(1, 3000));
+    place.put("Partly/b.bin", &noise(2, 3100));
+    place.put("Whole/a.bin", &noise(1, 3000));
+    let (server, _config) = serve(&place, "data", "", "");
+    let owner = server.login();
+    server.scan(&owner);
+    let top = server.get("/api/tree/0", &owner).json();
+    let main = child(&top, "Main")["id"].as_i64().unwrap();
+    let body = json!({"dir": main, "main": true}).to_string();
+    assert_eq!(server.post("/api/main/set", &owner, &body).code, 200);
+    let top = server.get("/api/tree/0", &owner).json();
+    let words = |name: &str| {
+        let id = child(&top, name)["id"].as_i64().unwrap();
+        server.get(&format!("/api/tree/{id}/proof"), &owner).json()["words"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(
+        words("Partly"),
+        "1 file is only here. The other 1 is also kept elsewhere."
+    );
+    assert_eq!(
+        words("Whole"),
+        "The 1 file here is identical to a file in a Main folder, checked by content."
+    );
+    let partly = child(&top, "Partly")["id"].as_i64().unwrap();
+    let r = server.post(
+        "/api/cleanup/plan",
+        &owner,
+        &json!({"ask": {"kind": "folder", "dir": partly}, "days": 30}).to_string(),
+    );
+    assert_eq!(r.code, 409);
+    let error = r.json()["error"].as_str().unwrap().to_string();
+    assert!(error.contains("1 file has no copy in"), "{error}");
+
+    // Copying what is missing: one file to copy, one already there.
+    let body = json!({"kind": "gather", "dir": partly, "other": main}).to_string();
+    let r = server.post("/api/copy/plan", &owner, &body);
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    let lines = r.json()["lines"].to_string();
+    assert!(
+        lines.contains("from Partly has no copy in a Main folder yet. It is copied into Main › From Partly, in the same folder as now."),
+        "{lines}"
+    );
+    assert!(
+        lines.contains("1 file is in a Main folder already and is not copied again."),
+        "{lines}"
+    );
 }

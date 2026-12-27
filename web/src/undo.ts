@@ -7,9 +7,10 @@ import type { HistoryLine } from "./api";
 
 export type UndoStep = "undo" | "put-back" | "confirm" | "nothing";
 
-/** What Ctrl+Z does now: `last` is the last action's History line and Safe Bin batch. */
-export function undoStep(last: { seq: number | null; batch?: string | null } | null, owner: boolean): UndoStep {
-  if (!owner) return "nothing";
+/** What Ctrl+Z does now: `last` is the last action's History line and Safe Bin batch; `may`:
+ *  the person has the file actions (may.ts: the owner and family, for their own lines). */
+export function undoStep(last: { seq: number | null; batch?: string | null } | null, may: boolean): UndoStep {
+  if (!may) return "nothing";
   if (last?.seq != null) return "undo";
   if (last?.batch) return "put-back";
   return "confirm";
@@ -48,4 +49,4 @@ export function undoJob(out: { job?: number | null }): number | null {
   return typeof out.job === "number" ? out.job : null;
 }
 
-export const NOTHING_TO_UNDO = "Nothing of yours from the last day can be undone here. Older lines are in History, each with its own Undo.";
+export const NOTHING_TO_UNDO = "Nothing of yours from the last day can be undone here. Older lines are in History, each with its own Undo. Things you deleted are in the Safe Bin: Put back brings them back.";

@@ -102,11 +102,150 @@ export function tickAllWay(filtered: boolean, binPlace: boolean): "folder" | "ea
   return filtered || binPlace ? "each" : "folder";
 }
 
-/** Said when turning the switch on let go of the ticks. */
-export const CLEARED = "Ticks were cleared, so nothing hidden stays ticked.";
+/** Said when turning the switch on let go of ticks. */
+export const CLEARED = "Ticks on hidden rows were cleared, so nothing hidden stays ticked.";
 
-/** Turning the switch on clears the ticks when anything in the Archive is ticked, so that no
- *  hidden row stays ticked unseen. Ticks on a drive or in the Safe Bin are not touched. */
+/** An Archive tick as this needs it; `dir` is the folder a ticked file's row is in. */
+export interface HideTick {
+  on: boolean;
+  key: string;
+  ref: { kind: "file" | "folder"; id?: number; dir?: number };
+}
+
+/** The server's two answers this needs. `above`: the ids from the top down to `dir`. `shows`:
+ *  the rows ("d12", "f34") the list of `dir` has while the switch is on; the files only when
+ *  `files` asks for them. */
+export interface Listing {
+  above(dir: number): Promise<number[]>;
+  shows(dir: number, files?: boolean): Promise<ReadonlySet<string>>;
+}
+
+/** The ticks whose rows the switch hides: a row is hidden when it, or a folder on the way to it,
+ *  is left out of its list. The way starts at the deepest folder on show (`onShow`), so ticks
+ *  inside a binned folder that is on the screen stay. A file tick whose folder is not known
+ *  counts as hidden. */
+export async function hiddenTickKeys(ticks: readonly HideTick[], onShow: readonly number[], listing: Listing): Promise<string[]> {
+  const above = new Map<number, Promise<number[]>>();
+  const shows = new Map<string, Promise<ReadonlySet<string>>>();
+  const cached = <K, T>(map: Map<K, T>, id: K, ask: () => T): T => map.get(id) ?? map.set(id, ask()).get(id)!;
+  const hidden = async ({ ref }: HideTick): Promise<boolean> => {
+    if (ref.id === undefined || (ref.kind === "file" && ref.dir === undefined)) return true;
+    const start = ref.kind === "file" ? ref.dir! : ref.id;
+    const chain = await cached(above, start, () => listing.above(start));
+    // The last step down to the row is the file itself, or the ticked folder.
+    const rows = chain.slice(1).map((id) => `d${id}`);
+    if (ref.kind === "file") rows.push(`f${ref.id}`);
+    let from = 0;
+    chain.forEach((id, n) => {
+      if (onShow.includes(id)) from = n;
+    });
+    for (let n = from; n < rows.length; n += 1) {
+      const at = chain[n]!;
+      const files = rows[n]!.startsWith("f");
+      if (!(await cached(shows, `${at}|${files}`, () => listing.shows(at, files))).has(rows[n]!)) return true;
+    }
+    return false;
+  };
+  const on = ticks.filter((t) => t.on);
+  const gone = await Promise.all(on.map(hidden));
+  return on.filter((_, n) => gone[n]).map((t) => t.key);
+}
+
+/** `Listing` from the Folders screen's own answers, `/api/tree/{dir}` and its rows, which
+ *  everyone who sees a folder may read (`/api/panel` is the owner's). It hides by that screen's
+ *  rule (`inBin`; inside a binned folder everything shows). */
+export function serverListing(get: <T>(url: string) => Promise<T>): Listing {
+  type Node = BinRow & { kind?: "folder" };
+  interface Tree {
+    folder: Node;
+    crumbs: { id: number }[];
+    children: Node[];
+  }
+  const trees = new Map<number, Promise<Tree>>();
+  const tree = (dir: number) => trees.get(dir) ?? trees.set(dir, get<Tree>(`/api/tree/${dir}`)).get(dir)!;
+  return {
+    above: async (dir) => (await tree(dir)).crumbs.map((c) => c.id),
+    shows: async (dir, files) => {
+      const t = await tree(dir);
+      const all = t.folder.roll?.mark === "binned";
+      const out = new Set(t.children.filter((c) => all || !inBin(c)).map((c) => `d${c.id}`));
+      for (let page = 0, pages = files ? 1 : 0; page < pages; page += 1) {
+        const got = await get<{ rows: BinRow[]; pages: number }>(`/api/tree/${dir}/rows?page=${page}`);
+        pages = got.pages;
+        for (const r of got.rows) if (r.kind === "file" && (all || !inBin(r))) out.add(`f${r.id}`);
+      }
+      return out;
+    },
+  };
+}
+
+/** The words the file actions wait with while the ticks are looked at. */
+export const LOOKING = "Looking at what is ticked";
+
+/** The words when a list cannot be read: the actions go on waiting. */
+export const UNREAD = "Looking at what is ticked: a list could not be read, so the actions wait. It is tried again; Unselect all lets go of the ticks.";
+
+/** Whether what the file screens showed last can have held a tick the switch hides: a folder
+ *  in the Safe Bin, a tree (it shows every folder), or a folder not known yet. Kept here so that
+ *  it carries from Folders to Two panels. */
+export const lastView = { mayShowHidden: false };
+
+/** Lets go of the ticks on rows the switch hides, and only those; the words to say, "" when
+ *  none went. The ticks STAY while the lists are read, and `sel.looking` holds the file actions
+ *  meanwhile, so none acts on a hidden tick or, with the ticks gone, on the folder shown. A
+ *  tick set meanwhile is kept. A list that cannot be read is tried again and the actions keep
+ *  waiting. It ends early when every tick is let go of or a newer look begins (`sel.round`),
+ *  and when the page is left (`stays`): then the actions wait until the next page looks.
+ *  `onShow` and `hides` (the switch) are read again after the answers. */
+export async function dropHiddenTicks<R extends HideTick["ref"]>(
+  sel: { place: string; version: number; looking: string; round: number; list(): { on: boolean; key: string; ref: R }[]; set(place: string, key: string, ref: R, on: boolean): unknown; clear(): void },
+  onShow: () => readonly number[],
+  listing: Listing,
+  hides: () => boolean,
+  stays: () => boolean = () => true,
+  pause: (ms: number) => Promise<unknown> = (ms) => new Promise((done) => setTimeout(done, ms)),
+): Promise<string> {
+  if (!sel.list().length) return "";
+  const mine = ++sel.round;
+  const over = () => sel.round !== mine || !stays();
+  sel.looking = LOOKING;
+  let wait = 2000;
+  for (;;) {
+    if (over()) return "";
+    if (!hides() || sel.place !== "archive") {
+      sel.looking = "";
+      return "";
+    }
+    const at = () => `${sel.version}|${onShow().join()}`;
+    const asked = at();
+    let gone: string[];
+    try {
+      gone = await hiddenTickKeys(sel.list(), onShow(), listing);
+    } catch {
+      if (over()) return "";
+      sel.looking = UNREAD;
+      // Again after a while, or as soon as something changes.
+      for (let left = wait; left > 0 && !over() && hides() && at() === asked; left -= 250) await pause(250);
+      wait = Math.min(wait * 2, 30_000);
+      continue;
+    }
+    if (over()) return "";
+    if (!hides() || at() !== asked) continue;
+    sel.looking = "";
+    if (!gone.length) return "";
+    // In one step, with nothing awaited: a folder before what is inside it, so that the rules
+    // come out as they were.
+    const place = sel.place;
+    const depth = (key: string) => (key ? key.split("/").length : 0);
+    const ticks = sel.list().sort((a, b) => depth(a.key) - depth(b.key));
+    sel.clear();
+    for (const t of ticks) if (!(t.on && gone.includes(t.key))) sel.set(place, t.key, t.ref, t.on);
+    return CLEARED;
+  }
+}
+
+/** Turning the switch on looks at the ticks when anything in the Archive is ticked. Ticks on a
+ *  drive or in the Safe Bin are not touched. */
 export function clearsTicks(on: boolean, place: string, ticks: number): boolean {
   return on && place === "archive" && ticks > 0;
 }

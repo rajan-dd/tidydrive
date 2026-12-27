@@ -207,6 +207,18 @@ J
   [ "$(act "{\"action\":\"rename\",\"things\":[$(on Cam/a.jpg)],\"name\":\"$(hex a2.jpg)\"}")" = 200 ] || fail "rename: $(cat "$dir/out")"
   [ "$(act "{\"action\":\"move\",\"things\":[$(on Cam/b.jpg)],\"to\":$(on Trip)}")" = 200 ] || fail "move: $(cat "$dir/out")"
   [ -f "$mnt/Cam/a2.jpg" ] && [ -f "$mnt/Trip/b.jpg" ] || fail "rename or move not on the drive"
+  # A folder renamed, for the Undo after the next mount below.
+  mkdir "$mnt/Day"; : > "$mnt/Day/x.txt"
+  [ "$(act "{\"action\":\"rename\",\"things\":[$(on Day)],\"name\":\"$(hex "Day 2")\"}")" = 200 ] || fail "rename of a folder: $(cat "$dir/out")"
+  # OPS2-6: only the capitals of a name change. Done, or refused in words; the file is whole and
+  # under the name the answer says. Which of the two is shown, not judged, here.
+  head -c 900 /dev/urandom > "$mnt/Cam/Caps.JPG"; caps=$(sha256sum < "$mnt/Cam/Caps.JPG")
+  : > "$dir/out"; r=$(act "{\"action\":\"rename\",\"things\":[$(on Cam/Caps.JPG)],\"name\":\"$(hex caps.jpg)\"}" || true)
+  n=$(ls "$mnt/Cam" | grep -i '^caps' || true)
+  if [ "$r" = 200 ]; then [ "$n" = caps.jpg ] || fail "a change of capitals was said done, and the names are: $n"
+  else [ "$n" = Caps.JPG ] || fail "a change of capitals was refused, and the names are: $n"; fi
+  [ "$(sha256sum < "$mnt/Cam/$n")" = "$caps" ] || fail "a change of capitals changed the file"
+  echo "$fs: capitals only: $([ "$r" = 200 ] && echo done || echo "refused: $r $(cat "$dir/out")")"
   # Delete into the drive's Safe Bin.
   s=$(delete "$(on Cam/c.jpg),$(on Cam/Sub)")
   [ "$s" = done ] || fail "delete: $s"
@@ -214,6 +226,20 @@ J
   [ "$(section | jq .items)" = 2 ] || fail "bin section: $(section)"
   # d: Put back after the image is unmounted and mounted again (another mount).
   stop; sudo -n umount "$mnt"; mount_img "$la" rw "$mnt"; start ""
+  [ "$(ls "$mnt/Cam" | grep -i '^caps')" = "$n" ] && [ "$(sha256sum < "$mnt/Cam/$n")" = "$caps" ] || fail "after the next mount: $(ls "$mnt/Cam" | grep -i '^caps')"
+  # OPS2-4: Undo of a rename and of a move after another mount; a renamed folder is refused.
+  undo_of() { # action, hex of where it left the thing; the HTTP code
+    seq=$(ask "http://127.0.0.1:$port/api/history" | jq -r "[.lines[] | select(.detail.action==\"$1\" and .kind!=\"undone\" and .detail.items[0].to==\"$2\")][0].seq")
+    code -d "{\"seq\":$seq}" "http://127.0.0.1:$port/api/files/undo"
+  }
+  [ "$(undo_of rename "$(hex Cam/a2.jpg)")" = 200 ] && [ -f "$mnt/Cam/a.jpg" ] && [ ! -e "$mnt/Cam/a2.jpg" ] || fail "undo of a rename after a remount: $(cat "$dir/out")"
+  [ "$(undo_of move "$(hex Trip/b.jpg)")" = 200 ] && [ -f "$mnt/Cam/b.jpg" ] && [ ! -e "$mnt/Trip/b.jpg" ] || fail "undo of a move after a remount: $(cat "$dir/out")"
+  # A folder has only its number to be known by: sure where the numbers stay (NTFS, ext4), not on FAT and exFAT.
+  c=$(undo_of rename "$(hex "Day 2")")
+  case "$fs" in
+    vfat|exfat) [ "$c" = 409 ] && grep -q 'cannot be sure that Day 2 is still the same folder' "$dir/out" && [ -d "$mnt/Day 2" ] ;;
+    *) [ "$c" = 200 ] && [ -d "$mnt/Day" ] && [ ! -e "$mnt/Day 2" ] ;;
+  esac || fail "undo of a folder rename after a remount: $c $(cat "$dir/out")"
   row=$(section | jq -c '.rows[] | select(.path=="Cam/c.jpg")')
   c=$(code -d "$(echo "$row" | jq -c "{batch: .batch, n: .n, place: \"bin:$key\"}")" "http://127.0.0.1:$port/api/safebin/put-back")
   [ "$c" = 200 ] || fail "put back after a remount: $(cat "$dir/out")"

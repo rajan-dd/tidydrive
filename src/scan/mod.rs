@@ -280,6 +280,7 @@ fn prepare(
     if config.root.require_read_only && !tree.is_read_only()? {
         bail!("the root folder is not on a read-only mount, so the scan will not start");
     }
+    crate::mounted::for_scan(conn, config, &tree)?;
     if root_dev == 0 {
         conn.execute(
             "UPDATE runs SET root_dev=?2 WHERE id=?1",

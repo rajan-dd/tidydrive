@@ -337,7 +337,9 @@ pub(crate) fn hand_over(
 }
 
 /// Sends `len` bytes of an open file from `from` in blocks, a block or two in flight at a time,
-/// until the end, a read error, the person leaving, or a cut. The slot is let go at the end; a
+/// until the end, a read error, the person leaving, or a cut. A file of a share that is sent whole
+/// is watched for content that is not there (`online::Zeros`): its last block then never goes, so
+/// the browser says that the download failed and never keeps it as whole. The slot is let go at the end; a
 /// stream cut short ends the answer early, so the browser sees it stop.
 pub fn pump(
     file: fsread::View,
@@ -348,6 +350,8 @@ pub fn pump(
 ) {
     let mut at = from;
     let end = from.saturating_add(len);
+    let all = from == 0 && len == file.facts.size.max(0) as u64;
+    let mut zeros = (all && file.on_share()).then(|| file.zeros());
     while at < end {
         let want = ((end - at) as usize).min(BLOCK);
         let mut buf = vec![0u8; want];
@@ -356,7 +360,14 @@ pub fn pump(
             Ok(n) => {
                 buf.truncate(n);
                 at += n as u64;
-                Ok(buf)
+                let whole = zeros.as_mut().map_or(Ok(false), |z| {
+                    z.saw(&buf);
+                    if at < end { Ok(false) } else { z.end() }
+                });
+                whole.map(|_| buf).map_err(|e| {
+                    file.remember_refused();
+                    std::io::Error::other(ReadError::from(e).to_string())
+                })
             }
             Err(e) => {
                 let e: ReadError = e;

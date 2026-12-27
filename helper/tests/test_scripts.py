@@ -44,6 +44,33 @@ class TestScripts(unittest.TestCase):
         self.assertLess(s.index("trap on_exit EXIT"), s.index('install -m 0755 -o root -g root "$HERE/tidydrive-drives.py"'))
         self.assertNotIn("creds\" \"$BK", s)                  # passwords never go into a backup
 
+    def test_an_undo_closes_what_the_older_helper_does_not_know(self):
+        """review 1-states M2. A made-up new helper; its answer decides."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            def put(name, body):
+                with open(os.path.join(d, name), "w") as f:
+                    f.write(body)
+                return os.path.join(d, name)
+            log = os.path.join(d, "ran")
+            old, knows = put("old", "bindfs = 1\n"), put("knows", 'x = "--close-all"\n')
+
+            def undo(old, code):
+                if os.path.exists(log):
+                    os.unlink(log)
+                new = put("new", f'import sys\nassert sys.argv[1:] == ["--close-all"]\nopen({log!r}, "w").close()\nsys.exit({code})\n')
+                r = subprocess.run(["bash", "-euc", '. "$1"; close_shown_drives "$2" "$3"; echo went on', "x",
+                                    os.path.join(HELPER, "conf-edit.sh"), old, new], capture_output=True, text=True)
+                return r.returncode, os.path.exists(log), "went on" in r.stdout, "note:" in r.stdout
+            self.assertEqual(undo(old, 0), (0, True, True, False))
+            self.assertEqual(undo(old, 3), (3, True, False, False))       # in use: refused
+            self.assertEqual(undo(old, 1), (0, True, True, True))         # broken: the undo goes on
+            self.assertEqual(undo(knows, 3), (0, False, True, False))     # an old one that knows it all
+        s = text("uninstall.sh")
+        self.assertLess(s.index("systemctl stop tidydrive-drives"), s.index("if ! close_shown_drives"))
+        self.assertLess(s.index("if ! close_shown_drives"), s.index("creds"))      # before anything is deleted
+        self.assertIn('close_shown_drives "$BK/tidydrive-drives" "$HERE/tidydrive-drives.py"', text("install.sh"))
+
     def test_real_samba_script_is_loopback_only_and_cleans_up(self):
         s = text("tests/real_samba.sh")
         self.assertIn("-p 127.0.0.1:445:445", s)
@@ -124,7 +151,7 @@ class TestScripts(unittest.TestCase):
             sha, name = line.split("  ", 1)
             listed[name] = sha
         self.assertEqual(set(listed), {"tidydrive-drives.py", "tidydrive-drives.service", "conf-edit.sh",
-                                       "ranges-check.py", "uninstall.sh"})
+                                       "ranges-check.py", "uninstall.sh", "12-tidydrive.rules"})
         for name, sha in listed.items():
             with open(os.path.join(HELPER, name), "rb") as f:
                 self.assertEqual(sha, hashlib.sha256(f.read()).hexdigest(), f"{name} changed since its sha was written")
@@ -148,6 +175,45 @@ class TestScripts(unittest.TestCase):
         no_retry = re.search(r"^NO_RETRY = \{([^}]*)\}$", helper, re.M)
         self.assertIsNotNone(no_retry)
         self.assertIn('"refused"', no_retry.group(1))
+
+    def test_the_rule_for_our_own_maps(self):
+        """The server's rules for new devices leave the helper's maps and arrays alone: no links
+        for them, no volume group on them started. Installed, put back when the switch-over fails,
+        and taken away again."""
+        rule = text("12-tidydrive.rules")
+        for piece in ('ATTR{dm/name}=="tidydrive-*"', 'KERNEL=="md_tidydrive-*"', 'ENV{DM_UDEV_DISABLE_DISK_RULES_FLAG}="1"',
+                      'ENV{DM_UDEV_DISABLE_OTHER_RULES_FLAG}="1"', 'ENV{SYSTEMD_READY}="0"'):
+            self.assertIn(piece, rule)
+        for piece in ("55-dm.rules", "56-lvm.rules", "60-persistent-storage-dm.rules", "69-lvm.rules"):   # those of Debian 13
+            self.assertIn(piece, rule)
+        labels = set(re.findall(r'LABEL="(\w+)"', rule))
+        self.assertEqual(set(re.findall(r'GOTO="(\w+)"', rule)), labels)
+        install, uninstall = text("install.sh"), text("uninstall.sh")
+        for s in (install, uninstall):
+            self.assertIn("RULE=/etc/udev/rules.d/12-tidydrive.rules\n", s)
+        put = 'install -m 0644 -o root -g root "$HERE/12-tidydrive.rules" "$RULE"'
+        self.assertIn('cp -p "$RULE" "$BK/12-tidydrive.rules"', install)
+        self.assertLess(install.index("trap on_exit EXIT"), install.index(put))
+        self.assertLess(install.index(put), install.rindex("systemctl restart tidydrive-drives"))
+        back = install[install.index("rollback(){"):install.index("on_exit(){")]
+        for s in (back, uninstall):
+            self.assertIn('rule_back "$BK"', s)
+        edit = text("conf-edit.sh")
+        self.assertIn("rule_back() {", edit)
+        import tempfile
+        for had in (True, False):
+            with tempfile.TemporaryDirectory() as d:
+                with open(os.path.join(d, "rule"), "w") as f:
+                    f.write("new")
+                if had:
+                    with open(os.path.join(d, "12-tidydrive.rules"), "w") as f:
+                        f.write("old")
+                r = subprocess.run(["bash", "-euc", f'udevadm(){{ echo "udevadm $*"; }}; . "{HELPER}/conf-edit.sh"; RULE="{d}/rule"; rule_back "{d}"'],
+                                   capture_output=True, text=True)
+                self.assertEqual((r.returncode, r.stdout), (0, "udevadm control --reload\n"), r.stderr)
+                self.assertEqual(os.path.exists(os.path.join(d, "rule")), had)
+                if had:
+                    self.assertEqual(open(os.path.join(d, "rule")).read(), "old")
 
     def test_existing_ranges_are_checked_every_time(self):
         s = text("install.sh")

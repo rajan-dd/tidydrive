@@ -37,8 +37,8 @@ pub struct CopyAsk<'a> {
     pub pick: Option<&'a Pick>,
     pub seen: &'a Seen,
     pub root_id: i64,
-    /// "Files the Archive already has": shown as second names (true) or left out (false,
-    /// today's way). None, from a caller that does not ask, leaves them out (file 15 D).
+    /// "Files the Archive already has": shown as second names (true) or left out (false). None
+    /// takes this person's last choice, else second names (file 15 D, backlog 17 item 2).
     pub names: Option<bool>,
 }
 
@@ -145,6 +145,16 @@ fn shown_path(engine: &Engine, path: &[u8], new: &[String]) -> String {
     parts.join(" > ")
 }
 
+/// Files, bytes, what the copy leaves out (in neither), and the words of a partial count.
+type LiveCount = (i64, i64, Away, Option<String>);
+
+/// Files a copy leaves out: online only, and those of which that cannot be read.
+#[derive(Default, Clone, Copy)]
+struct Away {
+    online: i64,
+    unread: i64,
+}
+
 /// The files of a drive a choice holds, counted live from the drive's top (no scan needed), by
 /// the same rules as the list a copy makes (`list_into`): the system folders at the top are
 /// passed by, links and special files are not files, and a file with a name kept for TidyDrive
@@ -159,8 +169,9 @@ fn chosen_live(
     who: &str,
     path: &str,
     chosen: &pick::Chosen,
-) -> Result<(i64, i64, Option<String>)> {
+) -> Result<LiveCount> {
     use crate::fsread::{Kind as K, ReadError};
+    use crate::online::Here;
     let counting = Counting::start(key, who)?;
     // A share: its top through the share's own opening, every read within its limits, and the
     // caps of a walk on a share (file 12 P 6, 7). Nothing is guessed when a read fails.
@@ -168,7 +179,7 @@ fn chosen_live(
         Some(k) => Some(crate::shares::find(conn, &engine.config, k)?),
         None => None,
     };
-    let whole = |e: Option<ReadError>| -> Result<(i64, i64, Option<String>)> {
+    let whole = |e: Option<ReadError>| -> Result<LiveCount> {
         match (&share, e) {
             (Some(s), Some(e @ (ReadError::Stuck | ReadError::Busy | ReadError::Other(_)))) => {
                 Err(crate::shares::read_refusal(&s.name, e))
@@ -185,15 +196,16 @@ fn chosen_live(
         Some(s) => crate::shares::open_top(&engine.config, s)?,
         None => crate::drives::open_top(&engine.config, path)?.0,
     };
-    let mut todo = vec![(top, Vec::<u8>::new(), 0usize)];
+    // Below a folder: the names to walk into, each with its path from the top and its depth.
+    type Todo = crate::below::Below<crate::fsread::Folder, (Vec<u8>, Vec<u8>, usize)>;
+    let mut todo = Todo::default();
     let (mut files, mut bytes, mut seen, mut folders) = (0i64, 0i64, 0usize, 0usize);
+    let mut away = Away::default();
     // A whole-walk cap met on a share: the folder it was met at and every folder still to look
     // at are not looked at; the Plan says so.
-    let partial = |at: Vec<u8>,
-                   cap: crate::shares::Cap,
-                   todo: Vec<(crate::fsread::Folder, Vec<u8>, usize)>| {
+    let partial = |at: Vec<u8>, cap: crate::shares::Cap, todo: Todo| {
         let mut unlooked: Vec<Vec<u8>> = std::iter::once(at.clone())
-            .chain(todo.into_iter().map(|(_, rel, _)| rel))
+            .chain(todo.rest().map(|(_, rel, _)| rel))
             .collect();
         unlooked.sort();
         crate::shares::plan_partial_words(&at, cap, &unlooked)
@@ -208,7 +220,21 @@ fn chosen_live(
             format!("{words} {}", crate::shares::plan_deep_words(deep, false))
         }
     };
-    while let Some((dir, at, depth)) = todo.pop() {
+    // The device of the share: another disk mounted inside it is not part of it (MUST i).
+    let dev = share.as_ref().and_then(|s| s.dev_number());
+    // Whether a name read just before is not in its folder any more: taken away meanwhile, it
+    // holds nothing. The copy makes a list of its own, so nothing of it is ever said to be copied.
+    let gone = |up: &crate::fsread::Folder, name: &[u8], e: &ReadError| {
+        let names = || crate::shares::busy_retry(|| up.names_up_to(crate::places::MOST_NAMES));
+        matches!(e, ReadError::Moved)
+            && matches!(names(), Ok(Some(now)) if !now.iter().any(|(n, _)| n == name))
+    };
+    // The folder to look at next: the top, then what waits, first by name first.
+    let mut next = Some((None, Vec::<u8>::new(), 0usize));
+    while let Some((up, at, depth)) = next.take().or_else(|| {
+        let (up, (name, rel, depth)) = todo.pop()?;
+        Some((Some((up, name)), rel, depth))
+    }) {
         // Stop pressed on the page: the count ends within one read (planning, question 1).
         if counting.stop_asked() {
             return refuse("The count was stopped. Nothing was planned or copied.");
@@ -225,8 +251,34 @@ fn chosen_live(
         if share.is_some()
             && let Some(cap) = crate::shares::caps().folder(depth, folders)
         {
-            return Ok((files, bytes, Some(with_deep(partial(at, cap, todo), &deep))));
+            return Ok((
+                files,
+                bytes,
+                away,
+                Some(with_deep(partial(at, cap, todo), &deep)),
+            ));
         }
+        // Opened only now, from its parent, never through a link. On a share the device is asked
+        // again at the opening, as the copy's walk does: a disk may have been mounted there
+        // since the name was looked at.
+        let dir = match up {
+            None => top.clone(),
+            Some((up, name)) => {
+                crate::safe::failpoint::slow("plan_count_folder");
+                let opened = crate::shares::busy_retry(|| match dev {
+                    Some(dev) => up.open_below(std::slice::from_ref(&name), dev),
+                    None => up.open_folder(&name),
+                });
+                match opened {
+                    Ok(dir) => dir,
+                    Err(ReadError::Other(c)) if c == rustix::io::Errno::XDEV.raw_os_error() => {
+                        continue;
+                    }
+                    Err(e) if gone(&up, &name, &e) => continue,
+                    Err(e) => return whole(Some(e)),
+                }
+            }
+        };
         let names = match crate::shares::busy_retry(|| dir.names_up_to(crate::places::MOST_NAMES)) {
             Ok(Some(names)) => names,
             Ok(None) => return whole(None),
@@ -256,13 +308,14 @@ fn chosen_live(
             return Ok((
                 files,
                 bytes,
+                away,
                 Some(with_deep(
                     partial(at, crate::shares::Cap::Names, todo),
                     &deep,
                 )),
             ));
         }
-        let looked = match crate::shares::busy_retry(|| dir.stat_many(names.clone())) {
+        let looked = match crate::shares::busy_retry(|| dir.look_many(names.clone())) {
             Ok(l) => l,
             Err(e) => return whole(Some(e)),
         };
@@ -272,34 +325,29 @@ fn chosen_live(
                 return refuse("The drive holds too much to count what is chosen. Scan it first.");
             }
             let rel = crate::paths::join(&at, &name);
-            let f = match f {
+            let (f, here) = match f {
                 Ok(f) => f,
+                Err(e) if gone(&dir, &name, &e) => continue,
                 Err(e) => return whole(Some(e)),
             };
             match f.kind {
-                K::File if chosen.holds(&rel) => {
-                    files += 1;
-                    bytes += f.size;
-                    counting.files(files);
-                }
-                // Another disk mounted inside a share is not part of it (MUST i).
-                K::Folder
-                    if share
-                        .as_ref()
-                        .and_then(|s| s.dev_number())
-                        .is_some_and(|d| d != f.dev) => {}
-                K::Folder if chosen.may_hold_below(&rel) => {
-                    match crate::shares::busy_retry(|| dir.open_folder(&name)) {
-                        Ok(sub) => below.push((sub, rel, depth + 1)),
-                        Err(e) => return whole(Some(e)),
+                // Left out by the copy, so not counted as something it brings.
+                K::File if chosen.holds(&rel) => match here {
+                    Here::No => away.online += 1,
+                    Here::Unsure | Here::Packed | Here::Fails(_) => away.unread += 1,
+                    Here::Yes => {
+                        files += 1;
+                        bytes += f.size;
+                        counting.files(files);
                     }
-                }
+                },
+                K::Folder if dev.is_some_and(|d| d != f.dev) => {}
+                K::Folder if chosen.may_hold_below(&rel) => below.push((name, rel, depth + 1)),
                 _ => {}
             }
         }
         // The first by name is looked at first.
-        below.reverse();
-        todo.extend(below);
+        todo.add(dir, below);
     }
     if let Some(first) = deep.first() {
         // Nothing at all could be planned: refused, nothing starts.
@@ -313,10 +361,11 @@ fn chosen_live(
         return Ok((
             files,
             bytes,
+            away,
             Some(crate::shares::plan_deep_words(&deep, true)),
         ));
     }
-    Ok((files, bytes, None))
+    Ok((files, bytes, away, None))
 }
 
 /// The drives whose choice is being counted now: one count per drive at a time, so many Plans
@@ -507,10 +556,19 @@ pub fn plan_copy(
     };
     let (scan, checked) = scan.unzip();
     let checked = checked.unwrap_or_default();
-    let (scan_id, mut new_files, mut new_bytes, mut have_files, mut have_bytes, mut empty, unread) =
-        scan.unwrap_or((0, 0, 0, 0, 0, 0, 0));
+    let (
+        scan_id,
+        mut new_files,
+        mut new_bytes,
+        mut have_files,
+        mut have_bytes,
+        mut empty,
+        mut unread,
+    ) = scan.unwrap_or((0, 0, 0, 0, 0, 0, 0));
     let chosen = ask.pick.map(|p| p.read()).transpose()?;
     let mut chosen_files = None;
+    // Ticked things of which the last scan has nothing: they may be newer than it.
+    let mut not_seen: Vec<Vec<u8>> = Vec::new();
     // A count on a share that met a whole-walk cap: the Plan says it is partial, and why.
     let mut partial: Option<String> = None;
     if let Some(c) = &chosen {
@@ -518,21 +576,30 @@ pub fn plan_copy(
             // The scan's figures for the chosen part only.
             (new_files, new_bytes, have_files, have_bytes, empty) = (0, 0, 0, 0, 0);
             online = 0;
+            // What could not be read of the chosen part: a folder on the way to a tick too.
+            unread = 0;
+            let mut found: Vec<Vec<u8>> = Vec::new();
             let mut stmt = conn.prepare("SELECT rel,size,state FROM drive_files WHERE scan=?1")?;
             let mut rows = stmt.query([scan_id])?;
             let (mut n, mut b) = (0, 0);
             while let Some(r) = rows.next()? {
                 let rel: Vec<u8> = r.get(0)?;
+                let size: i64 = r.get(1)?;
+                let state: String = r.get(2)?;
+                if state == crate::drives::scan::UNREAD && c.may_hold_below(&rel) {
+                    unread += 1;
+                    found.push(rel);
+                    continue;
+                }
                 if !c.holds(&rel) {
                     continue;
                 }
-                let size: i64 = r.get(1)?;
-                let state: String = r.get(2)?;
-                n += 1;
+                found.push(rel);
                 if state == crate::drives::scan::ONLINE {
                     online += 1;
                     continue;
                 }
+                n += 1;
                 b += size;
                 match state.as_str() {
                     "have" | "copied" => {
@@ -546,13 +613,32 @@ pub fn plan_copy(
                     }
                 }
             }
+            not_seen = c.ticks_without(found.iter().map(Vec::as_slice));
             chosen_files = Some((n, b));
         } else {
-            let (n, b, words) = chosen_live(conn, engine, &key, &who.key(), &path, c)?;
+            let (n, b, away, words) = chosen_live(conn, engine, &key, &who.key(), &path, c)?;
             chosen_files = Some((n, b));
+            online = away.online;
+            unread = away.unread;
             partial = words;
         }
-        if chosen_files.is_some_and(|(n, _)| n == 0) {
+        if chosen_files.is_some_and(|(n, _)| n == 0) && online > 0 {
+            // A count that met a cap did not see all of it: its words stay.
+            return refuse(format!(
+                "What you chose is online only, not on this {}: only the names are here (OneDrive does this). Nothing can be copied.{}{}",
+                if share { "share" } else { "drive" },
+                if partial.is_some() { " " } else { "" },
+                partial.unwrap_or_default()
+            ));
+        }
+        if chosen_files.is_some_and(|(n, _)| n == 0) && unread > 0 && !scanned {
+            return refuse(format!(
+                "What you chose cannot be read on this {}, so nothing can be copied.",
+                if share { "share" } else { "drive" }
+            ));
+        }
+        // What the last scan could not read may be readable now: the copy looks at it again.
+        if chosen_files.is_some_and(|(n, _)| n == 0) && !(scanned && unread > 0) {
             return refuse(
                 "Nothing is chosen that can be copied. Tick at least one file or folder.",
             );
@@ -585,20 +671,17 @@ pub fn plan_copy(
         None => {
             let base = default_target(ask.seen, &base, &label, &day(engine, now))?;
             // The " (2)" rule is the default folder's only.
-            let mut target = base.clone();
-            let mut k = 2;
-            while on_disk(&root, &target) {
-                target = [&base[..], format!(" ({k})").as_bytes()].concat();
-                k += 1;
-            }
+            let target = own_folder(conn, &root, &base, 0)?;
             may_copy_into(conn, engine, ask.seen, &target, true)?;
             (target, Vec::new(), false)
         }
     };
     let free = free_space(&root).unwrap_or(i64::MAX);
-    // File 15 D: second names by default when the copy goes into a folder it makes; left out
-    // when it goes into a folder that is there. Family only into their own folders (E6).
-    let names_default = !picked || ask.into.is_some_and(|i| !i.new.is_empty());
+    // File 15 D as changed by backlog 17 item 2: second names by default for every copy from
+    // outside, into a folder it makes and into a folder that is there alike: left out, the files
+    // both folders hold would no longer link the new one to the older one. The person's own last
+    // choice wins, and this one place decides it: a Plan asked without a choice comes with it.
+    // Family only into their own folders (E6).
     let names_allowed = ask.seen.is_owner()
         || (ask.seen.access == crate::web_safe::Access::Family
             && ask
@@ -607,8 +690,8 @@ pub fn plan_copy(
                 .iter()
                 .any(|o| crate::paths::within(&target, o))
             && !ask.seen.hidden_for_me(&target));
-    let names = names_allowed && ask.names.unwrap_or(false);
-    let names_last = db::setting(conn, &format!("drive_names:{}", who.key()))?.map(|v| v == "1");
+    let names_last = db::setting(conn, &names_key(&who.key()))?.map(|v| v == "1");
+    let names = names_allowed && ask.names.or(names_last).unwrap_or(true);
     conn.execute(
         "DELETE FROM drive_copies WHERE drive=?1 AND state='planned'",
         [&key],
@@ -712,9 +795,27 @@ pub fn plan_copy(
     }
     if online > 0 {
         lines.push(format!(
-            "{} online only, not on this drive · left out",
-            count(online, "file is", "files are")
+            "{} online only, not on this {} · left out",
+            count(online, "file is", "files are"),
+            if share { "share" } else { "drive" }
         ));
+    }
+    if unread > 0 && !scanned {
+        lines.push(format!(
+            "{} cannot be read here · left out",
+            count(unread, "file", "files")
+        ));
+    }
+    if !not_seen.is_empty() {
+        lines.push(format!(
+            "{} you ticked {} not in the last check: {} · looked for when the copy starts",
+            count(not_seen.len() as i64, "thing", "things"),
+            if not_seen.len() == 1 { "was" } else { "were" },
+            crate::shares::first_names(&not_seen)
+        ));
+    }
+    if share {
+        lines.push(crate::online::PLAN_SHARE.into());
     }
     if !miss.is_empty() {
         lines.push(crate::drives::plan_words(&miss, part).to_string());
@@ -748,11 +849,19 @@ pub fn plan_copy(
             "The check of {} found no files on this drive, so there is nothing to copy. That does not show that the drive is empty: do not wipe it because of this check.",
             crate::safe::when_words(checked.at)
         ))
-    } else if scanned && checked.proved && new_files == 0 && (unread == 0 || chosen.is_some())
+    } else if scanned && checked.proved && new_files == 0 && unread == 0 && not_seen.is_empty()
         // Files may be missing from the scan, or not be on the drive: no word that all is there.
         && miss.is_empty() && online == 0
     {
-        Some(checked.nothing_words(chosen.is_some(), have_files, empty))
+        let others = crate::drives::other_parts(part);
+        // A part without a label is not named by the whole drive's words.
+        let named = part["label"].as_str().is_some_and(|l| !l.trim().is_empty());
+        let on = if named {
+            label.as_str()
+        } else {
+            "this part of the drive"
+        };
+        Some(checked.nothing_words(chosen.is_some(), have_files, empty, on, others))
     } else {
         None
     };
@@ -765,8 +874,8 @@ pub fn plan_copy(
         "have": have_files, "haveBytes": have_bytes, "empty": empty, "unread": unread,
         "used": used, "need": need, "free": free, "enough": enough, "lines": lines,
         "problem": problem, "partial": partial, "online": online,
-        "mayMiss": crate::drives::plan_words(&miss, part),
-        "names": names, "namesDefault": names_default && names_allowed, "namesAllowed": names_allowed,
+        "mayMiss": if share { "" } else { crate::drives::plan_words(&miss, part) },
+        "names": names, "namesDefault": names_allowed, "namesAllowed": names_allowed,
         "namesLast": names_last,
     }))
 }
@@ -786,13 +895,16 @@ impl Checked {
     /// Said when there is nothing to copy: dated, and "every file" only of what was read and
     /// matched (ruling CL 3): empty files match nothing, and what the scan left out is named.
     /// A choice may hold something left out too, so it is said there as well.
-    fn nothing_words(&self, chosen: bool, have: i64, empty: i64) -> String {
+    /// Of a drive with other parts that hold files (`others`), it names the part (`on`), and says
+    /// that the others were not looked at.
+    fn nothing_words(&self, chosen: bool, have: i64, empty: i64, on: &str, others: i64) -> String {
         let when = crate::safe::when_words(self.at);
+        let place = if others > 0 { on } else { "this drive" };
         let of = match (chosen, self.left == 0) {
-            (true, true) => "you chose",
-            (true, false) => "TidyDrive read of what you chose",
-            (false, true) => "on this drive",
-            (false, false) => "TidyDrive read on this drive",
+            (true, true) => "you chose".to_string(),
+            (true, false) => "TidyDrive read of what you chose".to_string(),
+            (false, true) => format!("on {place}"),
+            (false, false) => format!("TidyDrive read on {place}"),
         };
         let mut said = if have == 0 {
             format!("At the check of {when}, no file {of} held anything. Nothing to copy.")
@@ -815,6 +927,10 @@ impl Checked {
                 if self.left > 3 { " and more" } else { "" }
             ));
         }
+        if others > 0 {
+            said.push(' ');
+            said.push_str(&crate::drives::others_words(others, "check"));
+        }
         said
     }
 }
@@ -827,11 +943,121 @@ pub(super) fn on_disk(root: &Folder, path: &[u8]) -> bool {
         .is_some()
 }
 
+/// The folder of a copy that goes into a new one of its own: `target`, or with the next free
+/// " (2)". Free: nothing has that name on the disk, and no other copy that was pressed goes
+/// there; its folder is made only when its first file arrives (two drives of one name, planned
+/// one after the other, have the same folder in both Plans).
+fn own_folder(conn: &Connection, root: &Folder, target: &[u8], id: i64) -> Result<Vec<u8>> {
+    let free = |path: &[u8]| -> Result<bool> {
+        let other: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM drive_copies WHERE target=?1 AND id<>?2
+                AND state IN ('waiting','running','stopping'))",
+            params![path, id],
+            |r| r.get(0),
+        )?;
+        Ok(!other && !on_disk(root, path))
+    };
+    let base = without_number(target);
+    let (mut at, mut k) = (target.to_vec(), 2);
+    while !free(&at)? {
+        at = [base, format!(" ({k})").as_bytes()].concat();
+        k += 1;
+    }
+    Ok(at)
+}
+
+/// A dated folder's path without its " (2)".
+fn without_number(path: &[u8]) -> &[u8] {
+    let Some(inner) = path.strip_suffix(b")") else {
+        return path;
+    };
+    match inner.iter().rposition(|b| !b.is_ascii_digit()) {
+        Some(at) if at + 1 < inner.len() && inner[..=at].ends_with(b" (") => &inner[..at - 1],
+        _ => path,
+    }
+}
+
+fn other_key(id: i64) -> String {
+    format!("drive_copy_other_folder:{id}")
+}
+
+/// The copy goes into this folder, not the one its Plan named; kept to be said at its end.
+fn go_elsewhere(conn: &Connection, id: i64, target: &[u8]) -> Result<()> {
+    set_target(conn, id, target)?;
+    db::set_setting(conn, &other_key(id), "1")
+}
+
+/// Whether a copy has begun to fill its folder: a file was copied, or the folder there is the very
+/// one it made (its device and inode are written down).
+pub(super) fn has_begun(conn: &Connection, root: &Folder, id: i64, target: &[u8]) -> Result<bool> {
+    let copied: bool = conn.query_row(
+        "SELECT copied>0 OR EXISTS(SELECT 1 FROM drive_copy_made WHERE copy=?1)
+           FROM drive_copies WHERE id=?1",
+        [id],
+        |r| r.get(0),
+    )?;
+    if copied {
+        return Ok(true);
+    }
+    let made: Option<(Option<i64>, Option<i64>)> = conn
+        .query_row(
+            "SELECT dev,ino FROM drive_copy_folders WHERE copy=?1 AND path=?2",
+            params![id, target],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((Some(dev), Some(ino))) = made else {
+        return Ok(false);
+    };
+    Ok(root
+        .open_names(&split_all(target))
+        .and_then(|f| f.stat_self())
+        .is_ok_and(|st| (st.dev, st.ino) == (dev, ino)))
+}
+
+/// For a copy into a new folder of its own that has not begun to fill it: the press found it
+/// free, but it may be taken since. Never two copies in one folder that each would call its own.
+pub(super) fn settle_target(
+    conn: &Connection,
+    root: &Folder,
+    id: i64,
+    target: Vec<u8>,
+) -> Result<Vec<u8>> {
+    let now = own_folder(conn, root, &target, id)?;
+    if now != target {
+        go_elsewhere(conn, id, &now)?;
+    }
+    Ok(now)
+}
+
+/// Said at the end of a copy whose folder is not the one its Plan named.
+pub(super) const OTHER_FOLDER: &str =
+    " The folder named in the Plan was taken by then, so this copy has a new folder of its own.";
+
+/// Whether the copy goes into another folder than its Plan named.
+pub(super) fn other_folder(conn: &Connection, id: i64) -> Result<bool> {
+    Ok(db::setting(conn, &other_key(id))?.is_some())
+}
+
+pub(super) fn forget_other_folder(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute("DELETE FROM settings WHERE key=?1", [other_key(id)])?;
+    Ok(())
+}
+
+/// Where a copy that was pressed goes, for the page.
+pub struct Started {
+    pub target: String,
+    /// The folder named in the Plan was taken by then: it is another one.
+    pub other_folder: bool,
+}
+
+const PLAN_GONE: &str = "That Plan is gone. Make a new one.";
+
 /// The press of Copy to Archive on a Plan, by the person who made the Plan and no one else
 /// (ruling M11), so History names who really pressed it. The folder it goes into is checked
 /// again here, as the person's rules are now: a folder protected, left alone, hidden or taken
 /// away since the Plan is refused (08).
-pub fn start_copy(conn: &Connection, engine: &Engine, seen: &Seen, id: i64) -> Result<()> {
+pub fn start_copy(conn: &Connection, engine: &Engine, seen: &Seen, id: i64) -> Result<Started> {
     let who = &seen.who;
     let (state, drive, expires, by, picked, target): (String, String, i64, String, bool, Vec<u8>) =
         conn.query_row(
@@ -849,9 +1075,10 @@ pub fn start_copy(conn: &Connection, engine: &Engine, seen: &Seen, id: i64) -> R
             },
         )
         .optional()?
-        .ok_or_else(|| Refusal::new("That Plan is gone. Make a new one."))?;
+        .ok_or_else(|| Refusal::new(PLAN_GONE))?;
     if by != who.key() {
-        return Err(Refusal::not_allowed("That Plan was made by someone else.").into());
+        // Another person's answers as a missing one.
+        return refuse(PLAN_GONE);
     }
     if state != "planned" {
         return refuse("That Plan was used already.");
@@ -862,10 +1089,11 @@ pub fn start_copy(conn: &Connection, engine: &Engine, seen: &Seen, id: i64) -> R
     if busy_on(conn, std::slice::from_ref(&drive))?.is_some() {
         return refuse("TidyDrive is busy with this drive already.");
     }
+    let planned = target.clone();
     let target = if picked {
         refind_target(conn, engine, id)?
     } else {
-        target
+        own_folder(conn, &engine.root()?, &target, id)?
     };
     may_copy_into(conn, engine, seen, &target, !picked)?;
     // A delete running into, at or above the folder holds it (3b panel, safety 6).
@@ -875,22 +1103,36 @@ pub fn start_copy(conn: &Connection, engine: &Engine, seen: &Seen, id: i64) -> R
     }
     if picked {
         set_target(conn, id, &target)?;
+    } else if target != planned {
+        go_elsewhere(conn, id, &target)?;
     }
     conn.execute("UPDATE drive_copies SET state='waiting' WHERE id=?1", [id])?;
     // The choice about files the Archive has is offered again to this person (file 15 D).
     let names: bool = conn.query_row("SELECT names FROM drive_copies WHERE id=?1", [id], |r| {
         r.get(0)
     })?;
-    db::set_setting(
-        conn,
-        &format!("drive_names:{}", who.key()),
-        if names { "1" } else { "0" },
-    )?;
+    for key in [names_key(&who.key()), format!("drive_names:{}", who.key())] {
+        db::set_setting(conn, &key, if names { "1" } else { "0" })?;
+    }
     // A picked folder is offered again for this drive: "Same folder as last time".
     if picked {
-        db::set_setting(conn, &format!("drive_target:{drive}"), &hex::encode(target))?;
+        db::set_setting(
+            conn,
+            &format!("drive_target:{drive}"),
+            &hex::encode(&target),
+        )?;
     }
-    Ok(())
+    Ok(Started {
+        target: lossy(&target),
+        other_folder: other_folder(conn, id)?,
+    })
+}
+
+/// Where a person's last choice about second names is kept. A key of its own: under the older
+/// `drive_names:` a "0" can be the older default of a copy into a folder that was there, which
+/// nobody chose, so it is not read any more. It is still written, for the older program.
+fn names_key(who: &str) -> String {
+    format!("drive_names_chosen:{who}")
 }
 
 /// Said when the folder picked for a copy is not there any more when the copy starts.
@@ -982,6 +1224,22 @@ mod tests {
             own,
             shared: Vec::new(),
             hidden: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_number_at_the_end_of_a_dated_folder_is_taken_off() {
+        for (path, base) in [
+            ("Drives/Cam/2026-12-25 (2)", "Drives/Cam/2026-12-25"),
+            ("Drives/Cam/2026-12-25 (13)", "Drives/Cam/2026-12-25"),
+            ("Drives/Cam (2)/2026-12-25", "Drives/Cam (2)/2026-12-25"),
+            ("Drives/Cam/2026-12-25", "Drives/Cam/2026-12-25"),
+            ("a ()", "a ()"),
+            ("a(2)", "a(2)"),
+            (")", ")"),
+            ("2)", "2)"),
+        ] {
+            assert_eq!(without_number(path.as_bytes()), base.as_bytes(), "{path}");
         }
     }
 

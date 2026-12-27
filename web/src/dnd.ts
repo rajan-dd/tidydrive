@@ -2,6 +2,7 @@
  *  A drop never acts: it opens the Copy dialog (Move when Shift is held), which the person can
  *  flip and must confirm. Pure, so that node can test it. */
 import type { FileRef, FilesAsk } from "./api";
+import type { Facts } from "./may";
 
 /** What a drag carries: the things (or the tick selection) and their words. */
 export interface Dragging {
@@ -9,6 +10,10 @@ export interface Dragging {
   pick?: FilesAsk["pick"];
   n: number;
   words: string;
+  /** What this person may do with each of them (may.ts). */
+  facts?: (Facts | undefined)[];
+  /** Set when it carries the Archive's ticks: the tick version at the start of the drag. */
+  ticks?: number;
 }
 
 export const DRAG_TYPE = "application/x-tidydrive-rows";

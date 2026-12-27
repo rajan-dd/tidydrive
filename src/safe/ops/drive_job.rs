@@ -98,6 +98,9 @@ pub fn waiting_words(name: &str) -> String {
     format!("The drive is gone. Waiting for {name}. Plug it in and allow changes, or press Stop.")
 }
 
+/// Said when a delete on a drive ends while the drive cannot be asked what went.
+const NOT_ASKED: &str = "The drive could not be asked whether one more thing went to its Safe Bin; look there when it is back.";
+
 impl Engine {
     /// Refused when a drive of the job is not surely the one it was made for: a clone, or a drive
     /// that gives no serial and was unplugged meanwhile. One that is away is not asked: the job
@@ -146,6 +149,11 @@ impl Engine {
             // original to its own place's Safe Bin (`move_across`).
             (Action::Move, _) if super::move_across::is_across(job) => {
                 self.move_across_step(conn, gate, _who, job, step)
+            }
+            // A move inside one drive past what an instant one takes, or one that keeps the
+            // layout of ticks: one rename each (`drive_move`).
+            (Action::Move, _) if super::drive_move::is_on_one_drive(job) => {
+                self.drive_move_step(conn, gate, _who, job, step)
             }
             _ => Err(Refusal::new(NOT_YET).into()),
         }
@@ -409,6 +417,49 @@ impl Engine {
         Ok(out)
     }
 
+    /// For a delete on a drive that ends before its step did: every thing the batch's manifest
+    /// holds as moved gets its line in the journal, when it has none. An error when the drive
+    /// cannot be asked now and something can have gone unsaid. A copy of the drive is not asked: it
+    /// would say that nothing ever came to its Safe Bin.
+    fn note_deleted_before_kill(&self, conn: &Connection, job: &FileJob) -> Result<()> {
+        if job.action != Action::Delete {
+            return Ok(());
+        }
+        let lines = self.files_journal().lines(job.id);
+        let Some(id) = (lines.iter().rev()).find_map(|l| l.get("bin_batch")?.as_str()) else {
+            return Ok(());
+        };
+        let Ok(plan) = serde_json::from_value::<super::plan::Plan>(job.body.clone()) else {
+            return Ok(());
+        };
+        let done = super::drive_delete::done_of(&lines);
+        if lines.iter().any(|l| l.get("bin_words").is_some()) {
+            return Ok(());
+        }
+        use crate::drives::{bin, change};
+        let asked = self
+            .right_drives(conn, job)
+            .and_then(|()| change::begin(&self.config, &job.drive_from, change::FRESH, None));
+        let (_lock, top) = match asked {
+            Ok(held) => held,
+            // The journal says it of each thing.
+            Err(_) if done.len() >= plan.things.len() => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let b = bin::JobBatch::open(&top, id)?;
+        self.note_never_came(job, &plan, (&b, id), &lines)?;
+        let Some(nb) = b.there() else {
+            return Ok(());
+        };
+        for (i, t) in plan.things.iter().enumerate() {
+            if !done.contains_key(&i) && nb.has(&t.path_bytes()).is_some() {
+                let line = serde_json::json!({"bin_done": i});
+                self.files_journal().add(job.id, line, self.now())?;
+            }
+        }
+        Ok(())
+    }
+
     /// The end of a job on a drive: its row says what its History line says.
     pub(super) fn finish_drive_job(
         &self,
@@ -417,6 +468,15 @@ impl Engine {
         state: State,
         message: &str,
     ) -> Result<()> {
+        // A kill can have come between the move of a thing and its line in the journal: what the
+        // drive's manifest holds went, and is said, in History and can be undone.
+        let unasked = match self.note_deleted_before_kill(conn, job) {
+            Ok(()) => false,
+            Err(e) => {
+                tracing::warn!(job = job.id, problem = %format!("{e:#}"), "the drive was not asked what went");
+                true
+            }
+        };
         let lines = self.files_journal().lines(job.id);
         let mut words = lines
             .iter()
@@ -425,7 +485,14 @@ impl Engine {
             .map(str::to_string);
         // A delete cut short (the drive went away, or a refusal part-way) after some things
         // went: never "nothing was changed"; what went is said, and written in History.
-        let went = lines.iter().filter(|l| l.get("bin_done").is_some()).count();
+        let stays: Vec<&str> = lines
+            .iter()
+            .filter_map(|l| l.get("bin_stayed").and_then(serde_json::Value::as_str))
+            .collect();
+        let went_at: Vec<usize> = (super::drive_delete::done_of(&lines).into_iter())
+            .filter_map(|(i, went)| went.then_some(i))
+            .collect();
+        let went = went_at.len();
         let mut message = message.to_string();
         if words.is_none() && went > 0 && job.action == Action::Delete && state != State::Done {
             let batch = lines
@@ -435,19 +502,29 @@ impl Engine {
                 .unwrap_or("")
                 .to_string();
             let all = job.body["things"].as_array().map_or(0, Vec::len);
-            let text = format!(
+            let mut text = format!(
                 "{} moved {} of {} on the drive to the drive's Safe Bin before it stopped; they are there on the drive.",
                 job.who.name,
                 went,
                 crate::safe::count(all as i64, "thing", "things")
             );
+            let mut detail = serde_json::json!({"job": job.id, "partly": true});
+            // An Undo that stopped names what went, so the rest can be undone too.
+            if let Ok(plan) = serde_json::from_value::<super::plan::Plan>(job.body.clone()) {
+                let paths: Vec<Vec<u8>> = (went_at.iter())
+                    .filter_map(|i| plan.things.get(*i))
+                    .map(|t| t.path_bytes())
+                    .collect();
+                text.push_str(super::drive_delete::say_undo(&mut detail, &plan, &paths));
+            }
             // Written once, keyed by the job (planning P5-2, T8 part 6): a line written before
-            // a stop of the program is used again at the next start, never written twice.
+            // a stop of the program is used again at the next start, never written twice. The
+            // line of the whole step counts too: the stop can come before the journal has it.
             let written: Option<String> = conn
                 .query_row(
                     "SELECT text FROM history WHERE kind='moved' AND json_extract(detail,'$.job')=?1
-                       AND json_extract(detail,'$.partly')=1 ORDER BY seq LIMIT 1",
-                    [job.id],
+                       AND at>=?2 ORDER BY seq LIMIT 1",
+                    [job.id, job.created],
                     |r| r.get(0),
                 )
                 .optional()?;
@@ -455,6 +532,10 @@ impl Engine {
                 Some(written) => written,
                 None => {
                     let key = job.drive_from.clone();
+                    detail["place"] = serde_json::json!(format!("bin:{key}"));
+                    super::ended::say(&mut detail, state);
+                    // The row says this before the words of the line.
+                    detail["message"] = serde_json::json!(message);
                     self.history.add(
                         Some(conn),
                         self.now(),
@@ -462,7 +543,7 @@ impl Engine {
                         "moved",
                         &batch,
                         &text,
-                        serde_json::json!({"place": format!("bin:{key}"), "job": job.id, "partly": true}),
+                        detail,
                     )?;
                     text
                 }
@@ -470,11 +551,18 @@ impl Engine {
             message = message.replace(" Nothing was changed.", "");
             words = Some(text);
         }
+        if unasked {
+            message = message.replace(" Nothing was changed.", "");
+            message.push_str(&format!(" {NOT_ASKED}"));
+        }
         crate::safe::failpoint::hit("drive_end_between");
         let message = message.as_str();
         let text = match (state, words) {
             (State::Done, Some(w)) => w,
-            (State::Done, None) => "Nothing was moved.".to_string(),
+            (State::Done, None) => match stays.first() {
+                Some(why) => format!("Nothing was moved. The first reason: {why}"),
+                None => "Nothing was moved.".to_string(),
+            },
             (_, Some(w)) if message.is_empty() => w,
             (_, Some(w)) => format!("{message} {w}"),
             (_, None) => message.to_string(),

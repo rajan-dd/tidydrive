@@ -4,6 +4,7 @@
 
 use super::manifest::{self, NEVER};
 use super::{Engine, Refusal, Who, count, lossy, mirror, refuse, size_words};
+use crate::access::Seen;
 use crate::db::Paths;
 use crate::paths::below;
 use crate::scan::plan::Away;
@@ -358,20 +359,11 @@ impl Engine {
             listed,
         } = ask
         {
-            // Owner only, said before anything else about the ask (security NIT 3).
-            if family {
-                return Err(Refusal::not_allowed(format!(
-                    "Only {} can move chosen files and folders to the Safe Bin in this version. {}",
-                    self.owner(),
-                    self.ask_owner()
-                ))
-                .into());
-            }
             let picked;
             let things = match pick {
                 None => things,
                 Some(p) => {
-                    picked = self.delete_pick(conn, things, p)?;
+                    picked = self.delete_pick(conn, who, things, p)?;
                     &picked
                 }
             };
@@ -412,6 +404,18 @@ impl Engine {
         let away = Away::new(&self.config.root);
         let in_bin = mirror::in_bin_paths(conn, &self.config.root.path)?;
         let _ = root_id;
+        let seen = self.seen_of(conn, who)?;
+        // To a family member one answer for a finding that is not there, one with a hidden copy and
+        // one that is all in other people's folders: trying numbers tells nothing.
+        let gone = |g: i64| {
+            if family {
+                return self.not_yours();
+            }
+            Refusal::new(format!(
+                "Finding {g} is not in the list any more. Open the list again."
+            ))
+            .into()
+        };
 
         // Which copies were asked for, by finding.
         let mut wanted: Vec<(i64, Option<HashSet<i64>>)> = Vec::new();
@@ -454,10 +458,11 @@ impl Engine {
                 .query_row([g], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
                 .optional()?;
             let Some((kind, key, confidence, hidden)) = row else {
-                return refuse(format!(
-                    "Finding {g} is not in the list any more. Open the list again."
-                ));
+                return Err(gone(g));
             };
+            if hidden != 0 && family {
+                return Err(gone(g));
+            }
             if hidden != 0 {
                 left_out.push(format!("Finding {g} is in a hidden folder."));
                 continue;
@@ -479,6 +484,13 @@ impl Engine {
                     });
                 }
             }
+            if !members
+                .iter()
+                .any(|m| seen.sees_binned(&m.thing.path_bytes()))
+                && family
+            {
+                return Err(gone(g));
+            }
             let mut extras = Vec::new();
             for m in &members {
                 let chosen = match &picked {
@@ -495,8 +507,11 @@ impl Engine {
                 {
                     continue;
                 }
-                if family_refuses(who, &path) {
+                if family_refuses(&seen, &path) {
                     return Err(self.not_yours());
+                }
+                if kind == "folder" && super::ops::guard::holds_a_setting(conn, who, &path)? {
+                    return Err(Refusal::not_allowed(super::ops::guard::SETTINGS_HOLD).into());
                 }
                 if in_bin.contains(&path) {
                     left_out.push(format!("{shown} is in the Safe Bin already."));
@@ -595,7 +610,7 @@ impl Engine {
                 if verdicts.iter().any(|v| v.0 == (t.dev, t.ino)) {
                     continue;
                 }
-                let why = stays_whole(conn, &mut paths, who, &in_bin, &held, &chosen, t)?;
+                let why = stays_whole(conn, &mut paths, &seen, &in_bin, &held, &chosen, t)?;
                 verdicts.push(((t.dev, t.ino), why));
             }
             g.extras.retain(|t| {
@@ -609,7 +624,14 @@ impl Engine {
         let kept_names: i64 = groups
             .iter()
             .filter(|(g, _)| g.kind == "file")
-            .map(|(_, members)| members.iter().filter(|m| m.role == "link").count() as i64)
+            .map(|(_, members)| {
+                let known = |m: &&Member| seen.sees_binned(&m.thing.path_bytes());
+                members
+                    .iter()
+                    .filter(|m| m.role == "link")
+                    .filter(known)
+                    .count() as i64
+            })
             .sum();
         if kept_names > 0 {
             left_out.push(if kept_names == 1 {
@@ -660,6 +682,9 @@ impl Engine {
                 } else if g.kind == "file" && extra_inodes.contains(&(m.thing.dev, m.thing.ino)) {
                     same_file = Some(p.clone());
                     Some("the same file")
+                } else if !seen.sees(&p) {
+                    // A copy out of the person's sight keeps nothing for them, as for a delete.
+                    Some("out of sight")
                 } else if super::unsaved::touches(&in_doubt, &p, g.kind == "folder") {
                     not_saved = Some(p.clone());
                     Some("it may not be saved on the disk")
@@ -671,11 +696,16 @@ impl Engine {
                 }
             }
             if g.keepers.is_empty() {
+                // To a family member the words of an only copy, whether a copy is out of their
+                // sight or not.
+                if family && same_file.is_none() && not_saved.is_none() {
+                    return Err(self.only_copy_words(&g.extras[0].path_bytes(), None));
+                }
                 let first = lossy(&g.extras[0].path_bytes());
                 let text = match (same_file, not_saved) {
                     (_, Some(other)) => format!(
                         "{} may not be saved on the disk, so {first} stays",
-                        if who.may_touch(&other) {
+                        if seen.sees_binned(&other) {
                             lossy(&other)
                         } else {
                             "the copy that stays".to_string()
@@ -683,7 +713,7 @@ impl Engine {
                     ),
                     (Some(other), None) => format!(
                         "{first} and {} are two names of the same file, not two copies",
-                        name_for(who, &other)
+                        name_for(&seen, &other)
                     ),
                     (None, None) => format!("every copy of {first} would be in the Safe Bin"),
                 };
@@ -935,7 +965,7 @@ impl Engine {
 pub(super) fn stays_whole(
     conn: &Connection,
     paths: &mut Paths,
-    who: &Who,
+    seen: &Seen,
     in_bin: &HashSet<Vec<u8>>,
     held: &HashSet<i64>,
     chosen: &HashSet<String>,
@@ -964,8 +994,8 @@ pub(super) fn stays_whole(
         if chosen.contains(&hex::encode(&p)) {
             continue;
         }
-        let other = name_for(who, &p);
-        return Ok(Some(if held.contains(id) && who.may_touch(&p) {
+        let other = name_for(seen, &p);
+        return Ok(Some(if held.contains(id) && theirs(seen, &p) {
             format!(
                 "{shown} and {other} are two names of the same file, not two copies, so it stays: {other} is protected or left alone."
             )
@@ -992,16 +1022,21 @@ pub(super) fn stays_whole(
 
 /// The path of the other name of a hard-linked file, or plain words when it lies outside what
 /// the person may see: a refusal or History line must never show a family member a path there.
-fn name_for(who: &Who, path: &[u8]) -> String {
-    if who.may_touch(path) {
+fn name_for(seen: &Seen, path: &[u8]) -> String {
+    if theirs(seen, path) {
         lossy(path)
     } else {
         "another name outside your folders".to_string()
     }
 }
 
-fn family_refuses(who: &Who, path: &[u8]) -> bool {
-    !who.may_touch(path)
+/// In the person's own folders, and nothing hidden from them there.
+fn theirs(seen: &Seen, path: &[u8]) -> bool {
+    seen.who.may_touch(path) && !seen.hidden_for_me(path)
+}
+
+fn family_refuses(seen: &Seen, path: &[u8]) -> bool {
+    !seen.may_change(path)
 }
 
 /// The folder labels as they are now, in one word: what a Plan was made with.

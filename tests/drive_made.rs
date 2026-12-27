@@ -105,7 +105,7 @@ impl Bench {
             .unwrap()
     }
     fn plan(&self, cookie: &str, extra: Value) -> Value {
-        let mut body = json!({"part": "7e57d71e_fde44e5888ba"});
+        let mut body = json!({"part": "7e57d71e_fde44e5888ba", "names": false});
         for (k, v) in extra.as_object().unwrap() {
             body[k] = v.clone();
         }
@@ -198,21 +198,42 @@ fn a_copy_stopped_mid_way_below_a_git_folder_is_whole_after_the_restart() {
 }
 
 /// (a) Ruling Q(g): a folder inside the default target that the copy did not make (made
-/// through the share between the Plan and the copy, say) counts as there before: the
-/// leave-alone name rule on it keeps the drive's files out, and the rest arrives.
+/// through the share while the copy runs, say) counts as there before: the leave-alone name
+/// rule on it keeps the drive's files out, and the rest arrives. (When the target itself is
+/// there before the copy makes it, the copy goes to a folder of its own: the next test.)
 #[test]
 fn a_folder_inside_the_default_target_that_the_copy_did_not_make_counts_as_there_before() {
-    let b = bench(None, |place, drive| {
-        place.put("Photos/p.jpg", &noise(1, 1000));
+    // "A/first.bin" makes the target; then the copy waits 4 s as it makes sure that the
+    // Archive has "B/known.jpg", and the folder comes in that wait.
+    let mut b = bench(None, |place, drive| {
+        place.put("Photos/p.jpg", &noise(1, 1100));
+        put_on(drive, "A/first.bin", &noise(3, 1200));
+        put_on(drive, "B/known.jpg", &noise(1, 1100));
         put_on(drive, "Code/.git/config", &noise(5, 1000));
         put_on(drive, "Code/main.c", &noise(7, 1000));
     });
+    b.server.child.kill().unwrap();
+    b.server.child.wait().unwrap();
+    let mut env = b.env.clone();
+    env.push(("TIDYDRIVE_SLOW", "proof_claim:4000".into()));
+    b.server = launch(&b.path, b.port, &env);
+    up(b.port);
+    b.owner = b.server.login();
     let plan = b.plan(&b.owner, json!({}));
     let target = plan["target"].as_str().unwrap().to_string();
     assert!(target.starts_with("Drives/Test Drive/"), "{target}");
-    std::fs::create_dir_all(b.root(&format!("{target}/Code/.git"))).unwrap();
     let id = plan["id"].as_i64().unwrap();
     assert_eq!(b.press(&b.owner, id).code, 200);
+    let end = Instant::now() + Duration::from_secs(20);
+    while !b.root(&format!("{target}/A/first.bin")).exists() {
+        assert!(Instant::now() < end, "the first file did not arrive");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !b.root(&format!("{target}/Code")).exists(),
+        "NOT RUN: the copy made the folder already"
+    );
+    std::fs::create_dir_all(b.root(&format!("{target}/Code/.git"))).unwrap();
     let job = wait_copy(&b.server, &b.owner, id);
     assert_eq!(job["state"], "done", "{job}");
     assert!(
@@ -224,6 +245,30 @@ fn a_folder_inside_the_default_target_that_the_copy_did_not_make_counts_as_there
     let not = std::fs::read_to_string(b.root(&format!("{target}/not-copied.csv"))).unwrap();
     assert!(not.contains("Code/.git/config"), "{not}");
     assert!(not.contains("left alone"), "{not}");
+}
+
+/// (a) with DRIVES-10: the default target that came between the Plan and the copy is not the
+/// copy's. Nothing goes into it, and the whole drive arrives in a folder of the copy's own.
+#[test]
+fn a_default_target_that_came_after_the_plan_is_left_as_it_is() {
+    let b = bench(None, |place, drive| {
+        place.put("Photos/p.jpg", &noise(1, 1000));
+        put_on(drive, "Code/.git/config", &noise(5, 1000));
+        put_on(drive, "Code/main.c", &noise(7, 1000));
+    });
+    let plan = b.plan(&b.owner, json!({}));
+    let target = plan["target"].as_str().unwrap().to_string();
+    std::fs::create_dir_all(b.root(&format!("{target}/Code/.git"))).unwrap();
+    let id = plan["id"].as_i64().unwrap();
+    assert_eq!(b.press(&b.owner, id).code, 200);
+    let job = wait_copy(&b.server, &b.owner, id);
+    assert_eq!(job["state"], "done", "{job}");
+    assert_eq!(job["failed"], 0, "{job}");
+    assert_eq!(job["target"], json!(format!("{target} (2)")), "{job}");
+    assert!(files_below(&b.root(&target)).is_empty(), "{job}");
+    for f in ["Code/.git/config", "Code/main.c"] {
+        assert!(b.root(&format!("{target} (2)/{f}")).is_file(), "{f}");
+    }
 }
 
 /// (b) The picked folder, renamed by TidyDrive after the Plan: the job finds it by its index

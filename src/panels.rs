@@ -5,7 +5,7 @@
 use crate::db;
 use crate::explore::File;
 use crate::findings::View;
-use crate::homes::{Labels, contents_below};
+use crate::homes::{Labels, contents_seen};
 use crate::scan::plan::Away;
 use crate::scan::sets::content_key;
 use crate::shield::folder_word;
@@ -74,15 +74,21 @@ impl View<'_> {
         )?;
         let mut rows = stmt.query(params![dir, done])?;
         while let Some(r) = rows.next()? {
+            if self.others() && self.hidden_now(dir, r.get(0)?)? {
+                continue;
+            }
             out.contents
                 .insert(content_key(r.get_ref(1)?.as_blob_or_null()?, r.get(0)?));
         }
         let mut stmt = self.conn.prepare_cached(
-            "SELECT fingerprint FROM dirs WHERE parent_id=?1 AND generation>=?2 AND fingerprint IS NOT NULL
-             UNION ALL SELECT fingerprint FROM dirs WHERE id=?1 AND fingerprint IS NOT NULL",
+            "SELECT fingerprint,id FROM dirs WHERE parent_id=?1 AND generation>=?2 AND fingerprint IS NOT NULL
+             UNION ALL SELECT fingerprint,id FROM dirs WHERE id=?1 AND fingerprint IS NOT NULL",
         )?;
         let mut rows = stmt.query(params![dir, done])?;
         while let Some(r) = rows.next()? {
+            if self.others() && self.hidden_now(r.get(1)?, 0)? {
+                continue;
+            }
             out.prints.insert(r.get(0)?);
         }
         Ok(out)
@@ -108,7 +114,7 @@ impl View<'_> {
         let mut folders = self.subfolders(dir, done)?;
         folders.retain(|f| fits(&f.1));
         // The copies of what is here, in one go.
-        let in_findings: HashMap<i64, i64> = self
+        let mut in_findings: HashMap<i64, i64> = self
             .conn
             .prepare_cached(
                 "SELECT f.id,g.members FROM files f CROSS JOIN group_members m ON m.item_id=f.id
@@ -117,6 +123,24 @@ impl View<'_> {
             )?
             .query_map([dir, done], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
+        if self.others() {
+            // A finding with a hidden copy too: this reader is told of the copies in sight only.
+            let part: Vec<(i64, i64)> = self
+                .conn
+                .prepare_cached(
+                    "SELECT f.id,g.id FROM files f CROSS JOIN group_members m ON m.item_id=f.id
+                       CROSS JOIN shown_groups g ON g.id=m.group_id
+                      WHERE f.dir_id=?1 AND f.generation>=?2 AND g.kind='file' AND g.hidden=1",
+                )?
+                .query_map([dir, done], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            for (file, group) in part {
+                let n = self.seen_members(group)?.len() as i64;
+                if n > 1 {
+                    in_findings.insert(file, n);
+                }
+            }
+        }
         let mut files = Vec::new();
         let mut stmt = self.conn.prepare_cached(
             "SELECT id,name,size,mtime_ns,status,generation,full_hash FROM shown_files
@@ -238,8 +262,13 @@ impl View<'_> {
         out["rows"] = json!(rows);
         out["offset"] = json!(ask.offset);
         out["total"] = json!(total);
-        if let Some((folders, files)) = bin_hidden {
+        if let Some((folders, files, here)) = bin_hidden {
             out["binHidden"] = json!({"folders": folders, "files": files});
+            // This folder is itself in the Safe Bin: all of it shows, and a tick made here is
+            // hidden once another folder is shown.
+            if here {
+                out["binnedHere"] = json!(true);
+            }
         }
         Ok(Some(out))
     }
@@ -253,12 +282,12 @@ impl View<'_> {
         dir: i64,
         folders: &mut Vec<(i64, Vec<u8>, i64, i64)>,
         files: &mut Vec<(File, K)>,
-    ) -> Result<(usize, usize)> {
+    ) -> Result<(usize, usize, bool)> {
         use crate::rollup::{self, Mark, Scope};
         let mains = rollup::main_paths(self.conn)?;
         let roll = rollup::get(self.conn, self.root_id, &mains, &Scope(None))?;
         if roll.mark(dir) == Mark::Binned {
-            return Ok((0, 0));
+            return Ok((0, 0, true));
         }
         // Files by their path in the Safe Bin, as the Folders screen and every plan say it.
         let (_, bin_files) = crate::safe::mirror::in_bin_ids(self.conn, self.root_id)?;
@@ -266,7 +295,7 @@ impl View<'_> {
         // Folders by the mark alone, exactly as the Folders screen hides them.
         folders.retain(|f| roll.mark(f.0) != Mark::Binned);
         files.retain(|(f, _)| !bin_files.contains(&f.id));
-        Ok((before.0 - folders.len(), before.1 - files.len()))
+        Ok((before.0 - folders.len(), before.1 - files.len(), false))
     }
 
     /// Every copy of one file or folder, and how many are in each place.
@@ -350,7 +379,24 @@ impl View<'_> {
         out["dir"] = json!(dir);
         out["changed"] = json!(ctime_ns.div_euclid(1_000_000_000));
         out["hash"] = json!(hash.map(hex::encode));
-        out["links"] = json!(links);
+        out["links"] = json!(if self.others() {
+            // How many names it has where this reader may look.
+            let names: Vec<(i64, i64)> = self
+                .conn
+                .prepare_cached(
+                    "SELECT o.id,o.dir_id FROM files f JOIN files o ON o.dev=f.dev AND o.ino=f.ino
+                      WHERE f.id=?1 AND o.status<>'gone'",
+                )?
+                .query_map([file], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            let mut n = 0;
+            for (id, dir) in names {
+                n += i64::from(!self.hidden_now(dir, id)?);
+            }
+            n
+        } else {
+            links
+        });
         out["label"] = json!(labels.of(&path, false).map(|l| l.word()));
         out["leave"] = json!(why.leave.map(|r| r.label));
         out["mark"] = json!(why.mark.map(|r| r.label));
@@ -363,7 +409,16 @@ impl View<'_> {
             return Ok(None);
         };
         let done = self.last_done()?;
+        let roll = if self.others() {
+            Some(self.roll()?)
+        } else {
+            None
+        };
         let count = |dir: i64| -> Result<i64> {
+            if let Some(roll) = &roll {
+                let c = roll.count(dir);
+                return Ok(c.files + c.empty + c.binned);
+            }
             Ok(self
                 .conn
                 .query_row("SELECT file_count FROM dirs WHERE id=?1", [dir], |r| {
@@ -380,8 +435,8 @@ impl View<'_> {
             return Ok(Some(out));
         }
         let (one, two) = (
-            contents_below(self.conn, a, done)?,
-            contents_below(self.conn, b, done)?,
+            contents_seen(self.conn, a, done, self.not_hidden())?,
+            contents_seen(self.conn, b, done, self.not_hidden())?,
         );
         let shared = one.iter().filter(|k| two.contains(k)).count();
         out["aFiles"] = json!(one.len());
@@ -444,9 +499,16 @@ impl View<'_> {
     /// What a tick selection would mean in the Plan (10 A): files and folders ticked, and
     /// files and folders unticked inside ticked folders. A file counts when its nearest rule at
     /// or above it is a tick; an untick never widens the selection.
+    ///
+    /// `only`: the view of a person who sees some folders (family, a viewer of some). Then
+    /// only what is inside it counts, and the answer is the number of files and folders and
+    /// their size: "would free", "no other copy" and "protected" could each tell of a thing
+    /// outside their view. A file that waits in the Safe Bin counts for no one.
+    #[allow(clippy::too_many_arguments)]
     pub fn selection(
         &mut self,
         owner: bool,
+        only: Option<&crate::access::Seen>,
         away: &Away,
         files: &[i64],
         dirs: &[i64],
@@ -462,7 +524,10 @@ impl View<'_> {
         for dir in dirs {
             if !self.hidden_now(*dir, 0)? {
                 self.conn
-                    .prepare_cached("INSERT OR IGNORE INTO sel_dirs VALUES(?1)")?
+                    // An id that names no folder counts as nothing.
+                    .prepare_cached(
+                        "INSERT OR IGNORE INTO sel_dirs SELECT id FROM dirs WHERE id=?1",
+                    )?
                     .execute([dir])?;
             }
         }
@@ -489,6 +554,30 @@ impl View<'_> {
             "DELETE FROM sel WHERE id IN (SELECT id FROM hidden_files)
                 OR id IN (SELECT f.id FROM files f JOIN hidden_dirs h ON h.id=f.dir_id)",
             [],
+        )?;
+        // What waits in the Safe Bin is not there to count, nor to be a kept copy: the files
+        // that went one by one, and all below a folder that went whole.
+        let (bin_dirs, bin_files) = crate::safe::mirror::in_bin_ids(self.conn, self.root_id)?;
+        self.conn.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS sel_bin(id INTEGER PRIMARY KEY); DELETE FROM sel_bin;
+             CREATE TEMP TABLE IF NOT EXISTS sel_bin_dirs(id INTEGER PRIMARY KEY); DELETE FROM sel_bin_dirs;",
+        )?;
+        for id in &bin_files {
+            self.conn
+                .prepare_cached("INSERT OR IGNORE INTO sel_bin VALUES(?1)")?
+                .execute([id])?;
+        }
+        for id in &bin_dirs {
+            self.conn
+                .prepare_cached("INSERT OR IGNORE INTO sel_bin_dirs VALUES(?1)")?
+                .execute([id])?;
+        }
+        self.conn.execute_batch(
+            "INSERT OR IGNORE INTO sel_bin_dirs WITH RECURSIVE b(id) AS (SELECT id FROM sel_bin_dirs
+               UNION SELECT d.id FROM dirs d JOIN b ON d.parent_id=b.id) SELECT id FROM b;
+             INSERT OR IGNORE INTO sel_bin SELECT f.id FROM sel_bin_dirs d CROSS JOIN files f ON f.dir_id=d.id;
+             DELETE FROM sel WHERE id IN (SELECT id FROM sel_bin);
+             DELETE FROM sel_dirs WHERE id IN (SELECT id FROM sel_bin_dirs);",
         )?;
         // The nearest rule decides: a file's own, else its folder's, else the folder above.
         let mut rule: HashMap<i64, bool> = HashMap::new();
@@ -552,6 +641,16 @@ impl View<'_> {
             }
         }
         rows = kept_rows;
+        if let Some(seen) = only {
+            let mut mine = Vec::new();
+            for row in rows.drain(..) {
+                let path = self.paths.bytes(self.conn, row.1, Some(&row.2))?;
+                if seen.inside(&path) && !seen.hidden_for_me(&path) {
+                    mine.push(row);
+                }
+            }
+            rows = mine;
+        }
         let sel_dirs: Vec<i64> = self
             .conn
             .prepare("SELECT id FROM sel_dirs")?
@@ -559,9 +658,20 @@ impl View<'_> {
             .collect::<Result<_, _>>()?;
         let mut folders = 0i64;
         for d in sel_dirs {
-            if dir_chosen(self.conn, d)? {
-                folders += 1;
+            if !dir_chosen(self.conn, d)? {
+                continue;
             }
+            if let Some(seen) = only {
+                let path = self.paths.bytes(self.conn, d, None)?;
+                if !seen.inside(&path) || seen.hidden_for_me(&path) {
+                    continue;
+                }
+            }
+            folders += 1;
+        }
+        if only.is_some() {
+            let bytes: i64 = rows.iter().map(|r| r.3).sum();
+            return Ok(json!({"files": rows.len(), "folders": folders, "bytes": bytes}));
         }
         let (mut skipped, mut without, mut going) = (0i64, 0i64, Vec::new());
         let mut kept_for: HashMap<Vec<u8>, bool> = HashMap::new();
@@ -617,7 +727,7 @@ impl View<'_> {
             .conn
             .prepare_cached(
                 "SELECT dir_id,name FROM files WHERE full_hash=?1 AND generation>=?2 AND +status='ok'
-                   AND id NOT IN (SELECT id FROM sel)
+                   AND id NOT IN (SELECT id FROM sel) AND id NOT IN (SELECT id FROM sel_bin)
                    AND (?3 OR (dir_id NOT IN (SELECT id FROM hidden_dirs)
                                AND id NOT IN (SELECT id FROM hidden_files)))",
             )?

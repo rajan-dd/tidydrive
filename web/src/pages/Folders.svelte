@@ -1,42 +1,51 @@
 <script lang="ts">
+  import { putBackSaid } from "../safebin";
   import { tick, untrack } from "svelte";
   import { copyFromShare, onShare, shareChoice, shareHint } from "../sharecopy";
   import ShareCopyButton from "./ShareCopyButton.svelte";
   import { aria, key, match, tip, keyWords } from "../keytable";
-  import { get, notThere, placeQuery, problemText, send, type PlaceList, type PlaceRow, type PlaceTree, type CopyJob, type CopyPlanAnswer, type MainPreview, type MainSet, type MarkWord, type Me, type MoveOutcome, type PersonNote, type Proof, type Roll, type TreeAnswer, type TreeFile, type TreeNode, type TreeRow, type TreeRows } from "../api";
+  import { get, notThere, placeQuery, problemText, send, type PlaceList, type PlaceRow, type PlaceTree, type CopyJob, type CopyPlanAnswer, type MainPreview, type MainSet, type MarkWord, type Me, type MoveOutcome, type PersonNote, type PutBackOutcome, type Proof, type Roll, type TreeAnswer, type TreeFile, type TreeNode, type TreeRow, type TreeRows } from "../api";
   import { light, lightNames } from "../live";
   import { emptyFolder, MAY_NOT_SHOW, noteFact, wasIn } from "../scanwords";
-  import { count, dateWords, folderSaid, markName, place, plural, said as saidOf, size } from "../words";
+  import { copyWords, count, dateWords, folderSaid, isCopy, keptToo, markName, onlyHere, place, plural, said as saidOf, size } from "../words";
   import { copying, ended, pickUp, statusWords } from "../copyjob.svelte";
   import CopyPlan from "./CopyPlan.svelte";
   import Crumbs from "./Crumbs.svelte";
   import FolderPlan from "./FolderPlan.svelte";
   import Icon from "./Icon.svelte";
+  import LinkedFolders from "./LinkedFolders.svelte";
   import Mark, { MARK_WORDS, type MarkName } from "./Mark.svelte";
   import Palette from "./Palette.svelte";
   import Preview from "./Preview.svelte";
   import ActionBar from "./ActionBar.svelte";
   import { tri } from "../tribox";
   import { changeWords, keptWords, mainChoice, otherChanges } from "../decide";
-  import { archiveKey, hexKey, selection, type TickRef } from "../selection.svelte";
+  import { archiveKey, hexKey, selection, type TickRef, relName } from "../selection.svelte";
   import { leftWords, places, stateWords } from "../places.svelte";
-  import { archiveRef, driveTicks, fromTicks, namedTicks, ops, thingsOf, type Chosen } from "../ops.svelte";
+  import { archiveRef, driveTicks, fromTicks, namedTicks, ops, thingsOf, ticksElsewhere, untickLater, type Chosen } from "../ops.svelte";
   import FileTools from "./FileTools.svelte";
   import { DRIVE_TICK_FIRST, ON_A_DRIVE, placeAsked, whyNotDelete } from "../delete";
   import { archiveTarget, dragOf, dropped, menuSpec, sessionOrNull, type PageCtx, type RowTarget } from "../fileacts";
   import type { Dragging } from "../dnd";
   import { dragFrom, dropOn, menuOn } from "../rowacts";
   import { clip, pasteInto } from "../clipboard.svelte";
-  import { isCut, NOTHING_TO_CLIP, NOTHING_TO_PASTE } from "../clipboard";
+  import { isCut, NOTHING_TO_PASTE } from "../clipboard";
   import { EDIT_EVENT } from "../keys";
-  import { folderRef, handToArchive, lockedWhy, routeOf } from "../drivewire";
+  import { folderRef, handToArchive, lockedWhy } from "../drivewire";
+  import { chosenLocked, chosenRoute } from "../route";
+  import { copyAsksFirst, fromPlace } from "../pickplaces";
+  import { formatName } from "../drivestate";
   import { FROM_A_SHARE, ON_A_SHARE } from "../rowmenu";
+  import { folderFacts, mayAct, offers, whyAll, whyMay } from "../may";
+  import { factsHere, gatesOf, NOTHING_CHOSEN, tickItems, ticksAway, ticksEach } from "../foldgates";
   import { bringsFiles, fromDrop, uploads, type Picked } from "../upload.svelte";
-  import { CLEARED, clearsTicks, hiddenWords, hidesNode, hideWhy, noteKey, readHide, splitRows, writeHide } from "../hidebin";
+  import { clearsTicks, dropHiddenTicks, serverListing, lastView, LOOKING, hiddenWords, hidesNode, hideWhy, noteKey, readHide, splitRows, writeHide } from "../hidebin";
   import { useBar } from "../barctl.svelte";
+  import { folderWords } from "../words";
+  import { barCommands, pressBar } from "../barcommands";
   import { changedHere, checkedWords, LATE, statusIdle, statusSays } from "../foldstatus";
   import { paneShown, paneWhy, readPane, writePane } from "../topbar";
-  import { MIN_PANEL, MIN_TREE, fit, keyWidths, readWidths, setWidth, writeWidths, type Which, type Widths } from "../widths";
+  import { MIN_PANEL, MIN_TREE, fit, keyWidths, readWidths, setWidth, writeWidths, type Which, type Widths, maxOf, widthNow } from "../widths";
 
   // The first screen: the tree with one mark for each folder on the left, what is in the folder
   // in the middle, and the proof on the right. One line at the bottom says what just happened
@@ -67,7 +76,7 @@
   let bySize = $state(kept.bySize ?? false);
   let rows = $state<TreeRows | null>(null);
   let shownRows = $state<TreeRow[]>([]);
-  let proof = $state<Proof | null>(null);
+  let proofRead = $state<Proof | null>(null);
   let file = $state<TreeFile | null>(null);
   let problem = $state("");
   let message = $state("");
@@ -113,6 +122,18 @@
   }
   const current = $derived(dir === null ? (rootId !== null ? trees[rootId] : undefined) : trees[dir]);
   const currentId = $derived(current?.folder.id ?? null);
+  // The proof and the list are of one folder: the one before is never shown under this name.
+  const proof = $derived(proofRead?.id === currentId ? proofRead : null);
+  let listOf: number | null = null;
+  $effect.pre(() => {
+    const id = currentId;
+    if (id === listOf) return;
+    listOf = id;
+    untrack(() => {
+      rows = null;
+      shownRows = [];
+    });
+  });
   const summary = $derived(rootId !== null ? trees[rootId]?.summary : null);
   const would = $derived(new Map((decide?.preview?.changes ?? []).map((c) => [c.id, c.after] as [number, MarkWord])));
 
@@ -190,12 +211,13 @@
     // The contents first, the proof as soon as it is here: neither waits for the other.
     const proofCame = get<Proof>(`/api/tree/${id}/proof`, true).then(
       (p) => {
-        if (alive && (currentId === null || id === currentId)) proof = p;
+        if (alive && (currentId === null || id === currentId)) proofRead = p;
       },
       (e) => {
-        if (alive) problem = problemText(e);
+        if (alive && (currentId === null || id === currentId)) problem = problemText(e);
       },
     );
+    problem = "";
     try {
       let r = await get<TreeRows>(`/api/tree/${id}/rows`, true);
       const all = [...r.rows];
@@ -206,18 +228,25 @@
       if (!alive || (currentId !== null && id !== currentId)) return;
       rows = r;
       shownRows = all;
-      problem = "";
     } catch (e) {
-      if (alive) problem = problemText(e);
+      if (alive && (currentId === null || id === currentId)) problem = problemText(e);
     }
     await proofCame;
   }
 
   async function more() {
-    if (!rows || currentId === null || rows.page + 1 >= rows.pages) return;
-    const next = await get<TreeRows>(`/api/tree/${currentId}/rows?page=${rows.page + 1}`);
-    rows = next;
-    shownRows = [...shownRows, ...next.rows];
+    const id = currentId;
+    const at = rows;
+    if (!at || id === null || at.page + 1 >= at.pages) return;
+    try {
+      const next = await get<TreeRows>(`/api/tree/${id}/rows?page=${at.page + 1}`);
+      // Another folder, or this page came already (a double press).
+      if (id !== currentId || rows !== at) return;
+      rows = next;
+      shownRows = [...shownRows, ...next.rows];
+    } catch (e) {
+      if (id === currentId) problem = problemText(e);
+    }
   }
 
   /** After a change: every folder on screen is read again, and the ones that changed light up.
@@ -332,19 +361,25 @@
   // A Windows share (T9) is never a place of changes: its words are ON_A_SHARE, and it gets no
   // change tools (only its Copy to Archive button).
   const locked = $derived(placeId ? (onShare(placeId) ? ON_A_SHARE : lockedWhy(placeId, places.find(placeId))) : "");
-  const mayChange = $derived(me.owner && ((placeId === null && !!current) || (placeId !== null && !onShare(placeId))));
+  const mayChange = $derived(offers(me, placeId) && ((placeId === null && !!current) || (placeId !== null && !onShare(placeId))));
   /** The share shown has its own Copy to Archive button in the bar. */
   const shareTools = $derived(me.role !== "viewer" && onShare(placeId));
   /** The folder shown, as the file actions take it. */
   const shownRef = $derived(placeId ? folderRef(placeId, 0, rel) : current ? archiveRef("folder", current.folder.id) : null);
-  const shownWords = $derived.by(() => (placeId ? (driveList?.crumbs ?? []).map((c) => c.name).join(" > ") || places.name(placeId) : current ? (current.top ? places.name("archive") : current.crumbs.map((c) => c.name).join(" > ")) : ""));
+  const shownWords = $derived.by(() => (placeId ? (driveList?.crumbs ?? []).map((c) => c.name).join(" > ") || (rel ? relName(rel) : places.name(placeId)) : current ? folderWords(current.crumbs, places.name("archive")) : ""));
+  /** What this person may do in the folder shown, and with a file in it (may.ts). */
+  const { here: hereFacts, file: inHere } = $derived(factsHere(placeId, current?.folder));
   const chosen = $derived.by((): Chosen | null => {
+    // The ticks are being looked at: nothing is chosen, neither they nor what is shown.
+    if (selection.waiting) return null;
     if (placeId) {
       // On a share nothing is chosen for the file actions: its copy is Copy to Archive (T9).
       if (onShare(placeId)) return null;
-      // On a drive: its whole ticks, else the file shown, else the folder shown.
+      // On a drive: its ticks, else the file shown, else the folder shown.
       const onDrive = driveTicks();
-      if (onDrive) return "why" in onDrive ? null : { things: onDrive.things, n: onDrive.things.length, words: onDrive.words, name: onDrive.things.length === 1 ? onDrive.words.slice(1, -1) : "" };
+      if (onDrive) return "why" in onDrive ? null : onDrive;
+      // Ticks in the Archive: what is shown here is not what is ticked.
+      if (selection.count) return null;
       if (driveFile && driveFile.kind === "file") return { things: [{ place: placeId, rel: driveFile.rel }], n: 1, words: `'${driveFile.name}'`, name: driveFile.name };
       const crumbs = driveList?.crumbs ?? [];
       const last = crumbs[crumbs.length - 1];
@@ -354,46 +389,89 @@
     const ticks = fromTicks();
     if (ticks === "elsewhere") return null;
     if (ticks) return ticks;
-    if (file && file.state !== "binned") return { things: [archiveRef("file", file.id)], n: 1, words: `'${file.name}'`, name: file.name };
-    if (current && !current.top) return { things: [archiveRef("folder", current.folder.id)], n: 1, words: `'${current.folder.name}'`, name: current.folder.name };
+    if (file && file.state !== "binned") return { things: [archiveRef("file", file.id)], n: 1, words: `'${file.name}'`, name: file.name, facts: [inHere] };
+    if (current && !current.top) return { things: [archiveRef("folder", current.folder.id)], n: 1, words: `'${current.folder.name}'`, name: current.folder.name, facts: [hereFacts] };
     return null;
   });
+  /** Why there is nothing to act on. */
+  const nothing = $derived(selection.waiting || (selection.count && selection.place !== (placeId ?? "archive") && !driveTicks() ? ticksAway(places.name(selection.place)) : NOTHING_CHOSEN));
+  /** Why each action may not be done now, "" when it may (foldgates.ts, which asks may.ts). */
+  const gate = $derived(gatesOf({ me, placeId, here: hereFacts, locked, chosen, ticksOn: driveTicks() ? selection.place : null }));
+  const { noChange, noTake, noInto } = $derived(gate);
   /** After an action: the folders on screen are read again; the file shown may have gone. */
   function changed(names: string[] = []) {
     file = null;
+    if (placeId) {
+      // A drive is read live: its list and the opened folders of its tree again.
+      driveFile = null;
+      void driveSlice(0);
+      for (const k of Object.keys(driveKids)) {
+        const [at, folder] = k.split("|") as [string, string];
+        if (at !== placeId) continue;
+        if (driveOpen[k]) void driveKidsOf(at, folder);
+        else delete driveKids[k];
+      }
+    }
     void again().then(() => lightNames(names));
   }
   /** Copy and Move from a drive go by one route (drivewire): Copy into the Archive is Copy to
    *  Archive's dialog with what is chosen (BT.1 4); a Move is the file actions' own dialog. */
   function routed(action: "copy" | "move"): boolean {
-    if (!chosen || !placeId) return false;
-    const r = routeOf(action, placeId, { things: chosen.things }, null);
+    if (!chosen) return false;
+    // Where the chosen things are, not the page shown: the ticks can be on another drive.
+    const from = fromPlace(chosen);
+    if (!from.startsWith("drive:")) return false;
+    // On a drive that may be changed, Copy asks for the folder first: inside it, or the Archive.
+    if (action === "copy" && copyAsksFirst(me, from, places.list)) return false;
+    const r = chosenRoute(action, chosen, null);
     if (r.kind === "refused") ops.last = { text: r.words, seq: null };
     else if (r.kind === "to-archive") location.hash = handToArchive(sessionOrNull(), r);
     else return false;
     return true;
   }
+  /** After an action on the ticks: they are done with (unless changed meanwhile), and the
+   *  folders are read again. */
+  function ticksDone(then: (names: string[]) => void): (names?: unknown) => void {
+    const untick = untickLater();
+    return (names) => {
+      untick();
+      then(Array.isArray(names) ? names : []);
+    };
+  }
   function moveIt() {
-    if (!chosen || (!current && !placeId) || routed("move")) return;
-    ops.ask({ action: "move", ...thingsOf(chosen), words: chosen.words, start: current?.folder.id ?? 0, after: (names) => { selection.clear(); changed(names); } });
+    if (!chosen || noChange) return;
+    // A locked drive says why (from Ctrl+K: keys.ts passes the greyed button).
+    const why = chosenLocked(chosen, places.list);
+    if (why) {
+      ops.last = { text: why, seq: null };
+      return;
+    }
+    if (!chosen || gate.move || (!current && !placeId) || routed("move")) return;
+    ops.ask({ action: "move", ...thingsOf(chosen), words: chosen.words, start: current?.folder.id ?? 0, after: ticksDone(changed) });
   }
   /** Copy from a share (UI round 1, MUST 1): Copy to Archive with the ticks, the file shown or
    *  the folder shown. */
   function shareCopy() {
     if (!onShare(placeId) || me.role === "viewer") return;
+    const why = ticksElsewhere(placeId!);
+    if (why) {
+      ops.last = { text: why, seq: null };
+      return;
+    }
     copyFromShare({ place: placeId!, pick: shareChoice(placeId!, selection, driveFile?.rel ?? (rel || null)) });
   }
   function copyIt() {
-    if (!chosen || (!current && !placeId) || routed("copy")) return;
-    ops.ask({ action: "copy", ...thingsOf(chosen), words: chosen.words, start: current?.folder.id ?? 0, flip: true, after: (names) => { selection.clear(); changed(names); } });
+    if (!chosen || gate.copy || (!current && !placeId) || routed("copy")) return;
+    ops.ask({ action: "copy", ...thingsOf(chosen), words: chosen.words, start: current?.folder.id ?? 0, flip: true, noMove: gate.noMove, after: ticksDone(changed) });
   }
   function manyIt() {
+    if (gate.many) return;
     const items = namedTicks();
-    if (items && items.length > 1) ops.askMany({ items, after: (names) => { selection.clear(); changed(names); } });
+    if (items && items.length > 1) ops.askMany({ items, after: ticksDone(changed) });
   }
   function renameIt() {
-    if (!chosen || chosen.n !== 1 || locked) return;
-    ops.ask({ action: "rename", ...thingsOf(chosen), words: chosen.words, name: chosen.name, after: (names) => { selection.clear(); changed(names); } });
+    if (!chosen || gate.rename) return;
+    ops.ask({ action: "rename", ...thingsOf(chosen), words: chosen.words, name: chosen.name, after: ticksDone(changed) });
   }
   /** Why a folder inside a Main folder, or holding one, cannot be one: the server's preview
    *  says it in its own words (R2-2); `ok` when it may after all. */
@@ -428,7 +506,16 @@
 
   /** Delete: always the dialog, with the Plan or the reason there is none (ruling W(e)). */
   function deleteIt() {
-    if (!me.owner) return;
+    if (!mayChange && !me.owner) return;
+    if (selection.waiting) {
+      ops.del({ why: selection.waiting, words: "" });
+      return;
+    }
+    // Family: not one of theirs, or ticks left on a drive: the dialog says so, with no Plan.
+    if (gate.del) {
+      ops.del({ why: gate.del, words: chosen?.words ?? "" });
+      return;
+    }
     // A drive whose changes are not allowed says so first, before asking for ticks (03 section 5).
     if (placeId && locked) {
       ops.del({ why: locked, words: "" });
@@ -437,40 +524,41 @@
     // On a drive (T8): what is ticked goes to the drive's own Safe Bin, by its own Plan.
     const onDrive = driveTicks();
     if (onDrive) {
-      ops.del({ things: "why" in onDrive ? undefined : onDrive.things, why: "why" in onDrive ? onDrive.why : "", words: "why" in onDrive ? "" : onDrive.words, after: () => { selection.clear(); changed(); } });
+      ops.del({ things: "why" in onDrive ? undefined : onDrive.things, pick: "why" in onDrive ? undefined : onDrive.pick, why: "why" in onDrive ? onDrive.why : "", words: "why" in onDrive ? "" : onDrive.words, after: ticksDone(() => changed()) });
       return;
     }
-    const nothing = "Tick something, or open a folder or a file.";
-    const why = whyNotDelete(fromTicks(), placeAsked(selection, placeId), placeId === null ? chosen : null, placeId === null ? nothing : ON_A_DRIVE);
-    ops.del({ things: why ? undefined : chosen?.things, pick: why ? undefined : chosen?.pick, why, words: chosen?.words ?? selection.words(places.name(selection.place)), after: () => { selection.clear(); changed(); } });
+    const why = whyNotDelete(fromTicks(), placeAsked(selection, placeId), placeId === null ? chosen : null, placeId === null ? NOTHING_CHOSEN : ON_A_DRIVE);
+    ops.del({ things: why ? undefined : chosen?.things, pick: why ? undefined : chosen?.pick, why, words: chosen?.words ?? selection.words(places.name(selection.place)), after: ticksDone(() => changed()) });
   }
   /** The bar's words when nothing is ticked. On a drive Delete takes ticks only, and a locked
    *  drive renames and moves nothing (Copy still takes what is shown). */
   const hint = $derived.by(() => {
     if (onShare(placeId)) return shareHint;
-    if (!placeId) return chosen ? `Nothing ticked: Rename, Move and Delete work on ${chosen.words}.` : "Nothing ticked: open a folder or a file to rename, move or delete it.";
+    if (!placeId) return chosen && noChange ? (noTake ? "Nothing ticked: open one of your own folders to work on what is in it." : `Nothing ticked: Copy works on ${chosen.words}.`) : chosen ? `Nothing ticked: Rename, Copy, Move and Delete work on ${chosen.words}.` : "Nothing ticked: open a folder or a file to rename, copy, move or delete it.";
     if (locked) return chosen ? `Nothing ticked: Copy works on ${chosen.words}; tick what to delete.` : "Nothing ticked: open a folder or a file to copy it; tick what to delete.";
-    return chosen ? `Nothing ticked: Rename and Move work on ${chosen.words}; tick what to delete.` : "Nothing ticked: open a folder or a file to rename or move it; tick what to delete.";
+    return chosen ? `Nothing ticked: Rename, Copy and Move work on ${chosen.words}; tick what to delete.` : "Nothing ticked: open a folder or a file to rename, copy or move it; tick what to delete.";
   });
   /** Delete's tooltip on a drive: the drive's words when it is locked, else that it takes ticks. */
   const delWhy = $derived(placeId ? locked || (driveTicks() ? "" : DRIVE_TICK_FIRST) : "");
-  /** Upload (group 3 T5): into the folder shown, the owner's only; files dropped on the page
+  /** Upload (group 3 T5): into the folder shown, where this person may put things; files dropped on the page
    *  from outside the browser open the dialog with them. */
-  function uploadIt(files?: Picked[]) {
+  function uploadIt(dropped?: DataTransfer) {
     if (!shownRef || !mayChange) return;
-    if (locked) {
-      ops.last = { text: locked, seq: null };
+    if (gate.into) {
+      ops.last = { text: gate.into, seq: null };
       return;
     }
-    uploads.ask({ to: shownRef, toWords: shownWords, files, after: changed });
+    const want = { to: shownRef, toWords: shownWords, after: changed };
+    if (dropped) void uploads.drop(want, dropped);
+    else uploads.ask(want);
   }
-  async function droppedFiles(e: DragEvent) {
+  function droppedFiles(e: DragEvent) {
     if (!bringsFiles(e) || !e.dataTransfer || !mayChange) return;
     e.preventDefault();
-    uploadIt(await fromDrop(e.dataTransfer));
+    uploadIt(e.dataTransfer);
   }
   function makeNew(action: "new_folder" | "new_file") {
-    if (!shownRef || locked) return;
+    if (!shownRef || gate.into) return;
     ops.ask({ action, to: shownRef, words: "", toWords: shownWords, after: changed });
   }
 
@@ -483,10 +571,9 @@
       return me;
     },
     placeWhy: () => (placeId === null ? "" : locked),
-    shown: () => (shownRef ? { ref: shownRef, words: shownWords } : null),
-    after: (names) => {
-      selection.clear();
-      changed(names);
+    shown: () => (shownRef ? { ref: shownRef, words: shownWords, facts: hereFacts } : null),
+    get after() {
+      return ticksDone(changed);
     },
     start: () => current?.folder.id ?? 0,
     main: (t) => {
@@ -514,39 +601,43 @@
   // ---- Drag and drop (05 section 2.5): a drop opens the Copy dialog (Move with Shift), always ----
   // From a drive too (T8, BT.1 4): a drive row dropped on an Archive folder of the tree opens
   // Copy to Archive with that folder and what is dragged (`dropped` routes it).
-  const dragFor = (t: RowTarget) => (me.owner ? dragOf(t) : null);
-  const dropTo = (d: Dragging, action: "copy" | "move", to: import("../api").FileRef) => {
-    if (me.owner) dropped(ctx, d, action, to);
+  const dragFor = (t: RowTarget) => {
+    const d = mayAct(me) ? dragOf(t) : null;
+    return d && !whyAll(me, "take", d.facts) ? d : null;
   };
-  const dropRef = (id: number) => (me.owner ? archiveRef("folder", id) : null);
-  /** A drive row, dragged: the drive's whole ticks when it is one of them, else the row. */
+  const dropTo = (d: Dragging, action: "copy" | "move", to: import("../api").FileRef) => {
+    if (mayAct(me)) dropped(ctx, d, action, to);
+  };
+  const dropRef = (n: TreeNode | null | undefined) =>
+    n && !whyMay(me, "into", folderFacts(n)) ? archiveRef("folder", n.id) : null;
+  /** A drive row, dragged: the drive's ticks when it is one of them, else the row. */
   /** A row of a share dragged onto an Archive folder: Copy to Archive (UI round 1, MUST 1). */
-  const dragShare = (r: { rel: string; name: string }): Dragging | null =>
-    me.owner && onShare(placeId) ? { things: [{ place: placeId!, rel: r.rel }], n: 1, words: `'${r.name}'` } : null;
+  const dragShare = (r: Pick<PlaceRow, "kind" | "rel" | "name">): Dragging | null =>
+    me.owner && onShare(placeId) ? dragOf({ kind: r.kind === "file" ? "file" : "folder", name: r.name, ref: { place: placeId!, rel: r.rel } }) : null;
   function driveDrag(r: PlaceRow): Dragging | null {
     if (!me.owner || !placeId || (r.kind !== "file" && r.kind !== "folder")) return null;
     // A share's row (T9): that row; the drop hands every tick (sharecopy's dropChoice).
     if (onShare(placeId)) return dragShare(r);
-    const ticks = driveTicks();
-    if (ticks && !("why" in ticks) && ticks.things.some((x) => x.rel === r.rel)) return { things: ticks.things, n: ticks.things.length, words: ticks.words };
-    return { things: [{ place: placeId, rel: r.rel }], n: 1, words: `'${r.name}'` };
+    // The ticks go along only when this very row is one of them: another drive can have a file
+    // of the same path.
+    return dragOf({ kind: r.kind, name: r.name, ref: { place: placeId, rel: r.rel } });
   }
 
   // ---- Ctrl+C, Ctrl+X, Ctrl+V (05 section 2.4): the clipboard only remembers; Paste opens the dialog ----
   function pasteIt() {
     const where = ctx.shown();
-    if (!me.owner) return;
+    if (!mayAct(me)) return;
     if (!clip.value) ops.last = { text: NOTHING_TO_PASTE, seq: null };
-    else if (onShare(placeId)) ops.last = { text: ON_A_SHARE, seq: null };
-    else if (!where || locked) ops.last = { text: locked || "Open a folder first, then paste into it.", seq: null };
+    else if (!where || gate.paste) ops.last = { text: gate.paste || "Open a folder first, then paste into it.", seq: null };
     else pasteInto(where, ctx);
   }
   function edit(id: string) {
-    if (!me.owner) return;
-    if (id === "edit-copy" || id === "edit-cut") {
-      if (chosen) clip.set(id === "edit-cut" ? "cut" : "copy", chosen);
-      else if (onShare(placeId)) ops.last = { text: FROM_A_SHARE, seq: null };
-      else ops.last = { text: NOTHING_TO_CLIP, seq: null };
+    if (!mayAct(me)) return;
+    if ((id === "edit-copy" || id === "edit-cut") && selection.waiting) ops.last = { text: selection.waiting, seq: null };
+    else if (id === "edit-copy" || id === "edit-cut") {
+      const no = id === "edit-cut" ? gate.cut : gate.clipCopy;
+      if (no) ops.last = { text: no, seq: null };
+      else if (chosen) clip.set(id === "edit-cut" ? "cut" : "copy", chosen);
     } else if (id === "edit-paste") pasteIt();
   }
   $effect(() => {
@@ -635,10 +726,12 @@
   const gather = $derived.by(() => {
     if (viewer || !cur?.mine) return null;
     const r = cur.roll;
-    if (r.mark === "main" || r.mark === "in_main" || r.mark === "holds_main" || r.mark === "whole" || r.mark === "binned") return null;
+    if (r.mark === "main" || r.mark === "in_main" || r.mark === "holds_main" || isCopy(r.mark) || r.mark === "binned") return null;
     // Only where part is in a Main folder already: then the rest makes it a whole copy.
-    if (r.files === 0 || r.inMain === 0 || r.chiefMainDir === null || r.files - r.inMain - r.unchecked <= 0) return null;
-    return { id: cur.id, files: r.files - r.inMain - r.unchecked, into: r.chiefMain, intoDir: r.chiefMainDir };
+    // A file whose second name is in one is there already.
+    const there = r.inMain + (r.namedMain ?? 0);
+    if (r.files === 0 || there === 0 || r.chiefMainDir === null || r.files - there - r.unchecked <= 0) return null;
+    return { id: cur.id, files: r.files - there - r.unchecked, into: r.chiefMain, intoDir: r.chiefMainDir };
   });
 
   function toggle(id: number, event?: Event) {
@@ -658,11 +751,11 @@
     const m = n.roll.mark;
     switch (filter) {
       case "decide":
-        return n.suggested || m === "copies";
+        return n.suggested || m === "copies" || !!n.roll.undecided;
       case "copies":
-        return m === "whole" || m === "partly" || m === "copies";
+        return isCopy(m) || m === "partly" || m === "copies" || !!n.roll.undecided || !!n.roll.twins;
       case "only":
-        return m === "only" || n.roll.only > 0;
+        return m === "only" || onlyHere(n.roll) > 0;
       default:
         return true;
     }
@@ -698,7 +791,7 @@
           continue;
         }
         out.push({ node: c, depth, parentWhole });
-        if (open.has(c.id) && c.more) walk(c.id, depth + 1, c.roll.mark === "whole", underKept || (keepIds.has(c.id) && c.roll.mark === "binned"));
+        if (open.has(c.id) && c.more) walk(c.id, depth + 1, isCopy(c.roll.mark), underKept || (keepIds.has(c.id) && c.roll.mark === "binned"));
       }
     };
     if (rootId !== null) walk(rootId, 0, false, false);
@@ -789,7 +882,7 @@
   const target = $derived.by(() => {
     if (!proof?.canMove || viewer) return null;
     const t = proof.topOfCopy;
-    return t ? { id: t.id, said: t.said, files: t.files, bytes: t.bytes } : null;
+    return t ? { id: t.id, said: t.said, words: copyWords(t) } : null;
   });
 
   async function moved(o: MoveOutcome, days: number, what: string) {
@@ -797,10 +890,10 @@
     undo = null;
     putBack = o.batch ? { batch: o.batch, name: what } : null;
     say(
-      o.moved_files > 0
+      o.moved_items > 0
         ? `Done. Nothing was deleted. ${what} rests in the Safe Bin${days > 0 ? ` for ${days} days` : " until you delete it"}.${o.skipped.length ? ` ${plural(o.skipped.length, "file stayed", "files stayed")}: each one is listed in History.` : ""}`
         : `Nothing moved: ${o.skipped[0] ?? o.text}`,
-      o.moved_files === 0,
+      o.moved_items === 0,
     );
     await again();
   }
@@ -808,9 +901,11 @@
   /** Puts back a batch; with `dir`, only what of it is in that folder, as its proof counts. */
   async function bringBack(batch: string, name: string, dir?: number) {
     try {
-      await send("/api/safebin/put-back", dir === undefined ? { batch } : { batch, dir });
+      const out = await send<PutBackOutcome>("/api/safebin/put-back", dir === undefined ? { batch } : { batch, dir });
       putBack = null;
-      say(`${name} is back in its place.`);
+      // The short words only when everything came back just as it was.
+      const whole = out.back.length > 0 && out.not_back.length === 0 && !out.back.some((r) => r.now_at || r.changed_in_bin || (r as { unsaved?: boolean }).unsaved);
+      say(whole ? `${name} is back in its place.` : putBackSaid(out), out.back.length === 0);
       await again(currentId !== null ? [currentId] : []);
     } catch (e) {
       say(problemText(e), true);
@@ -848,7 +943,7 @@
       driveRows = offset === 0 ? l.rows : [...driveRows, ...l.rows];
       driveProblem = "";
     } catch (e) {
-      driveProblem = problemText(e);
+      if (want === `${placeId}|${rel}`) driveProblem = problemText(e);
     }
   }
 
@@ -952,6 +1047,16 @@
     };
   }
 
+  /** A tap beside a tick box, inside its label, ticks and does not also press the row. The
+   *  box's own click has the box as its target and goes on to its handler. */
+  function still(label: HTMLElement) {
+    const stop = (e: Event) => {
+      if (e.target === label) e.stopPropagation();
+    };
+    label.addEventListener("click", stop);
+    return () => label.removeEventListener("click", stop);
+  }
+
   /** A row's keys: Enter opens it, Space ticks it (10 A). */
   function rowKey(e: KeyboardEvent, open: (() => void) | null, tickIt?: () => void) {
     const k = match(e, "tree");
@@ -962,15 +1067,37 @@
     }
   }
 
+  /** Tick all in the top of a person's own folder: the things in it, on every page of its list. */
+  async function tickInside(folder: TreeNode) {
+    const all: TreeRow[] = [];
+    try {
+      for (let page = 0, pages = 1; page < pages; page++) {
+        const r = await get<TreeRows>(`/api/tree/${folder.id}/rows?page=${page}`, true);
+        all.push(...r.rows);
+        pages = r.pages;
+      }
+    } catch (e) {
+      return say(problemText(e), true);
+    }
+    // Another folder was opened while they were read: nothing is ticked out of sight.
+    if (!alive || onDrive || folder.id !== currentId) return;
+    const items = tickItems(folder, all);
+    if (!items.length) return say("There is nothing in this folder to tick.");
+    if (selection.setInside("archive", { key: folder.path, ref: { kind: "folder", id: folder.id, name: folder.path, facts: folderFacts(folder) } }, items)) light(".action-bar");
+  }
+
   /** Tick all · Alt+A: the folder shown, as one tick (10 A). */
   function tickAll() {
     let dropped: boolean;
     if (onDrive && placeId) {
-      dropped = selection.set(placeId, hexKey(rel), { kind: "folder", rel, name: driveName || places.name(placeId) }, true);
+      dropped = selection.set(placeId, hexKey(rel), { kind: "folder", rel, name: rel ? relName(rel) : driveName || places.name(placeId) }, true);
+    } else if (current && ticksEach(me, current.folder)) {
+      void tickInside(current.folder);
+      return;
     } else if (current && hereKey !== null) {
       // As one tick also while Hide Safe Bin folders hides rows (`tickAllWay`): the server never
       // takes a Safe Bin item with it (src/safe/copy/plan.rs:82-98, src/safe/run.rs:446).
-      dropped = selection.set("archive", hereKey, { kind: "folder", id: current.folder.id, name: current.top ? places.name("archive") : current.folder.path }, true);
+      dropped = selection.set("archive", hereKey, { kind: "folder", id: current.folder.id, name: current.top ? places.name("archive") : current.folder.path, facts: folderFacts(current.folder) }, true);
     } else return;
     if (dropped) light(".action-bar");
   }
@@ -990,8 +1117,8 @@
   const listHidden = $derived(hiddenWords(listSplit.folders, listSplit.files));
   const treeHidden = $derived(hiddenWords(tree.hidden.length, 0));
 
-  /** Hide Safe Bin folders. Turning it on clears the ticks in the Archive, so that nothing
-   *  hidden stays ticked, and says so. */
+  /** Hide Safe Bin folders. Turning it on clears the ticks on the Archive rows it hides, so
+   *  that nothing hidden stays ticked, and says so. */
   let hideNote = $state("");
   /** The line goes at the next tick, or when another folder opens (`noteKey`). */
   let noteAt = "";
@@ -1000,12 +1127,40 @@
     hideBin = on;
     writeHide(me, on);
     hideNote = "";
-    if (clearsTicks(on, selection.place, selection.count)) {
-      selection.clear();
-      hideNote = CLEARED;
-      hideSaidAt = ++saidSeq;
-      noteAt = noteKey(selection.version, hereNow);
-    }
+    if (!on) selection.looked();
+    else if (clearsTicks(on, selection.place, selection.count)) void dropHidden();
+  }
+  // A tick made in a binned folder on show is a hidden tick once another folder is shown. Only
+  // then are the ticks looked at again (`lastView`); until the answer the file actions wait.
+  const shownNow = $derived(onDrive ? "drive" : (currentId ?? null));
+  const mayShowHidden = $derived(!onDrive && (!current || current.folder.id !== currentId || current.folder.roll.mark === "binned" || current.crumbs.some((c) => c.mark === "binned")));
+  let shownWas: number | "drive" | null = null;
+  // Arriving with ticks and a folder in the Safe Bin left behind: they wait from the start.
+  if (untrack(() => lastView.mayShowHidden && clearsTicks(hideBin, selection.place, selection.count))) selection.looking ||= LOOKING;
+  $effect(() => {
+    const now = shownNow;
+    const may = mayShowHidden;
+    if (now === null) return;
+    untrack(() => {
+      const moved = now !== shownWas;
+      const left = lastView.mayShowHidden;
+      shownWas = now;
+      lastView.mayShowHidden = may;
+      if (!moved) return;
+      // With the switch off nothing is waited for (a browser that keeps no setting).
+      if (!hideBin) selection.looked();
+      // `looking` set: a look that a page left unfinished is made here.
+      if (clearsTicks(hideBin, selection.place, selection.count) && (left || selection.looking)) void dropHidden();
+    });
+  });
+  /** Only the ticks on rows that are hidden now go; the ticks on rows still shown stay. */
+  async function dropHidden() {
+    const onShow = () => (typeof shownNow === "number" ? [shownNow] : []);
+    const words = await dropHiddenTicks(selection, onShow, serverListing(get), () => hideBin, () => alive);
+    if (!words || !alive) return;
+    hideNote = words;
+    hideSaidAt = ++saidSeq;
+    noteAt = noteKey(selection.version, hereNow);
   }
   $effect(() => {
     if (hideNote && noteKey(selection.version, hereNow) !== noteAt) hideNote = "";
@@ -1070,7 +1225,8 @@
     writeWidths(me, widths);
   }
   function keyDrag(e: KeyboardEvent, which: Which) {
-    const next = keyWidths(widths, which, e.key, which === "tree" ? treeW : proofW, pageW, paneVisible, otherOf(which));
+    if (match(e, "grip") !== "grip-keys") return;
+    const next = keyWidths(widths, which, e.key, widthNow(fitted, which, which === "tree" ? treeW : proofW), pageW, paneVisible, otherOf(which));
     if (!next) return;
     e.preventDefault();
     widths = next;
@@ -1136,7 +1292,10 @@
 
   function sizeOf(n: TreeNode): { text: string; share: number; quiet: boolean } {
     const r = n.roll;
-    if (r.mark === "whole" || r.mark === "partly") return { text: size(r.copyBytes), share: r.bytes ? r.copyBytes / r.bytes : 0, quiet: false };
+    if (r.mark === "partly") return { text: size(r.copyBytes - (r.twinBytes ?? 0)), share: r.bytes ? (r.copyBytes - (r.twinBytes ?? 0)) / r.bytes : 0, quiet: false };
+    if (r.mark === "whole") return { text: size(r.copyBytes), share: r.bytes ? r.copyBytes / r.bytes : 0, quiet: false };
+    // Only its real copies free space.
+    if (r.mark === "whole_named") return { text: size(r.inMainBytes), share: r.bytes ? r.inMainBytes / r.bytes : 0, quiet: false };
     return { text: r.size ? size(r.size) : "", share: 0, quiet: true };
   }
 
@@ -1157,7 +1316,7 @@
     }
   }
 
-  const legend: MarkName[] = ["main", "main-q", "whole", "part", "only", "plain"];
+  const legend: MarkName[] = ["main", "main-q", "whole", "whole-named", "part", "only", "plain"];
   const crumbTop = $derived(current?.topOfCopy?.id ?? null);
 
   function sideBySide() {
@@ -1188,6 +1347,36 @@
       event.preventDefault();
     }
   }
+  /** Ctrl+K: every action of the page (05 section 1). */
+  const paletteCommands = $derived([
+    // As the bar: each only where this person may (may.ts); the owner always may.
+    ...(mayChange && !noTake ? [{ name: "Copy what is ticked, or what is shown, into a folder", key: keyWords("file-copy"), run: copyIt }] : []),
+    ...(mayChange && !noChange
+      ? [
+          { name: "Move what is ticked, or what is shown, into a folder", key: keyWords("file-move"), run: moveIt },
+          ...(chosen?.n === 1 ? [{ name: "Rename what is ticked, or what is shown", key: keyWords("file-rename"), run: renameIt }] : []),
+          ...((namedTicks()?.length ?? 0) > 1 ? [{ name: "Rename many: the ticked things, with one rule", key: keyWords("file-rename-many"), run: manyIt }] : []),
+          { name: "Cut what is ticked, or what is shown", key: keyWords("edit-cut"), run: () => edit("edit-cut") },
+        ]
+      : []),
+    ...(mayChange && !noTake ? [{ name: "Copy what is ticked, or what is shown, to the clipboard", key: keyWords("edit-copy"), run: () => edit("edit-copy") }] : []),
+    ...(mayChange && !noInto
+      ? [
+          { name: "Paste into the folder shown", key: keyWords("edit-paste"), run: pasteIt },
+          { name: "Upload files or a folder into the folder shown", run: () => uploadIt() },
+        ]
+      : []),
+    ...(onShare(placeId) && me.role !== "viewer" ? [{ name: "Copy what is ticked, or what is shown, to the Archive", key: keyWords("file-copy"), run: shareCopy }] : []),
+    { name: "Tick all", key: keyWords("tick-all"), run: tickAll },
+    { name: "Unselect all", key: keyWords("clear-marks"), run: () => selection.clear() },
+    ...barCommands(me.role, selection.place, selection.list()).map((c) => ({ name: c.name, run: () => pressBar(c.press) })),
+    ...(hideWhyHere ? [] : [{ name: hideBin ? "Show Safe Bin folders" : "Hide Safe Bin folders", run: () => setHide(!hideBin) }]),
+    ...(wide ? [{ name: paneOn ? "Hide the panel on the right" : "Show the panel on the right", run: () => setPane(!paneOn) }] : []),
+    ...((me.owner && !onShare(placeId)) || mayChange ? [{ name: "Delete what is ticked, or what is shown", key: keyWords("file-delete"), run: deleteIt }] : []),
+    // As the button on the right, which is not there while that panel is off or has no room.
+    ...(!viewer && cur?.mine && cur.roll.mark !== "binned" && !current?.top ? [{ name: "Merge with another folder…", run: () => (picking = true) }] : []),
+    ...mainCommands,
+  ]);
 </script>
 
 <svelte:window onkeydown={onPageKey} ondragover={(e) => { if (mayChange && bringsFiles(e)) e.preventDefault(); }} ondrop={droppedFiles} />
@@ -1195,19 +1384,20 @@
 <h1 class="offscreen">Folders</h1>
 <p class="lead offscreen" data-help>
   One mark for each folder, with its words beside it. A crown is a Main folder, where things are kept. Two folders: a whole copy, every
-  file is also in a Main folder. Half-filled: partly a copy. A shield with a 1: only here. Dashed means TidyDrive only suggests it.
+  file is also in a Main folder. With a link on them: some files only by a
+  second name, the same file. Half-filled: partly a copy. A shield with a 1: only here. Dashed means TidyDrive only suggests it.
   Nothing moves without a Plan.
 </p>
 
 {#snippet plainFiles(files: typeof otherFiles)}
   {#each files as f (f.id)}
     {@const fr = f as TreeFile}
-    {@const t = tickBox("archive", hereKey === null ? null : archiveKey(hereKey, fr.name), { kind: "file", id: fr.id, name: fr.name })}
-    <div class={["row q", cutId("file", fr.id) && "cut", file?.id === fr.id && "sel", fr.state === "binned" && "gone", t.st !== "none" && "ticked"]} role="button" data-row tabindex="0" onclick={() => (file = fr)} onkeydown={(e) => rowKey(e, () => (file = fr), t.go)} {@attach menuOn(() => menuFor(archiveTarget("file", fr.id, fr.name)))} {@attach dragFrom(() => dragFor(archiveTarget("file", fr.id, fr.name)))}>
-      <input class="tick" type="checkbox" {@attach tri(t.now)} aria-label={`Tick ${fr.name}`} onclick={(e) => { e.stopPropagation(); t.go(); }} />
+    {@const t = tickBox("archive", hereKey === null ? null : archiveKey(hereKey, fr.name), { kind: "file", id: fr.id, dir: cur?.id, name: fr.name, facts: inHere })}
+    <div class={["row q", cutId("file", fr.id) && "cut", file?.id === fr.id && "sel", fr.state === "binned" && "gone", t.st !== "none" && "ticked"]} role="button" data-row tabindex="0" onclick={() => (file = fr)} onkeydown={(e) => rowKey(e, () => (file = fr), t.go)} {@attach menuOn(() => menuFor(archiveTarget("file", fr.id, fr.name, inHere)))} {@attach dragFrom(() => dragFor(archiveTarget("file", fr.id, fr.name, inHere)))}>
+      <label class="tap" {@attach still}><input class="tick" type="checkbox" {@attach tri(t.now)} aria-label={`Tick ${fr.name}`} onclick={(e) => { e.stopPropagation(); t.go(); }} /></label>
       <span class="fi"><Icon name="file" /></span>
       <span class="n">{fr.name}{#if fr.secondName}<span class="sn" title="Second name: the same file is also in another folder" aria-label="second name"><Icon name="link" /></span>{/if}</span>
-      <span class="w">{fileWords(fr)}</span>
+      <span class="w" title={fileWords(fr)}>{fileWords(fr)}</span>
       <span class="g">{dateWords(fr.modified)}</span>
       <span class="g sz">{size(fr.size)}</span>
     </div>
@@ -1219,7 +1409,7 @@
 {/snippet}
 
 {#snippet fileTools()}
-  <FileTools {chosen} {locked} nothing="Tick something, or open a folder or a file." moveWords={`Move ${chosen?.words ?? ""} into a folder you pick`} move={moveIt} copy={copyIt} many={manyIt} rename={renameIt} make={makeNew} del={deleteIt} upload={() => uploadIt()} {delWhy} />
+  <FileTools {chosen} waiting={selection.waiting} {locked} {nothing} moveWords={`Move ${chosen?.words ?? ""} into a folder you pick`} move={moveIt} copy={copyIt} many={manyIt} rename={renameIt} make={makeNew} del={deleteIt} upload={() => uploadIt()} noChange={selection.waiting || noChange} noRename={gate.noRename} {noInto} {noTake} {delWhy} />
 {/snippet}
 
 
@@ -1231,12 +1421,12 @@
   <div class="person-note" role="status">
     <Icon name="info" />
     <span>{me.ownerName} noticed that {plural(n.files, "file", "files")} in <b>{place(n.path)}</b> ({size(n.bytes)}) are also in <b>{place(n.other)}</b>. Only if you want: you can look at them.</span>
-    <button class="small" onclick={() => answerNote(n, true)}>Thanks, I will look</button>
+    <button class="small" onclick={() => answerNote(n, true)}>Thanks</button>
     <button class="small quiet" onclick={() => answerNote(n, false)}>No thanks</button>
   </div>
 {/each}
 
-<div class={["fold-page", dir === null && !onDrive ? "at-tree" : "at-folder", !paneVisible && "no-detail"]} style={sizeStyle} bind:clientWidth={pageW}>
+<div class={["fold-page", dir === null && !onDrive ? "at-tree" : "at-folder", !paneVisible && "no-detail", pair && "pairing"]} style={sizeStyle} bind:clientWidth={pageW}>
   <section class="pane tree-pane" aria-label="Folders" bind:offsetWidth={treeW}>
     <div class="ph">
       <div class="seg" role="group" aria-label="Show">
@@ -1257,7 +1447,7 @@
     {/if}
     {#if treeHidden}<p class="muted fine bin-hidden" role="status">{treeHidden}</p>{/if}
     <div class="tree-scroll" role="tree" aria-label="Folders">
-      <a class={["tr", "place-row", !onDrive && dir === null && "sel"]} href="#/folders" data-row style:padding-left="0.4rem" {@attach dropOn(() => dropRef(rootId ?? 0), dropTo)}>
+      <a class={["tr", "place-row", !onDrive && dir === null && "sel"]} href="#/folders" data-row style:padding-left="0.4rem" {@attach dropOn(() => dropRef(rootId === null ? null : trees[rootId]?.folder), dropTo)}>
         <span class="cv"></span><span class="mk"><Icon name="home" /></span><span class="nm">{places.name("archive")}</span><span class="w"></span>
       </a>
       {#if rootId === null && !problem}
@@ -1268,7 +1458,7 @@
         {@const w = would.get(n.id)}
         {@const s = folderSaid(n, l.parentWhole, w)}
         {@const sz = sizeOf(n)}
-        {@const t = tickBox("archive", n.path, { kind: "folder", id: n.id, name: n.name })}
+        {@const t = tickBox("archive", n.path, { kind: "folder", id: n.id, name: n.name, facts: folderFacts(n) })}
         <div
           class={["tr", cutId("folder", n.id) && "cut", n.id === currentId && "sel", pair?.id === n.id && "sel2", picking && n.id !== currentId && "pickable", lit.has(n.id) && "lit", w !== undefined && w !== n.roll.mark && "ring", decide?.node.id === n.id && "deciding", l.parentWhole && "cov"]}
           role="treeitem"
@@ -1280,22 +1470,22 @@
           style:padding-left={`${0.4 + l.depth * 1.35}rem`}
           onclick={(e) => onRow(n, e)}
           onkeydown={(e) => { if (match(e, "tree") === "tree-open") go(n.id); else onTreeKey(e, n); }}
-          {@attach menuOn(() => menuFor(archiveTarget("folder", n.id, n.name)))} {@attach dragFrom(() => dragFor(archiveTarget("folder", n.id, n.name)))} {@attach dropOn(() => dropRef(n.id), dropTo)}
+          {@attach menuOn(() => menuFor(archiveTarget("folder", n.id, n.name, folderFacts(n))))} {@attach dragFrom(() => dragFor(archiveTarget("folder", n.id, n.name, folderFacts(n))))} {@attach dropOn(() => dropRef(n), dropTo)}
         >
           <button class="cv" tabindex="-1" aria-label={open.has(n.id) ? "Close" : "Open"} disabled={!n.more} onclick={(e) => toggle(n.id, e)}>
             {#if n.more}<svg viewBox="0 0 24 24" aria-hidden="true"><path d={open.has(n.id) ? "M6 9l6 6 6-6" : "M9 6l6 6-6 6"} /></svg>{/if}
           </button>
-          <input class="tick" type="checkbox" tabindex="-1" {@attach tri(t.now)} aria-label={`Tick ${n.name}`} onclick={(e) => { e.stopPropagation(); t.go(); }} />
+          <label class="tap" {@attach still}><input class="tick" type="checkbox" tabindex="-1" {@attach tri(t.now)} aria-label={`Tick ${n.name}`} onclick={(e) => { e.stopPropagation(); t.go(); }} /></label>
           <span class="mk"><Mark name={s.mark} /></span>
           <span class="nm">{n.name}</span>
-          <span class="w">{#if s.bold}<b>{s.bold}</b>{/if}{s.text}</span>
+          <span class="w" title={`${s.bold}${s.text}`}>{#if s.bold}<b>{s.bold}</b>{/if}{s.text}</span>
           {#if n.person}<span class="who" title={`Belongs to ${n.person}`}>{n.person.slice(0, 1).toUpperCase()}</span>{/if}
           {#if n.leave || n.protected}<span class="pip" title={n.leave ? `Left alone: ${n.leave}` : `Protected: ${n.protected}`}><Mark name="lock" /></span>{/if}
           {#if s.some}<span class="pip" title="Some files inside are only here"><Mark name="some" small /></span>{/if}
           {#if s.decide && n.mine}
             <button class={["ib sm", n.suggested && "pri"]} onclick={(e) => askDecide(n, e)}>Decide</button>
           {:else if sz.text}
-            <span class={["gain", sz.quiet && "gq", w === "whole" && n.roll.mark !== "whole" && "dq"]}>{w === "whole" && n.roll.mark !== "whole" ? size(n.roll.size) : sz.text}{#if !sz.quiet && w === undefined}<i><b style:width={`${Math.max(4, Math.round(sz.share * 100))}%`}></b></i>{/if}</span>
+            <span class={["gain", sz.quiet && "gq", w && isCopy(w) && !isCopy(n.roll.mark) && "dq"]}>{w && isCopy(w) && !isCopy(n.roll.mark) ? size(n.roll.size) : sz.text}{#if !sz.quiet && w === undefined}<i><b style:width={`${Math.max(4, Math.round(sz.share * 100))}%`}></b></i>{/if}</span>
           {/if}
         </div>
       {/each}
@@ -1343,7 +1533,7 @@
               <button class="cv" tabindex="-1" aria-label={driveOpen[lk] ? "Close" : "Open"} disabled={!l.more} onclick={(e) => toggleDrive(d.id, l.rel, e)}>
                 {#if l.more}<svg viewBox="0 0 24 24" aria-hidden="true"><path d={driveOpen[lk] ? "M6 9l6 6 6-6" : "M9 6l6 6-6 6"} /></svg>{/if}
               </button>
-              <input class="tick" type="checkbox" tabindex="-1" {@attach tri(t.now)} aria-label={`Tick ${l.name}`} onclick={(e) => { e.stopPropagation(); t.go(); }} />
+              <label class="tap" {@attach still}><input class="tick" type="checkbox" tabindex="-1" {@attach tri(t.now)} aria-label={`Tick ${l.name}`} onclick={(e) => { e.stopPropagation(); t.go(); }} /></label>
               <span class="mk"><Icon name="folder" /></span>
               <span class="nm">{l.name}</span>
               <span class="w"></span>
@@ -1379,7 +1569,7 @@
           {#if r.kind === "folder"}
             {@const t = tickBox(placeId ?? "", hexKey(r.rel), { kind: "folder", rel: r.rel, name: r.name })}
             <a class={["row", t.st !== "none" && "ticked"]} href={`#/folders/${placeId}/${r.rel}`} data-row onkeydown={(e) => rowKey(e, null, t.go)} {@attach dragFrom(() => driveDrag(r))}>
-              <input class="tick" type="checkbox" {@attach tri(t.now)} aria-label={`Tick ${r.name}`} onclick={(e) => { e.stopPropagation(); t.go(); }} />
+              <label class="tap" {@attach still}><input class="tick" type="checkbox" {@attach tri(t.now)} aria-label={`Tick ${r.name}`} onclick={(e) => { e.stopPropagation(); t.go(); }} /></label>
               <span class="fi"><Icon name="folder" /></span>
               <span class="n">{r.name}</span>
               <span class="w">{r.note ? driveWords(r) : ""}</span>
@@ -1389,10 +1579,10 @@
           {:else}
             {@const t = r.kind === "file" ? tickBox(placeId ?? "", hexKey(r.rel), { kind: "file", rel: r.rel, name: r.name }) : null}
             <div class={["row q", driveFile?.rel === r.rel && "sel", r.kind !== "file" && "gone", t && t.st !== "none" && "ticked"]} role="button" data-row tabindex="0" onclick={() => (driveFile = r)} onkeydown={(e) => rowKey(e, () => (driveFile = r), t?.go)} {@attach dragFrom(() => driveDrag(r))}>
-              {#if t}<input class="tick" type="checkbox" {@attach tri(t.now)} aria-label={`Tick ${r.name}`} onclick={(e) => { e.stopPropagation(); t.go(); }} />{:else}<span class="tick"></span>{/if}
+              {#if t}<label class="tap" {@attach still}><input class="tick" type="checkbox" {@attach tri(t.now)} aria-label={`Tick ${r.name}`} onclick={(e) => { e.stopPropagation(); t.go(); }} /></label>{:else}<span class="tick none"></span>{/if}
               <span class="fi"><Icon name={r.kind === "link" ? "link" : r.kind === "other" ? "warn" : "file"} /></span>
               <span class="n">{r.name}</span>
-              <span class="w">{driveWords(r)}</span>
+              <span class="w" title={driveWords(r)}>{driveWords(r)}</span>
               <span class="g">{dateWords(r.modified)}</span>
               <span class="g sz">{r.kind === "file" ? size(r.size) : ""}</span>
             </div>
@@ -1415,9 +1605,9 @@
         {#snippet sep()}<svg class="sep" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6" /></svg>{/snippet}
         {#snippet crumb(c, i, last)}
           {#if last}
-            <span class="c last">{#if i > 0}<Mark name={markName(c.mark)} small />{/if}<span class="t">{c.name}</span></span>
+            <span class="c last">{#if i > 0}<Mark name={c.undecided ? "plain" : markName(c.mark)} small />{/if}<span class="t">{c.name}</span></span>
           {:else}
-            <a class={["c", c.id === crumbTop && "top"]} href={`#/folders/${c.id}`} title={c.name}>{#if i > 0}<Mark name={markName(c.mark)} small />{/if}<span class="t">{c.name}</span></a>
+            <a class={["c", c.id === crumbTop && "top"]} href={`#/folders/${c.id}`} title={c.name}>{#if i > 0}<Mark name={c.undecided ? "plain" : markName(c.mark)} small />{/if}<span class="t">{c.name}</span></a>
           {/if}
         {/snippet}
         {#snippet tail()}
@@ -1439,19 +1629,37 @@
             </div>
           </div>
         </div>
+      {:else if r.mark === "whole_named" && proof}
+        <div class="ban">
+          <span class="big"><Mark name="whole-named" /></span>
+          <div>
+            <h2>Everything here is also in {proof.counterpart ? proof.counterpart.said : saidOf(r.chiefMain ?? "a Main folder")}</h2>
+            <p>{proof.words}</p>
+            {#if current.topOfCopy}<p>The copy starts higher up, at <b>{saidOf(current.topOfCopy.path)}</b>.</p>{/if}
+            <div class="btns left">
+              {#if current.topOfCopy}<button class="ib sm" onclick={() => go(current.topOfCopy!.id)}><Icon name="back" />Go to the top of this copy</button>{/if}
+              {#if proof.counterpart && me.everything}<button class="ib sm" onclick={sideBySide}><Icon name="both" />See both side by side</button>{/if}
+            </div>
+          </div>
+        </div>
+      {:else if r.undecided && r.mark !== "copies" && !cur?.suggested && proof}
+        <div class="ban grey">
+          <span class="big"><Mark name="plain" /></span>
+          <div><h2>Not decided yet</h2><p>{proof.words} Choose which folder is the Main folder; then this one shows what it is.</p></div>
+        </div>
       {:else if r.mark === "partly"}
         <div class="ban">
           <span class="big"><Mark name="part" /></span>
           <div>
-            <h2>{plural(r.only, "file exists", "files exist")} only here. The other {count(r.copies)} {r.chiefMain && r.inMain === r.copies ? `are also kept in ${saidOf(r.chiefMain)}` : r.chiefMain && r.inMain > 0 ? `have copies elsewhere, ${count(r.inMain)} of them in ${saidOf(r.chiefMain)}` : "have copies elsewhere"}{r.empty ? `; ${plural(r.empty, "file is", "files are")} empty` : ""}.</h2>
-            <p>{r.only === 1 ? "The one that is only here stays where it is" : `The ${count(r.only)} that are only here stay where they are`}, whatever you do with the rest.</p>
-            {#if gather}<div class="btns left"><button class="ib sm pri" onclick={() => (copyFor = { kind: "gather", dir: gather.id, other: gather.intoDir, job: null })}><Icon name="gather" />Copy {gather.files === 1 ? "the one file" : `the ${count(gather.files)} files`} that are not in a Main folder{gather.into ? ` into ${place(gather.into).split(" > ").at(-1)}` : ""}…</button></div>{/if}
+            <h2>{plural(onlyHere(r), "file exists", "files exist")} only here. The other {count(keptToo(r))} {r.chiefMain && r.inMain === keptToo(r) ? `${keptToo(r) === 1 ? "is" : "are"} also kept in ${saidOf(r.chiefMain)}` : r.chiefMain && r.inMain > 0 ? `have copies elsewhere, ${count(r.inMain)} of them in ${saidOf(r.chiefMain)}` : keptToo(r) === 1 ? "has a copy elsewhere" : "have copies elsewhere"}{r.empty ? `; ${plural(r.empty, "file is", "files are")} empty` : ""}.</h2>
+            <p>{#if r.twins}{plural(r.twins, "file has a copy", "files have copies")} only inside this folder.{" "}{/if}{r.only === 0 ? "" : r.only === 1 ? `${r.twins ? "The one with no copy at all stays" : "The one that is only here stays"} where it is, whatever you do with the rest.` : `The ${count(r.only)} ${r.twins ? "with no copy at all" : "that are only here"} stay where they are, whatever you do with the rest.`}</p>
+            {#if gather}<div class="btns left"><button class="ib sm pri" onclick={() => (copyFor = { kind: "gather", dir: gather.id, other: gather.intoDir, job: null })}><Icon name="gather" />Copy {gather.files === 1 ? "the one file that is" : `the ${count(gather.files)} files that are`} not in a Main folder{gather.into ? ` into ${place(gather.into).split(" > ").at(-1)}` : ""}…</button></div>{/if}
           </div>
         </div>
-      {:else if r.mark === "only"}
+      {:else if r.mark === "only" && !r.undecided && !(current.top && r.twins)}
         <div class="ban teal">
           <span class="big"><Mark name="only" /></span>
-          <div><h2>Nothing in this folder exists anywhere else</h2><p>{plural(r.files, "file", "files")}, each the only one. Clean-up never moves them.</p>{#if gather}<div class="btns left"><button class="ib sm pri" onclick={() => (copyFor = { kind: "gather", dir: gather.id, other: gather.intoDir, job: null })}><Icon name="gather" />Copy {gather.files === 1 ? "the one file" : `the ${count(gather.files)} files`} that are not in a Main folder{gather.into ? ` into ${place(gather.into).split(" > ").at(-1)}` : ""}…</button></div>{/if}</div>
+          <div><h2>Nothing in this folder exists anywhere else</h2><p>{plural(r.files, "file", "files")}{r.twins ? `${r.twins === r.files ? ", copies of each other" : `, ${count(r.twins)} of them with a copy inside this folder`}. If the whole folder goes, nothing keeps them.` : ", each the only one. Clean-up never moves them."}</p>{#if gather}<div class="btns left"><button class="ib sm pri" onclick={() => (copyFor = { kind: "gather", dir: gather.id, other: gather.intoDir, job: null })}><Icon name="gather" />Copy {gather.files === 1 ? "the one file that is" : `the ${count(gather.files)} files that are`} not in a Main folder{gather.into ? ` into ${place(gather.into).split(" > ").at(-1)}` : ""}…</button></div>{/if}</div>
         </div>
       {:else if r.mark === "main" && cur}
         <div class="ban teal">
@@ -1472,11 +1680,12 @@
           </div>
         </div>
       {:else if r.mark === "binned" && proof}
+        {@const goes = (proof.bin ?? []).flatMap((b) => (b.purgeAfter ? [b.purgeAfter] : []))}
         <div class="ban teal">
           <span class="big"><Icon name="check" /></span>
           <div>
             <h2>Done. Nothing was deleted.</h2>
-            <p>{proof.words}{proof.bin?.[0]?.purgeAfter ? ` It rests there until ${dateWords(proof.bin[0].purgeAfter)}.` : ""}</p>
+            <p>{proof.words}{goes.length ? (proof.bin!.length > 1 ? ` The first of them goes after ${dateWords(Math.min(...goes))}.` : ` It rests there until ${dateWords(goes[0]!)}.`) : ""}</p>
             {#if !viewer && proof.bin?.length}<div class="btns left">{#each proof.bin as b (b.batch)}<button class="ib sm" onclick={() => bringBack(b.batch, current.folder.name, current.folder.id)}><Icon name="undo" />Put back {plural(b.files, "file", "files")}</button>{/each}</div>{/if}
           </div>
         </div>
@@ -1488,21 +1697,22 @@
       {:else if r.mark === "copies" && proof}
         <div class="ban grey">
           <span class="big"><Mark name="plain" /></span>
-          <div><h2>Every file here has a copy elsewhere</h2><p>{proof.words} Choose which folder is the Main folder; then this one shows what it is.</p>{#if gather}<div class="btns left"><button class="ib sm pri" onclick={() => (copyFor = { kind: "gather", dir: gather.id, other: gather.intoDir, job: null })}><Icon name="gather" />Copy {gather.files === 1 ? "the one file" : `the ${count(gather.files)} files`} that are not in a Main folder{gather.into ? ` into ${place(gather.into).split(" > ").at(-1)}` : ""}…</button></div>{/if}</div>
+          <div><h2>Every file here has a copy elsewhere</h2><p>{proof.words} Choose which folder is the Main folder; then this one shows what it is.</p>{#if gather}<div class="btns left"><button class="ib sm pri" onclick={() => (copyFor = { kind: "gather", dir: gather.id, other: gather.intoDir, job: null })}><Icon name="gather" />Copy {gather.files === 1 ? "the one file that is" : `the ${count(gather.files)} files that are`} not in a Main folder{gather.into ? ` into ${place(gather.into).split(" > ").at(-1)}` : ""}…</button></div>{/if}</div>
         </div>
       {/if}
 
+      {#if problem}<p class="notice" role="alert">{problem}</p>{/if}
       {#if check}<p class="muted fine changed-here" role="status" tabindex="-1" bind:this={checkLine}>{changedHere(check)}{#if check === "differs"} <button class="ib sm" onclick={checkFolder}>Check this folder</button>{/if}</p>{/if}
       {#if listHidden}<p class="muted fine bin-hidden" role="status">{listHidden}</p>{/if}
       <div class="rows" bind:this={list} onfocusin={listFocus}>
         {#each folderRows as n (n.id)}
-          {@const s = folderSaid(n, r.mark === "whole")}
-          {@const t = tickBox("archive", hereKey === null ? null : archiveKey(hereKey, n.name), { kind: "folder", id: n.id, name: n.name })}
-          <div class={["row", cutId("folder", n.id) && "cut", lit.has(n.id) && "lit", t.st !== "none" && "ticked"]} role="button" data-row tabindex="0" onclick={() => go(n.id)} onkeydown={(e) => rowKey(e, () => go(n.id), t.go)} {@attach menuOn(() => menuFor(archiveTarget("folder", n.id, n.name)))} {@attach dragFrom(() => dragFor(archiveTarget("folder", n.id, n.name)))} {@attach dropOn(() => dropRef(n.id), dropTo)}>
-            <input class="tick" type="checkbox" {@attach tri(t.now)} aria-label={`Tick ${n.name}`} onclick={(e) => { e.stopPropagation(); t.go(); }} />
+          {@const s = folderSaid(n, isCopy(r.mark))}
+          {@const t = tickBox("archive", hereKey === null ? null : archiveKey(hereKey, n.name), { kind: "folder", id: n.id, name: n.name, facts: folderFacts(n) })}
+          <div class={["row", cutId("folder", n.id) && "cut", lit.has(n.id) && "lit", t.st !== "none" && "ticked"]} role="button" data-row tabindex="0" onclick={() => go(n.id)} onkeydown={(e) => rowKey(e, () => go(n.id), t.go)} {@attach menuOn(() => menuFor(archiveTarget("folder", n.id, n.name, folderFacts(n))))} {@attach dragFrom(() => dragFor(archiveTarget("folder", n.id, n.name, folderFacts(n))))} {@attach dropOn(() => dropRef(n), dropTo)}>
+            <label class="tap" {@attach still}><input class="tick" type="checkbox" {@attach tri(t.now)} aria-label={`Tick ${n.name}`} onclick={(e) => { e.stopPropagation(); t.go(); }} /></label>
             <span class="fi"><Mark name={s.mark} /></span>
             <span class="n">{n.name}</span>
-            <span class="w">{#if s.bold}<b>{s.bold}</b>{/if}{s.text}</span>
+            <span class="w" title={`${s.bold}${s.text}`}>{#if s.bold}<b>{s.bold}</b>{/if}{s.text}</span>
             <span class="g">{filesOf(n.roll) === 0 && n.roll.binned > 0 ? plural(n.roll.binned, "file", "files") : plural(filesOf(n.roll), "file", "files")}</span>
             <span class="g sz">{size(n.roll.size)}</span>
           </div>
@@ -1511,9 +1721,9 @@
           <div class="sec"><Mark name="only" small />Only here · {plural(rows?.onlyHere ?? onlyRows.length, "file", "files")} · these stay</div>
           {#each showAllOnly ? onlyRows : onlyRows.slice(0, 12) as f (f.id)}
             {@const fr = f as TreeFile}
-            {@const t = tickBox("archive", hereKey === null ? null : archiveKey(hereKey, fr.name), { kind: "file", id: fr.id, name: fr.name })}
-            <div class={["row q", cutId("file", fr.id) && "cut", file?.id === fr.id && "sel", t.st !== "none" && "ticked"]} role="button" data-row tabindex="0" onclick={() => (file = fr)} onkeydown={(e) => rowKey(e, () => (file = fr), t.go)} {@attach menuOn(() => menuFor(archiveTarget("file", fr.id, fr.name)))} {@attach dragFrom(() => dragFor(archiveTarget("file", fr.id, fr.name)))}>
-              <input class="tick" type="checkbox" {@attach tri(t.now)} aria-label={`Tick ${fr.name}`} onclick={(e) => { e.stopPropagation(); t.go(); }} />
+            {@const t = tickBox("archive", hereKey === null ? null : archiveKey(hereKey, fr.name), { kind: "file", id: fr.id, dir: cur?.id, name: fr.name, facts: inHere })}
+            <div class={["row q", cutId("file", fr.id) && "cut", file?.id === fr.id && "sel", t.st !== "none" && "ticked"]} role="button" data-row tabindex="0" onclick={() => (file = fr)} onkeydown={(e) => rowKey(e, () => (file = fr), t.go)} {@attach menuOn(() => menuFor(archiveTarget("file", fr.id, fr.name, inHere)))} {@attach dragFrom(() => dragFor(archiveTarget("file", fr.id, fr.name, inHere)))}>
+              <label class="tap" {@attach still}><input class="tick" type="checkbox" {@attach tri(t.now)} aria-label={`Tick ${fr.name}`} onclick={(e) => { e.stopPropagation(); t.go(); }} /></label>
               <span class="fi"><Icon name="file" /></span>
               <span class="n">{fr.name}{#if fr.secondName}<span class="sn" title="Second name: the same file is also in another folder" aria-label="second name"><Icon name="link" /></span>{/if}</span>
               <span class="w"></span>
@@ -1526,7 +1736,7 @@
           {/if}
         {/if}
         {#if otherFiles.length}
-          {#if onlyRows.length}<div class="sec"><Mark name="whole" small />Also kept elsewhere · {plural(otherFiles.length, "file", "files")}</div>{/if}
+          {#if onlyRows.length}<div class="sec"><Mark name="whole" small />{r.twins ? "With a copy" : "Also kept elsewhere"} · {plural(otherFiles.length, "file", "files")}</div>{/if}
           {@render plainFiles(otherFiles)}
         {/if}
         {#if newFiles.length}
@@ -1539,7 +1749,7 @@
         {#if rows && rows.total === 0}
           <p class="muted pad">This folder is empty.</p>
         {/if}
-        {#if rows && rows.total > 0 && (r.mark === "whole" || r.mark === "partly")}
+        {#if rows && rows.total > 0 && (isCopy(r.mark) || r.mark === "partly")}
           <p class="muted pad fine">A file you want to treat differently? Press it to see where its copies are.</p>
         {/if}
       </div>
@@ -1572,7 +1782,7 @@
       <div class="pscroll">
         <div class="card">
           <dl class="facts">
-            {#if drive?.fstype}<dt>Format</dt><dd>{String(drive.fstype).toUpperCase()}</dd>{/if}
+            {#if drive?.fstype}<dt>Format</dt><dd>{formatName({ fstype: drive.fstype, format: drive.format })}</dd>{/if}
             {#if drive?.size}<dt>Size</dt><dd>{size(drive.size)}{drive.free != null ? ` · ${size(drive.free)} free` : ""}</dd>{/if}
             <dt>Changes</dt><dd>{onShare(placeId) ? "None: TidyDrive only reads a Windows share, always." : drive?.writable ? "Allowed by the owner." : "None: TidyDrive only reads this drive."}</dd>
           </dl>
@@ -1632,30 +1842,32 @@
       </div>
     {:else if proof && cur && proof.id === cur.id}
       {@const r = proof.roll}
-      <div class="ph"><b class="ell">{r.mark === "whole" ? `Why ${proof.said} is a whole copy` : r.mark === "partly" ? `What is in ${cur.name}` : cur.name}</b></div>
+      <div class="ph"><b class="ell">{isCopy(r.mark) ? `Why ${proof.said} is a whole copy` : r.mark === "partly" ? `What is in ${cur.name}` : cur.name}</b></div>
       <div class="pscroll">
-        {#if r.mark === "whole" && proof.counterpart}
+        {#if isCopy(r.mark) && proof.counterpart}
+          {@const named = r.namedMain ?? 0}
           {@const cp = proof.counterpart}
           <div class="card">
             <div class="cmp">
-              <span></span><span class="h"><Mark name="whole" small />The copy</span><span class="h"><Mark name="main" small />The Main folder</span>
+              <span></span><span class="h"><Mark name={markName(r.mark)} small />The copy</span><span class="h"><Mark name="main" small />The Main folder</span>
               <span class="k">Folder</span><span class="v">{proof.said}</span><span class="v">{cp.said}</span>
               <span class="k">Files</span><span class="v">{count(r.files)}</span><span class="v">{count(cp.files)}</span>
-              <span class="k">Identical</span><span class="v">{count(r.inMain)} of {count(r.files)}</span><span class="v">{count(cp.identical)}</span>
-              <span class="k">Only on this side</span><span class="v">{count(r.files - r.inMain)}</span><span class="v">{count(cp.onlyThere)}</span>
+              <span class="k">Identical</span><span class="v">{count(r.inMain + named)} of {count(r.files)}</span><span class="v">{count(cp.identical)}</span>
+              {#if named}<span class="k">By second names</span><span class="v">{count(named)}</span><span class="v">the same files</span>{/if}
+              <span class="k">Only on this side</span><span class="v">{count(r.files - r.inMain - named)}</span><span class="v">{count(cp.onlyThere)}</span>
               <span class="k">Size</span><span class="v">{size(r.bytes)}</span><span class="v">{size(cp.bytes)}</span>
             </div>
           </div>
           <div class="card">
             <p class="ok"><Icon name="check" /><span>Every file was checked by content, not by name.</span></p>
             <p class="ok"><Icon name="check" /><span>The kept copy is in a Main folder you chose, on this server's own disks.</span></p>
-            <p class="ok"><Icon name="check" /><span>No file here is only here. Hidden files count too, and none is unread.</span></p>
+            <p class="ok"><Icon name="check" /><span>{named ? "Every file here is in the Main folder too." : "No file here is only here."} Hidden files count too, and none is unread.</span></p>
             <p class="ok"><Icon name="check" /><span>As of the scan{proof.scanAt ? `, ${dateWords(proof.scanAt)}` : ""}. Each file is read again just before it moves.</span></p>
           </div>
           {#if !viewer}
             <div class="card">
               <h3>If you move it</h3>
-              <p>The {count(proof.topOfCopy?.files ?? r.files)} copies rest in the Safe Bin for {proof.retention > 0 ? `${proof.retention} days` : "as long as you choose"}. {cp.said} stays as it is. One press on Put back returns them.</p>
+              <p>{named ? "Everything in it rests" : `The ${count(proof.topOfCopy?.files ?? r.files)} copies rest`} in the Safe Bin for {proof.retention > 0 ? `${proof.retention} days` : "as long as you choose"}. {cp.said} stays as it is. One press on Put back returns {named ? "it" : "them"}.</p>{#if proof.frees !== undefined}<p class="muted fine">{proof.frees ? `This folder frees ${size(proof.frees)} when it leaves the Safe Bin; second names free no space.` : "It frees no space: second names use none."}</p>{/if}
               {#if proof.leave || proof.protected}<p class="muted">But it is {proof.leave ? `left alone (${proof.leave})` : `protected (${proof.protected})`}, so it stays.</p>{/if}
             </div>
           {/if}
@@ -1663,9 +1875,11 @@
           <div class="card">
             <dl class="facts">
               <dt><Mark name="only" small /> Only here</dt><dd><b>{plural(r.only, "file", "files")}</b> · {size(r.onlyBytes)} · they stay</dd>
+              {#if r.twins}<dt><Mark name="plain" small /> Only inside</dt><dd>{plural(r.twins, "file", "files")} · {size(r.twinBytes ?? 0)} · with a copy in this folder only</dd>{/if}
               <dt><Mark name="whole" small /> In a Main folder</dt><dd>{r.mainsCount === 0 && r.inMain === 0 ? "No Main folder chosen yet" : `${plural(r.inMain, "file", "files")} · ${size(r.inMainBytes)}`}</dd>
-              {#if r.copies > r.inMain}<dt><Mark name="plain" small /> Elsewhere</dt><dd>{plural(r.copies - r.inMain, "file", "files")}, not in a Main folder</dd>{/if}
-              {#if r.names}<dt><Icon name="link" /> Second names</dt><dd>{plural(r.names, "file has", "files have")} a second name elsewhere: the same file, not a copy</dd>{/if}
+              {#if r.namedMain}<dt><Icon name="link" /> In a Main folder</dt><dd>{plural(r.namedMain, "file", "files")}, as {r.namedMain === 1 ? "a second name" : "second names"}</dd>{/if}
+              {#if keptToo(r) > r.inMain}<dt><Mark name="plain" small /> Elsewhere</dt><dd>{plural(keptToo(r) - r.inMain, "file", "files")}, not in a Main folder</dd>{/if}
+              {#if r.names}<dt><Icon name="link" /> Second names</dt><dd>{plural(r.names, "file has", "files have")} a second name{r.inside ? "" : " elsewhere"}: the same file, not a copy</dd>{/if}
               {#if r.unchecked}<dt><Mark name="unchecked" small /> Not checked</dt><dd>{plural(r.unchecked, "file", "files")}</dd>{/if}
               {#if r.empty}<dt>Empty</dt><dd>{plural(r.empty, "file", "files")}</dd>{/if}
             </dl>
@@ -1680,9 +1894,9 @@
             {#if filesOf(r) > 0}
               <dl class="facts">
                 <dt>Files</dt><dd>{count(filesOf(r))} · {size(r.bytes)}</dd>
-                {#if r.copies}<dt>With a copy</dt><dd>{count(r.copies)}</dd>{/if}
+                {#if r.copies}<dt>With a copy</dt><dd>{count(r.copies)}{r.twins ? (r.twins === r.copies ? ", inside this folder only" : `, ${count(r.twins)} of them inside this folder only`) : ""}</dd>{/if}
                 {#if r.only}<dt>Only here</dt><dd>{count(r.only)}</dd>{/if}
-                {#if r.names}<dt>Second names</dt><dd>{count(r.names)} of them {r.names === 1 ? "has" : "have"} a second name elsewhere: the same file, not a copy</dd>{/if}
+                {#if r.names}<dt>Second names</dt><dd>{count(r.names)} of them {r.names === 1 ? "has" : "have"} a second name{r.inside ? "" : " elsewhere"}: the same file, not a copy</dd>{/if}
                 {#if r.empty}<dt>Empty</dt><dd>{count(r.empty)}</dd>{/if}
               </dl>
               {#if r.noLoss === "names"}<p class="muted fine">Nothing is lost if this folder goes: every file has a second name elsewhere (not copies), so no space is freed either.</p>{:else if r.noLoss === "both"}<p class="muted fine">Nothing is lost if this folder goes: every file has a copy or a second name elsewhere (second names are not copies).</p>{/if}
@@ -1691,6 +1905,7 @@
             {#if r.mark === "binned"}<p class="fine"><a href="#/safebin">Open the Safe Bin</a> to see every file, or press Put back.</p>{/if}
           </div>
         {/if}
+        {#if !current?.top && r.mark !== "binned"}<LinkedFolders dir={cur.id} seen={proof} onmerge={choosePair} onmain={askDecide} />{/if}
         {#if mainChoice(cur, { top: !!current?.top, viewer })}
           {@const choice = mainChoice(cur, { top: !!current?.top, viewer })}
           <!-- Any folder may become a Main folder from here (handover 12 section Y); the row's
@@ -1724,14 +1939,15 @@
   </aside>
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions, a11y_no_noninteractive_tabindex -->
   <div class="grip" role="separator" aria-orientation="vertical" tabindex="0" aria-label="Resize the folders tree"
-    aria-valuenow={Math.round(treeW)} aria-valuemin={MIN_TREE} aria-valuemax={Math.round(Math.max(MIN_TREE, pageW - 8 - 352 - (paneVisible ? proofW + 8 : 0)))}
+    {@attach (el) => el.parentElement?.querySelector(":scope > .tree-pane")?.after(el)}
+    aria-valuenow={Math.round(treeW)} aria-valuemin={MIN_TREE} aria-valuemax={Math.round(maxOf("tree", pageW, paneVisible, otherOf("tree")))}
     style={`left: calc(${treeW}px + 0.25rem - 4px)`}
     onpointerdown={(e) => startDrag(e, "tree")} onpointermove={moveDrag} onpointerup={endDrag} onpointercancel={endDrag}
     ondblclick={() => resetWidth("tree")} onkeydown={(e) => keyDrag(e, "tree")}></div>
   {#if paneVisible}
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions, a11y_no_noninteractive_tabindex -->
     <div class="grip" role="separator" aria-orientation="vertical" tabindex="0" aria-label="Resize the panel on the right"
-      aria-valuenow={Math.round(proofW)} aria-valuemin={MIN_PANEL} aria-valuemax={Math.round(Math.max(MIN_PANEL, pageW - 16 - 352 - treeW))}
+      aria-valuenow={Math.round(proofW)} aria-valuemin={MIN_PANEL} aria-valuemax={Math.round(maxOf("panel", pageW, paneVisible, otherOf("panel")))}
       style={`left: calc(${pageW - proofW}px - 0.25rem - 4px)`}
       onpointerdown={(e) => startDrag(e, "panel")} onpointermove={moveDrag} onpointerup={endDrag} onpointercancel={endDrag}
       ondblclick={() => resetWidth("panel")} onkeydown={(e) => keyDrag(e, "panel")}></div>
@@ -1742,7 +1958,7 @@
 
 <div class={["st", idle && "idle"]}>
   {#if summary?.next && !viewer && !onDrive}
-    <button class="ib next" onclick={() => go(summary.next!.id)}>Next: decide {summary.next.name}{summary.next.bytes ? ` · up to ${size(summary.next.bytes)}` : ""}<Icon name="next" /></button>
+    <button class="ib next" title={`Next: decide ${summary.next.name}${summary.next.bytes ? ` · up to ${size(summary.next.bytes)}` : ""}`} onclick={() => go(summary.next!.id)}>Next: decide {summary.next.name}{#if summary.next.bytes}<span class="st-more">{` · up to ${size(summary.next.bytes)}`}</span>{/if}<Icon name="next" /></button>
   {/if}
   <p title={said.kind === "message" || said.kind === "note" ? said.text : undefined} class={["msg", said.kind === "message" && said.bad && "bad", said.kind === "none" && !late && "none"]} role="status" aria-live="polite">
     {#key saidKey}
@@ -1758,7 +1974,7 @@
   {#if undo}<button class="ib" onclick={takeBack}><Icon name="undo" />Undo</button>{/if}
   {#if putBack}<button class="ib" onclick={() => bringBack(putBack!.batch, putBack!.name)}><Icon name="undo" />Put back</button>{/if}
   {#if target}
-    <button class="ib pri" onclick={() => (planFor = { id: target.id, said: target.said })}><Icon name="bin" />Move {target.said} to the Safe Bin… · {plural(target.files, "file", "files")} · {size(target.bytes)}</button>
+    <button class="ib pri" title={`Move ${target.said} to the Safe Bin… · ${target.words}`} onclick={() => (planFor = { id: target.id, said: target.said })}><Icon name="bin" />Move {target.said} to the Safe Bin…<span class="st-more">{` · ${target.words}`}</span></button>
   {/if}
 </div>
 
@@ -1776,7 +1992,7 @@
       {#if others.length}<ul>
         {#each others.slice(0, 5) as c (c.id)}
           <li>
-            <Mark name={c.after === "whole" ? "whole-q" : c.after === "partly" ? "part-q" : markName(c.after)} small />
+            <Mark name={c.after === "whole" ? "whole-q" : c.after === "whole_named" ? "whole-named-q" : c.after === "partly" ? "part-q" : markName(c.after)} small />
             <span title={c.said}>{c.said}{changeWords(c) ?? ` becomes ${MARK_WORDS[markName(c.after)]}`}</span>
           </li>
         {/each}
@@ -1799,7 +2015,7 @@
 {/if}
 
 {#if palette}
-  <Palette commands={[...(me.owner && mayChange ? [{ name: "Copy what is ticked, or what is shown, into a folder", key: keyWords("file-copy"), run: copyIt }] : []), ...(onShare(placeId) && me.role !== "viewer" ? [{ name: "Copy what is ticked, or what is shown, to the Archive", key: keyWords("file-copy"), run: shareCopy }] : []), { name: "Tick all", key: keyWords("tick-all"), run: tickAll }, { name: "Unselect all", key: keyWords("clear-marks"), run: () => selection.clear() }, ...(hideWhyHere ? [] : [{ name: hideBin ? "Show Safe Bin folders" : "Hide Safe Bin folders", run: () => setHide(!hideBin) }]), ...(wide ? [{ name: paneOn ? "Hide the panel on the right" : "Show the panel on the right", run: () => setPane(!paneOn) }] : []), ...(me.owner ? [{ name: "Delete what is ticked, or what is shown", key: keyWords("file-delete"), run: deleteIt }] : []), ...mainCommands]} found={(f) => { palette = false; go(f.kind === "folder" ? f.id : f.dir); }} close={() => (palette = false)} />
+  <Palette commands={paletteCommands} found={(f) => { palette = false; go(f.kind === "folder" ? f.id : f.dir); }} close={() => (palette = false)} />
 {/if}
 
 <style>
@@ -1813,6 +2029,10 @@
   .ph b { font-size: 0.98rem; }
   .ell { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .sp { flex: 1; }
+  .tap { display: contents; }
+  /* A narrow tree (a dragged handle, a small window) puts the search button on a second line
+     rather than cutting it off. */
+  @media (min-width: 941px) { .tree-pane .ph { flex-wrap: wrap; } }
   .seg { display: inline-flex; gap: 2px; padding: 2px; border-radius: 10px; background: var(--sunk); border: 1px solid var(--line); }
   .seg button { min-height: 1.85rem; padding: 0 0.65rem; border: 0; border-radius: 8px; background: none; color: var(--muted); font-weight: 650; font-size: 0.85rem; white-space: nowrap; }
   .seg button.on { background: var(--accent); color: var(--on-accent); }
@@ -1884,6 +2104,9 @@
   .ban p { margin: 0.15rem 0 0; font-size: 0.86rem; }
   .btns { display: flex; gap: 0.5rem; justify-content: flex-end; margin-top: 0.5rem; flex-wrap: wrap; }
   .btns.left { justify-content: flex-start; }
+  /* Long button words (a folder name, a count) wrap inside the button, so a narrow pane cuts nothing. */
+  .ban > div { min-width: 0; }
+  .ban .btns .ib { min-width: 0; max-width: 100%; white-space: normal; text-align: left; line-height: 1.25; padding-block: 0.35rem; }
   .rows { flex: 1; min-height: 0; overflow: auto; }
   .row { display: flex; align-items: center; gap: 0.5rem; min-height: 2.25rem; padding: 0 0.9rem; border-bottom: 1px solid var(--line); cursor: pointer; outline-offset: -3px; }
   .row:hover { background: var(--sunk); }
@@ -1949,12 +2172,21 @@
   /* The handles between the sections: invisible until hover or focus; only where all sit side by side. */
   .grip { display: none; position: absolute; top: 0; bottom: 0; width: 8px; z-index: 2; cursor: col-resize; touch-action: none; user-select: none; background: transparent; }
   .grip::after { content: ""; position: absolute; top: 0; bottom: 0; left: 3px; width: 2px; background: transparent; border-radius: 1px; }
-  .grip:hover::after { background: var(--line); }
+  .grip:hover::after { background: var(--accent); }
+  /* 24 px to hit, drawn as a 2 px line; a touch screen, which cannot hover, shows the line. */
+  .grip::before { content: ""; position: absolute; top: 0; bottom: 0; left: -8px; right: -8px; }
+  @media (hover: none) { .grip::after { background: var(--edge); } }
   .grip:focus-visible::after { background: var(--focus); }
   .grip:focus-visible { outline: 3px solid var(--focus); outline-offset: 0; }
   @media (max-width: 1180px) and (min-width: 941px) {
     .fold-page { grid-template-columns: minmax(18rem, 1fr) minmax(20rem, 1.3fr); }
     .proof-pane { display: none; }
+  }
+  /* Two folders chosen for a merge: the panel on the right, which has the Merge button, shows
+     also where there is otherwise no room for it. */
+  @media (max-width: 1180px) and (min-width: 941px) {
+    .fold-page.pairing { grid-template-columns: minmax(16rem, 1fr) minmax(18rem, 1.2fr) minmax(16rem, 0.9fr); }
+    .fold-page.pairing .proof-pane { display: flex; }
   }
   @media (max-width: 940px) {
     .fold-page { display: flex; flex-direction: column; }
@@ -1962,9 +2194,13 @@
     .at-tree .mid, .at-folder .tree-pane { display: none; }
     .tree-pane, .mid { flex: none; overflow: visible; }
     .tr, .row { min-height: 2.75rem; }
+    /* The arrow and the tick box are tapped on 44 px; drawn as before. */
+    .cv { width: 2.75rem; height: 2.75rem; margin: 0 -0.35rem; }
+    .tap { display: grid; place-items: center; width: 2.75rem; height: 2.75rem; margin: 0 -0.35rem; flex: none; }
+    span.tick.none { width: 2.05rem; }
     /* Above the action bar when it is fixed on a phone (its height is --action-bar-h), so the
        Undo here can be tapped (3b round 6). */
-    .st { flex-wrap: wrap; position: sticky; bottom: calc(4.4rem + var(--action-bar-h, 0px) + env(safe-area-inset-bottom)); }
+    .st { flex-wrap: wrap; position: sticky; bottom: calc(3.9rem + var(--action-bar-h, 0px) + env(safe-area-inset-bottom)); }
     .st .msg { flex-basis: 100%; order: -1; }
     /* The bar stays small, so it covers little of the card behind it while it sticks: two
        lines of words at most (the whole sentence is its title), buttons side by side. */
@@ -1984,11 +2220,15 @@
     .tree-pane .ph .sp { display: none; }
     .tree-pane .ph .ib { min-width: 2.75rem; min-height: 2.75rem; }
     .st .ib { flex: 1; min-height: 2.75rem; }
-    /* Long button words (a folder name, a count) wrap inside the button: the page stays phone wide. */
-    .ban > div { min-width: 0; }
-    .ban .btns .ib { flex-basis: 100%; min-width: 0; max-width: 100%; white-space: normal; text-align: left; line-height: 1.25; padding-block: 0.35rem; }
+        .ban .btns .ib { flex-basis: 100%; }
     .st .ib { flex: 1 1 9rem; min-width: 0; max-width: 100%; white-space: normal; text-align: left; line-height: 1.25; padding-block: 0.35rem; }
     .nm { max-width: 60%; }
+    .st-more { display: none; }
+    .st .ib.pri { flex: 2 1 12rem; }
+    .seg button { min-width: 2.75rem; }
+    .ib, .ib.sm, .pop .ib { min-width: 2.75rem; min-height: 2.75rem !important; }
+    .show-more { min-height: 2.75rem; }
+    a.c { min-height: 2.75rem; }
     /* The Decide box ends above the bottom tabs; a long name scrolls inside it. */
     .pop { max-height: calc(100dvh - var(--pop-top) - 4.9rem - env(safe-area-inset-bottom)); }
   }

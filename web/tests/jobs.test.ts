@@ -1,9 +1,10 @@
 // The words of the file jobs and the CSV lists built from a job's lists (T1a route shapes,
 // 3 and 4). Run: npm run -s test
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import type { FileJob } from "../src/api.ts";
-import { BIG_PAGE, COPIED_HEAD, copiedCsv, csvCell, csvName, csvOf, hasLists, isLive, joinPages, leftOut, liveWords, mergeJobs, nextOffset, percent, progressWords, sentenceOf, skippedCsv, SKIPPED_HEAD, stopTitle, titleOf } from "../src/jobwords.ts";
+import { BIG_PAGE, COPIED_HEAD, copiedCsv, csvCell, csvName, csvOf, hasLists, isLive, joinPages, leftOut, liveWords, mergeJobs, nextOffset, percent, progressWords, sentenceOf, skippedCsv, SKIPPED_HEAD, stayedWords, stopTitle, titleOf } from "../src/jobwords.ts";
 
 function job(over: Partial<FileJob> = {}): FileJob {
   return {
@@ -144,4 +145,24 @@ test("a copy that may not be saved is not counted as left out", () => {
   assert.equal(leftOut({ skipped: 3, unsaved: 1 }), 2);
   assert.equal(leftOut({ skipped: 1, unsaved: 1 }), 0);
   assert.equal(leftOut({ skipped: 2 }), 2);
+});
+
+// G2:22: the list under this heading also holds the files that were already there.
+test("the Jobs page does not call a file that was already there just left out", () => {
+  const page = readFileSync(new URL("../src/pages/Jobs.svelte", import.meta.url), "utf8");
+  assert.match(page, /j\.unsaved \? "Left out, already there or not saved" : "Left out or already there"/);
+  assert.match(page, />List of files left out or already there<\/button>/);
+  assert.match(page, /title="A CSV file of every file left out or already there, and why"/);
+});
+
+test("a delete of files and folders counts things, not files (T8 20)", () => {
+  assert.equal(titleOf(job({ action: "delete", to: "", from: ["CAM > a.jpg", "CAM > DCIM"], folders: 1, files: 2 })), "Move 2 things to the Safe Bin");
+  assert.equal(titleOf(job({ action: "delete", to: "", from: ["a.jpg", "b.jpg"], folders: 0, files: 2 })), "Move 2 files to the Safe Bin");
+});
+
+test("one thing stayed where it was, on the Jobs card too", () => {
+  assert.equal(stayedWords(1), "1 thing stayed where it was");
+  assert.equal(stayedWords(2), "2 things stayed where they were");
+  const page = readFileSync(new URL("../src/pages/Jobs.svelte", import.meta.url), "utf8");
+  assert.ok(page.includes("stayedWords(j.skipped)"));
 });

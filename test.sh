@@ -54,6 +54,12 @@ say "Safe Bin: what cannot be removed"
 STUCK_RC=0; scripts/test-bin-stuck.sh target/debug/tidydrive || STUCK_RC=$?
 case $STUCK_RC in 0) ;; 3) not_run "Safe Bin stuck test" "no sudo";; *) exit 1;; esac
 say "Download zip on real mounts"; scripts/test-zip-mounts.sh target/release/tidydrive
+# The rehearsal runs as root, which may do what the service user may not (the read lease before
+# each move is for the file's owner only). Exit 3 is the drill's own "could not run".
+say "service user drill (an ordinary user; wrong owners must be refused)"
+set +e; DRILL=$(scripts/test-service-user.sh target/release/tidydrive); DRILL_RC=$?; set -e
+if [ $DRILL_RC = 3 ]; then not_run "service user drill" "$(echo "$DRILL" | tail -1 | sed 's/^[^(]*(\(.*\))$/\1/')"
+else echo "$DRILL"; [ $DRILL_RC = 0 ] || exit 1; fi
 # T8: changes on drives, on loop images of every format, with the test build (its failpoints).
 say "drive changes on loop images"; scripts/test-drive-changes.sh target/debug/tidydrive
 say "drive errors on loop images (device-mapper error target)"; scripts/test-drive-errors.sh target/debug/tidydrive

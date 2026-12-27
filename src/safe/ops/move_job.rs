@@ -27,12 +27,12 @@
 //!   folder it goes into is asked again whether it is left alone, by the marks as they are then
 //!   (planning AX 4).
 
-use super::guard::{CHANGED_SINCE, Rules};
+use super::guard::{CHANGED_SINCE, Rules, free_name};
 use super::instant::{
-    ACTION_ID, Done, after_rename, first_free_in, names_in, plain, same_place_move_allowed,
-    writes_into,
+    ACTION_ID, Done, after_rename, names_in, plain, same_place_move_allowed, writes_into,
 };
 use super::job::StopAsked;
+use super::new_number::same_numbers;
 use super::plan::{FileTaken, Plan};
 use super::refs::said;
 use super::{FileJob, State, Step};
@@ -227,18 +227,28 @@ impl Engine {
         root: &crate::safe::disk::Folder,
         s: &mut Sofar,
     ) -> Result<()> {
+        if s.pending.is_empty() {
+            return Ok(());
+        }
+        let root_dev = self.spot(&crate::places::Place::Archive)?.dev;
         for (n, at) in std::mem::take(&mut s.pending) {
             let Some(t) = plan.things.get(n) else {
                 continue;
             };
             let from = t.path_bytes();
-            let still = crate::safe::verify::find(root, &from)
-                .is_ok_and(|f| (f.stat.dev, f.stat.ino) == (t.dev, t.ino));
-            if !still
-                && let Ok(f) = crate::safe::verify::find(root, &at)
-                && (f.stat.dev, f.stat.ino) == (t.dev, t.ino)
-            {
-                let followed = self.record_rename(conn, &from, &at, None, None);
+            // Under another device number since a restart: by the inode, and a file's size and
+            // time too (`new_number`).
+            let is_it = |path: &[u8]| {
+                crate::safe::verify::find(root, path).is_ok_and(|f| {
+                    let st = &f.stat;
+                    same_numbers(t.dev, t.ino, st, root_dev)
+                        && (t.dev == st.dev
+                            || t.folder
+                            || (Some(st.size), Some(st.mtime_ns)) == (t.size, t.mtime_ns))
+                })
+            };
+            if !is_it(&from) && is_it(&at) {
+                let followed = self.record_rename(conn, &from, &at, None, None, None);
                 self.moved_note(id, n, &at, &followed)?;
                 s.doubts += i64::from(matches!(followed, Ok(Some(_))));
                 s.moved.insert(n, at);
@@ -274,26 +284,24 @@ impl Engine {
         let plan: Plan = serde_json::from_value(job.body.clone())
             .map_err(|e| anyhow!("the Plan of this job cannot be read: {e}"))?;
         match step {
-            Step::Count => {
-                if !who.is_owner() {
-                    return Err(refused(format!(
-                        "Changing files is for {} only in this version. Nothing was moved.",
-                        self.owner()
-                    )));
-                }
-                self.move_checks(conn, job, &plan)
-            }
+            Step::Count => self.move_checks(conn, who, job, &plan),
             Step::Snapshot => {
                 let point = self.ensure_restore_point(conn)?;
                 self.move_note(job.id, json!({"restorePoint": point}))
             }
-            Step::Copy => self.move_things(conn, gate, job, &plan),
+            Step::Copy => self.move_things(conn, gate, who, job, &plan),
             _ => Ok(()),
         }
     }
 
     /// AQ 2: at its start, under the engine lock, every check of the Plan again.
-    fn move_checks(&self, conn: &Connection, job: &FileJob, plan: &Plan) -> Result<()> {
+    fn move_checks(
+        &self,
+        conn: &Connection,
+        who: &crate::safe::Who,
+        job: &FileJob,
+        plan: &Plan,
+    ) -> Result<()> {
         let _lock = self.lock()?;
         let root = self.root()?;
         if root.is_read_only().unwrap_or(true) {
@@ -302,7 +310,7 @@ impl Engine {
                 self.config.root.name
             )));
         }
-        let (seen, root_id) = self.owner_seen(conn)?;
+        let (seen, root_id) = self.seen_for(conn, who)?;
         let cx = Ctx {
             conn,
             config: &self.config,
@@ -335,6 +343,7 @@ impl Engine {
         &self,
         conn: &Connection,
         gate: &Gate,
+        who: &crate::safe::Who,
         job: &FileJob,
         plan: &Plan,
     ) -> Result<()> {
@@ -384,13 +393,7 @@ impl Engine {
         // Planning AS SHOULD 5: the lock was let go between the checks and now (and a restart
         // goes on here), so each thing is asked again at its move whether it may be taken, by
         // the marks as they are then (read again when they change).
-        let (seen, root_id) = self.owner_seen(conn)?;
-        let cx = Ctx {
-            conn,
-            config: &self.config,
-            root_id,
-            seen: &seen,
-        };
+        let (seen, root_id) = self.seen_for(conn, who)?;
         let mut shield_at = crate::marks::version(conn)?;
         let mut shield = crate::shield::Shield::load(conn, &self.config.root)?;
         let mut rules = Rules::load(conn)?;
@@ -409,6 +412,21 @@ impl Engine {
                 return Err(StopAsked.into());
             }
             let from = t.path_bytes();
+            // The person as they are now, for each thing (T10), and what settings name.
+            if !who.is_owner() {
+                rules = Rules::load(conn)?;
+            }
+            let into = match plan.layout.get(n) {
+                Some(rel) => join(&to_path, &hex::decode(rel)?),
+                None => to_path.clone(),
+            };
+            let now = self.still_may(conn, who, &from, &into, true)?;
+            let cx = Ctx {
+                conn,
+                config: &self.config,
+                root_id,
+                seen: now.as_ref().unwrap_or(&seen),
+            };
             let left = |why: String| -> Result<()> {
                 self.move_note(job.id, json!({"left": n, "why": why}))?;
                 stayed.set(stayed.get() + 1);
@@ -488,6 +506,7 @@ impl Engine {
                     super::instant::quoted(name)
                 )
             };
+            let may = |n: &[u8]| super::guard::may_land(&cx, &from, &join(dest_path, n)).is_ok();
             let mut name = planned.clone();
             if keys.contains(&name_key(&name)) {
                 if old.is_some() {
@@ -498,12 +517,22 @@ impl Engine {
                     left("its name is taken there, and you chose to leave such files out".into())?;
                     continue;
                 }
-                name = first_free_in(keys, &own, folder)?;
+                name = free_name(keys, &own, folder, may)?;
             }
             // AQ 1: the no-replace rename; a name taken in that instant gets the next free one
             // (never for an Undo: its old name, or it stays).
             let mut tries = 0;
             let moved = loop {
+                // The folders settings name can change while the job runs: to a family member
+                // they are asked again for every thing.
+                if !who.is_owner()
+                    && let Err(e) = rules.take(&cx, &from, &join(dest_path, &name))
+                {
+                    match e.downcast::<Refusal>() {
+                        Ok(r) => break Err(r.text),
+                        Err(e) => return Err(e),
+                    }
+                }
                 // AX 4: a name other than the Plan's is asked of the hidden-folder rules again;
                 // a different answer leaves the thing where it is.
                 if name != planned {
@@ -524,7 +553,7 @@ impl Engine {
                     Ok(h) => h,
                     Err(e) => break Err(format!("{e}").trim_end_matches('.').to_string()),
                 };
-                let step = crate::safe::disk::rename_new_known(
+                let step = crate::safe::disk::rename_new_told(
                     &found.parent,
                     &found.name,
                     target,
@@ -537,7 +566,12 @@ impl Engine {
                     reindex::hide_undone(conn, hidden, found.parent.holds(&found.name, is));
                 }
                 match step {
-                    Ok(()) => break Ok(()),
+                    Ok(how) => {
+                        let (dir, archive) = (&found.parent, crate::places::Place::Archive);
+                        let (was, to) = ((dir, from.as_slice()), (&*target, to_there.as_slice()));
+                        crate::safe::unsaved::renamed(conn, &archive, how, was, to);
+                        break Ok(());
+                    }
                     Err(rustix::io::Errno::EXIST) if old.is_some() => {
                         break Err(old_taken(&name));
                     }
@@ -548,7 +582,7 @@ impl Engine {
                         if !folder && plan.taken.file == FileTaken::Leave {
                             break Err("its name was taken there in that moment".to_string());
                         }
-                        name = first_free_in(keys, &own, folder)?;
+                        name = free_name(keys, &own, folder, may)?;
                     }
                     Err(e) => break Err(plain(e)),
                 }
@@ -561,7 +595,7 @@ impl Engine {
             // A test build can stop the program here: renamed, not yet written as done.
             crate::safe::failpoint::hit("move_job_renamed");
             let (_, ctime) = after_rename(target, &name, &found.stat);
-            let followed = self.record_rename(conn, &from, &at, Some(&found.stat), ctime);
+            let followed = self.record_rename(conn, &from, &at, Some(&found.stat), ctime, None);
             // A test build can play the `moved` line failing to be written.
             if crate::safe::failpoint::fails("move_job_moved_write") {
                 return Err(anyhow!(
@@ -777,15 +811,22 @@ impl Engine {
         message: &str,
     ) -> Result<(i64, String)> {
         let lines = self.files_journal().lines(job.id);
-        if let Some(seq) = lines
-            .iter()
-            .find_map(|l| l.get("ended").and_then(Value::as_i64))
-            && let Some(line) = crate::safe::history::one(conn, seq)?
-        {
-            return Ok((seq, line.text));
-        }
         let plan: Plan = serde_json::from_value(job.body.clone())?;
         let mut s = sofar(&lines);
+        // By the line itself, not by the journal: the stop can come before the journal has it.
+        if let Some(e) = self.ended_in_history(conn, job)? {
+            let moved = s.moved.len().min(plan.things.len());
+            conn.execute(
+                "UPDATE file_jobs SET seq=?2, done_files=?3, skipped=?4 WHERE id=?1",
+                params![
+                    job.id,
+                    e.seq,
+                    moved as i64,
+                    (plan.things.len() - moved) as i64
+                ],
+            )?;
+            return Ok((e.seq, e.text));
+        }
         let root = self.root()?;
         // Planning AW (safety MUST 1): a rename done and not written as done (a kill while
         // Stop was asked, a record that could not be written) is found on the disk by device
@@ -805,10 +846,11 @@ impl Engine {
                     from: Some(plan.things.get(*n)?.path_bytes()),
                     to: (*at).clone(),
                     stat: st,
+                    mount: None,
                 })
             })
             .collect();
-        let who_name = job.who.name.clone();
+        let who_name = job.who.name_now(conn);
         let to = plan.to.as_ref().map(|t| t.path_bytes()).unwrap_or_default();
         let from_folder = plan
             .things
@@ -880,6 +922,7 @@ impl Engine {
         let (kind, mut detail) = super::lines::line_of(&plan, &done, whole);
         detail[ACTION_ID] = json!(job.id);
         detail["job"] = json!(job.id);
+        super::ended::say(&mut detail, state);
         // The folders it made, by device and inode: its Undo takes away those that are empty
         // again (AQ 3).
         let mut made: Vec<(Vec<u8>, (i64, i64))> = made_folders(&lines)
@@ -897,6 +940,7 @@ impl Engine {
         let line = self
             .history
             .add(Some(conn), self.now(), &who_name, kind, "", &text, detail)?;
+        crate::safe::failpoint::hit("move_line_between");
         self.move_note(job.id, json!({"ended": line.seq}))
             .unwrap_or_else(|e| tracing::warn!(problem = %format!("{e:#}"), job = job.id, "the end of a move job could not be written in its journal"));
         conn.execute(

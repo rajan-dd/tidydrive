@@ -119,6 +119,68 @@ fn refusals_of_a_set_are_one_same_answer_and_viewers_may_not() {
     let _ = id_of;
 }
 
+/// P4 change list 1, item 4: once a folder of the set is out of the reader's sight, they are
+/// told no name from it and no figure: not the job's own files and bytes, not the merges' own,
+/// and nothing of what became of the name.
+#[test]
+fn a_set_with_a_folder_out_of_sight_tells_no_name_and_no_figure() {
+    let place = Place::new();
+    place.put("Kids/Asha/K/k.jpg", &noise(1, 100));
+    place.put("Kids/Asha/A/a.jpg", &noise(2, 300));
+    place.put("Kids/Asha/B/b.jpg", &noise(3, 500));
+    let (server, config) = serve_root(&place, "", &safety_extra(""), &[]);
+    let owner = server.login();
+    server.scan(&owner);
+    let asha = server.person(&owner, "Asha", "family", &["Kids/Asha"]);
+    let conn = tidydrive::db::open(&config.db_path()).unwrap();
+    let dir = |p: &str| id_of(&server, &owner, p);
+    let r = server.post(
+        "/api/copy/plan",
+        &asha,
+        &json!({"kind": "merge_many", "dir": dir("Kids/Asha/K"), "others": [dir("Kids/Asha/A"), dir("Kids/Asha/B")], "name": "Album"})
+            .to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    let plan: Value = r.json();
+    let r = server.post(
+        "/api/copy/run",
+        &asha,
+        &json!({"id": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    let at = format!("/api/copy/jobs/{}", plan["id"]);
+    let seen = server.wait_for(&asha, &at, |j| {
+        j["set"]["words"]
+            .as_str()
+            .is_some_and(|w| w.contains("2 done"))
+    });
+    assert!(seen["set"]["nameWords"].is_string(), "{seen}");
+    assert_eq!(seen["set"]["merges"][0]["doneFiles"], 1, "{seen}");
+    // Asha's folders are others now.
+    conn.execute(
+        "UPDATE people SET folders='[\"Kids/Ravi\"]' WHERE name='Asha'",
+        [],
+    )
+    .unwrap();
+    let card = server.get(&at, &asha).json();
+    let list = server.get("/api/copy/jobs", &asha).json();
+    assert!(card["set"]["nameWords"].is_null(), "{card}");
+    for job in list.as_array().unwrap().iter().chain([&card]) {
+        for figure in ["files", "bytes", "doneFiles", "doneBytes", "clonedBytes"] {
+            assert_eq!(job[figure], 0, "{figure}: {job}");
+        }
+        for merge in job["set"]["merges"].as_array().into_iter().flatten() {
+            assert_eq!(merge["files"], 0, "{job}");
+            assert_eq!(merge["doneFiles"], 0, "{job}");
+        }
+        let told = job.to_string();
+        assert!(!told.contains("Kids") && !told.contains("Album"), "{told}");
+    }
+    // The owner is told all of it, as before.
+    let card = server.get(&at, &owner).json();
+    assert!(card["set"]["nameWords"].is_string(), "{card}");
+}
+
 /// The folders a finished scan listed, as names; None for a whole scan.
 fn scope_names(scope: &Option<String>) -> Option<std::collections::BTreeSet<String>> {
     scope.as_ref().map(|s| {

@@ -2,6 +2,7 @@
  *  words about it. Nothing happens to files before the dialog's button is pressed; Paste only
  *  opens the Copy or the Move dialog. Pure, so that node can test it. */
 import type { FileRef, FilesAsk } from "./api";
+import type { Facts } from "./may";
 
 /** "3 items": a count with its noun (the same words as words.ts; no import, so node can test this file). */
 function plural(n: number, one: string, many: string): string {
@@ -16,6 +17,8 @@ export interface Clip {
   /** How many things, and their words ("'a.jpg'", "3 ticked things"). */
   n: number;
   words: string;
+  /** What this person may do with each of them (may.ts). */
+  facts?: (Facts | undefined)[];
 }
 
 /** What Paste opens: a cut is a move, a copy is a copy. */

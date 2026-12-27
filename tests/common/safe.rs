@@ -242,6 +242,18 @@ pub fn family(folders: &[&str]) -> Who {
     }
 }
 
+/// `family`, known to the index too, as a person who logged in is: the actions ask it what they
+/// may do now.
+pub fn known_family(conn: &rusqlite::Connection, folders: &[&str]) -> Who {
+    let who = family(folders);
+    conn.execute(
+        "INSERT OR REPLACE INTO people(id,name,password,folders,created) VALUES(7,'Asha','',?1,0)",
+        [serde_json::to_string(folders).unwrap()],
+    )
+    .unwrap();
+    who
+}
+
 /// What the fixture planted in the Safe Bin.
 pub struct Planted {
     pub batch: String,

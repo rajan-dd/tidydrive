@@ -148,13 +148,10 @@ impl<'a> Landing<'a> {
             && seen.access == crate::web_safe::Access::Family
             && seen.own.is_empty()
             && crate::paths::within(path, &self.drives);
-        if !seen.may_decide(path) && !family_dated {
+        if !seen.may_decide(path) && !family_dated || seen.hidden_for_me(path) {
             return Err(not_there(
                 "Copy to Archive can only go into your own folders.",
             ));
-        }
-        if seen.hidden_for_me(path) {
-            return Err(not_there("That folder is kept for the owner."));
         }
         if let Some(g) = self.guarded(path) {
             return refuse(format!(
@@ -172,7 +169,7 @@ impl<'a> Landing<'a> {
     /// name (ruling Q(f)): a new folder brings it.
     pub(super) fn file(&self, path: &[u8]) -> Option<(String, bool)> {
         if self.seen.hidden_for_me(path) {
-            return Some(("it would go into a folder kept for the owner".into(), false));
+            return Some(("its name cannot be used there".into(), false));
         }
         let folder = crate::shield::parent(path);
         let guard = self.guarded(folder)?;

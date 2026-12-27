@@ -16,6 +16,7 @@ use running::*;
 use safe_kit::*;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 const UUID: &str = "7e57d71e";
 /// The words of a drive whose files may not all show.
@@ -109,9 +110,13 @@ fn text(r: &Reply) -> String {
 
 impl Bench {
     fn restart(&mut self) {
+        self.restart_with(&[]);
+    }
+    fn restart_with(&mut self, more: &[(&'static str, String)]) {
         let _ = self.server.child.kill();
         let _ = self.server.child.wait();
-        let env = [("TIDYDRIVE_FAKE_MOUNT", mounts(&self.drives))];
+        let mut env = vec![("TIDYDRIVE_FAKE_MOUNT", mounts(&self.drives))];
+        env.extend_from_slice(more);
         self.server = launch(&self.path, self.port, &env);
         up(self.port);
         self.owner = self.server.login();
@@ -148,6 +153,38 @@ impl Bench {
             if matches!(s["state"].as_str(), Some("done" | "failed" | "stopped")) {
                 assert_eq!(s["state"], "done", "{s}");
                 return s;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("the scan did not end");
+    }
+    /// A scan with `meanwhile` done while its first file is read (the server waits there, see
+    /// `SLOW_READ`); how it ended.
+    fn scan_while(&self, disk: &str, meanwhile: impl FnOnce()) -> Value {
+        let r = self.post("/api/drives/scan", json!({"part": self.key(disk)}));
+        assert_eq!(r.code, 200, "{}", text(&r));
+        let mut meanwhile = Some(meanwhile);
+        for _ in 0..600 {
+            let step: String = self
+                .db()
+                .query_row(
+                    "SELECT state||' '||step FROM drive_scans ORDER BY id DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if step == "running compare"
+                && let Some(f) = meanwhile.take()
+            {
+                f();
+            }
+            if ["done", "failed", "stopped"]
+                .iter()
+                .any(|s| step.starts_with(s))
+            {
+                assert!(meanwhile.is_none(), "it ended before the test could act");
+                std::thread::sleep(std::time::Duration::from_millis(1100));
+                return self.part(disk)["scan"].clone();
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
@@ -237,6 +274,137 @@ fn a_drive_not_closed_properly_is_never_all_in_the_archive() {
     no_claim(&b.part("sdi")["scan"]);
     let s = b.scan("sdi");
     assert_eq!(s["all"], true, "{s}");
+}
+
+/// The words of a drive the kernel could not read all of.
+const DAMAGED: &str = "could not be read";
+/// Each file that is read in full takes this long more.
+const SLOW_READ: (&str, &str) = ("TIDYDRIVE_SLOW", "drive_file_read:1500");
+
+#[test]
+fn a_drive_with_read_errors_is_never_all_in_the_archive() {
+    let mut b = bench(1, all_known);
+    let mut p = part("sdi", "SER1", &b.drives[0], "vfat");
+    p["read_errors"] = json!(0);
+    b.plug(&[p.clone()]);
+    let s = b.scan("sdi");
+    assert_eq!(s["all"], true, "{s}");
+    // A folder that could not be read since: the check before is not good any more either.
+    p["read_errors"] = json!(2);
+    b.plug(&[p.clone()]);
+    let now = b.part("sdi");
+    assert!(now["mayMiss"].as_str().unwrap().contains(DAMAGED), "{now}");
+    no_claim(&now["scan"]);
+    no_claim(&b.scan("sdi"));
+    let c = b.copy("sdi");
+    let said = c["message"].as_str().unwrap();
+    assert!(said.contains(DAMAGED), "{said}");
+    assert!(!said.starts_with("Nothing new"), "{said}");
+    // Plugged in again, the count begins again: what was found while it was so stays as it is.
+    p["read_errors"] = json!(0);
+    b.plug(&[p.clone()]);
+    no_claim(&b.part("sdi")["scan"]);
+    let s = b.scan("sdi");
+    assert_eq!(s["all"], true, "{s}");
+    // The kernel's log cannot be read: nobody can tell.
+    p["read_errors"] = Value::Null;
+    b.plug(&[p.clone()]);
+    no_claim(&b.part("sdi")["scan"]);
+    // An error that comes while the scan reads is seen at its end, and stays with the scan.
+    p["read_errors"] = json!(0);
+    b.restart_with(&[(SLOW_READ.0, SLOW_READ.1.into())]);
+    b.plug(&[p.clone()]);
+    let s = b.scan_while("sdi", || {
+        let mut p = p.clone();
+        p["read_errors"] = json!(1);
+        *b.helper.drives.lock().unwrap() = json!([drive(&p)]);
+    });
+    assert_eq!(s["state"], "done", "{s}");
+    no_claim(&s);
+    b.plug(&[p]);
+    no_claim(&b.part("sdi")["scan"]);
+}
+
+#[test]
+fn a_copy_that_met_read_errors_does_not_say_that_all_is_in_the_archive() {
+    let mut b = bench(1, all_known);
+    let mut p = part("sdi", "SER1", &b.drives[0], "vfat");
+    p["read_errors"] = json!(0);
+    b.restart_with(&[("TIDYDRIVE_SLOW", "drive_copy_begins:3000".into())]);
+    b.plug(&[p.clone()]);
+    let id = b.plan("sdi")["id"].as_i64().unwrap();
+    let r = b.post("/api/drives/copy", json!({"id": id}));
+    assert_eq!(r.code, 200, "{}", text(&r));
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    p["read_errors"] = json!(3);
+    *b.helper.drives.lock().unwrap() = json!([drive(&p)]);
+    let c = wait_copy(&b.server, &b.owner, id);
+    let said = c["message"].as_str().unwrap();
+    assert!(said.contains(DAMAGED), "{said}");
+    p["read_errors"] = json!(0);
+    b.plug(&[p]);
+    no_claim(&b.part("sdi")["scan"]);
+}
+
+/// The words when the drive is not the one of the start any more.
+const SWAPPED: &str = "changed for another one";
+
+#[test]
+fn a_scan_ends_when_another_card_is_in_the_reader() {
+    let mut b = bench(1, all_known);
+    let count = b.place.dir.path().join("diskseq");
+    std::fs::write(&count, "7\n").unwrap();
+    b.restart_with(&[
+        (SLOW_READ.0, SLOW_READ.1.into()),
+        ("TIDYDRIVE_FAKE_DISKSEQ", count.display().to_string()),
+    ]);
+    // The same count to the end: nothing is said, so the end below is because of the count.
+    let s = b.scan_while("sdi", || ());
+    assert_eq!(
+        (&s["state"], &s["all"]),
+        (&json!("done"), &json!(true)),
+        "{s}"
+    );
+    let s = b.scan_while("sdi", || std::fs::write(&count, "8\n").unwrap());
+    assert_eq!(s["state"], "failed", "{s}");
+    assert!(s["message"].as_str().unwrap().contains(SWAPPED), "{s}");
+    no_claim(&s);
+    // The drive went, and no other came.
+    let s = b.scan_while("sdi", || std::fs::remove_file(&count).unwrap());
+    assert_eq!(s["state"], "failed", "{s}");
+    assert!(s["message"].as_str().unwrap().contains(SWAPPED), "{s}");
+}
+
+#[test]
+fn a_copy_ends_and_keeps_nothing_read_of_another_card() {
+    let mut b = bench(1, |i, d| {
+        all_known(i, d);
+        put_on(d, "DCIM/c.jpg", &noise(3, 7000));
+    });
+    let count = b.place.dir.path().join("diskseq");
+    std::fs::write(&count, "7\n").unwrap();
+    b.restart_with(&[
+        ("TIDYDRIVE_SLOW", "drive_copy_begins:3000".into()),
+        ("TIDYDRIVE_FAKE_DISKSEQ", count.display().to_string()),
+    ]);
+    let copy = |change: bool| {
+        let id = b.plan("sdi")["id"].as_i64().unwrap();
+        let r = b.post("/api/drives/copy", json!({"id": id}));
+        assert_eq!(r.code, 200, "{}", text(&r));
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        if change {
+            std::fs::write(&count, "8\n").unwrap();
+        }
+        wait_copy(&b.server, &b.owner, id)
+    };
+    let c = copy(true);
+    assert_eq!(c["state"], "stopped", "{c}");
+    assert!(c["message"].as_str().unwrap().contains(SWAPPED), "{c}");
+    assert!(b.in_archive("c.jpg").is_empty(), "kept what it read");
+    no_claim(&b.part("sdi")["scan"]);
+    let c = copy(false);
+    assert_eq!(c["state"], "done", "{c}");
+    assert_eq!(b.in_archive("c.jpg"), [noise(3, 7000)]);
 }
 
 #[test]
@@ -728,6 +896,157 @@ fn with_online(_: usize, d: &Path) {
     attributes(&d.join("Docs/here.docx"), 0x0420);
 }
 
+/// The Plan of ticked files says the same number without a scan and with one, and leaves out what
+/// is online only.
+#[test]
+fn a_plan_of_ticked_files_leaves_out_what_is_online_only() {
+    let b = bench(1, with_online);
+    b.plug(&[part("sdi", "SER1", &b.drives[0], "ntfs")]);
+    let plan = |rel: &str| {
+        b.post(
+            "/api/drives/plan",
+            json!({"part": b.key("sdi"), "pick": {"include": [hex_of(rel.as_bytes())]}}),
+        )
+    };
+    for scanned in [false, true] {
+        if scanned {
+            b.scan("sdi");
+        }
+        let r = plan("Docs");
+        assert_eq!(r.code, 200, "{}", text(&r));
+        assert!(
+            text(&r).contains("Chosen: 1 file "),
+            "{scanned}: {}",
+            text(&r)
+        );
+        assert!(
+            text(&r).contains("2 files are online only, not on this drive"),
+            "{scanned}: {}",
+            text(&r)
+        );
+        let r = plan("Docs/cloud.docx");
+        assert_eq!(r.code, 409, "{scanned}: {}", text(&r));
+        assert!(text(&r).contains("online only, not on this drive"));
+    }
+}
+
+/// A Mac (APFS) drive: no mark tells of iCloud's files that are not on it, so one of nothing but
+/// zeros is not taken for a real one. Nor is one with the Windows attribute of two meanings.
+#[test]
+fn a_file_of_zeros_that_no_mark_can_tell_of_is_not_taken_for_real() {
+    for (fs, name) in [("apfs", "user.tidydrive_test_mac"), ("ntfs", "")] {
+        let b = bench(1, |_, d| {
+            all_known(0, d);
+            for (rel, bytes) in [
+                ("Docs/cloud.docx", vec![0u8; 100_000]),
+                ("Docs/new.docx", vec![0u8; 90_001]),
+                ("Docs/here.docx", noise(5, 100_000)),
+            ] {
+                put_on(d, rel, &bytes);
+                if name.is_empty() {
+                    attributes(&d.join(rel), 0x0004_0020);
+                } else {
+                    let none = rustix::fs::XattrFlags::empty();
+                    rustix::fs::setxattr(d.join(rel), name, b"1", none).unwrap();
+                }
+            }
+        });
+        b.place.put("Photos/zeros.bin", &[0u8; 100_000]);
+        b.server.scan(&b.owner);
+        b.plug(&[part("sdi", "SER1", &b.drives[0], fs)]);
+        let s = b.scan("sdi");
+        assert_eq!(s["haveFiles"], 2, "{fs}: the two real ones only: {s}");
+        let k = b.key("sdi");
+        for file in ["cloud.docx", "new.docx"] {
+            let rel = hex_of(format!("Docs/{file}").as_bytes());
+            let r = b.server.get(
+                &format!("/api/view?place=drive:{k}&rel={rel}&download=1"),
+                &b.owner,
+            );
+            assert_ne!(r.code, 200, "{fs} {file}");
+            assert!(text(&r).contains("cannot tell whether"), "{}", text(&r));
+        }
+        let c = b.copy("sdi");
+        assert_eq!((&c["copied"], &c["skipped"]), (&json!(1), &json!(2)), "{c}");
+        assert_eq!(b.in_archive("here.docx"), [noise(5, 100_000)]);
+        assert!(b.in_archive("cloud.docx").is_empty() && b.in_archive("new.docx").is_empty());
+        let list = String::from_utf8_lossy(&b.in_archive("not-copied.csv")[0]).into_owned();
+        assert!(
+            list.contains("Docs/cloud.docx") && list.contains("Docs/new.docx"),
+            "{fs}: {list}"
+        );
+        no_claim(&b.scan("sdi"));
+    }
+}
+
+/// A Mac (HFS+) drive: a file macOS compressed shows with 0 bytes. It is not counted as empty,
+/// and the drive is not said to be all in the Archive. A truly empty file still is empty.
+#[test]
+fn a_file_macos_compressed_is_not_counted_as_empty() {
+    let b = bench(1, |_, d| {
+        all_known(0, d);
+        put_on(d, "Apps/tool.bin", b"");
+        put_on(d, "Apps/empty.txt", b"");
+        rustix::fs::setxattr(
+            d.join("Apps/tool.bin"),
+            "user.tidydrive_test_decmpfs",
+            b"fpmc",
+            rustix::fs::XattrFlags::empty(),
+        )
+        .unwrap();
+    });
+    b.plug(&[part("sdi", "SER1", &b.drives[0], "hfsplus")]);
+    let words = "compressed by macOS; TidyDrive can't read it; copy it on a Mac";
+    let k = b.key("sdi");
+    let l = text(&b.server.get(
+        &format!("/api/place/list?place=drive:{k}&rel={}", hex_of(b"Apps")),
+        &b.owner,
+    ));
+    assert_eq!(l.matches(words).count(), 1, "{l}");
+    let s = b.scan("sdi");
+    assert_eq!(s["unread"], 1, "{s}");
+    no_claim(&s);
+    let c = b.copy("sdi");
+    assert!(
+        !c["message"].as_str().unwrap().starts_with("Nothing new"),
+        "{c}"
+    );
+    // The files the Archive has are shown as second names, so the copy has a folder of its own:
+    // the lists are there, and the page offers no link to one it keeps itself.
+    assert_eq!(
+        (&c["picked"], &c["listsKept"]),
+        (&json!(false), &json!(false)),
+        "{c}"
+    );
+    let list = (b.place.root())
+        .join(c["target"].as_str().unwrap())
+        .join("not-copied.csv");
+    let got = std::fs::read_to_string(&list).unwrap_or_else(|e| panic!("{list:?}: {e} {c}"));
+    assert!(
+        got.lines()
+            .any(|l| l.contains("Apps/tool.bin") && l.contains(words)),
+        "{got} {c}"
+    );
+    let one = format!("place=drive:{k}&rel={}", hex_of(b"Apps/tool.bin"));
+    for more in ["", "&what=1", "&download=1"] {
+        let r = b.server.get(&format!("/api/view?{one}{more}"), &b.owner);
+        assert_ne!(r.code, 200, "{more}");
+        assert!(text(&r).contains("compressed by macOS"), "{}", text(&r));
+    }
+    let r = b.post(
+        "/api/zip",
+        json!({"things": [{"place": format!("drive:{k}"), "rel": hex_of(b"Apps")}]}),
+    );
+    assert_eq!(r.code, 200, "{}", text(&r));
+    let zip = b.server.get(
+        &format!("/api/zip/{}", r.json()["token"].as_str().unwrap()),
+        &b.owner,
+    );
+    let body = text(&zip);
+    assert!(body.contains("Files compressed by macOS"), "no word of it");
+    assert_eq!(body.matches("tool.bin").count(), 1, "named only");
+}
+
 #[test]
 fn an_online_only_file_is_named_and_never_read_as_its_zeros() {
     let b = bench(1, with_online);
@@ -984,4 +1303,69 @@ fn delete_now_and_empty_say_that_no_other_copy_was_checked() {
     );
     assert_ne!(r.code, 200);
     assert!(text(&r).contains(no_check), "{}", text(&r));
+}
+
+impl Bench {
+    /// The ejected drives of the list, once there are `n`.
+    fn wait_ejected(&self, who: &str, n: usize) -> Value {
+        for _ in 0..100 {
+            let e = self.server.get("/api/drives", who).json()["ejected"].clone();
+            if e.as_array().is_some_and(|e| e.len() == n) {
+                return e;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("not {n} ejected drives");
+    }
+}
+
+/// "Connect again": an ejected drive that is still in its port is asked for through the helper, by
+/// the owner and family, with a History line; never by a viewer, and never one the list lacks.
+#[test]
+fn an_ejected_drive_still_in_its_port_is_connected_again() {
+    let b = bench(1, |_, d| put_on(d, "a.jpg", b"aaaa"));
+    let family = b.server.person(&b.owner, "Asha", "family", &["Photos"]);
+    let viewer = b.server.person(&b.owner, "Neha", "viewer", &[]);
+    assert_eq!(
+        b.server.get("/api/drives", &b.owner).json()["ejected"],
+        json!([])
+    );
+    *b.helper.ejected.lock().unwrap() = vec![
+        json!({"id": "2-1/0:0:0", "disk": "sdx-S", "label": "Test Backup", "vendor": "V", "model": "M", "size": 1}),
+        json!({"id": "2-1/0:0:1", "disk": "sdy-S", "label": "", "vendor": "Test", "model": "Model", "size": 1}),
+        json!({"id": "2-2/0:0:0", "disk": "sdz", "label": "Quiet", "vendor": "", "model": "", "size": 1, "silent": true}),
+    ];
+    // The list is kept for a moment, for all who look.
+    let list = b.wait_ejected(&viewer, 3);
+    let names: Vec<_> = (list.as_array().unwrap().iter())
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Test Backup", "Test Model", "Quiet"]);
+    let ask = |who: &str, id: &str| {
+        (b.server).post("/api/drives/reconnect", who, &json!({"id": id}).to_string())
+    };
+    assert_eq!(ask(&viewer, "2-1/0:0:0").code, 403);
+    for wrong in ["sdx-S", "sdi-SER1", "", "../x"] {
+        assert_eq!(ask(&b.owner, wrong).code, 409, "{wrong}");
+    }
+    let asked = || {
+        let all = b.helper.asked.lock().unwrap();
+        all.iter().filter(|a| a["op"] == "reconnect").count()
+    };
+    assert_eq!(asked(), 0);
+    let r = ask(&b.owner, "2-1/0:0:0");
+    assert_eq!((r.code, asked()), (200, 1), "{}", text(&r));
+    assert!(text(&r).contains("Test Backup is connected again."));
+    assert_eq!(ask(&family, "2-1/0:0:1").code, 200);
+    let r = ask(&b.owner, "2-2/0:0:0");
+    assert_eq!(r.code, 409);
+    assert!(
+        text(&r).contains("Unplug it and plug it in again"),
+        "{}",
+        text(&r)
+    );
+    b.wait_ejected(&b.owner, 1);
+    let history = b.server.get("/api/history", &b.owner).json().to_string();
+    assert!(history.contains("Test Backup is connected again."));
+    assert!(!history.contains("Quiet is connected"));
 }

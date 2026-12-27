@@ -19,6 +19,9 @@ pub mod copy_sides;
 pub mod delete_job;
 pub mod drive_delete;
 pub mod drive_job;
+mod drive_move;
+mod ended;
+mod family_delete;
 pub mod guard;
 pub mod held;
 pub mod held_drive;
@@ -32,7 +35,9 @@ mod many;
 pub mod move_across;
 pub mod move_job;
 pub mod names;
+mod new_number;
 pub mod overlap;
+pub mod owed;
 mod pick;
 pub mod plan;
 pub mod plan_wire;
@@ -436,11 +441,16 @@ impl Engine {
     /// Asks a job to stop: the owner or the person who started it. A job still waiting stops at
     /// once; a running one ends after the file it is on. Nothing done is undone by a stop.
     pub fn stop_files_job(&self, conn: &Connection, who: &Who, id: i64) -> Result<()> {
-        let Some(job) = load(conn, id)? else {
+        // Another person's job answers as a missing one (T10).
+        let Some(job) = load(conn, id)?.filter(|j| who.is_owner() || j.who.key == who.key()) else {
             return Err(Refusal::new("There is no such job.").into());
         };
-        if !who.is_owner() && job.who.key != who.key() {
-            return Err(Refusal::not_allowed("That job was started by someone else.").into());
+        // Its end waits, or it is over in this moment: nothing is left to stop.
+        if job.state.busy() && job.body["instant"] == true {
+            return Err(Refusal::new(
+                "That is done already, so there is nothing to stop. Its line in History comes as soon as it can be written.",
+            )
+            .into());
         }
         let away = job.result.get("away").is_some_and(|a| !a.is_null());
         // One the start could not finish is not run by the worker: it ends here, with what it did
@@ -455,6 +465,7 @@ impl Engine {
                 }
             }
         }
+        crate::safe::failpoint::slow("stop_files_job");
         let changed = match job.state {
             // A job waiting for its drive (brief 18 i): the worker ends it at its next idle
             // look, with what it did said and kept; never undone blind.
@@ -464,7 +475,16 @@ impl Engine {
                     [id],
                 )?;
                 drive_job::look_for_away_now();
-                n
+                // Its drive came back in that instant (`away_due`), and the job goes on or is
+                // about to: it is asked to stop as a running one.
+                match n {
+                    0 => conn.execute(
+                        "UPDATE file_jobs SET state='stopping'
+                          WHERE id=?1 AND state IN ('waiting','running')",
+                        [id],
+                    )?,
+                    n => n,
+                }
             }
             // A delete waiting for the worker spends its Plan: nothing was moved.
             State::Waiting if job.action == Action::Delete => {
@@ -498,21 +518,47 @@ impl Engine {
             _ => 0,
         };
         if changed == 0 {
-            return Err(Refusal::new("That job is not running.").into());
+            // It changed since it was read: it began, or another press asked it to stop (and it
+            // may have stopped already). A job that was over before this press is refused.
+            conn.execute(
+                "UPDATE file_jobs SET state='stopping' WHERE id=?1 AND state='running'",
+                [id],
+            )?;
+            let live = matches!(
+                job.state,
+                State::Waiting | State::Running | State::Receiving
+            );
+            let stops = load(conn, id)?
+                .is_some_and(|j| matches!(j.state, State::Stopping | State::Stopped));
+            if !(live && stops) {
+                return Err(Refusal::new("That job is not running.").into());
+            }
         }
         Ok(())
     }
 }
 
+/// For SQL: the row is an instant action. It runs in its request, never on the worker.
+pub const INSTANT_ROW: &str = "coalesce(CASE WHEN json_valid(body) \
+     THEN json_extract(body,'$.instant') END,0)=1";
+
 /// On start: jobs that were waiting, running or asked to stop, oldest first. The worker takes
-/// them again after `Engine::recover` and `Engine::recover_files`.
+/// them again after `Engine::recover` and `Engine::recover_files`. An instant action that is
+/// still `running` then is done on the disk, and its end waits (`finish_ends`): the worker would
+/// end it as failed, "Nothing was changed.".
 pub fn unfinished(conn: &Connection) -> Result<Vec<i64>> {
     Ok(conn
         .prepare(&format!(
-            "SELECT id FROM file_jobs WHERE state IN {BUSY} ORDER BY id"
+            "SELECT id FROM file_jobs WHERE state IN {BUSY} AND NOT {INSTANT_ROW} ORDER BY id"
         ))?
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?)
+}
+
+/// Whether any file job or instant action was cut short by the last stop.
+pub fn any_busy(conn: &Connection) -> Result<bool> {
+    let sql = format!("SELECT EXISTS(SELECT 1 FROM file_jobs WHERE state IN {BUSY})");
+    Ok(conn.query_row(&sql, [], |r| r.get(0))?)
 }
 
 /// What a job does to the drive `key`, naming the kind and the direction, for the words of
@@ -576,6 +622,15 @@ pub fn busy_on_drive_words(conn: &Connection, key: &str, away_too: bool) -> Resu
 /// read or write it now ("A copy to this drive is running"), and those that wait for it to come
 /// back or for changes to be allowed again.
 pub fn file_jobs_on_drive(conn: &Connection, key: &str) -> Result<(Vec<String>, Vec<String>)> {
+    // The list of drives is worth more than what runs on them: a read error is logged, and the
+    // page stays up (T8 R2-5).
+    jobs_read(conn, key).or_else(|e| {
+        tracing::warn!(problem = %format!("{e:#}"), "the jobs on a drive could not be read");
+        Ok(Default::default())
+    })
+}
+
+fn jobs_read(conn: &Connection, key: &str) -> Result<(Vec<String>, Vec<String>)> {
     let rows: Vec<(String, String, String, String, String)> = conn
         .prepare_cached(&format!(
             "SELECT action,state,coalesce(result,''),drive_from,drive_to FROM file_jobs
@@ -595,7 +650,7 @@ pub fn file_jobs_on_drive(conn: &Connection, key: &str) -> Result<(Vec<String>, 
                 .is_some_and(|r| r.get("away").is_some_and(|a| !a.is_null()));
         if away {
             waits.push(format!(
-                "{what} waits for it: allow changes to let it go on, or press Stop on the Jobs page"
+                "{what} is waiting: allow changes to let it go on, or press Stop on the Jobs page"
             ));
             continue;
         }
@@ -663,5 +718,13 @@ mod tests {
             assert_eq!(Step::parse(s.word()), Some(s));
         }
         assert_eq!(Action::parse("copied"), None);
+    }
+
+    /// T8 R2-5: the Drives page stays up when the jobs cannot be read.
+    #[test]
+    fn jobs_on_a_drive_that_cannot_be_read_are_none() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let (busy, waits) = file_jobs_on_drive(&conn, "7E57D71E").unwrap();
+        assert!(busy.is_empty() && waits.is_empty());
     }
 }

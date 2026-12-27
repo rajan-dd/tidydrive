@@ -43,7 +43,42 @@ pub struct Found {
 /// target missing or not a folder, the same thing twice, and the top of a place as a thing to
 /// rename, move or delete (03 section 4 rule 9; TidyDrive's own names are refused by `resolve`).
 pub fn resolve_for(cx: &Ctx, action: Action, things: &[Ref], to: Option<&Ref>) -> Result<Found> {
-    let (thing_need, to_need) = needs(action);
+    resolve_with(cx, needs(action), action, things, to)
+}
+
+/// `resolve_for`, for an Undo (`back`) that puts things back below a folder that holds them all
+/// (`layout`, the folder of each below it): nothing goes into that folder itself, so it may be one
+/// the person only sees, and the folder of each thing is asked instead (T10).
+pub fn resolve_back(
+    cx: &Ctx,
+    action: Action,
+    things: &[Ref],
+    to: Option<&Ref>,
+    back: bool,
+    layout: &[Vec<u8>],
+) -> Result<Found> {
+    if !back || action != Action::Move || layout.is_empty() || cx.seen.is_owner() {
+        return resolve_for(cx, action, things, to);
+    }
+    let (thing_need, _) = needs(action);
+    let found = resolve_with(cx, (thing_need, Some(Need::See)), action, things, to)?;
+    if let Some(to) = &found.to
+        && !(to.place == Place::Archive
+            && (layout.iter())
+                .all(|rel| cx.seen.may_write_into(&crate::paths::join(&to.path, rel))))
+    {
+        return Err(Refusal::not_allowed(places::ONLY_YOURS).into());
+    }
+    Ok(found)
+}
+
+fn resolve_with(
+    cx: &Ctx,
+    (thing_need, to_need): (Option<Need>, Option<Need>),
+    action: Action,
+    things: &[Ref],
+    to: Option<&Ref>,
+) -> Result<Found> {
     match (thing_need, things.len()) {
         (None, 0) => {}
         (None, _) => return Err(refused("This action takes no chosen things.")),
@@ -76,7 +111,11 @@ pub fn resolve_for(cx: &Ctx, action: Action, things: &[Ref], to: Option<&Ref>) -
         // By place, the paths chosen so far: each check below reads a set, not the list.
         let mut seen: Vec<(Place, std::collections::HashSet<Vec<u8>>)> = Vec::new();
         for r in things {
-            let open = places::resolve(cx, r, need)?;
+            let mut open = places::resolve(cx, r, need)?;
+            // Of a chosen file only the facts are asked from here on.
+            if let Thing::File(file) = &mut open.thing {
+                file.close();
+            }
             if need == Need::Change && open.names.is_empty() {
                 return Err(refused(TOP));
             }

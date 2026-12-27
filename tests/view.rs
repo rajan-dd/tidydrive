@@ -362,7 +362,8 @@ fn a_changed_archive_file_waits_for_the_next_scan_and_people_see_only_their_own(
         server
             .get(&format!("/api/view?place=archive&id=f{b}"), &family)
             .code,
-        403
+        409,
+        "the number of a file that is not theirs answers as one that is not there"
     );
     assert_eq!(server.get(&drive_url(b"c.png"), &viewer).code, 403);
     assert_eq!(server.get(&drive_url(b"c.png"), &family).code, 200);

@@ -1,6 +1,7 @@
 //! Copy and Merge, the Plans: what a gather or a merge would copy, and the words for it.
 
 use super::*;
+use crate::access::Seen;
 use crate::scan::owed::Asked;
 
 /// How many folders one refused Plan has looked at again; the next one asks for the rest.
@@ -80,6 +81,9 @@ impl Engine {
         let seen = self.seen_of(conn, who)?;
         self.may_read(&seen, &source)?;
         self.may_write_into(&seen, &target)?;
+        // A copy the person may not see says nothing and counts for nothing: it is copied, as if
+        // it were nowhere else, and the Plan's words say what was looked at.
+        let known = |p: &[u8]| seen.inside(p) && !seen.hidden_for_me(p);
         if within(&target, &source) || within(&source, &target) {
             return refuse(
                 "One folder is inside the other. Choose a Main folder outside the folder you copy from.",
@@ -94,6 +98,7 @@ impl Engine {
         }
         if mains
             .iter()
+            .filter(|m| !within(m, &source) || known(m))
             .any(|m| within(m, &source) || within(&source, m))
         {
             return refuse(format!(
@@ -153,7 +158,10 @@ impl Engine {
             }
             // Another name of this very file in a Main folder: it is there already (file 15 F9).
             if other_names(conn, &mut paths, f.id)?.iter().any(|(d, p)| {
-                roll.main_index(*d).is_some() && !within(p, &source) && !in_bin.contains(p)
+                roll.main_index(*d).is_some()
+                    && !within(p, &source)
+                    && !in_bin.contains(p)
+                    && known(p)
             }) {
                 plan.already += 1;
                 continue;
@@ -164,7 +172,7 @@ impl Engine {
                     None => {
                         let mut c = false;
                         for (mdir, m) in members(conn, &mut paths, g, f.id)? {
-                            if within(&m, &source) || in_bin.contains(&m) {
+                            if within(&m, &source) || in_bin.contains(&m) || !known(&m) {
                                 continue;
                             }
                             if roll.main_index(mdir).is_some() {
@@ -230,13 +238,25 @@ impl Engine {
         );
         plan.lines = vec![
             format!(
-                "{} ({}) from {} have no copy in a Main folder yet. They are copied into {}, in the same folders as now.",
+                "{} ({}) from {} {} no copy in a Main folder {}. {} copied into {}, in the same {} as now.",
                 count(n, "file", "files"),
                 size_words(plan.bytes),
                 shown(&source),
-                shown(&dest)
+                if n == 1 { "has" } else { "have" },
+                if seen.sees_everything() {
+                    "yet"
+                } else {
+                    "that you can see"
+                },
+                if n == 1 { "It is" } else { "They are" },
+                shown(&dest),
+                if n == 1 { "folder" } else { "folders" }
             ),
-            format!("{} are in a Main folder already and are not copied again.", count(plan.already, "file", "files")),
+            format!(
+                "{} in a Main folder already and {} not copied again.",
+                count(plan.already, "file is", "files are"),
+                if plan.already == 1 { "is" } else { "are" }
+            ),
             "Nothing is moved or deleted. Each copy is read back and checked against the original before the next one starts.".into(),
             "Modified dates, owner and permissions are kept. Hidden files are copied like any other.".into(),
         ];
@@ -380,6 +400,7 @@ impl Engine {
                     shown(&place)
                 ));
             }
+            self.name_not_in_settings(conn, who, &place, &other)?;
         }
         let done = done_generation(conn, root_id)?;
         let in_bin = crate::safe::mirror::in_bin_paths(conn, &self.config.root.path)?;
@@ -397,7 +418,14 @@ impl Engine {
             ..Default::default()
         };
         plan.source_sig = signature(&other_files, &in_bin);
-        plan.names = vec![keep_name.clone(), other_name.clone()];
+        plan.names = vec![keep_name.clone()];
+        // The other folder's name is offered only when it may be taken.
+        let offered = join(&parent_of(&keep), last_name(&other));
+        match self.name_not_in_settings(conn, who, &offered, &other) {
+            Ok(()) => plan.names.push(other_name.clone()),
+            Err(e) if e.is::<Refusal>() => {}
+            Err(e) => return Err(e),
+        }
         if let Some(c) = combined_name(&keep_name, &other_name) {
             plan.names.push(c);
         }
@@ -514,6 +542,16 @@ impl Engine {
                 shown(&other)
             ));
         }
+        let stay_why;
+        (plan.stay, stay_why) = self.files_that_stay(
+            conn,
+            &seen,
+            &mut paths,
+            &shield,
+            &in_bin,
+            &keep,
+            &other_files,
+        )?;
         plan.free = disk::free_bytes(
             &root
                 .open_names(&split(&join(&keep, b"x")).0)
@@ -523,16 +561,28 @@ impl Engine {
         let copied = plan.items.iter().filter(|i| i.size > 0).count() as i64;
         let after = plan.target_files + plan.items.len() as i64;
         plan.lines.push(format!(
-            "{} stays. {} it lacks ({}) are copied into it, in the same folders as in {}.",
+            "{} stays. {} it lacks ({}) {} copied into it, in the same {} as in {}.",
             shown(&keep),
             count(copied, "file", "files"),
             size_words(plan.bytes),
+            if copied == 1 { "is" } else { "are" },
+            if copied == 1 { "folder" } else { "folders" },
             other_name
         ));
         if plan.already > plan.twins {
             plan.lines.push(format!(
-                "{} in both already, matched by content wherever they are; one of each is kept, in {}.",
+                "{} in both already, matched by content wherever {}; {} is kept, in {}.",
                 count(plan.already - plan.twins, "file is", "files are"),
+                if plan.already - plan.twins == 1 {
+                    "it is"
+                } else {
+                    "they are"
+                },
+                if plan.already - plan.twins == 1 {
+                    "one"
+                } else {
+                    "one of each"
+                },
                 keep_name
             ));
         }
@@ -555,6 +605,15 @@ impl Engine {
             crate::safe::manifest::retention_word(retention_days),
             keep_name
         ));
+        if let Some(why) = stay_why {
+            plan.lines.push(format!(
+                "{} of {other_name} {} there and {} not go to the Safe Bin; the content is in {} too. The first reason: {why}",
+                count(plan.stay, "file", "files"),
+                if plan.stay == 1 { "stays" } else { "stay" },
+                if plan.stay == 1 { "does" } else { "do" },
+                final_name.unwrap_or(&keep_name)
+            ));
+        }
         plan.lines.push(format!(
             "Empty folders and empty files left in {other_name} go to the Safe Bin too, with the rest of it, so Undo merge and Put back bring them back."
         ));
@@ -604,6 +663,58 @@ impl Engine {
             final_name.unwrap_or(&keep_name)
         );
         Ok(plan)
+    }
+
+    /// The files of the folder that goes which the Safe Bin step will leave where they are, by its
+    /// own rules (`whole_copy`): how many, and why the first one stays (MERGE-6).
+    #[allow(clippy::too_many_arguments)]
+    fn files_that_stay(
+        &self,
+        conn: &Connection,
+        seen: &Seen,
+        paths: &mut Paths,
+        shield: &Shield,
+        in_bin: &HashSet<Vec<u8>>,
+        keep: &[u8],
+        files: &[FileRow],
+    ) -> Result<(i64, Option<String>)> {
+        let held = |f: &FileRow| shield.file(&f.path, f.hash.as_deref()).stays();
+        let here = |f: &&FileRow| f.size > 0 && !in_bin.contains(&f.path);
+        let chosen: HashSet<String> = (files.iter().filter(here))
+            .filter(|f| !held(f))
+            .map(|f| hex::encode(&f.path))
+            .collect();
+        let (mut stay, mut first) = (0, None);
+        for f in files.iter().filter(here) {
+            let why = if held(f) {
+                Some(format!("{} is protected, so it stays.", lossy(&f.path)))
+            } else if f.nlink > 1
+                // A name in the folder that stays: this one goes (file 15 F5).
+                && !(other_names(conn, paths, f.id)?.iter())
+                    .any(|(_, p)| within(p, keep) && !in_bin.contains(p))
+            {
+                let thing = crate::safe::plan::Thing {
+                    path: hex::encode(&f.path),
+                    kind: "file".into(),
+                    size: f.size,
+                    mtime_ns: f.mtime_ns,
+                    dev: f.dev,
+                    ino: f.ino,
+                    files: 1,
+                    bytes: f.size,
+                    role: "extra".into(),
+                };
+                let none = HashSet::new();
+                crate::safe::plan::stays_whole(conn, paths, seen, in_bin, &none, &chosen, &thing)?
+            } else {
+                None
+            };
+            if why.is_some() {
+                stay += 1;
+                first = first.or(why);
+            }
+        }
+        Ok((stay, first))
     }
 
     pub(super) fn store_copy(&self, conn: &Connection, who: &Who, plan: &CopyPlan) -> Result<i64> {

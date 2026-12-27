@@ -283,6 +283,9 @@ pub struct Plan {
     /// The Undo of this History line (the run writes an `undone` line).
     #[serde(default)]
     pub undo_of: Option<i64>,
+    /// That Undo takes only some of what its line made; the rest can still be undone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undo_part: bool,
     /// A move's name for each thing where it arrives (an Undo: its old name); empty: its own.
     #[serde(default)]
     pub names: Vec<String>,

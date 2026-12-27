@@ -108,6 +108,7 @@ pub enum Now {
 /// edit stands whatever comes of it: a failure here is undone alone, and the findings stay owed.
 pub fn now(conn: &Connection, config: &Config) -> Result<Now> {
     owed::part_findings(conn)?;
+    // Inside the transaction of the edit, which has the write lock.
     conn.execute_batch("SAVEPOINT part_findings")?;
     let done = if crate::safe::failpoint::fails("part_findings") {
         Err(anyhow::anyhow!("a test made it fail"))
@@ -127,6 +128,9 @@ pub fn now(conn: &Connection, config: &Config) -> Result<Now> {
             }
             conn.execute_batch("ROLLBACK TO part_findings; RELEASE part_findings")?;
         }
+    }
+    if crate::safe::failpoint::fails("lost_off") {
+        anyhow::bail!("a test made it fail");
     }
     owed::lost_off(conn)?;
     crate::marks::raise_version(conn)?;

@@ -29,6 +29,13 @@ impl Journal {
         }
     }
 
+    /// The journal of the files copied back from a restore point, one at a time: always number 0.
+    pub fn copies_back(data_dir: &Path) -> Journal {
+        Journal {
+            dir: data_dir.join("copies-back"),
+        }
+    }
+
     fn path(&self, id: i64) -> PathBuf {
         self.dir.join(format!("{id}.log"))
     }

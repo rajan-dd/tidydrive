@@ -123,6 +123,11 @@ impl Engine {
             match self.move_in(&mut bd, &items, &found, &item, retention_days)? {
                 MoveIn::Moved => out.moved += 1,
                 MoveIn::Stays(why) => out.stayed.push(format!("{shown} stays: {why}.")),
+                MoveIn::MovedLast(why) => {
+                    out.moved += 1;
+                    out.stopped = Some(why);
+                    break;
+                }
                 MoveIn::Stopped(why) => {
                     out.stopped = Some(why);
                     break;

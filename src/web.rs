@@ -6,10 +6,11 @@ use crate::config::Config;
 use crate::findings::{Choice, View};
 use crate::gate::Gate;
 use crate::shield::MarkKind;
+use crate::web_safe::Access;
 use crate::worker::{Job, Worker};
 use crate::{auth, db, export, marks, scan};
 use axum::body::Body;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -47,6 +48,13 @@ pub(crate) const COOKIE: &str = "tidydrive";
 
 pub struct Problem(StatusCode, String);
 
+impl Problem {
+    /// What it says to the person.
+    pub(crate) fn words(self) -> String {
+        self.1
+    }
+}
+
 impl IntoResponse for Problem {
     fn into_response(self) -> Response {
         (self.0, Json(json!({"error": self.1}))).into_response()
@@ -82,6 +90,9 @@ pub async fn with_db<T: Send + 'static>(
     let app = app.clone();
     tokio::task::spawn_blocking(move || {
         let conn = db::open(&app.config.db_path())?;
+        if app.engine.marks_behind(&conn)? {
+            scan::owed::off_here(&conn)?;
+        }
         work(&conn, &app)
     })
     .await
@@ -104,9 +115,11 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(crate::web_panels::routes())
         .merge(crate::web_folders::routes())
         .merge(crate::web_immich::routes())
+        .merge(crate::web_linked::routes())
         .merge(crate::web_people::routes())
         .merge(crate::web_copy::routes())
         .merge(crate::web_drives::routes())
+        .merge(crate::web_earlier::routes())
         .merge(crate::web_shares::routes())
         .merge(crate::web_files::routes())
         .merge(crate::web_ops::routes())
@@ -365,8 +378,8 @@ async fn page(uri: Uri) -> Response {
 
 // ---- Pages' data ----
 
-async fn progress(State(app): Shared) -> Answer {
-    with_db(&app, |conn, app| {
+async fn progress(State(app): Shared, Extension(access): Extension<Access>) -> Answer {
+    with_db(&app, move |conn, app| {
         let run = conn
             .query_row(
                 "SELECT phase,state,message,bytes_read,bytes_total,started,generation,cursor,scope IS NOT NULL FROM runs
@@ -405,7 +418,10 @@ async fn progress(State(app): Shared) -> Answer {
             out["some"] = json!(some);
             let count = |sql: &str| conn.query_row(sql, [generation], |r| r.get::<_, i64>(0));
             let running = state == "running";
-            if running {
+            // The figures are of the whole Archive, so they are the owner's; anyone else is told
+            // only that a scan runs and in which step it is.
+            let owner = access == Access::Owner;
+            if running && owner {
                 out["files"] = json!(count("SELECT count(*) FROM files WHERE generation=?1")?);
                 out["folders"] = json!(count("SELECT count(*) FROM dirs WHERE generation=?1")?);
                 let left: i64 = conn.query_row("SELECT count(*) FROM queue WHERE seq>?1", [cursor], |r| r.get(0))?;
@@ -424,9 +440,12 @@ async fn progress(State(app): Shared) -> Answer {
                 _ => true,
             });
             out["state"] = json!(state);
-            out["message"] = json!(message);
-            out["bytesRead"] = json!(bytes);
-            out["bytesTotal"] = json!(total);
+            out["message"] = Value::Null;
+            if owner {
+                out["message"] = json!(message);
+                out["bytesRead"] = json!(bytes);
+                out["bytesTotal"] = json!(total);
+            }
             out["started"] = json!(started);
         }
         Ok(Json(out))
@@ -442,10 +461,12 @@ pub(crate) fn rests_on(conn: &rusqlite::Connection) -> anyhow::Result<Value> {
     })
 }
 
-async fn home(State(app): Shared) -> Answer {
-    with_db(&app, |conn, app| {
+async fn home(State(app): Shared, Extension(access): Extension<Access>) -> Answer {
+    with_db(&app, move |conn, app| {
         Ok(Json(
-            View::new(conn, &app.config.root, app.root_id)?.home()?,
+            View::new(conn, &app.config.root, app.root_id)?
+                .for_reader(access)?
+                .home()?,
         ))
     })
     .await
@@ -515,8 +536,12 @@ async fn hashes(State(app): Shared, Path(id): Path<i64>) -> Answer {
 
 // ---- Protect ----
 
-async fn protected(State(app): Shared) -> Answer {
-    with_db(&app, |conn, app| Ok(Json(marks::list(conn, app.root_id)?))).await
+async fn protected(State(app): Shared, Extension(access): Extension<Access>) -> Answer {
+    with_db(&app, move |conn, app| {
+        let view = View::new(conn, &app.config.root, app.root_id)?.for_reader(access)?;
+        Ok(Json(marks::list(&view)?))
+    })
+    .await
 }
 
 async fn protect_folders(State(app): Shared, Path((group, item)): Path<(i64, i64)>) -> Answer {
@@ -661,8 +686,18 @@ async fn mark_spot_check(State(app): Shared, Path(id): Path<i64>, Json(m): Json<
     .await
 }
 
-async fn runs(State(app): Shared) -> Answer {
-    with_db(&app, |conn, app| {
+async fn runs(State(app): Shared, Extension(access): Extension<Access>) -> Answer {
+    with_db(&app, move |conn, app| {
+        // Every figure and message of a scan is of the whole Archive, hidden folders too.
+        if access != Access::Owner {
+            return Err(problem(
+                StatusCode::FORBIDDEN,
+                &format!(
+                    "Only {} sees the list of scans.",
+                    app.config.safety.owner_name
+                ),
+            ));
+        }
         Ok(Json(
             View::new(conn, &app.config.root, app.root_id)?.runs()?,
         ))
@@ -678,10 +713,16 @@ struct SkippedFilter {
     page: i64,
 }
 
-async fn skipped(State(app): Shared, Query(f): Query<SkippedFilter>) -> Answer {
+async fn skipped(
+    State(app): Shared,
+    Extension(access): Extension<Access>,
+    Query(f): Query<SkippedFilter>,
+) -> Answer {
     with_db(&app, move |conn, app| {
         Ok(Json(
-            View::new(conn, &app.config.root, app.root_id)?.skipped(&f.reason, f.page)?,
+            View::new(conn, &app.config.root, app.root_id)?
+                .for_reader(access)?
+                .skipped(&f.reason, f.page)?,
         ))
     })
     .await
@@ -758,8 +799,12 @@ async fn resume(State(app): Shared) -> Answer {
 
 // ---- Exports ----
 
-async fn exports(State(app): Shared) -> Answer {
-    with_db(&app, |conn, _| {
+async fn exports(State(app): Shared, Extension(access): Extension<Access>) -> Answer {
+    with_db(&app, move |conn, _| {
+        // Their counts are of every finding, hidden ones too, and only the owner may open one.
+        if access != Access::Owner {
+            return Ok(Json(json!([])));
+        }
         let now = marks::version(conn)?;
         let rows: Vec<Value> = conn
             .prepare(

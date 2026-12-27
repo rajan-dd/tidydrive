@@ -12,6 +12,7 @@
 
 use super::Action;
 use super::lines::{line_of, part_way};
+use super::owed;
 use super::plan::{Plan, Ran};
 use super::refs::{self, CHANGED, Found, ToChange, said};
 use crate::db;
@@ -31,8 +32,6 @@ pub const PROTECTED: &str = "It is protected. Remove the protection first.";
 /// Said when a thing is left alone, or inside a folder left alone.
 pub const LEFT_ALONE: &str =
     "It is left alone, so TidyDrive changes nothing about it. Stop leaving it alone first.";
-/// Said for a thing a family member may not rename or move: a folder a setting names.
-pub const SETTING_NAMES: &str = "That folder is named in a setting (a Main folder, or a folder left alone), so only the owner can rename or move it.";
 /// Said when a file is open for writing in another program.
 pub const IN_USE: &str = "It is open in another program. Close it there first.";
 /// At most this many numbered names are tried for one thing that arrives.
@@ -44,6 +43,8 @@ pub struct Done {
     pub from: Option<Vec<u8>>,
     pub to: Vec<u8>,
     pub stat: Stat,
+    /// For a folder on a FAT or exFAT drive, the mount its numbers hold on (`mount_word`).
+    pub mount: Option<String>,
 }
 
 impl Done {
@@ -59,6 +60,9 @@ impl Done {
             out["size"] = json!(self.stat.size);
             out["mtime"] = json!(self.stat.mtime_ns);
         }
+        if let Some(mount) = &self.mount {
+            out["mount"] = json!(mount);
+        }
         out
     }
 }
@@ -70,6 +74,14 @@ pub(super) fn refused(text: impl Into<String>) -> anyhow::Error {
 /// `'Tax 2024'`: a name as the sentences quote it.
 pub fn quoted(name: &[u8]) -> String {
     format!("'{}'", lossy(name))
+}
+
+/// What an action says to the person, also when its History line is still owed (`seq` None).
+fn with_owed(said: String, seq: Option<i64>) -> String {
+    match seq {
+        Some(_) => said,
+        None => format!("{said} {}", owed::NOT_YET_IN_HISTORY),
+    }
 }
 
 /// A disk refusal in plain words for the person (design review 3a #8): no error codes.
@@ -84,6 +96,7 @@ pub fn plain(e: rustix::io::Errno) -> String {
         Errno::NOENT => "it is not there any more".into(),
         crate::online::E_ONLINE => format!("it is {}", crate::online::ONLINE),
         crate::online::E_UNSURE => format!("it {}", crate::online::UNSURE),
+        crate::online::E_PACKED => format!("it is {}", crate::online::PACKED_MAC),
         e => {
             tracing::warn!(problem = %e, "a disk step was refused");
             "the disk refused it".into()
@@ -131,12 +144,57 @@ pub const ACTION_ID: &str = "action_id";
 /// History line.
 pub(super) struct Rec<'a> {
     engine: &'a Engine,
-    id: i64,
+    pub(super) id: i64,
     pub(super) done: Vec<Done>,
+    /// `Done::mount` of what this action does.
+    mount: Option<String>,
     /// An action on a drive writes its steps as `doing_at` / `did_at` (T8, route plan section
     /// 3 row 3): an older program, which reads only `doing` / `did` as Archive paths, finds
     /// nothing done in it and never lets an Archive record follow a drive's path.
     on_drive: bool,
+}
+
+/// In a journal line of a step done: this program writes down in the index how many steps the
+/// records have followed (`FOLLOWED`), so a start after a stop repeats none of them.
+pub(super) const COUNTED: &str = "counted_steps";
+
+/// The setting that says how many steps of each action at work the records kept by path have
+/// followed ({"<action>": steps}). It is written in the same transaction as those records
+/// (`record_rename`), so the two are never apart, also after a power cut: a journal line of its
+/// own could outlive them. More than one action can be in it: one cut by a stop of the program
+/// whose records could not follow at the start waits, while others go on (`ends_wait`).
+const FOLLOWED: &str = "files_followed";
+
+/// One step of an instant action: the action's number, and which step of it (from 0).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct StepOf {
+    pub(super) id: i64,
+    pub(super) n: usize,
+}
+
+/// How many steps of this action the records have followed, by the index.
+pub(super) fn followed(conn: &Connection, id: i64) -> Result<usize> {
+    let steps = all_followed(conn)?.get(&id.to_string()).cloned();
+    Ok(steps.and_then(|v| v.as_u64()).unwrap_or(0) as usize)
+}
+
+fn all_followed(conn: &Connection) -> Result<serde_json::Map<String, Value>> {
+    let said = db::setting(conn, FOLLOWED)?.and_then(|t| serde_json::from_str(&t).ok());
+    Ok(said.unwrap_or_default())
+}
+
+/// Writes down how many steps of action `id` the records have followed; None once it is over.
+pub(super) fn set_followed(conn: &Connection, id: i64, steps: Option<usize>) -> Result<()> {
+    let mut all = all_followed(conn)?;
+    match steps {
+        Some(n) => all.insert(id.to_string(), json!(n)),
+        // Most actions rename nothing: nothing to write.
+        None => match all.remove(&id.to_string()) {
+            None => return Ok(()),
+            gone => gone,
+        },
+    };
+    db::set_setting(conn, FOLLOWED, &Value::Object(all).to_string())
 }
 
 /// The journal keys of an instant action's steps: (before, after).
@@ -149,6 +207,12 @@ pub(super) fn step_keys(on_drive: bool) -> (&'static str, &'static str) {
 }
 
 impl Rec<'_> {
+    /// The step written down as done last.
+    pub(super) fn step(&self) -> Option<StepOf> {
+        let n = self.done.len().checked_sub(1)?;
+        Some(StepOf { id: self.id, n })
+    }
+
     pub(super) fn doing(&self, step: Value) -> Result<()> {
         self.engine.files_journal().add(
             self.id,
@@ -159,8 +223,11 @@ impl Rec<'_> {
 
     /// Written down as done; it counts as done also when the journal cannot be written. The
     /// caller makes the records follow before it hands on a failure to write (`follows`).
-    pub(super) fn did(&mut self, d: Done) -> Result<()> {
-        let line = json!({step_keys(self.on_drive).1: d.json()});
+    pub(super) fn did(&mut self, mut d: Done) -> Result<()> {
+        if d.stat.kind == Kind::Folder {
+            d.mount.clone_from(&self.mount);
+        }
+        let line = json!({step_keys(self.on_drive).1: d.json(), COUNTED: true});
         self.done.push(d);
         crate::safe::failpoint::hit("files_did");
         if crate::safe::failpoint::fails("files_did_write") {
@@ -199,6 +266,10 @@ impl Engine {
             engine: self,
             id,
             done: Vec::new(),
+            mount: (found.things.first())
+                .filter(|t| super::new_number::numbers_change(t.fs_kind))
+                .and_then(|t| refs::open_to_change(self, t).ok())
+                .and_then(|tc| super::new_number::mount_word(&tc.parent)),
             on_drive: found
                 .things
                 .iter()
@@ -220,11 +291,12 @@ impl Engine {
         };
         match out {
             Ok((text, said)) => {
-                let seq =
-                    self.end_instant(conn, id, plan, &who_name, &text, &said, &rec.done, true)?;
+                let seq = self
+                    .end_instant(conn, id, plan, &who_name, &text, &said, &rec.done, true)
+                    .map_err(|e| self.end_later(id, &said, &e))?;
                 Ok(Ran::Done {
-                    text: said,
-                    seq: Some(seq),
+                    text: with_owed(said, seq),
+                    seq,
                 })
             }
             Err(e) if rec.done.is_empty() => Err(e),
@@ -237,14 +309,42 @@ impl Engine {
                     }
                 };
                 let (text, said) = part_way(plan, &who_name, &rec.done, &why);
-                self.end_instant(conn, id, plan, &who_name, &text, &said, &rec.done, false)?;
-                Err(refused(said))
+                let seq = self
+                    .end_instant(conn, id, plan, &who_name, &text, &said, &rec.done, false)
+                    .map_err(|e| self.end_later(id, &said, &e))?;
+                Err(refused(with_owed(said, seq)))
             }
         }
     }
 
+    /// Neither the History line nor the row's end could be written: what was done is done, so the
+    /// row stays `running`, never failed, and the end is written from the journal as after a stop
+    /// of the program (`finish_ends`), at the worker's next look or the next start.
+    fn end_later(&self, id: i64, said: &str, e: &anyhow::Error) -> anyhow::Error {
+        tracing::error!(job = id, problem = %format!("{e:#}"), "the end of an action could not be written; it waits");
+        self.end_waits(id);
+        refused(format!("{said} {}", owed::NOT_YET_IN_HISTORY))
+    }
+
+    /// The end of this instant action waits: its row stays `running` until it can be written.
+    pub(super) fn end_waits(&self, id: i64) {
+        let mut all = self.ends_wait.lock().unwrap_or_else(|e| e.into_inner());
+        all.insert(id);
+    }
+
+    pub(super) fn end_came(&self, id: i64) {
+        let mut all = self.ends_wait.lock().unwrap_or_else(|e| e.into_inner());
+        all.remove(&id);
+    }
+
+    pub(super) fn ends_waiting(&self) -> std::collections::BTreeSet<i64> {
+        let all = self.ends_wait.lock().unwrap_or_else(|e| e.into_inner());
+        all.clone()
+    }
+
     /// The History line of what an instant action did (all of it, or part of it), and the end
-    /// of its job. Gives the line's number.
+    /// of its job. Gives the line's number; None when it could not be written and is owed
+    /// (`owed`): what was done is done all the same.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn end_instant(
         &self,
@@ -256,40 +356,58 @@ impl Engine {
         said: &str,
         done: &[Done],
         whole: bool,
-    ) -> Result<i64> {
+    ) -> Result<Option<i64>> {
+        crate::safe::failpoint::hit("files_line");
         let (kind, mut detail) = line_of(plan, done, whole);
         // The line names its action's row, so a start after a stop never writes it twice
         // (`recover_instant`).
         detail[ACTION_ID] = json!(id);
-        let line = self
-            .history
-            .add(Some(conn), self.now(), who_name, kind, "", text, detail)?;
+        let at = self.now();
+        // Lines owed go first, so History keeps the order in which things were done.
+        let written = self.pay_owed_actions(conn).and_then(|none_left| {
+            if !none_left {
+                anyhow::bail!("an older line is still owed");
+            }
+            self.action_line(conn, at, who_name, kind, text, detail.clone())
+        });
         crate::safe::failpoint::hit("files_ended");
-        conn.execute(
+        let tx = db::begin_write(conn)?;
+        let seq = match &written {
+            Ok(line) => Some(line.seq),
+            Err(e) => {
+                tracing::error!(job = id, problem = %format!("{e:#}"), "the History line of an action could not be written; it is owed");
+                owed::keep(&tx, owed::line(at, who_name, kind, text, &detail))?;
+                None
+            }
+        };
+        tx.execute(
             "UPDATE file_jobs SET state=?2, step='end', finished=?3, seq=?4, message=?5
               WHERE id=?1",
             params![
                 id,
                 if whole { "done" } else { "failed" },
                 self.now(),
-                line.seq,
+                seq,
                 said
             ],
         )?;
+        set_followed(&tx, id, None)?;
+        tx.commit()?;
+        self.end_came(id);
         // The line and the row say it ended; the journal's own `ended` line is the last word,
         // and one that cannot be written changes nothing of that.
         let ended = if crate::safe::failpoint::fails("files_ended_write") {
             Err(anyhow::anyhow!("a test made it fail"))
         } else {
             self.files_journal()
-                .add(id, json!({"ended": line.seq}), self.now())
+                .add(id, json!({"ended": seq}), self.now())
         };
         if let Err(e) = ended {
             tracing::warn!(problem = %format!("{e:#}"), job = id, "the end of an action could not be written in its journal");
         }
         self.changed_now();
         self.marks_now(conn);
-        Ok(line.seq)
+        Ok(seq)
     }
 
     /// A new folder or a new empty file, under the name the person typed: never replacing
@@ -348,10 +466,14 @@ impl Engine {
         let st = dir
             .stat(&name)
             .map_err(|e| refused(format!("What was made cannot be looked at: {}.", plain(e))))?;
+        if folder {
+            crate::safe::unsaved::named(conn, &to.place, &dir, &path, &st, true);
+        }
         rec.did(Done {
             from: None,
             to: path.clone(),
             stat: st,
+            mount: None,
         })?;
         if !archive {
             crate::drives::note_changed(conn, &to.place, &to.path)?;
@@ -407,7 +529,7 @@ impl Engine {
         }
         rec.doing(step_of(&thing.path, &to, &tc.stat))?;
         let hidden = self.hide_first(conn, &thing.place, &thing.path, &to)?;
-        disk::rename_new_known(
+        let how = disk::rename_new_told(
             &tc.parent,
             &tc.name,
             &tc.parent,
@@ -424,6 +546,8 @@ impl Engine {
                 plain(e)
             ))
         })?;
+        let (dir, was) = (&tc.parent, &thing.path);
+        crate::safe::unsaved::renamed(conn, &thing.place, how, (dir, was), (dir, &to));
         let (st, ctime) = after_rename(&tc.parent, &new, &tc.stat);
         // The rename is done: the records follow it even when its journal line cannot be
         // written, and only then is that failure handed on.
@@ -431,8 +555,17 @@ impl Engine {
             from: Some(thing.path.clone()),
             to: to.clone(),
             stat: st,
+            mount: None,
         });
-        self.follows_in(conn, &thing.place, &thing.path, &to, Some(&tc.stat), ctime)?;
+        self.follows_in(
+            conn,
+            &thing.place,
+            &thing.path,
+            &to,
+            Some(&tc.stat),
+            ctime,
+            rec.step(),
+        )?;
         written?;
         Ok(match plan.undo_of {
             None => (
@@ -512,7 +645,13 @@ impl Engine {
             let folder = tc.stat.kind == Kind::Folder;
             let name = match given.get(i) {
                 Some(n) => n.clone(),
-                None => first_free_name(&names, &tc.name, folder)?,
+                None => {
+                    let keys = names.iter().map(|n| db::name_key(n)).collect();
+                    let may = |n: &[u8]| {
+                        super::guard::may_land(cx, &thing.path, &join(&to.path, n)).is_ok()
+                    };
+                    super::guard::free_name(&keys, &tc.name, folder, may)?
+                }
             };
             let planned = plan
                 .arrive_as
@@ -546,14 +685,19 @@ impl Engine {
             rec.doing(step_of(&thing.path, &at, &tc.stat))?;
             let hidden = self.hide_first(conn, &thing.place, &thing.path, &at)?;
             let before = just_before(tc);
-            if let Err(e) = disk::rename_new_known(
+            let how = disk::rename_new_told(
                 &tc.parent,
                 &tc.name,
                 &target,
                 &name,
                 "files_move",
                 (tc.stat.dev, tc.stat.ino),
-            ) {
+            );
+            if let Ok(how) = how {
+                let from = (&tc.parent, thing.path.as_slice());
+                crate::safe::unsaved::renamed(conn, &thing.place, how, from, (&target, &at));
+            }
+            if let Err(e) = how {
                 let still = tc.parent.holds(&tc.name, (tc.stat.dev, tc.stat.ino));
                 reindex::hide_undone(conn, hidden, still);
                 stopped = Some(format!(
@@ -570,8 +714,17 @@ impl Engine {
                 from: Some(thing.path.clone()),
                 to: at.clone(),
                 stat: st,
+                mount: None,
             });
-            self.follows_in(conn, &thing.place, &thing.path, &at, before.as_ref(), ctime)?;
+            self.follows_in(
+                conn,
+                &thing.place,
+                &thing.path,
+                &at,
+                before.as_ref(),
+                ctime,
+                rec.step(),
+            )?;
             written?;
             if name != tc.name {
                 numbered.push(format!("{} arrived as {}", quoted(&tc.name), quoted(&name)));
@@ -626,6 +779,7 @@ impl Engine {
     /// so kept copies, and things in the Safe Bin, are found under the new name. `before`: the
     /// thing as it was just before the rename; None (after a restart) drops a file's stored
     /// fingerprint, as nothing says it still holds.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn follows(
         &self,
         conn: &Connection,
@@ -633,8 +787,9 @@ impl Engine {
         to: &[u8],
         before: Option<&Stat>,
         ctime_ns: Option<i64>,
+        step: Option<StepOf>,
     ) -> Result<()> {
-        match self.record_rename(conn, from, to, before, ctime_ns)? {
+        match self.record_rename(conn, from, to, before, ctime_ns, step)? {
             None => Ok(()),
             Some(e) => Err(e),
         }
@@ -643,7 +798,9 @@ impl Engine {
     /// `follows`, for a job that goes on: the line beside the Safe Bin is written first and
     /// always, whatever the index answers; an error is only that line's. An index that could not
     /// be edited is a doubt, written down (`reindex::heard`) and handed back, never a lost record
-    /// (ruling CQ 5).
+    /// (ruling CQ 5). `step`: the step of an instant action, written down as followed in the same
+    /// transaction (`FOLLOWED`).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn record_rename(
         &self,
         conn: &Connection,
@@ -651,9 +808,16 @@ impl Engine {
         to: &[u8],
         before: Option<&Stat>,
         ctime_ns: Option<i64>,
+        step: Option<StepOf>,
     ) -> Result<Option<anyhow::Error>> {
         let noted = self.note_rename(from, to);
-        let got = reindex::renamed(conn, &self.config, from, to, before, ctime_ns);
+        let got = crate::scan::owed::on_disk(conn, || {
+            let got = reindex::renamed(conn, &self.config, from, to, before, ctime_ns)?;
+            if let Some(s) = step {
+                set_followed(conn, s.id, Some(s.n + 1))?;
+            }
+            Ok(got)
+        });
         let heard = reindex::heard(conn, "rename or move", to, got);
         noted.map_err(|e| {
             tracing::error!(problem = %format!("{e:#}"), "a rename could not be written beside the Safe Bin");
@@ -678,6 +842,7 @@ impl Engine {
 
     /// `follows` for a thing of any place: on a drive nothing of the Archive follows; the drive
     /// notes that both folders changed, so no stale word is shown for them (brief 18 m).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn follows_in(
         &self,
         conn: &Connection,
@@ -686,9 +851,10 @@ impl Engine {
         to: &[u8],
         before: Option<&Stat>,
         ctime_ns: Option<i64>,
+        step: Option<StepOf>,
     ) -> Result<()> {
         match place {
-            Place::Archive => self.follows(conn, from, to, before, ctime_ns),
+            Place::Archive => self.follows(conn, from, to, before, ctime_ns, step),
             _ => {
                 crate::drives::note_changed(conn, place, parent(from))?;
                 crate::drives::note_changed(conn, place, parent(to))
@@ -745,7 +911,7 @@ impl Engine {
         };
         if let Some(r) = held.mark {
             return Err(refused(format!(
-                "{} is protected ({}). {PROTECTED}",
+                "{} is protected ({}). Remove the protection first.",
                 said(path),
                 r.label
             )));
@@ -758,17 +924,17 @@ impl Engine {
             )));
         }
         if !cx.seen.who.is_owner() && named_by_a_setting(conn, path)? {
-            return Err(Refusal::not_allowed(SETTING_NAMES).into());
+            return Err(super::guard::settings_hold());
         }
         not_in_use(path, parent, name, stat)
     }
 }
 
 /// A file open for writing in another program is not taken (03 section 4 rule 9).
-fn not_in_use(path: &[u8], parent: &Folder, name: &[u8], stat: &Stat) -> Result<()> {
+pub(super) fn not_in_use(path: &[u8], parent: &Folder, name: &[u8], stat: &Stat) -> Result<()> {
     if stat.kind == Kind::File {
         let fd = parent.open_file(name).map_err(|_| refused(CHANGED))?;
-        if disk::open_for_writing(&fd) == Some(true) {
+        if disk::open_for_writing(&fd) == disk::Writer::Somebody {
             return Err(refused(format!("{}: {IN_USE}", said(path))));
         }
     }

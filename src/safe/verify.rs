@@ -1,12 +1,15 @@
 //! Looks at things on the disk just before they are moved, put back or removed: finds them
 //! one name at a time without following a symlink, and reads their content again.
 
-use super::disk::{self, Folder, Kind, Stat};
+use super::disk::{self, Folder, Kind, Stat, Writer};
 use crate::shield::Shield;
 use rustix::io::Errno;
 use std::collections::HashSet;
 
 pub const DAY: i64 = 86_400;
+
+/// Why a file that another user owns stays: only its owner is told whether it is open for writing.
+pub const NOT_OWNER: &str = "another user owns it, so TidyDrive's user cannot tell whether another program is writing to it";
 
 /// The folder names above a path and its last name.
 pub fn split(path: &[u8]) -> (Vec<Vec<u8>>, Vec<u8>) {
@@ -61,6 +64,64 @@ pub struct Content {
     pub inodes: HashSet<(i64, i64)>,
     /// The same of every folder read, the one asked for too.
     pub folders: HashSet<(i64, i64)>,
+    /// The name and the five facts of everything read, in the order it was read, to see later
+    /// that nothing of it went or changed since (`as_read`).
+    pub(super) facts: blake3::Hasher,
+}
+
+fn note_facts(facts: &mut blake3::Hasher, name: &[u8], stat: &Stat) {
+    let (dev, ino, size, mtime, ctime) = stat.five_facts();
+    facts.update(&(name.len() as u64).to_le_bytes());
+    facts.update(name);
+    facts.update(stat.kind.word().as_bytes());
+    for n in [dev, ino, size, mtime, ctime] {
+        facts.update(&n.to_le_bytes());
+    }
+}
+
+/// Whether everything `content` read there still stands as it was then, by its facts alone. No
+/// file is read, so this takes moments where the reading took hours.
+pub fn as_read(parent: &Folder, name: &[u8], read: &Content) -> bool {
+    fn look(parent: &Folder, name: &[u8], facts: &mut blake3::Hasher) -> Result<(), Errno> {
+        let stat = parent.stat(name)?;
+        note_facts(facts, name, &stat);
+        if stat.kind == Kind::Folder {
+            let dir = parent.open(name)?;
+            for child in dir.names()? {
+                look(&dir, &child, facts)?;
+            }
+        }
+        Ok(())
+    }
+    let mut now = blake3::Hasher::new();
+    look(parent, name, &mut now).is_ok() && now.finalize() == read.facts.finalize()
+}
+
+/// The digest of a folder: every name in it, in order, with its kind, a file's size, and the
+/// hash of the file or the digest of the folder.
+pub struct FolderDigest(blake3::Hasher);
+
+impl FolderDigest {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> FolderDigest {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"folder");
+        FolderDigest(hasher)
+    }
+
+    pub fn add(&mut self, name: &[u8], kind: Kind, size: i64, hash: &[u8]) {
+        self.0.update(&(name.len() as u64).to_le_bytes());
+        self.0.update(name);
+        self.0.update(kind.word().as_bytes());
+        if kind == Kind::File {
+            self.0.update(&size.to_le_bytes());
+        }
+        self.0.update(hash);
+    }
+
+    pub fn end(self) -> Vec<u8> {
+        self.0.finalize().as_bytes().to_vec()
+    }
 }
 
 /// Reads a file or folder found in `parent`. Err holds a plain reason it cannot be trusted.
@@ -126,6 +187,7 @@ fn why(e: Errno) -> String {
         Errno::AGAIN => "it changed while it was read".into(),
         crate::online::E_ONLINE => format!("it is {}", crate::online::ONLINE),
         crate::online::E_UNSURE => format!("it {}", crate::online::UNSURE),
+        crate::online::E_PACKED => format!("it is {}", crate::online::PACKED_MAC),
         other => format!("it could not be read ({other})"),
     }
 }
@@ -138,6 +200,7 @@ fn one(
     path: Option<Vec<u8>>,
     out: &mut Content,
 ) -> Result<Vec<u8>, String> {
+    note_facts(&mut out.facts, name, stat);
     if look.dev.is_some_and(|d| d != stat.dev) {
         return Err("part of it is on another file system".into());
     }
@@ -168,9 +231,12 @@ fn one(
             }
             if look.not_in_use {
                 match disk::open_for_writing(&fd) {
-                    Some(false) => {}
-                    Some(true) => return Err("it is open for writing in another program".into()),
-                    None => {
+                    Writer::Nobody => {}
+                    Writer::Somebody => {
+                        return Err("it is open for writing in another program".into());
+                    }
+                    Writer::NotOwner => return Err(NOT_OWNER.into()),
+                    Writer::Unknown => {
                         return Err("cannot tell whether another program is writing to it".into());
                     }
                 }
@@ -192,8 +258,7 @@ fn one(
                 return Err("it was replaced while it was read".into());
             }
             out.folders.insert((stat.dev, stat.ino));
-            let mut hasher = blake3::Hasher::new();
-            hasher.update(b"folder");
+            let mut digest = FolderDigest::new();
             for child in dir.names().map_err(why)? {
                 let st = dir.stat(&child).map_err(why)?;
                 let child_path = path.as_ref().map(|p| {
@@ -203,15 +268,9 @@ fn one(
                     c
                 });
                 let h = one(&dir, &child, &st, look, child_path, out)?;
-                hasher.update(&(child.len() as u64).to_le_bytes());
-                hasher.update(&child);
-                hasher.update(st.kind.word().as_bytes());
-                if st.kind == Kind::File {
-                    hasher.update(&st.size.to_le_bytes());
-                }
-                hasher.update(&h);
+                digest.add(&child, st.kind, st.size, &h);
             }
-            Ok(hasher.finalize().as_bytes().to_vec())
+            Ok(digest.end())
         }
     }
 }

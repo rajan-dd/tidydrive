@@ -617,11 +617,46 @@ fn a_share_that_stops_answering_never_holds_anything() {
         .collect();
     assert!(left.is_empty(), "{left:?}");
     // History says it, by the share's display name only.
-    let history = s.server.get("/api/history", &s.owner).json().to_string();
-    assert!(
-        history.contains(&format!("{NAME} stopped answering.")),
-        "{history}"
-    );
+    // Not a job's line: a page or the worker writes it, whichever took the news first, and the
+    // worker can be about to.
+    let says = format!("{NAME} stopped answering.");
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let history = s.server.get("/api/history", &s.owner).json().to_string();
+        if history.contains(&says) {
+            break;
+        }
+        assert!(Instant::now() < end, "{history}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// T11: the line of a share that stopped answering is kept while the index cannot be opened, and
+/// written at a later look.
+#[test]
+fn the_line_of_a_share_that_stopped_waits_for_the_index() {
+    let stall = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+    std::fs::remove_file(&stall).unwrap();
+    let s = Set::new(&[
+        ("TIDYDRIVE_SHARE_LIMIT_MS", "1500".into()),
+        ("TIDYDRIVE_SHARE_STALL", stall.display().to_string()),
+        ("TIDYDRIVE_FAILSTEP", "share_lines_open:1".into()),
+    ]);
+    std::fs::write(&stall, "list").unwrap();
+    assert_eq!(s.list(&s.owner, "Photos").code, 409);
+    std::fs::remove_file(&stall).unwrap();
+    let says = format!("{NAME} stopped answering.");
+    // It is tried again after 10 seconds.
+    let end = Instant::now() + Duration::from_secs(25);
+    loop {
+        let history = s.server.get("/api/history", &s.owner).json().to_string();
+        if history.contains(&says) {
+            assert_eq!(history.matches(&says).count(), 1, "{history}");
+            break;
+        }
+        assert!(Instant::now() < end, "no line: {history}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// MUST g: a share copy stuck on a computer that stopped answering holds the one worker no
@@ -699,7 +734,7 @@ fn a_walk_on_a_share_ends_at_its_caps_in_words() {
     assert_eq!(job["state"], "stopped", "{job}");
     let message = job["message"].as_str().unwrap();
     assert!(
-        message.contains("1 folder was passed by or not looked at"),
+        message.contains("1 folder was passed by: too deep"),
         "{message}"
     );
     assert!(message.contains("tick a smaller folder"), "{message}");
@@ -1114,7 +1149,8 @@ fn a_share_copy_cut_by_a_restart_ends_stopped_and_reads_nothing() {
     let meta = std::fs::metadata(&part).unwrap();
     use std::os::unix::fs::MetadataExt;
     conn.execute(
-        "UPDATE drive_copies SET target=?1, part_name=?2, part_dev=?3, part_ino=?4, part_dir=?1 WHERE id=77",
+        "UPDATE drive_copies SET target=?1, part_name=?2, part_dev=?3, part_ino=?4, part_dir=?1,
+                gaps='{\"count\":4,\"names\":[\"a.doc\",\"b.doc\",\"c.doc\"]}' WHERE id=77",
         rusqlite::params![
             b"Drives/x".to_vec(),
             b".tidydrive-part-drive-77-1".to_vec(),
@@ -1155,6 +1191,13 @@ fn a_share_copy_cut_by_a_restart_ends_stopped_and_reads_nothing() {
             .unwrap();
         if state == "stopped" {
             assert!(message.starts_with("TidyDrive restarted."), "{message}");
+            // What it had found to be perhaps not whole is still said (part 6, review 2, S2).
+            assert!(
+                message.contains(
+                    "4 files have long parts that are nothing but zeros: a.doc, b.doc, c.doc and 1 more."
+                ),
+                "{message}"
+            );
             break;
         }
         assert!(Instant::now() < end, "{state}");
@@ -1171,22 +1214,19 @@ fn a_share_copy_cut_by_a_restart_ends_stopped_and_reads_nothing() {
         b"whole"
     );
     // And History ends the copy's line (code round 1, SHOULD 5).
-    // The start writes the line just after the state read above.
-    loop {
-        let lines: String = conn
-            .prepare("SELECT text FROM history")
-            .unwrap()
-            .query_map([], |r| r.get::<_, String>(0))
-            .unwrap()
-            .map(|t| t.unwrap())
-            .collect::<Vec<_>>()
-            .join("\n");
-        if lines.contains("Copy to Archive stopped: TidyDrive restarted.") {
-            break;
-        }
-        assert!(Instant::now() < end, "{lines}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    // The start writes the line first, and the state read above only then: it is there at once.
+    let lines: String = conn
+        .prepare("SELECT text FROM history")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|t| t.unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        lines.contains("Copy to Archive stopped: TidyDrive restarted."),
+        "{lines}"
+    );
     // The line names its share, as the program-stop line does (code round 2, NIT R2-1).
     let detail: String = conn
         .query_row(
@@ -1259,6 +1299,23 @@ fn tidydrive_stops_at_once_while_a_share_copy_waits_on_a_stopped_computer() {
     );
     assert!(took < Duration::from_secs(20), "{took:?}");
     assert_eq!(state(), "stopped");
+    // It never goes on, so its lists are written at the stop (part 6, review 3, N3): in its
+    // folder, or in the data folder if none was made.
+    let target: Vec<u8> = conn
+        .query_row("SELECT target FROM drive_copies WHERE id=?1", [id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let kept = tidydrive::drive_copy::list_path(&s.config, id).join("copied.csv");
+    let there = s
+        .place
+        .root()
+        .join(String::from_utf8(target).unwrap())
+        .join("copied.csv");
+    assert!(
+        kept.exists() || there.exists(),
+        "no lists: {kept:?} {there:?}"
+    );
 }
 
 /// Code round 1, SHOULD 4 a: no fingerprint of a share is ever reused: a second copy of the
@@ -1347,6 +1404,9 @@ fn a_copy_at_a_walk_cap_names_the_first_folders_not_looked_at_in_its_words() {
         message.contains("6 folders were not looked at: Keep/1, Keep/2, Keep/3 and 3 more."),
         "{message}"
     );
+    // Counted once (T9 code R3-N1): none of them was passed by.
+    assert!(!message.contains("passed by"), "{message}");
+    assert!(message.contains("tick a smaller folder"), "{message}");
     let lists = not_copied(&s, &job);
     for folder in ["Keep/4/", "Photos/", "Trip 2019/"] {
         assert!(
@@ -1354,6 +1414,34 @@ fn a_copy_at_a_walk_cap_names_the_first_folders_not_looked_at_in_its_words() {
             "{lists}"
         );
     }
+}
+
+/// T11: advice to copy again names what was copied from, here a share.
+#[test]
+fn a_share_copy_that_is_not_whole_says_to_copy_the_share_again() {
+    let s = Set::with(&[], |share| {
+        put_on(share, "Code/.git/config", b"made-up config");
+        put_on(share, "Code/.git/HEAD", b"made-up head");
+    });
+    // As a first copy left it before it was cut.
+    s.place.put("Photos/Code/.git/config", b"made-up config");
+    s.server.scan_when_free(&s.owner);
+    let top = s.server.get("/api/panel/0", &s.owner).json();
+    let mut rows = top["rows"].as_array().unwrap().iter();
+    let photos = rows.find(|r| r["name"] == "Photos").unwrap()["id"].clone();
+    let ask = json!({"part": s.id(), "into": {"dir": photos}}).to_string();
+    let plan = s.server.post("/api/drives/plan", &s.owner, &ask);
+    assert_eq!(plan.code, 200, "{}", text(&plan));
+    let id = plan.json()["id"].as_i64().unwrap();
+    let ask = json!({"id": id}).to_string();
+    let r = s.server.post("/api/drives/copy", &s.owner, &ask);
+    assert_eq!(r.code, 200, "{}", text(&r));
+    let job = wait_copy(&s.server, &s.owner, id);
+    let message = job["message"].as_str().unwrap();
+    assert!(
+        message.contains("copy this share to the Archive again into a new folder"),
+        "{job}"
+    );
 }
 
 /// Planning's ruling on round 1 question 1 (b): the Plan of a ticked folder whose count meets
@@ -1465,7 +1553,8 @@ fn a_copy_that_passed_a_folder_by_for_depth_makes_no_second_names() {
         .unwrap()
     };
     let copy_with_names = |pick: Option<Value>| -> Value {
-        let mut ask = json!({"part": s.id(), "names": true});
+        // Not asked for: a copy from a share comes with them too (backlog 17 item 2).
+        let mut ask = json!({"part": s.id()});
         if let Some(p) = pick {
             ask["pick"] = p;
         }
@@ -2042,4 +2131,114 @@ fn an_end_line_that_could_not_be_written_is_written_at_the_next_start() {
         let lines = end_lines(&config, 79);
         assert_eq!(lines.len(), 1, "{lines:?}");
     }
+}
+
+/// The worker writes it too, without a restart, with the time the copy ended. One that was
+/// written, and only not saved on the disk, is found there and not written again.
+#[test]
+fn an_end_line_that_could_not_be_written_comes_with_the_workers_look() {
+    for (id, step) in [(79, "copy_end_line:1"), (80, "copy_end_line_sync:1")] {
+        let s = Set::new(&[]);
+        cut_copy(&s, id, "running");
+        let shares = s.share.parent().unwrap().to_path_buf();
+        let Set {
+            server,
+            place,
+            config,
+            ..
+        } = s;
+        drop(server);
+        let path = place.dir.path().join("data.toml");
+        let env = [
+            ("TIDYDRIVE_SHARES_ROOT", shares.display().to_string()),
+            ("TIDYDRIVE_FAILSTEP", step.to_string()),
+        ];
+        let _server = launch(&path, config.bind[0].port(), &env);
+        let conn = tidydrive::db::open(&config.db_path()).unwrap();
+        let end = Instant::now() + Duration::from_secs(30);
+        let owed = || tidydrive::db::setting(&conn, "history_owed").unwrap();
+        while owed().as_deref() != Some("[]") {
+            assert!(Instant::now() < end, "{step}: {:?}", owed());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let lines = end_lines(&config, id);
+        assert_eq!(lines.len(), 1, "{step}: {lines:?}");
+        let sql = "SELECT (SELECT max(at) FROM history WHERE kind='drive')-finished FROM drive_copies WHERE id=?1";
+        let late: i64 = conn.query_row(sql, [id], |r| r.get(0)).unwrap();
+        assert!(late.abs() <= 1, "{step}: {late} seconds after the end");
+    }
+}
+
+/// The lines of History that say the share stopped, once `s` has it; at most 25 s from now.
+fn stopped_lines(s: &Set) -> Vec<Value> {
+    let says = format!("{NAME} stopped answering.");
+    let end = Instant::now() + Duration::from_secs(25);
+    loop {
+        let log =
+            std::fs::read_to_string(s.config.data_dir.join("history.log")).unwrap_or_default();
+        let all: Vec<Value> = log
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .filter(|l: &Value| l["text"].as_str().unwrap().starts_with(&says))
+            .collect();
+        if !all.is_empty() {
+            return all;
+        }
+        assert!(Instant::now() < end, "no line: {log}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A share whose folder list never comes: it stopped answering. `then` right after.
+fn stopped_share(fail: &str, then: impl FnOnce(&Set)) -> Set {
+    let stall = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+    std::fs::remove_file(&stall).unwrap();
+    let s = Set::new(&[
+        ("TIDYDRIVE_SHARE_LIMIT_MS", "1500".into()),
+        ("TIDYDRIVE_SHARE_STALL", stall.display().to_string()),
+        ("TIDYDRIVE_FAILSTEP", fail.into()),
+    ]);
+    then(&s);
+    std::fs::write(&stall, "list").unwrap();
+    assert_eq!(s.list(&s.owner, "Photos").code, 409);
+    std::fs::remove_file(&stall).unwrap();
+    s
+}
+
+/// The page or the worker takes the news of a share that stopped, and History takes no line: it
+/// is kept whoever took it, comes later, and says when the share stopped.
+#[test]
+fn the_line_of_a_share_that_stopped_is_kept_while_history_takes_none() {
+    let log = |s: &Set| s.config.data_dir.join("history.log");
+    let s = stopped_share("none:1", |s| {
+        // Nothing can be written: a folder stands at its name. No line was written so far.
+        std::fs::create_dir(log(s)).unwrap();
+    });
+    let now = || {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        t.unwrap().as_secs() as i64
+    };
+    let at = now();
+    // Pages take the news too.
+    for _ in 0..10 {
+        s.server.get("/api/places", &s.owner);
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    std::fs::remove_dir(log(&s)).unwrap();
+    let lines = stopped_lines(&s);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let said = lines[0]["at"].as_i64().unwrap();
+    assert!((at - 3..=at + 1).contains(&said), "{at}: {lines:?}");
+}
+
+/// A line that was written and could not be saved on the disk is found there at the next try, and
+/// not written once more.
+#[test]
+fn the_line_of_a_share_that_stopped_is_written_once() {
+    let s = stopped_share("share_lines_sync:1", |_| {});
+    stopped_lines(&s);
+    // Past the next try.
+    std::thread::sleep(Duration::from_secs(12));
+    let lines = stopped_lines(&s);
+    assert_eq!(lines.len(), 1, "{lines:?}");
 }

@@ -23,7 +23,7 @@ test("held items make the sign too, and are said", () => {
   assert.equal(w.count, 1);
   assert.equal(w.words, `${line({}).text} · 1 item held to look at`);
   const both = warnChip(line({ text: LOST, keepers_missing: 2, held: 3 }));
-  assert.equal(both?.count, 2, "the lost copies are counted first");
+  assert.equal(both?.count, 5, "the sign counts both: neither number hides the other");
   assert.equal(both?.words, `${LOST} · 3 items held to look at`);
 });
 
@@ -100,9 +100,9 @@ test("a file chosen brings the panel back, as two folders for a merge do (review
   assert.equal(paneShown(false, paneWhy(false, true) !== ""), true);
 });
 
-test("the switch shows the panel's state: pressed while it is shown, and says why (review round 1, S4)", () => {
-  assert.deepEqual(paneButton(false, "file"), { label: "Panel on the right", pressed: true, tip: "Panel on the right: off, shown now for the file you pressed. It hides again when you close the file. Press to keep it on." });
-  assert.deepEqual(paneButton(false, "merge"), { label: "Panel on the right", pressed: true, tip: "Panel on the right: off, shown now for the two folders to merge. It hides again when they are no longer chosen. Press to keep it on." });
+test("the switch is pressed only while the setting is on; shown for a while, its tooltip says why", () => {
+  assert.deepEqual(paneButton(false, "file"), { label: "Panel on the right (shown for the file)", pressed: false, tip: "Panel on the right: off, shown now for the file you pressed. It hides again when you close the file. Press to keep it on." });
+  assert.deepEqual(paneButton(false, "merge"), { label: "Panel on the right (shown for the merge)", pressed: false, tip: "Panel on the right: off, shown now for the two folders to merge. It hides again when they are no longer chosen. Press to keep it on." });
   assert.deepEqual(paneButton(true, "file"), paneButton(true), "switched on: as always");
 });
 

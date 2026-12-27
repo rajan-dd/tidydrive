@@ -315,10 +315,18 @@ async fn view_answer(
             "kind": ready.shown.map(|s| s.0.word()), "type": ready.shown.map(|s| s.1),
             "name": String::from_utf8_lossy(&ready.name), "size": size,
             "modified": ready.file.facts.mtime_ns.div_euclid(1_000_000_000),
+            "note": ready.file.preview_note(),
         }))
         .into_response();
         let_go(on_share, ready);
         return Ok(answer);
+    }
+    if download && ready.file.refused_before() {
+        let_go(on_share, ready);
+        return Err(problem(
+            StatusCode::CONFLICT,
+            crate::online::PART_SHARE_WORDS,
+        ));
     }
     if !download && ready.shown.is_none() {
         let_go(on_share, ready);
@@ -328,7 +336,10 @@ async fn view_answer(
         ));
     }
     let text = !download && matches!(ready.shown, Some((Shown::Text, _)));
-    let range = if text {
+    // A download from a share always goes whole: only then can it be told that a part of the file
+    // is missing (`view::pump`), and a browser cannot put the rest behind a failed one.
+    let whole = text || (download && on_share);
+    let range = if whole {
         Range::Whole
     } else {
         view::parse_range(
@@ -382,7 +393,7 @@ async fn view_answer(
         header::CONTENT_DISPOSITION,
         view::disposition(!download, &ready.name),
     );
-    if !text {
+    if !whole {
         set(header::ACCEPT_RANGES, "bytes".into());
     }
     if status == StatusCode::PARTIAL_CONTENT {

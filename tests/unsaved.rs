@@ -567,6 +567,14 @@ fn walk_files(dir: &std::path::Path) -> Vec<PathBuf> {
     out
 }
 
+/// The Safe Bin rounds came every hour until `at`, as those of the running program do: these
+/// tests jump over days, and a jump alone lets nothing go for a week (BIN-6).
+fn rounds_came(config: &tidydrive::config::Config, at: u64) {
+    if let Ok(conn) = tidydrive::db::open(&config.db_path()) {
+        tidydrive::db::set_setting(&conn, "purge_round_at", &at.to_string()).unwrap();
+    }
+}
+
 /// Review of the last mends, M1: the program on the command line put a file back, and neither its
 /// folder nor its doubt could be saved. Only that program knew, and it has ended. Whoever removes
 /// something for good, or takes away an extra copy, puts that right first.
@@ -585,6 +593,7 @@ fn a_put_back_left_open_by_another_program_is_settled_before_anything_goes() {
                     .unwrap()
                     .as_secs();
                 std::fs::write(&clock, (now + days * 86_400 + 60).to_string()).unwrap();
+                rounds_came(&w.config, now + days * 86_400);
                 let o = std::process::Command::new(env!("CARGO_BIN_EXE_tidydrive"))
                     .args(args)
                     .arg("--config")
@@ -687,6 +696,7 @@ impl World {
             .unwrap()
             .as_secs();
         std::fs::write(&clock, (now + days * 86_400 + 60).to_string()).unwrap();
+        rounds_came(&self.config, now + days * 86_400);
         let o = std::process::Command::new(env!("CARGO_BIN_EXE_tidydrive"))
             .args(args)
             .arg("--config")
@@ -735,7 +745,9 @@ fn a_doubt_ends_only_when_the_machine_started_again() {
     let set = |w: &World, sql: &str| w.conn().execute(sql, []).unwrap();
     let up = |w: &World| -> Option<i64> {
         let conn = w.conn();
-        let mut q = conn.prepare("SELECT up FROM unsaved").unwrap();
+        let mut q = conn
+            .prepare("SELECT up FROM unsaved WHERE path=CAST('Keep/a.jpg' AS BLOB)")
+            .unwrap();
         let all: Vec<i64> = q
             .query_map([], |r| r.get(0))
             .unwrap()
@@ -1029,7 +1041,7 @@ impl World {
         };
         let st = dir.stat(name.as_bytes()).unwrap();
         let archive = tidydrive::places::Place::Archive;
-        tidydrive::safe::unsaved::note(&conn, &archive, &dir, path.as_bytes(), &st).unwrap();
+        tidydrive::safe::unsaved::note_unsure(&conn, &archive, &dir, path.as_bytes(), &st).unwrap();
     }
 }
 
@@ -1135,10 +1147,14 @@ fn delete_now_that_cannot_ask_the_index_is_refused() {
 }
 
 /// S-4 there: what a merge left goes only while the folder with the twins of its empty files is
-/// not in doubt.
+/// not in doubt, and the empty twins themselves are not.
 #[test]
 fn what_a_merge_left_stays_while_the_folder_of_its_twins_is_in_doubt() {
-    for doubt in [true, false] {
+    for (noted, goes, held) in [
+        ("Photos/Sub", 1, 2),
+        ("Photos/Sub/empty.txt", 2, 1),
+        ("", 3, 0),
+    ] {
         let w = world("x:1");
         w.place.put("Old/Sub/empty.txt", b"");
         w.place.put("Photos/Sub/empty.txt", b"");
@@ -1146,15 +1162,135 @@ fn what_a_merge_left_stays_while_the_folder_of_its_twins_is_in_doubt() {
         let job = w.merge();
         assert_eq!(job["state"], "done", "{job}");
         assert!(!w.at("Old").exists());
-        if doubt {
-            w.note("Photos/Sub");
+        if !noted.is_empty() {
+            w.note(noted);
         }
         w.console(&["safebin", "purge-due"], 29, &[]);
         let t = w.console(&["safebin", "purge-due"], 31, &[]);
-        // `Old/a.jpg` goes in any case; the emptied folders and what is below them wait.
-        assert_eq!(t.contains("removed 1 "), doubt, "{t}");
-        assert_eq!(t.contains("held 0"), !doubt, "{t}");
+        // `Old/a.jpg` goes in any case, and `Old/Sub/b.jpg` when its folder is not in doubt; the
+        // emptied folders wait.
+        let counts = t.contains(&format!("removed {goes} ")) && t.contains(&format!("held {held}"));
+        assert!(counts, "{noted}: {t}");
     }
+}
+
+/// NIT 1 there: a merge left folders with nothing in them, not even an empty file, so nothing
+/// hangs on the folder that stayed. It can be a file by now: they go all the same, also while
+/// another folder is in doubt, and do not wait for ever.
+#[test]
+fn empty_folders_a_merge_left_go_when_a_file_stands_where_the_other_folder_was() {
+    for noted in ["", "Keep"] {
+        let w = world("x:1");
+        let job = w.merge();
+        assert_eq!(job["state"], "done", "{job}");
+        assert!(!w.at("Old").exists());
+        if !noted.is_empty() {
+            w.note(noted);
+        }
+        std::fs::rename(w.at("Photos"), w.at("Elsewhere")).unwrap();
+        w.place.put("Photos", b"a file now");
+        w.console(&["safebin", "purge-due"], 29, &[]);
+        let t = w.console(&["safebin", "purge-due"], 31, &[]);
+        assert!(t.contains("removed 1 "), "{noted}: {t}");
+    }
+}
+
+impl World {
+    fn manifest(&self, batch: &str) -> PathBuf {
+        self.at(".tidydrive-safebin")
+            .join(batch)
+            .join("manifest.jsonl")
+    }
+}
+
+/// S-1 c there: another program put a thing back, it may not be saved, and that could not be
+/// written down. Then the manifest of its batch cannot be read, so nobody finishes that put
+/// back. What is in the index says that the thing was in the Safe Bin: it is no kept copy.
+#[test]
+fn a_thing_put_back_is_no_kept_copy_while_the_manifest_of_its_batch_cannot_be_read() {
+    for damaged in [false, true] {
+        let w = world("x:1");
+        w.place.put("Keep/twin.jpg", &noise(2, 3000));
+        w.server.scan_when_free(&w.owner);
+        w.binned("Keep/twin.jpg");
+        let first = w.binned("Old/a.jpg");
+        w.console(&["safebin", "purge-due"], 29, &[]);
+        let steps = [(
+            "TIDYDRIVE_FAILSTEP",
+            "put_back_rename_sync:1,unsaved_note:1",
+        )];
+        let t = w.console(&["safebin", "put-back", &first], 0, &steps);
+        assert!(t.contains("may not be saved"), "{t}");
+        let (manifest, away) = (w.manifest(&first), w.at("manifest away"));
+        std::fs::rename(&manifest, &away).unwrap();
+        match damaged {
+            true => std::fs::write(&manifest, b"no manifest\n").unwrap(),
+            false => std::fs::create_dir(&manifest).unwrap(),
+        }
+        for _ in 0..2 {
+            let t = w.console(&["safebin", "purge-due"], 31, &[]);
+            assert!(t.contains("removed 0 "), "damaged {damaged}: {t}");
+        }
+        let noted: i64 = w
+            .conn()
+            .query_row("SELECT count(*) FROM unsaved", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(noted, 1, "damaged {damaged}: it is noted once");
+    }
+}
+
+/// S-1 d there: in one batch too, what was being put back is settled before a removal that was
+/// cut is finished, whatever their numbers.
+#[test]
+fn a_put_back_is_settled_before_a_cut_removal_of_the_same_batch() {
+    let mut w = world("x:1");
+    w.place.put("Keep/twin.jpg", &noise(2, 3000));
+    w.place.put("Keep/third.jpg", &noise(2, 3000));
+    w.server.scan_when_free(&w.owner);
+    let things = json!([rel("Old/a.jpg"), rel("Keep/twin.jpg")]);
+    let ask = json!({"ask": {"kind": "things", "things": things}, "days": 30});
+    let plan = w
+        .server
+        .post("/api/cleanup/plan", &w.owner, &ask.to_string());
+    let r = w.run_plan(&plan);
+    assert_eq!(r.code, 200, "{}", said(&r));
+    let batch = r.json()["batch"].as_str().unwrap().to_string();
+    w.stop();
+    // The kept copy of the first of the two is the second one.
+    let text = std::fs::read_to_string(w.manifest(&batch)).unwrap();
+    let mut items: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let paths: Vec<String> = (items.iter().filter(|l| l["t"] == "item"))
+        .map(|l| l["path"].as_str().unwrap().to_string())
+        .collect();
+    for l in items.iter_mut().filter(|l| l["t"] == "item" && l["n"] == 0) {
+        l["keeper"] = json!(paths[1]);
+        l["only_copy"] = json!(false);
+    }
+    let text: String = items.iter().map(|l| format!("{l}\n")).collect();
+    std::fs::write(w.manifest(&batch), text).unwrap();
+    let steps = [(
+        "TIDYDRIVE_FAILSTEP",
+        "put_back_rename_sync:1,unsaved_note:1",
+    )];
+    let t = w.console(&["safebin", "put-back", &batch, "1"], 0, &steps);
+    assert!(t.contains("may not be saved"), "{t}");
+    // The removal of the first one was announced, and cut before the file went.
+    let cut = json!({"t": "purging", "n": 0, "at": 1}).to_string() + "\n";
+    let mut manifest = std::fs::read_to_string(w.manifest(&batch)).unwrap();
+    manifest.push_str(&cut);
+    std::fs::write(w.manifest(&batch), manifest).unwrap();
+    let again = [("TIDYDRIVE_FAILSTEP", "put_back_again_sync:1+")];
+    let t = w.console(&["safebin", "purge-due"], 0, &again);
+    assert!(
+        w.at(".tidydrive-safebin")
+            .join(&batch)
+            .join("items/0")
+            .exists(),
+        "{t}"
+    );
 }
 
 /// S-1 there: a put back that another program left open is found although a folder above it was
@@ -1245,4 +1381,108 @@ fn a_put_back_is_not_held_up_by_another_batch() {
     let r = w.server.post("/api/safebin/put-back", &w.owner, &ask);
     mode(0o700);
     assert!(w.at("Keep/twin.jpg").exists(), "{}", said(&r));
+}
+
+impl World {
+    fn wait_dead(&mut self) {
+        let end = Instant::now() + Duration::from_secs(60);
+        while self.server.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < end, "the failpoint was not reached");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn noted(&self) -> Vec<String> {
+        let conn = self.conn();
+        let mut s = conn
+            .prepare("SELECT CAST(path AS TEXT) FROM unsaved ORDER BY path")
+            .unwrap();
+        let all = s.query_map([], |r| r.get(0)).unwrap();
+        all.collect::<Result<_, _>>().unwrap()
+    }
+}
+
+/// The program stopped dead right after a rename, and nobody saw a save fail: only the thing
+/// itself is in doubt, not the other files that came into its folder since the machine started.
+#[test]
+fn a_doubt_without_a_failed_save_is_about_the_thing_only() {
+    // A put back whose content is another now, and one whose manifest cannot be read.
+    for way in ["other content", "no manifest"] {
+        let mut w = world_env(&[("TIDYDRIVE_FAILPOINT", "after_put_back_rename:1".into())]);
+        w.place.put("Old/theirs.jpg", &noise(20, 3000));
+        w.server.scan_when_free(&w.owner);
+        let batch = w.binned("Old/a.jpg");
+        let body = json!({"batch": batch}).to_string();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            w.server.post("/api/safebin/put-back", &w.owner, &body)
+        }));
+        w.wait_dead();
+        assert!(w.at("Old/a.jpg").exists());
+        if way == "other content" {
+            std::fs::write(w.at("Old/a.jpg"), noise(21, 2000)).unwrap();
+            w.start_again(&[]);
+        } else {
+            std::fs::write(w.manifest(&batch), b"no manifest\n").unwrap();
+            w.console(&["safebin", "purge-due"], 31, &[]);
+        }
+        assert_eq!(w.noted(), ["Old/a.jpg"], "{way}");
+    }
+    // A copy, and a folder of a copy, whose rename back is refused at the next start.
+    for (point, from, to) in [
+        ("files_copy_name_done:1", "Old/a.jpg", "Keep/a.jpg"),
+        ("copy_folder_done:1", "Old/Sub", "Keep/Sub"),
+    ] {
+        let mut w = world_env(&[("TIDYDRIVE_FAILPOINT", point.into())]);
+        w.place.put("Keep/theirs.jpg", &noise(20, 3000));
+        w.server.scan_when_free(&w.owner);
+        let job = w.act(json!({"action": "copy", "things": [rel(from)], "to": rel("Keep")}));
+        w.wait_dead();
+        w.start_again(&[("TIDYDRIVE_FAILSTEP", "files_unname_not:1".into())]);
+        w.ended(&job["id"]);
+        assert_eq!(w.noted(), [to], "{point}");
+    }
+}
+
+/// A thing of a batch that cannot be read is in doubt until the machine started again, as any
+/// other: it is not noted anew at each start of the program, which would never end.
+#[test]
+fn the_doubt_of_a_batch_that_cannot_be_read_ends_with_the_machine() {
+    let mut w = world("none:1");
+    w.place.put("Keep/twin.jpg", &noise(2, 3000));
+    w.server.scan_when_free(&w.owner);
+    let batch = w.binned("Old/a.jpg");
+    let steps = [(
+        "TIDYDRIVE_FAILSTEP",
+        "put_back_rename_sync:1,unsaved_note:1",
+    )];
+    w.console(&["safebin", "put-back", &batch], 0, &steps);
+    let whole = std::fs::read(w.manifest(&batch)).unwrap();
+    std::fs::write(w.manifest(&batch), b"no manifest\n").unwrap();
+    w.stop();
+    let recover = |w: &World| {
+        w.console(&["safebin", "recover"], 0, &[]);
+        let conn = w.conn();
+        let mut paths = conn
+            .prepare("SELECT CAST(path AS TEXT) FROM unsaved ORDER BY 1")
+            .unwrap();
+        let all = paths.query_map([], |r| r.get(0)).unwrap();
+        all.collect::<Result<Vec<String>, _>>().unwrap()
+    };
+    assert_eq!(recover(&w), ["Old/a.jpg"]);
+    assert_eq!(recover(&w), ["Old/a.jpg"], "the same start of the machine");
+    // The machine started again: what was noted then ran for longer.
+    let older = |w: &World| {
+        let sql = "UPDATE unsaved SET up=99999999999";
+        w.conn().execute(sql, []).unwrap();
+    };
+    for _ in 0..2 {
+        older(&w);
+        assert_eq!(recover(&w), [""; 0], "still in doubt");
+    }
+    // It can be read again, and then not: that is another doubt.
+    let noted = |w: &World| tidydrive::db::setting(&w.conn(), "unread_batches_noted").unwrap();
+    assert_eq!(noted(&w), Some(format!("[\"{batch}\"]")));
+    std::fs::write(w.manifest(&batch), whole).unwrap();
+    recover(&w);
+    assert_eq!(noted(&w).as_deref(), Some("[]"));
 }

@@ -22,12 +22,15 @@ use super::Action;
 use super::guard::LEAVES_HIDDEN;
 use super::instant::quoted;
 use super::kinds::{UNDONE, offers_undo};
+use super::new_number::{mount_word, numbers_change, same_mount, same_numbers};
 use super::plan::{Ran, RefWire, Request};
 use super::refs::{self, said};
 use crate::access::Seen;
+use crate::drives::bin::Times;
+use crate::drives::change;
 use crate::paths::last_name as last;
 use crate::places::{self, Ctx, Need, Place, Ref};
-use crate::safe::disk::Kind;
+use crate::safe::disk::{Kind, Stat};
 use crate::safe::history::{self, Line};
 use crate::safe::manifest;
 use crate::safe::plan::PlanBody;
@@ -50,9 +53,20 @@ pub struct UndoState {
 /// places (hex of the paths the action had left them at) of the things that went back.
 pub type Undone = HashMap<i64, Option<HashSet<String>>>;
 
+/// The mount each drive is on now, asked once for a page of History lines.
+type Mounts = std::cell::RefCell<HashMap<String, Result<Option<String>, String>>>;
+
+/// How the things of a line on a drive are known again (`same_on_drive`).
+pub(super) struct OnDrive {
+    pub(super) times: Times,
+    /// The mount it is on now (`mount_word`): asked only where the numbers hold no longer than it.
+    mount: Option<String>,
+}
+
 pub const UNDONE_ALREADY: &str = "This was undone already.";
 
 /// One thing of the line, as the action left it.
+#[derive(Clone)]
 pub(super) struct Item {
     pub(super) from: Option<Vec<u8>>,
     pub(super) to: Vec<u8>,
@@ -61,6 +75,8 @@ pub(super) struct Item {
     pub(super) ino: i64,
     pub(super) size: Option<i64>,
     pub(super) mtime: Option<i64>,
+    /// `Done::mount`.
+    mount: Option<String>,
 }
 
 pub(super) fn refused(text: impl Into<String>) -> anyhow::Error {
@@ -93,6 +109,7 @@ fn items(line: &Line) -> Result<Vec<Item>> {
                 ino: v.get("ino").and_then(Value::as_i64).ok_or_else(bad)?,
                 size: v.get("size").and_then(Value::as_i64),
                 mtime: v.get("mtime").and_then(Value::as_i64),
+                mount: (v.get("mount").and_then(Value::as_str)).map(str::to_string),
             })
         })
         .collect()
@@ -174,6 +191,9 @@ pub fn undone(conn: &Connection, seq: i64) -> Result<bool> {
     Ok(matches!(undone_map(conn)?.get(&seq), Some(None)))
 }
 
+/// Said for a line that is not there, and for another person's.
+const NO_LINE: &str = "There is no such line in History.";
+
 impl Engine {
     /// Whether this person may undo this line now, and why not, without changing anything.
     pub fn undo_state(
@@ -202,14 +222,15 @@ impl Engine {
         lines: &[Line],
         done: &Undone,
     ) -> Vec<Option<UndoState>> {
-        let owner = std::cell::OnceCell::new();
+        let view = std::cell::OnceCell::new();
+        let mounts = Mounts::default();
         lines
             .iter()
             .map(|line| {
                 if !offers_undo(line) {
                     return None;
                 }
-                Some(self.one_undo_state(conn, who, line, done, &owner))
+                Some(self.one_undo_state(conn, who, line, done, &view, &mounts))
             })
             .collect()
     }
@@ -220,13 +241,14 @@ impl Engine {
         who: &Who,
         line: &Line,
         done: &Undone,
-        owner: &std::cell::OnceCell<Option<(Seen, i64)>>,
+        view: &std::cell::OnceCell<Option<(Seen, i64)>>,
+        mounts: &Mounts,
     ) -> UndoState {
         let out = (|| -> Result<()> {
-            let (action, list) = self.undo_items(who, line, done)?;
+            let (action, list) = self.undo_items(conn, who, line, done)?;
             self.line_drives(line)?;
-            let Some((seen, root_id)) = owner.get_or_init(|| self.owner_seen(conn).ok()) else {
-                return Err(anyhow::anyhow!("the owner's view cannot be read"));
+            let Some((seen, root_id)) = view.get_or_init(|| self.seen_for(conn, who).ok()) else {
+                return Err(anyhow::anyhow!("the person's view cannot be read"));
             };
             let cx = Ctx {
                 conn,
@@ -244,13 +266,13 @@ impl Engine {
                 // cheap answer, each thing still as the move left it, as Copy has (code review
                 // of group 2, SHOULD 4; planning AY 4). The press makes the whole reverse Plan.
                 Action::Move | Action::RenameMany if list.len() > FULL_LIST_STATE => {
-                    self.moved_list_state(&cx, &place_of(line), &list)?;
+                    self.moved_list_state(&cx, line, &list)?;
                 }
                 Action::Rename | Action::RenameMany | Action::Move => {
                     // Test builds only: hold the full Plan of a list's Undo state, so a test can
                     // tell whether a poll makes it (planning AY 4).
                     crate::safe::failpoint::slow("undo_list_plan");
-                    self.reverse_plan(conn, &cx, &place_of(line), line.seq, action, &list, false)?;
+                    self.reverse_plan(conn, &cx, line, action, &list, mounts, false)?;
                 }
                 // A list asks often: the cheap answer (planning AE MUST 4); the press asks all.
                 // An upload is undone as a copy is (03 section 7, group 3 T5).
@@ -259,7 +281,7 @@ impl Engine {
                 }
                 // A copy or upload onto a drive: never read as Archive paths (T8).
                 Action::Copy | Action::Upload => {
-                    self.drive_copy_made_checks(&cx, &place_of(line), line, &list)?;
+                    self.drive_copy_made_checks(&cx, &place_of(line), line, &list, false)?;
                 }
                 _ if place_of(line) != "archive" => {
                     self.made_still_there(&cx, &place_of(line), &list)?;
@@ -303,7 +325,17 @@ impl Engine {
 
     /// The first checks of an Undo: a file action's line of the Archive, this person's to undo,
     /// and the things of it not undone yet.
-    fn undo_items(&self, who: &Who, line: &Line, done: &Undone) -> Result<(Action, Vec<Item>)> {
+    fn undo_items(
+        &self,
+        conn: &Connection,
+        who: &Who,
+        line: &Line,
+        done: &Undone,
+    ) -> Result<(Action, Vec<Item>)> {
+        // Another person's line answers as one that is not there (T10), before anything of it.
+        if !history::is_theirs(conn, who, line)? {
+            return Err(refused(NO_LINE));
+        }
         if !offers_undo(line) {
             return Err(refused("This line has no Undo."));
         }
@@ -313,13 +345,6 @@ impl Engine {
             .and_then(Value::as_str)
             .and_then(Action::parse)
             .ok_or_else(|| refused("This line has no Undo."))?;
-        if !who.is_owner() {
-            return Err(Refusal::not_allowed(format!(
-                "Only {} can undo this in this version.",
-                self.owner()
-            ))
-            .into());
-        }
         // The Archive's changes, and a drive's (T8, brief 18 l); never a Safe Bin's.
         let place = place_of(line);
         let drive_line = matches!(Place::parse(&place), Some(Place::Drive(_)));
@@ -364,16 +389,16 @@ impl Engine {
     }
 
     /// The cheap Undo state of a big move or Rename many, for a list: each thing still where
-    /// the action left it and the very same thing (device and inode; a file's size and
-    /// modified time), open to change, in the words of the full check (`reverse_plan`).
-    fn moved_list_state(&self, cx: &Ctx, place: &str, list: &[Item]) -> Result<()> {
+    /// the action left it and the very same thing (`same_thing`), open to change, in the words of
+    /// the full check (`reverse_plan`).
+    fn moved_list_state(&self, cx: &Ctx, line: &Line, list: &[Item]) -> Result<()> {
         for item in list {
             // Under a button nobody pressed, the reason is enough: no "Nothing was changed."
             // (UI review of round 2, NIT 9; group 3 T7).
             let gone = || not_as_left(item, false);
-            let tc = self.still_there(cx, place, item, gone)?;
-            if item.kind != Kind::Folder
-                && (Some(tc.stat.size), Some(tc.stat.mtime_ns)) != (item.size, item.mtime)
+            let (tc, on) = self.still_there_on(cx, &place_of(line), item, false, gone)?;
+            let times = on.as_ref().map(|on| on.times);
+            if item.kind != Kind::Folder && !as_written(item, tc.stat.size, tc.stat.mtime_ns, times)
             {
                 return Err(gone());
             }
@@ -382,8 +407,10 @@ impl Engine {
     }
 
     /// The thing an action made or left at `item.to`: still there, the very same thing (its
-    /// kind, device and inode) and open to change; `gone()` when it is not there or not the
-    /// same. The callers compare a file's size and modified time in their own words. One check
+    /// kind, device and inode; in the Archive the inode only, when its number is another one
+    /// since a restart: `new_number`; on a drive see `same_on_drive`) and open to change;
+    /// `gone()` when it is not there or not the same. The callers compare a file's size and
+    /// modified time in their own words, and look at what a folder on a drive holds. One check
     /// for a move's Undo state, a made thing's Undo and a copy's Undo (code review of round 2,
     /// NIT 2; group 3 T7).
     pub(super) fn still_there(
@@ -393,6 +420,19 @@ impl Engine {
         item: &Item,
         gone: impl Fn() -> anyhow::Error,
     ) -> Result<refs::ToChange> {
+        Ok(self.still_there_on(cx, place, item, true, gone)?.0)
+    }
+
+    /// As `still_there`, with how things are known again on a drive. `content`: the caller looks at
+    /// what a folder holds, so a folder on a drive with other numbers is not refused here.
+    pub(super) fn still_there_on(
+        &self,
+        cx: &Ctx,
+        place: &str,
+        item: &Item,
+        content: bool,
+        gone: impl Fn() -> anyhow::Error,
+    ) -> Result<(refs::ToChange, Option<OnDrive>)> {
         let names = item.to.split(|b| *b == b'/').map(<[u8]>::to_vec).collect();
         let place = Place::parse(place).unwrap_or(Place::Archive);
         let r = Ref::Rel {
@@ -417,7 +457,7 @@ impl Engine {
             }));
         }
         // On a drive, the thing is opened under the drive's lock, as every change does.
-        let _drive = match &place {
+        let drive = match &place {
             Place::Drive(key) => Some(crate::drives::change::begin(
                 &self.config,
                 key,
@@ -426,27 +466,98 @@ impl Engine {
             )?),
             _ => None,
         };
+        let on = drive.as_ref().map(|(_, top)| OnDrive {
+            times: top.part.times(),
+            mount: mount_word(&top.top),
+        });
         let tc = refs::open_to_change(self, &open)?;
-        if tc.stat.kind != item.kind || (tc.stat.dev, tc.stat.ino) != (item.dev, item.ino) {
+        let by_content = content && on.is_some() && item.kind == Kind::Folder;
+        if !(by_content && tc.stat.kind == Kind::Folder) {
+            // Only a list asks without a look at what a folder holds.
+            self.same_thing(item, &tc.stat, on.as_ref(), content, &gone)?;
+        }
+        Ok((tc, on))
+    }
+
+    /// Whether `now`, found at `item.to`, is the thing written down, by its kind and numbers.
+    /// `on`: for a drive, how it keeps times and the mount it is on now; None in the Archive.
+    fn same_thing(
+        &self,
+        item: &Item,
+        now: &Stat,
+        on: Option<&OnDrive>,
+        pressed: bool,
+        gone: impl Fn() -> anyhow::Error,
+    ) -> Result<()> {
+        if let Some(on) = on {
+            return same_on_drive(item, now, on, pressed, gone);
+        }
+        if now.kind == item.kind && (now.dev, now.ino) == (item.dev, item.ino) {
+            return Ok(());
+        }
+        let root_dev = self.spot(&Place::Archive)?.dev;
+        if item.dev == root_dev {
             return Err(gone());
         }
-        Ok(tc)
+        if now.kind == item.kind && same_numbers(item.dev, item.ino, now, root_dev) {
+            return Ok(());
+        }
+        Err(refused(format!(
+            "{} Nothing was changed.",
+            self.new_number_words(&item.to)
+        )))
+    }
+
+    /// How the times of a line's place compare: None in the Archive (the very same time).
+    pub(super) fn times_at(&self, place: &str) -> Result<Option<Times>> {
+        match Place::parse(place) {
+            Some(Place::Drive(key)) => {
+                let part = change::part_now(&self.config, &key, change::FRESH)?;
+                Ok(Some(part.times()))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// How the things of a line at `place` are known again now; None in the Archive.
+    fn on_now(&self, place: &str, list: &[Item], mounts: &Mounts) -> Result<Option<OnDrive>> {
+        let Some(times) = self.times_at(place)? else {
+            return Ok(None);
+        };
+        let mut on = OnDrive { times, mount: None };
+        if numbers_change(times.fs)
+            && list.iter().any(|i| i.kind == Kind::Folder)
+            && let Some(Place::Drive(key)) = Place::parse(place)
+        {
+            let asked = mounts.borrow().get(&key).cloned();
+            let now = asked.unwrap_or_else(|| {
+                let now = change::begin(&self.config, &key, change::FRESH, None)
+                    .map(|(_lock, top)| mount_word(&top.top))
+                    .map_err(|e| e.to_string());
+                mounts.borrow_mut().insert(key, now.clone());
+                now
+            });
+            on.mount = now.map_err(|why| refused(&why))?;
+        }
+        Ok(Some(on))
     }
 
     /// The reverse of a rename or a move, as a Plan of its own made with every check of an
     /// action; kept as a Plan row when `keep`. Each thing must still be the very thing the
-    /// action left (device and inode; a file's size and modified time).
+    /// action left (`same_thing`).
     #[allow(clippy::too_many_arguments)]
     fn reverse_plan(
         &self,
         conn: &Connection,
         cx: &Ctx,
-        place: &str,
-        seq: i64,
+        line: &Line,
         action: Action,
         list: &[Item],
+        mounts: &Mounts,
         keep: bool,
     ) -> Result<(i64, super::plan::Plan)> {
+        let place = &place_of(line);
+        let on = self.on_now(place, list, mounts)?;
         let froms: Vec<&[u8]> = list
             .iter()
             .map(|i| {
@@ -491,7 +602,7 @@ impl Engine {
             pick: None,
             taken: None,
             rest_of: None,
-            undo_of: Some(seq),
+            undo_of: Some(line.seq),
             names: if matches!(action, Action::Move | Action::RenameMany) {
                 froms.iter().map(|f| last(f).to_vec()).collect()
             } else {
@@ -515,10 +626,17 @@ impl Engine {
             }
         };
         for (i, t) in list.iter().zip(&plan.things) {
-            let same = (t.dev, t.ino) == (i.dev, i.ino)
-                && t.folder == (i.kind == Kind::Folder)
-                && (i.kind == Kind::Folder || (t.size, t.mtime_ns) == (i.size, i.mtime));
-            if !same {
+            let now = Stat {
+                kind: if t.folder { Kind::Folder } else { Kind::File },
+                dev: t.dev,
+                ino: t.ino,
+                size: t.size.unwrap_or(-1),
+                mtime_ns: t.mtime_ns.unwrap_or(0),
+                ..Default::default()
+            };
+            self.same_thing(i, &now, on.as_ref(), true, || gone(i))?;
+            let times = on.as_ref().map(|on| on.times);
+            if i.kind != Kind::Folder && !as_written(i, now.size, now.mtime_ns, times) {
                 return Err(gone(i));
             }
         }
@@ -576,7 +694,7 @@ impl Engine {
         // The delete of what was made, as any delete: marks, in use, the overlap rule, rulings
         // S and T. A new folder or file has no checked copy, so it goes as an only copy.
         let wires: Vec<RefWire> = list.iter().map(|i| rel(&i.to)).collect();
-        self.things_body(
+        self.things_body_made(
             conn,
             &cx.seen.who,
             &wires,
@@ -599,12 +717,12 @@ impl Engine {
         seq: i64,
     ) -> Result<(String, Option<i64>)> {
         let Some(line) = history::one(conn, seq)? else {
-            return Err(refused("There is no such line in History."));
+            return Err(refused(NO_LINE));
         };
         let done = undone_map(conn)?;
-        let (action, list) = self.undo_items(who, &line, &done)?;
+        let (action, list) = self.undo_items(conn, who, &line, &done)?;
         self.line_drives(&line)?;
-        let (seen, root_id) = self.owner_seen(conn)?;
+        let (seen, root_id) = self.seen_for(conn, who)?;
         let cx = Ctx {
             conn,
             config: &self.config,
@@ -618,7 +736,7 @@ impl Engine {
         match action {
             Action::Rename | Action::RenameMany | Action::Move => {
                 let (id, plan) =
-                    self.reverse_plan(conn, &cx, &place_of(&line), seq, action, &list, true)?;
+                    self.reverse_plan(conn, &cx, &line, action, &list, &Mounts::default(), true)?;
                 match self.run_files(conn, &cx, id, &plan.button, None)? {
                     Ran::Done { text, .. } => Ok((text, None)),
                     Ran::Job(job) => Ok((
@@ -635,12 +753,19 @@ impl Engine {
             // (Only the Archive's: a copy or upload onto a drive is undone by the drive's
             // branch below, never read as Archive paths.)
             Action::Copy | Action::Upload if place_of(&line) == "archive" => {
+                // Under another device number every file is read for its fingerprint: before the
+                // lock, which every other change waits for; under it only the facts are compared.
+                let read = super::undo_copy::Read::default();
+                let root_dev = self.spot(&Place::Archive)?.dev;
+                if list.iter().any(|i| i.dev != root_dev) {
+                    self.copy_made_checks(conn, &cx, &line, &list, Some(read.clone()))?;
+                }
                 let Some(lock) = self.try_lock()? else {
-                    return Err(refused(self.busy_words()));
+                    return Err(refused(super::overlap::hold_words(who, self.busy_words())));
                 };
                 let _holding = self.holding("the Undo");
                 // Checked again under the lock, then the delete's run.
-                let body = self.copy_made_checks(conn, &cx, &line, &list)?;
+                let body = self.copy_made_checks(conn, &cx, &line, &list, Some(read))?;
                 // What was undone, after "undid": a copy says so (planning AE SHOULD 5).
                 let of = UndoOf {
                     seq,
@@ -653,6 +778,7 @@ impl Engine {
                         },
                         self.made_words(&list)
                     ),
+                    part: false,
                 };
                 let said = self.undo_by_delete(&lock, conn, who, &of, &list, body)?;
                 self.changed_now();
@@ -662,14 +788,14 @@ impl Engine {
             _ if place_of(&line) != "archive" => {
                 let place = place_of(&line);
                 if matches!(action, Action::Copy | Action::Upload) {
-                    self.drive_copy_made_checks(&cx, &place, &line, &list)?;
+                    self.drive_copy_made_checks(&cx, &place, &line, &list, true)?;
                 } else {
                     self.made_still_there(&cx, &place, &list)?;
                 }
                 let wires: Vec<RefWire> = list.iter().map(|i| rel_at(&place, &i.to)).collect();
-                let plan = self.drive_delete_plan(conn, who, &wires, false, manifest::NEVER)?;
+                let plan = self.drive_delete_plan(conn, who, &wires, None, manifest::NEVER)?;
                 let word = plan["id"].as_str().unwrap_or_default().to_string();
-                self.mark_drive_undo(conn, &word, seq)?;
+                self.mark_drive_undo(conn, &word, seq, false)?;
                 let (job, _) = self.drive_delete_press(
                     conn,
                     who,
@@ -687,7 +813,7 @@ impl Engine {
             }
             _ => {
                 let Some(lock) = self.try_lock()? else {
-                    return Err(refused(self.busy_words()));
+                    return Err(refused(super::overlap::hold_words(who, self.busy_words())));
                 };
                 let _holding = self.holding("the Undo");
                 // Checked again under the lock, then the delete's run.
@@ -697,6 +823,7 @@ impl Engine {
                 let of = UndoOf {
                     seq,
                     what: format!("making {}", self.made_words(&list)),
+                    part: false,
                 };
                 let said = self.undo_by_delete(&lock, conn, who, &of, &list, body)?;
                 self.changed_now();
@@ -709,6 +836,7 @@ impl Engine {
     /// of the size and time it had (brief 18 l: Undo is refused when the drive holds something
     /// Undo did not make).
     fn made_still_there(&self, cx: &Ctx, place: &str, list: &[Item]) -> Result<()> {
+        let times = self.times_at(place)?;
         for item in list {
             let gone = || {
                 refused(format!(
@@ -717,7 +845,7 @@ impl Engine {
                 ))
             };
             let tc = self.still_there(cx, place, item, gone)?;
-            if item.kind == Kind::File && Some(tc.stat.size) != item.size {
+            if item.kind == Kind::File && !as_written(item, tc.stat.size, tc.stat.mtime_ns, times) {
                 return Err(refused(format!(
                     "{} changed since it was made, so Undo would take more than was made. Nothing was changed.",
                     said(&item.to)
@@ -794,7 +922,8 @@ impl Engine {
             return Err(refused(format!("It stays where it is: {why}")));
         }
         // Planning AX 5: only what went is said to be in the Safe Bin.
-        if !out.skipped.is_empty() || out.stopped.is_some() {
+        if !out.skipped.is_empty() || (out.stopped.is_some() && out.moved_items < list.len() as i64)
+        {
             let why = out.skipped.first().cloned().unwrap_or_default();
             return Ok(format!(
                 "Undone in part: {} of {} went to the Safe Bin; Put back brings {} back. {why} What stayed can be undone again.",
@@ -810,12 +939,68 @@ impl Engine {
     }
 }
 
+/// Whether a file has the size and the modified time written down: the very same time in the
+/// Archive (None), on a drive as near as it keeps times (`Times::same`).
+pub(super) fn as_written(item: &Item, size: i64, mtime: i64, times: Option<Times>) -> bool {
+    Some(size) == item.size
+        && (item.mtime).is_some_and(|m| times.map_or(m == mtime, |t| t.same(m, mtime)))
+}
+
+/// Whether `now`, on a drive, is the thing written down. A drive has another device number after
+/// it was taken out and put in again, so that one is never asked for.
+///
+/// - Most formats (ext4, NTFS, ...) keep the inode: it must be the one written down, and a file
+///   has its size and time too. Another inode is another thing.
+/// - FAT and exFAT give every file and folder a new inode then, and the old one to something else.
+///   A file is known by its place, size and time; before a copy goes to the Safe Bin its
+///   fingerprint is compared as well (`undo_copy`), and a name put back takes nothing away. A
+///   folder is known by its numbers, but only on the very mount they are from (`mount`); else
+///   nothing shows that it is the same one, so it is refused, and the words say just that.
+fn same_on_drive(
+    item: &Item,
+    now: &Stat,
+    on: &OnDrive,
+    pressed: bool,
+    gone: impl Fn() -> anyhow::Error,
+) -> Result<()> {
+    if now.kind != item.kind {
+        return Err(gone());
+    }
+    let folder = item.kind == Kind::Folder;
+    let written = || as_written(item, now.size, now.mtime_ns, Some(on.times));
+    if !numbers_change(on.times.fs) {
+        let same = now.ino == item.ino && (folder || written());
+        return if same { Ok(()) } else { Err(gone()) };
+    }
+    if folder {
+        let numbers = (now.dev, now.ino) == (item.dev, item.ino);
+        if numbers && same_mount(item.mount.as_deref(), on.mount.as_deref()) {
+            return Ok(());
+        }
+        return Err(folder_not_sure(item, pressed));
+    }
+    if !written() {
+        return Err(gone());
+    }
+    Ok(())
+}
+
 /// "<thing> is not as the action left it any more, so Undo would not put back what was there."
 /// One sentence for the press and the list (code review of round 2, NIT 2); the press says
 /// "Nothing was changed." too, the list does not (UI review of round 2, NIT 9; group 3 T7).
 pub(super) fn not_as_left(item: &Item, pressed: bool) -> anyhow::Error {
     refused(format!(
         "{} is not as the action left it any more, so Undo would not put back what was there.{}",
+        said(&item.to),
+        if pressed { " Nothing was changed." } else { "" }
+    ))
+}
+
+/// The words for a renamed or moved folder on a drive that nothing sure tells from another one:
+/// the drive was opened again since, or FAT gave the folder another number meanwhile.
+fn folder_not_sure(item: &Item, pressed: bool) -> anyhow::Error {
+    refused(format!(
+        "TidyDrive cannot be sure that {} is still the same folder: the drive may have been closed or unplugged since then. Rename it or move it back yourself.{}",
         said(&item.to),
         if pressed { " Nothing was changed." } else { "" }
     ))

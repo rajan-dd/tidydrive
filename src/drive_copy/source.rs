@@ -12,7 +12,9 @@ use crate::fsread::{self, ReadError};
 pub use crate::shares::ShareStopped;
 
 pub(super) enum Source {
-    Drive(Folder),
+    /// The drive's top, and what is known of the drive: whether its format is one whose times and
+    /// inodes show a change (`facts`), and how to tell that it is still there.
+    Drive(Folder, crate::drives::Kept),
     Share(ShareTop),
 }
 
@@ -31,14 +33,15 @@ pub(super) struct ShareCx {
 
 /// A folder of the source, opened.
 pub(super) enum SrcDir {
-    Drive(Folder),
+    Drive(Folder, crate::drives::Kept),
     Share(fsread::Folder, ShareCx),
 }
 
 /// A file of the source, opened to be read.
 pub(super) enum SrcFile {
     Drive(OwnedFd),
-    Share(fsread::View, ShareCx),
+    /// The last: set when long parts of it came as zeros that take no room there (`Zeros::end`).
+    Share(fsread::View, ShareCx, std::cell::Cell<bool>),
 }
 
 /// A Stop pressed while one file of a share was copied: the part-file is gone, and the job
@@ -65,6 +68,12 @@ impl ShareTop {
 /// share does not answer, or this one file's problem (listed, the copy goes on) when its top
 /// still answers (`shares::read_or_end`).
 fn share_fail(cx: &ShareCx, e: ReadError, what: &str) -> anyhow::Error {
+    // Its content is not there, or that cannot be told: this one file's own words.
+    if let ReadError::Other(c) = e
+        && let Some((words, _)) = crate::online::share_words_of(c)
+    {
+        return Refusal::new(words).into();
+    }
     match crate::shares::read_or_end(&cx.name, &cx.top, e) {
         Ok(()) => Refusal::new(format!("{what} ({e})")).into(),
         Err(end) => end,
@@ -81,14 +90,13 @@ impl Source {
         conn: &Connection,
         engine: &Engine,
         row: &run::CopyRow,
-    ) -> Result<(Source, &'static str)> {
+    ) -> Result<(Source, &'static str, i64)> {
         let Some(key) = row.drive.strip_prefix("share:") else {
             // This very drive, where it is open now; the job's list says whether files of it may
             // not show, and once said stays said (a copy that goes on after a restart).
-            let (path, miss) =
-                crate::drives::open_now(&engine.config, &row.drive, row.mark.as_deref())?;
-            let drive = open_drive(&engine.config, &path)?;
-            return Ok((Source::Drive(drive), miss));
+            let now = crate::drives::open_now(&engine.config, &row.drive, row.mark.as_deref())?;
+            let drive = open_drive(&engine.config, &now.path)?;
+            return Ok((Source::Drive(drive, now.kept), now.miss, now.others));
         };
         let share = crate::shares::find(conn, &engine.config, key)?;
         // A share that cannot be opened now ends the copy stopped, in its words (code NIT 5).
@@ -116,33 +124,74 @@ impl Source {
                 dev,
             }),
             "",
+            0,
         ))
+    }
+
+    /// Ends the copy as stopped when the drive is not the one of the start any more.
+    pub(super) fn still_here(&self) -> Result<()> {
+        match self {
+            Source::Drive(_, kept) => still_here(kept),
+            _ => Ok(()),
+        }
+    }
+
+    /// At the end of the copy, when all was read: why files of the drive may not have shown ("" for
+    /// none). It ends as stopped when the drive is not the one of the start any more.
+    pub(super) fn miss_at_end(&self, engine: &Engine, row: &run::CopyRow) -> Result<&'static str> {
+        let Source::Drive(_, kept) = self else {
+            return Ok("");
+        };
+        still_here(kept)?;
+        crate::drives::miss_at_end(&engine.config, &row.drive, row.mark.as_deref())
+            .map_err(|e| ShareStopped(e.to_string()).into())
     }
 
     /// What the source is, in a person's words: "drive" or "share".
     pub(super) fn word(&self) -> &'static str {
         match self {
-            Source::Drive(_) => "drive",
+            Source::Drive(..) => "drive",
             Source::Share(_) => "share",
         }
     }
 
     /// Whether fingerprints made before may be trusted for an unchanged file: never on a share
     /// (file 12 P 9: inode numbers mean something only inside one mount, and nothing is reused
-    /// after a reconnect), not on FAT and exFAT.
+    /// after a reconnect), not on FAT and exFAT, and through FUSE only for a format that keeps
+    /// them, by the helper's word.
     pub(super) fn times_untrusted(&self) -> bool {
         match self {
-            Source::Drive(d) => d.times_untrusted().unwrap_or(true),
+            Source::Drive(d, keeps) => {
+                // A test build may be told that the drive is shown through FUSE.
+                #[cfg(feature = "testing")]
+                if std::env::var_os("TIDYDRIVE_FAKE_FUSE").is_some() {
+                    return !keeps.facts;
+                }
+                d.times_untrusted()
+                    .map_or(true, |fuse| fuse && !keeps.facts)
+            }
             Source::Share(_) => true,
         }
     }
 
+    /// Why a name of a drive that the list could not read is so, when its mark tells it.
+    pub(super) fn why_unread(&self, rel: &[u8]) -> Option<&'static str> {
+        let Source::Drive(top, _) = self else {
+            return None;
+        };
+        let (above, name) = split(rel);
+        let dir = top.open_names(&above).ok()?;
+        let here = crate::online::In::folder(dir.fd()).name(&name);
+        (here == crate::online::Here::Packed).then_some(crate::online::PACKED_MAC)
+    }
+
     pub(super) fn dir(&self, names: &[Vec<u8>], shown: &str) -> Result<SrcDir> {
         match self {
-            Source::Drive(d) => {
-                Ok(SrcDir::Drive(d.open_names(names).map_err(|e| {
-                    Refusal::new(format!("{shown}: cannot open its folder ({e})"))
-                })?))
+            Source::Drive(d, kept) => {
+                let dir = d
+                    .open_names(names)
+                    .map_err(|e| Refusal::new(format!("{shown}: cannot open its folder ({e})")))?;
+                Ok(SrcDir::Drive(dir, kept.clone()))
             }
             Source::Share(s) => Ok(SrcDir::Share(
                 busy_retry(|| s.top.open_below(names, s.dev)).map_err(|e| match e {
@@ -158,6 +207,13 @@ impl Source {
             )),
         }
     }
+}
+
+/// A drive that was unplugged, or another card in the reader, ends the copy as a share does that
+/// stopped answering: stopped, with what was copied and checked before.
+fn still_here(kept: &crate::drives::Kept) -> Result<()> {
+    kept.still_here()
+        .map_err(|e| ShareStopped(e.to_string()).into())
 }
 
 fn stat_from(f: fsread::Facts) -> disk::Stat {
@@ -181,7 +237,7 @@ fn stat_from(f: fsread::Facts) -> disk::Stat {
 impl SrcDir {
     pub(super) fn stat(&self, name: &[u8], shown: &str) -> Result<disk::Stat> {
         match self {
-            SrcDir::Drive(d) => d
+            SrcDir::Drive(d, _) => d
                 .stat(name)
                 .map_err(|e| Refusal::new(format!("{shown}: cannot be found ({e})")).into()),
             SrcDir::Share(d, share) => busy_retry(|| d.stat(name))
@@ -191,10 +247,13 @@ impl SrcDir {
     }
 
     /// The facts of a name after it was copied: None when it cannot be looked at (a share that
-    /// stopped answering stops the copy).
+    /// stopped answering stops the copy, and so does a drive that is not the one of the start).
     pub(super) fn stat_after(&self, name: &[u8]) -> Result<Option<disk::Stat>> {
         match self {
-            SrcDir::Drive(d) => Ok(d.stat(name).ok()),
+            SrcDir::Drive(d, kept) => {
+                still_here(kept)?;
+                Ok(d.stat(name).ok())
+            }
             SrcDir::Share(d, share) => match busy_retry(|| d.stat(name)) {
                 Ok(f) => Ok(Some(stat_from(f))),
                 Err(e) => match crate::shares::read_or_end(&share.name, &share.top, e) {
@@ -207,29 +266,37 @@ impl SrcDir {
 
     pub(super) fn open(&self, name: &[u8], shown: &str) -> Result<SrcFile> {
         match self {
-            SrcDir::Drive(d) => Ok(SrcFile::Drive(d.open_file(name).map_err(|e| {
+            SrcDir::Drive(d, _) => Ok(SrcFile::Drive(d.open_file(name).map_err(|e| {
                 Refusal::new(match e {
                     crate::online::E_ONLINE => crate::online::ONLINE.to_string(),
                     crate::online::E_UNSURE => crate::online::UNSURE.to_string(),
+                    crate::online::E_PACKED => crate::online::PACKED_MAC.to_string(),
                     e => format!("{shown}: cannot be opened ({e})"),
                 })
             })?)),
             SrcDir::Share(d, share) => Ok(SrcFile::Share(
-                busy_retry(|| d.open_for_view(name))
+                busy_retry(|| d.open_for_copy(name))
                     .map_err(|e| share_fail(share, e, &format!("{shown}: cannot be opened")))?,
                 share.clone(),
+                Default::default(),
             )),
         }
     }
 }
 
 impl SrcFile {
+    /// Whether long parts of it came as zeros that take no room on the other computer, though it
+    /// may be so by its nature (a disk image). Known once it was copied.
+    pub(super) fn has_gaps(&self) -> bool {
+        matches!(self, SrcFile::Share(_, _, gaps) if gaps.get())
+    }
+
     /// The quick fingerprint of the drive match (`drive_match::quick_print`).
     pub(super) fn quick(&self, size: i64, shown: &str) -> Result<Option<Vec<u8>>> {
         match self {
             SrcFile::Drive(fd) => quick_print(fd, size)
                 .map_err(|e| Refusal::new(format!("{shown}: cannot be read ({e})")).into()),
-            SrcFile::Share(view, share) => {
+            SrcFile::Share(view, share, _) => {
                 let mut failed = None;
                 let got = crate::drive_match::quick_print_with(size, &mut |buf, at| {
                     busy_retry(|| view.read_at(at, buf)).map_err(|e| {
@@ -270,10 +337,11 @@ impl SrcFile {
             SrcFile::Drive(fd) => {
                 disk::copy_new_noted(fd, dir, name, mode, mtime_ns, made).map_err(CopyFail::Disk)
             }
-            SrcFile::Share(view, share) => {
+            SrcFile::Share(view, share, gaps) => {
                 let mut failed = None;
                 let mut asked: Option<anyhow::Error> = None;
                 let mut blocks = 0u32;
+                let mut zeros = view.zeros();
                 let got = disk::copy_new_from(
                     &mut |buf, at| {
                         blocks += 1;
@@ -290,7 +358,15 @@ impl SrcFile {
                                 }
                             }
                         }
-                        busy_retry(|| view.read_at(at, buf)).map_err(|e| {
+                        let got = busy_retry(|| view.read_at(at, buf)).and_then(|got| {
+                            zeros.saw(&buf[..got]);
+                            // At its end: zeros for what is not there are never kept.
+                            if got == 0 {
+                                gaps.set(zeros.end()?);
+                            }
+                            Ok(got)
+                        });
+                        got.map_err(|e| {
                             failed = Some(e);
                             rustix::io::Errno::IO
                         })

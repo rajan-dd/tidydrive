@@ -6,8 +6,12 @@
 //!
 //! `unsaved_new` and `unsaved_again` (`TABLE`) keep the index right whoever writes a row, an
 //! older program too: a row of such a file has the status `unsaved` and no fingerprint.
+//!
+//! `unsaved_off_path` holds the lines whose path another thing has now, its name saved well: such
+//! a line still speaks of its own file, by device and inode, and no more of what is at its path.
 
-use super::disk::{Folder, Kind, Stat};
+use super::disk::{Folder, Kind, Renamed, Stat};
+use super::{unsaved_near, unsaved_wait};
 use crate::places::Place;
 use anyhow::{Result, anyhow};
 use rusqlite::{Connection, params};
@@ -17,6 +21,7 @@ CREATE TABLE IF NOT EXISTS unsaved(
   id INTEGER PRIMARY KEY AUTOINCREMENT, place TEXT NOT NULL, path BLOB NOT NULL, folder INTEGER NOT NULL,
   dev INTEGER NOT NULL, ino INTEGER NOT NULL, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,
   mount INTEGER, at INTEGER NOT NULL, up INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS unsaved_off_path(id INTEGER PRIMARY KEY);
 CREATE INDEX IF NOT EXISTS unsaved_file ON unsaved(dev, ino);
 CREATE INDEX IF NOT EXISTS unsaved_path ON unsaved(path);
 CREATE TRIGGER IF NOT EXISTS unsaved_new AFTER INSERT ON files
@@ -35,6 +40,11 @@ CREATE TRIGGER IF NOT EXISTS unsaved_again AFTER UPDATE OF status,full_hash,part
 /// /proc/uptime, which can be the container's own, and not the boot id, which a container can
 /// get anew.) None when it cannot be read, or counts from somewhere else (a time namespace).
 fn up() -> Option<i64> {
+    up_ns().map(|up| up / 1_000_000_000)
+}
+
+/// `up`, in billionths of a second.
+pub fn up_ns() -> Option<i64> {
     use rustix::time::{DynamicClockId, clock_gettime_dynamic};
     if super::failpoint::fails("since_boot") {
         return None;
@@ -45,7 +55,7 @@ fn up() -> Option<i64> {
         return None;
     }
     let now = clock_gettime_dynamic(DynamicClockId::Boottime).ok()?;
-    Some(now.tv_sec)
+    Some(now.tv_sec * 1_000_000_000 + now.tv_nsec as i64)
 }
 
 /// The time since the machine started is written down again for all that is noted, never an
@@ -69,93 +79,382 @@ fn mount(place: &Place, dir: &Folder) -> Option<i64> {
 }
 
 /// One line of `unsaved`.
-struct Row {
-    place: String,
-    path: Vec<u8>,
-    folder: bool,
-    is: [i64; 4],
-    mount: Option<i64>,
-    at: i64,
-    up: i64,
-}
-
-/// What could not be written down when it was found. Whoever asks writes it first (`settle`), and
-/// gets no answer while that cannot be done: nobody takes such a file for a kept copy meanwhile.
-static LATER: std::sync::Mutex<Vec<Row>> = std::sync::Mutex::new(Vec::new());
-
-fn waiting() -> std::sync::MutexGuard<'static, Vec<Row>> {
-    LATER.lock().unwrap_or_else(|e| e.into_inner())
+#[derive(Clone)]
+pub(super) struct Row {
+    pub(super) place: String,
+    pub(super) path: Vec<u8>,
+    pub(super) folder: bool,
+    /// Device, inode, size and modified time.
+    pub(super) is: [i64; 4],
+    pub(super) mount: Option<i64>,
+    pub(super) at: i64,
+    pub(super) up: i64,
 }
 
 /// Writes down that what stands at `path` of `place` (seen as `st`, in the open folder `dir`)
-/// has its name and may not be on the disk. Of a folder, everything below it too: it would be
-/// gone with it. All of it or nothing; what cannot be written waits in `LATER`.
+/// has its name and may not be on the disk, as the save of `dir` failed. Of a folder, everything
+/// below it too: it would be gone with it. And the files of `dir` that may have been in the same
+/// save (`unsaved_near`). It waits (`unsaved_wait`) from before the first try, and all who ask get
+/// no answer until the index has it: nobody takes such a file for a kept copy meanwhile.
 pub fn note(conn: &Connection, place: &Place, dir: &Folder, path: &[u8], st: &Stat) -> Result<()> {
-    let rows = rows_of(place, dir, path, st);
-    let done = write(conn, &rows);
-    if done.is_err() {
-        waiting().extend(rows);
-    }
-    done
+    wait_for(
+        &unsaved_wait::data_of(conn),
+        place,
+        dir,
+        path,
+        st,
+        How::Failed,
+    );
+    unsaved_wait::flush(conn, true, write)
 }
 
-/// As `note`, where nothing can be written now.
+/// As `note`, for a thing put back out of the Safe Bin. When it cannot be written down, the books
+/// of the Safe Bin do not say "put back", and the next start finds it there and names it again:
+/// that is its record, and none is made beside the index.
+pub fn note_put_back(
+    conn: &Connection,
+    place: &Place,
+    dir: &Folder,
+    path: &[u8],
+    st: &Stat,
+) -> Result<()> {
+    let data = unsaved_wait::data_of(conn);
+    wait_for(&data, place, dir, path, st, How::PutBack);
+    unsaved_wait::flush(conn, true, write)
+}
+
+/// As `note`, for what a stop left with its name: no save failed that anybody saw, so the other
+/// files of the folder are as they were.
+pub fn note_unsure(
+    conn: &Connection,
+    place: &Place,
+    dir: &Folder,
+    path: &[u8],
+    st: &Stat,
+) -> Result<()> {
+    wait_for(
+        &unsaved_wait::data_of(conn),
+        place,
+        dir,
+        path,
+        st,
+        How::Unsure,
+    );
+    unsaved_wait::flush(conn, true, write)
+}
+
+/// `note` when a save of the folder was seen to fail (`failed`), else `note_unsure`.
+pub fn note_as(
+    conn: &Connection,
+    place: &Place,
+    dir: &Folder,
+    path: &[u8],
+    st: &Stat,
+    failed: bool,
+) -> Result<()> {
+    match failed {
+        true => note(conn, place, dir, path, st),
+        false => note_unsure(conn, place, dir, path, st),
+    }
+}
+
+/// `note_put_back` for a put back that a stop left open, now that somebody looked at it. The
+/// other files of the folder are noted too only when a save of it was seen to fail (`failed`).
+pub fn note_found_back(
+    conn: &Connection,
+    place: &Place,
+    dir: &Folder,
+    path: &[u8],
+    st: &Stat,
+    failed: bool,
+) -> Result<()> {
+    let how = if failed { How::PutBack } else { How::FoundBack };
+    wait_for(&unsaved_wait::data_of(conn), place, dir, path, st, how);
+    unsaved_wait::flush(conn, true, write)
+}
+
+/// As `note_put_back`, where there is no index to write to now.
 pub fn note_later(place: &Place, dir: &Folder, path: &[u8], st: &Stat) {
-    let rows = rows_of(place, dir, path, st);
-    waiting().extend(rows);
+    wait_for(&unsaved_wait::usual(), place, dir, path, st, How::PutBack);
 }
 
-/// Writes down what waits for it. In a step of somebody else, which may be taken back, it is not
-/// written, and that is an error too.
-fn settle(conn: &Connection) -> Result<()> {
-    let mut rows = waiting();
-    if rows.is_empty() {
-        return Ok(());
+/// As `note_found_back`, where there is no index to write to now.
+pub fn note_found_later(place: &Place, dir: &Folder, path: &[u8], st: &Stat, failed: bool) {
+    let how = if failed { How::PutBack } else { How::FoundBack };
+    wait_for(&unsaved_wait::usual(), place, dir, path, st, how);
+}
+
+/// The save of the folder `path` of `place` failed while a thing went out of it.
+pub fn note_near(conn: &Connection, place: &Place, dir: &Folder, path: &[u8]) -> Result<()> {
+    let data = unsaved_wait::data_of(conn);
+    unsaved_wait::add(&data, Look::at(place, dir).near(&data, dir, path), true);
+    unsaved_wait::flush(conn, true, write)
+}
+
+/// As `note_near`, where there is no index at hand: it is written down by who asks next, or by
+/// the worker's regular look.
+pub fn note_near_later(place: &Place, dir: &Folder, path: &[u8]) {
+    let data = unsaved_wait::usual();
+    unsaved_wait::add(&data, Look::at(place, dir).near(&data, dir, path), true);
+}
+
+/// A thing of `place` was renamed or moved (`how`, from `disk::rename_new_told`): each of `from`
+/// and `to` is the open folder and the thing's whole path. When a folder could not be saved, the
+/// files that came into the one or the other since its last good save may not be on the disk.
+/// When both were saved, the thing has its name for sure (`named`), and what was noted of another
+/// one at that path before says nothing of it. The rename is done, so what cannot be written
+/// down now waits, and is no error.
+pub fn renamed(
+    conn: &Connection,
+    place: &Place,
+    how: Renamed,
+    from: (&Folder, &[u8]),
+    to: (&Folder, &[u8]),
+) {
+    if how == Renamed::Saved {
+        if let Ok(st) = to.0.stat(crate::paths::last_name(to.1)) {
+            named(conn, place, to.0, to.1, &st, false);
+        }
+        return;
     }
-    if !conn.is_autocommit() {
-        return Err(anyhow!("what may not be saved is not written down yet"));
+    let (left, into) = (crate::shield::parent(from.1), crate::shield::parent(to.1));
+    let mut near = vec![(to.0, into)];
+    if left != into {
+        near.push((from.0, left));
     }
-    write(conn, &rows)?;
-    rows.clear();
+    for (dir, path) in near {
+        if let Err(e) = note_near(conn, place, dir, path) {
+            tracing::warn!(problem = %format!("{e:#}"), "what a rename left in doubt waits to be written down");
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum How {
+    /// The save of the folder failed.
+    Failed,
+    /// That too, and the Safe Bin's own books know of the thing.
+    PutBack,
+    /// Nobody saw whether it was saved.
+    Unsure,
+    /// That too, and the Safe Bin's own books know of the thing.
+    FoundBack,
+}
+
+fn wait_for(data: &std::path::Path, place: &Place, dir: &Folder, path: &[u8], st: &Stat, how: How) {
+    let look = Look::at(place, dir);
+    // The thing itself first: a big folder takes a while to go through.
+    let beside = matches!(how, How::Failed | How::Unsure);
+    unsaved_wait::add(data, vec![look.row(path, st)], beside);
+    unsaved_wait::add(data, look.below(dir, path, st), beside);
+    if matches!(how, How::Failed | How::PutBack) {
+        let mut near = look.near(data, dir, crate::shield::parent(path));
+        near.retain(|r| r.path != path);
+        unsaved_wait::add(data, near, true);
+    }
+}
+
+/// The thing seen as `st` got its name at `path` of `place`, in the open folder `dir`, and that
+/// name is on the disk. `fresh`: it was made for this, and never had a name of its own before.
+///
+/// A line about another thing that was at this path before (somebody took that copy away) says
+/// nothing of this one: from now on it speaks of its own file only. And the number of a fresh
+/// file or folder is no other's: a line with that number is of one that is gone. Where the
+/// numbers are made up as the mount likes (`times_untrusted`) only at this very path. What was
+/// noted of a thing that is not fresh stays: naming it once more takes no doubt away. So where
+/// the numbers do not hold, a line at the path of such a thing stays too: it can be its own.
+pub fn named(conn: &Connection, place: &Place, dir: &Folder, path: &[u8], st: &Stat, fresh: bool) {
+    unsaved_near::saved(dir, st);
+    if let Err(e) = let_go(conn, place, dir, path, st, fresh) {
+        tracing::warn!(problem = %format!("{e:#}"), "what was noted of an earlier copy stays noted");
+    }
+}
+
+fn let_go(
+    conn: &Connection,
+    place: &Place,
+    dir: &Folder,
+    path: &[u8],
+    st: &Stat,
+    fresh: bool,
+) -> Result<()> {
+    settle(conn)?;
+    let numbers_hold = !dir.times_untrusted().unwrap_or(true);
+    let lines: Vec<(i64, bool, bool)> = conn
+        .prepare_cached(
+            "SELECT id, dev=?1 AND ino=?2, path=?4 FROM unsaved
+              WHERE place=?3 AND ((dev=?1 AND ino=?2) OR path=?4)",
+        )?
+        .query_map(params![st.dev, st.ino, place.word(), path], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    let mut over = false;
+    for (id, own, here) in lines {
+        if own && fresh && (here || numbers_hold) {
+            conn.execute("DELETE FROM unsaved WHERE id=?1", [id])?;
+            over = true;
+        } else if !own && (fresh || numbers_hold) {
+            off_path(conn, id)?;
+        }
+    }
+    if st.kind == Kind::Folder && (fresh || numbers_hold) {
+        let_go_below(conn, place, dir, path)?;
+    }
+    if over && *place == Place::Archive {
+        super::reindex::want(conn, &[(crate::shield::parent(path), false)])?;
+    }
     Ok(())
 }
 
-fn rows_of(place: &Place, dir: &Folder, path: &[u8], st: &Stat) -> Vec<Row> {
-    let (mount, up) = (mount(place, dir), up());
-    let row = |path: &[u8], st: &Stat| Row {
-        place: place.word(),
-        path: path.to_vec(),
-        folder: st.kind == Kind::Folder,
-        is: [st.dev, st.ino, st.size, st.mtime_ns],
-        mount,
-        at: crate::db::now(),
-        up: up.unwrap_or(0),
-    };
-    let mut rows = vec![row(path, st)];
-    if st.kind != Kind::Folder {
-        return rows;
+/// The line speaks of its own file only from now on.
+fn off_path(conn: &Connection, id: i64) -> Result<()> {
+    conn.prepare_cached("INSERT OR IGNORE INTO unsaved_off_path(id) VALUES(?1)")?
+        .execute([id])?;
+    Ok(())
+}
+
+/// The folder at `path` (in the open folder `dir`) has its name there, saved: a line about a path
+/// below it that something else has now, or nothing, is of what was in the folder that was at
+/// this path before.
+fn let_go_below(conn: &Connection, place: &Place, dir: &Folder, path: &[u8]) -> Result<()> {
+    // Every path below begins with "<path>/", and '0' is the byte after '/'.
+    let (from, to) = ([path, b"/"].concat(), [path, b"0"].concat());
+    let lines: Vec<(i64, Vec<u8>, (i64, i64))> = conn
+        .prepare_cached(
+            "SELECT id,path,dev,ino FROM unsaved WHERE place=?1 AND path>?2 AND path<?3
+                AND id NOT IN (SELECT id FROM unsaved_off_path)",
+        )?
+        .query_map(params![place.word(), from, to], |r| {
+            Ok((r.get(0)?, r.get(1)?, (r.get(2)?, r.get(3)?)))
+        })?
+        .collect::<Result<_, _>>()?;
+    if lines.is_empty() {
+        return Ok(());
     }
     let (_, name) = super::verify::split(path);
-    // What cannot be read is under a folder that is written down, and that is asked too.
-    let mut todo: Vec<(Vec<u8>, Folder)> = dir
-        .open(&name)
-        .ok()
-        .map(|d| (path.to_vec(), d))
-        .into_iter()
-        .collect();
-    while let Some((at, dir)) = todo.pop() {
-        for name in dir.names().unwrap_or_default() {
-            let Ok(st) = dir.stat(&name) else { continue };
-            let path = crate::paths::join(&at, &name);
-            if matches!(st.kind, Kind::File | Kind::Folder) {
-                rows.push(row(&path, &st));
+    let folder = dir.open(&name).map_err(|e| anyhow!("{e}"))?;
+    for (id, at, is) in lines {
+        match super::verify::find(&folder, &at[from.len()..]) {
+            Ok(f) if (f.stat.dev, f.stat.ino) == is => {}
+            Ok(_) | Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => {
+                off_path(conn, id)?;
             }
-            if st.kind == Kind::Folder {
-                todo.extend(dir.open(&name).ok().map(|d| (path, d)));
-            }
+            // Nobody can say what is there: the line stays as it is.
+            Err(_) => {}
         }
     }
-    rows
+    Ok(())
+}
+
+/// Writes down what waits. An error when that cannot be done, also in a step of somebody else,
+/// which may be taken back, and while another is at it: then nobody can say now.
+fn settle(conn: &Connection) -> Result<()> {
+    unsaved_wait::flush(conn, false, |conn, rows| {
+        if !conn.is_autocommit() {
+            return Err(anyhow!("what may not be saved is not written down yet"));
+        }
+        write(conn, rows)
+    })
+}
+
+/// The data folder what is found belongs in, when no index can be opened (`note_later`).
+pub fn belongs_in(data: &std::path::Path) {
+    unsaved_wait::set_usual(data);
+}
+
+/// The whole looks at big folders that are owed (`unsaved_near`) are made, and what they find
+/// waits to be written down.
+fn look_whole() {
+    for (data, dir, path, files) in unsaved_near::owed() {
+        let rows = Look::at(&Place::Archive, &dir).rows(&path, files);
+        unsaved_wait::add(&data, rows, true);
+    }
+}
+
+/// The worker's regular look, and a clean stop: what waits is written down, though nobody asks.
+pub fn write_waiting(open: impl FnOnce() -> Result<Connection>) {
+    look_whole();
+    if !unsaved_wait::any_at_all() {
+        return;
+    }
+    if let Err(e) = open().and_then(|conn| unsaved_wait::flush(&conn, true, write)) {
+        tracing::warn!(problem = %format!("{e:#}"), "what may not be saved still waits to be written down");
+    }
+}
+
+/// What all rows of one look at a place have in common.
+struct Look {
+    place: String,
+    mount: Option<i64>,
+    at: i64,
+    up: Option<i64>,
+}
+
+impl Look {
+    fn at(place: &Place, dir: &Folder) -> Look {
+        Look {
+            place: place.word(),
+            mount: mount(place, dir),
+            at: crate::db::now(),
+            up: up(),
+        }
+    }
+
+    fn row(&self, path: &[u8], st: &Stat) -> Row {
+        Row {
+            place: self.place.clone(),
+            path: path.to_vec(),
+            folder: st.kind == Kind::Folder,
+            is: [st.dev, st.ino, st.size, st.mtime_ns],
+            mount: self.mount,
+            at: self.at,
+            up: self.up.unwrap_or(0),
+        }
+    }
+
+    /// The files of `dir` (`path`) that may have been in the save of it that failed.
+    fn near(&self, data: &std::path::Path, dir: &Folder, path: &[u8]) -> Vec<Row> {
+        let at = (self.place == Place::Archive.word()).then_some((data, path));
+        self.rows(path, unsaved_near::in_doubt(dir, self.up, at))
+    }
+
+    fn rows(&self, path: &[u8], files: Vec<(Vec<u8>, Stat)>) -> Vec<Row> {
+        (files.iter())
+            .map(|(name, st)| self.row(&crate::paths::join(path, name), st))
+            .collect()
+    }
+
+    /// Everything below the folder at `path`, in the open folder `dir`.
+    fn below(&self, dir: &Folder, path: &[u8], st: &Stat) -> Vec<Row> {
+        let mut rows = Vec::new();
+        if st.kind != Kind::Folder {
+            return rows;
+        }
+        let Ok(up) = dir.open_self() else {
+            return rows;
+        };
+        // What cannot be read is under a folder that is written down, and that is asked too.
+        let (_, name) = super::verify::split(path);
+        let mut todo = crate::below::Below::default();
+        todo.add(up, vec![(name, path.to_vec())]);
+        while let Some((up, (name, at))) = todo.pop() {
+            let Ok(dir) = up.open(&name) else { continue };
+            let mut inside = Vec::new();
+            for name in dir.names().unwrap_or_default() {
+                let Ok(st) = dir.stat(&name) else { continue };
+                let path = crate::paths::join(&at, &name);
+                if matches!(st.kind, Kind::File | Kind::Folder) {
+                    rows.push(self.row(&path, &st));
+                }
+                if st.kind == Kind::Folder {
+                    inside.push((name, path));
+                }
+            }
+            todo.add(dir, inside);
+        }
+        rows
+    }
 }
 
 fn write(conn: &Connection, rows: &[Row]) -> Result<()> {
@@ -164,18 +463,23 @@ fn write(conn: &Connection, rows: &[Row]) -> Result<()> {
         return Err(anyhow!("a test made it fail"));
     }
     super::reindex::in_one(conn, || {
+        // The same line again (a stop came before its file beside the index was taken away) is
+        // one line.
         let mut add = conn.prepare_cached(
             "INSERT INTO unsaved(place,path,folder,dev,ino,size,mtime_ns,mount,at,up)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+             SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10 WHERE NOT EXISTS(SELECT 1 FROM unsaved
+               WHERE path=?2 AND place=?1 AND folder=?3 AND dev=?4 AND ino=?5 AND size=?6
+                 AND mtime_ns=?7 AND mount IS ?8 AND up<=?11)",
         )?;
         // A scan beside may have listed the name before this: its row is written again, and
         // `unsaved_again` puts it right.
         let mut again =
             conn.prepare_cached("UPDATE files SET status=status WHERE dev=?1 AND ino=?2")?;
+        let now = up().unwrap_or(0);
         for r in rows {
             let [dev, ino, size, mtime] = r.is;
             add.execute(params![
-                r.place, r.path, r.folder, dev, ino, size, mtime, r.mount, r.at, r.up
+                r.place, r.path, r.folder, dev, ino, size, mtime, r.mount, r.at, r.up, now
             ])?;
             if r.place == "archive" && !r.folder {
                 again.execute([dev, ino])?;
@@ -215,16 +519,16 @@ pub fn can_ask(conn: Option<&Connection>) -> bool {
 
 /// The folders of the Archive that may not be saved, with what still waits to be written down.
 pub fn folders(conn: &Connection) -> Result<Vec<Vec<u8>>> {
-    let mut all: Vec<Vec<u8>> = conn
-        .prepare_cached("SELECT path FROM unsaved WHERE place='archive' AND folder")?
+    // What waits first: it can go into the index between the two.
+    let mut all = unsaved_wait::folders(conn, &Place::Archive.word());
+    let noted: Vec<Vec<u8>> = conn
+        .prepare_cached(
+            "SELECT path FROM unsaved WHERE place='archive' AND folder
+                AND id NOT IN (SELECT id FROM unsaved_off_path)",
+        )?
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
-    let archive = Place::Archive.word();
-    all.extend(
-        (waiting().iter())
-            .filter(|r| r.folder && r.place == archive)
-            .map(|r| r.path.clone()),
-    );
+    all.extend(noted);
     Ok(all)
 }
 
@@ -248,17 +552,23 @@ pub fn may_keep(
 ) -> Result<(), NotKept> {
     let asked = || -> Result<bool> {
         let conn = conn.ok_or_else(|| anyhow!("the index cannot be opened"))?;
+        look_whole();
         settle(conn)?;
         let mut noted =
-            conn.prepare_cached("SELECT dev,ino,folder,path FROM unsaved WHERE place='archive'")?;
+            conn.prepare_cached(
+                "SELECT dev,ino,folder,CASE WHEN id NOT IN (SELECT id FROM unsaved_off_path) THEN path END
+                   FROM unsaved WHERE place='archive'",
+            )?;
         let mut rows = noted.query([])?;
         while let Some(r) = rows.next()? {
             let id = (r.get(0)?, r.get(1)?);
             let in_it = match r.get(2)? {
                 false => inside.inodes.contains(&id),
                 true => {
-                    let at: Vec<u8> = r.get(3)?;
-                    folder && (inside.folders.contains(&id) || crate::paths::at_or_below(&at, path))
+                    let at: Option<Vec<u8>> = r.get(3)?;
+                    folder
+                        && (inside.folders.contains(&id)
+                            || at.is_some_and(|at| crate::paths::at_or_below(&at, path)))
                 }
             };
             if in_it {
@@ -303,7 +613,8 @@ pub fn is(conn: &Connection, place: &Place, dir: &Folder, path: &[u8], st: &Stat
     let folder = st.kind == Kind::Folder;
     let mounts: Vec<Option<i64>> = conn
         .prepare_cached(
-            "SELECT mount FROM unsaved WHERE place IN (?1,?8) AND ((dev=?2 AND ino=?3) OR path=?4)
+            "SELECT mount FROM unsaved WHERE place IN (?1,?8) AND ((dev=?2 AND ino=?3)
+                  OR (path=?4 AND id NOT IN (SELECT id FROM unsaved_off_path)))
                 AND folder=?5 AND (folder OR (size=?6 AND mtime_ns=?7))",
         )?
         .query_map(
@@ -375,6 +686,7 @@ pub fn folder_made(conn: &Connection, place: &Place, dir: &Folder, path: &[u8]) 
 /// Whether what was put back at `path` may not be on the disk, asked again later: written down as
 /// such, or its folder cannot be saved now.
 pub fn at_risk(conn: &Connection, place: &Place, root: &Folder, path: &[u8]) -> Result<bool> {
+    look_whole();
     let f = super::verify::find(root, path).map_err(|e| anyhow!("{e}"))?;
     if is(conn, place, &f.parent, path, &f.stat)? {
         return Ok(true);
@@ -415,12 +727,13 @@ pub fn name_again(
         return Ok(Again::Unsaved);
     }
     let (_, name) = super::verify::split(path);
-    let unsaved = || -> Result<Again> {
-        note(conn, place, dir, path, st)?;
+    // Of the other files of the folder nothing is known to be wrong while no save of it failed.
+    let unsaved = |failed: bool| -> Result<Again> {
+        note_as(conn, place, dir, path, st, failed)?;
         Ok(Again::Unsaved)
     };
     if (st.size, st.mtime_ns) != as_copied {
-        return unsaved();
+        return unsaved(false);
     }
     let part = super::transfer::Part {
         name: part.to_vec(),
@@ -437,13 +750,21 @@ pub fn name_again(
     );
     let first = match back {
         Ok(how) => how,
-        Err(_) => return unsaved(),
+        Err(_) => return unsaved(false),
     };
+    let first_failed = first == super::disk::Renamed::Unsaved;
     match part.name_as(dir, dir, &name, "files_name_again") {
-        Ok(super::disk::Renamed::Saved) if first == super::disk::Renamed::Saved => Ok(Again::Saved),
-        Ok(_) => unsaved(),
-        Err(e) if e != rustix::io::Errno::EXIST => unsaved(),
+        Ok(super::disk::Renamed::Saved) if !first_failed => {
+            let st = dir.stat(&name).unwrap_or(*st);
+            named(conn, place, dir, path, &st, false);
+            Ok(Again::Saved)
+        }
+        Ok(_) => unsaved(true),
+        Err(e) if e != rustix::io::Errno::EXIST => unsaved(first_failed),
         Err(_) => {
+            if first_failed {
+                note_near(conn, place, dir, crate::shield::parent(path))?;
+            }
             part.remove(dir).map_err(|e| anyhow!("{e}"))?;
             Ok(Again::Gone)
         }
@@ -459,6 +780,7 @@ pub fn as_given(fs: crate::places::FsKind, now: i64, given: i64) -> bool {
 /// Whether a copy at `path` below `root` may not be on the disk, itself or by a folder on its
 /// way. One that cannot be looked at is not said to be there.
 pub fn doubt(conn: &Connection, place: &Place, root: &Folder, path: &[u8]) -> Result<bool> {
+    look_whole();
     settle(conn)?;
     let any: bool = conn
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM unsaved WHERE place=?1)")?
@@ -489,13 +811,20 @@ pub enum Out {
 /// A thing found at its place (`name` in `dir`), while the books say that it was being put back:
 /// nobody knows whether its name was saved, and a folder saved now would prove nothing (ruling
 /// CY 2). It goes into the Safe Bin (`key` in `bin`) and out again, so its name is written once
-/// more, and that save counts.
-pub fn out_again(bin: &Folder, key: &[u8], dir: &Folder, name: &[u8], is: (i64, i64)) -> Out {
+/// more, and that save counts. Gives too whether a save was seen to fail.
+pub fn out_again(
+    bin: &Folder,
+    key: &[u8],
+    dir: &Folder,
+    name: &[u8],
+    is: (i64, i64),
+) -> (Out, bool) {
     use super::disk::{Renamed, rename_new_told};
     let step = "put_back_again";
     let first = rename_new_told(dir, name, bin, key, step, is);
-    let both = first.and_then(|first| Ok((first, rename_new_told(bin, key, dir, name, step, is)?)));
-    if matches!(both, Ok((Renamed::Saved, Renamed::Saved))) {
+    let second = first.and_then(|_| rename_new_told(bin, key, dir, name, step, is));
+    let failed = [first, second].contains(&Ok(Renamed::Unsaved));
+    let out = if !failed && second == Ok(Renamed::Saved) {
         Out::Saved
     } else if dir.holds(name, is) {
         Out::Unsaved
@@ -503,7 +832,8 @@ pub fn out_again(bin: &Folder, key: &[u8], dir: &Folder, name: &[u8], is: (i64, 
         Out::InBin
     } else {
         Out::Unknown
-    }
+    };
+    (out, failed)
 }
 
 /// Whether a file of the Archive, seen as `st`, may not be on the disk.
@@ -521,7 +851,13 @@ pub fn in_archive(conn: &Connection, st: &Stat) -> Result<bool> {
 /// go, as every disk was opened anew since. Only a time since that start (`up`) lower than the one
 /// written down says so; without a time that can be read all of it stays. The folders are listed
 /// again, so that what is still there counts again, and what is not is gone from the index.
+///
+/// Before that, what earlier programs could only write beside the index goes into it.
 pub fn at_start(conn: &Connection) -> Result<()> {
+    if let Err(e) = unsaved_wait::take_up(conn).and_then(|_| unsaved_wait::flush(conn, true, write))
+    {
+        tracing::warn!(problem = %format!("{e:#}"), "what may not be saved still waits to be written down");
+    }
     let Some(up) = up() else {
         tracing::warn!(
             "the time since the machine started cannot be read: what may not be saved stays noted"
@@ -538,6 +874,10 @@ pub fn at_start(conn: &Connection) -> Result<()> {
         }
         conn.execute("DELETE FROM unsaved WHERE id=?1", [id])?;
     }
+    conn.execute(
+        "DELETE FROM unsaved_off_path WHERE id NOT IN (SELECT id FROM unsaved)",
+        [],
+    )?;
     up_again(conn, up)
 }
 

@@ -23,6 +23,7 @@
 //!   it ends (done, stopped, failed), in `copy_history`.
 
 use super::copy_list::{Counted, FolderDone, Replay, Work};
+use super::new_number::same_numbers;
 use super::plan::{FileTaken, FolderTaken, Plan, Taken};
 use super::refs::said;
 use super::{FileJob, Step};
@@ -125,6 +126,9 @@ pub(super) struct Dirs {
     to: crate::places::Place,
     /// Its kind of file system: how it keeps a modified time.
     fs: crate::places::FsKind,
+    /// The hidden folders, where the person the job is for is not the owner: no name there is
+    /// given to a copy.
+    hidden: Vec<Vec<String>>,
 }
 
 impl Dirs {
@@ -140,6 +144,7 @@ impl Dirs {
             set_mode: true,
             to,
             fs: crate::places::FsKind::Archive,
+            hidden: Vec::new(),
         }
     }
 
@@ -181,6 +186,20 @@ impl Dirs {
     fn forget(&mut self) {
         self.keys = None;
     }
+}
+
+/// The next free name for a copy in the folder at `into` (which holds `names`), never one that
+/// is hidden there from the person the job is for.
+fn free_name_in(
+    names: &[Vec<u8>],
+    name: &[u8],
+    folder: bool,
+    into: &[u8],
+    hidden: &[Vec<String>],
+) -> Result<Vec<u8>> {
+    let taken = names.iter().map(|n| crate::db::name_key(n)).collect();
+    let may = |n: &[u8]| !crate::db::under_prefix(&join(into, n), hidden);
+    super::guard::free_name(&taken, name, folder, may)
 }
 
 /// The names of `dir` by their key in any capitals.
@@ -229,6 +248,10 @@ impl Engine {
                 Err(_) => return Ok(()),
             }
         };
+        let place_dev = match place {
+            crate::places::Place::Archive => Some(self.spot(&place)?.dev),
+            _ => None,
+        };
         // A name taken at the last moment was given another (`renaming`): the latest counts.
         let renamed: HashMap<u64, String> = lines
             .iter()
@@ -237,7 +260,7 @@ impl Engine {
             .collect();
         let came: HashMap<u64, (i64, i64)> = lines
             .iter()
-            .filter_map(|l| l.get("came"))
+            .filter_map(|l| l.get("came").or_else(|| l.get("making")))
             .filter_map(|m| {
                 let number = |k: &str| m.get(k)?.as_i64();
                 Some((m.get("n")?.as_u64()?, (number("size")?, number("mtime")?)))
@@ -277,11 +300,15 @@ impl Engine {
             let Ok(Some(st)) = folder.stat_maybe(&name) else {
                 continue;
             };
-            if st.kind != Kind::File || (st.dev, st.ino) != (dev, ino) {
+            // Under another device number of the Archive since a restart the inode counts, with
+            // the size and the time just below (`new_number`); a drive's part-file is known by
+            // both numbers.
+            let root_dev = place_dev.unwrap_or(dev);
+            if st.kind != Kind::File || !same_numbers(dev, ino, &st, root_dev) {
                 continue;
             }
             let path = join(&dir, &name);
-            // An upload's modified time comes with its last byte (`came`); a copy's is its
+            // An upload's modified time is in its `making` line, or in `came`; a copy's is its
             // work's. An upload of an older program has none: it stays as it is, not saved.
             let as_copied = came.get(&(n as u64)).copied().or_else(|| {
                 r.counted
@@ -342,19 +369,20 @@ impl Engine {
             .map_err(|e| anyhow!("the Plan of this job cannot be read: {e}"))?;
         match step {
             Step::Count => {
-                if !who.is_owner() {
+                // Family's jobs stay in the Archive: what is on a drive is the owner's to change.
+                if !(who.is_owner() || job.drive_from.is_empty() && job.drive_to.is_empty()) {
                     return Err(refused(format!(
-                        "Changing files is for {} only in this version. Nothing was copied.",
+                        "Changing a drive is for {} only. Nothing was copied.",
                         self.owner()
                     )));
                 }
-                self.copy_count(conn, job, &plan)
+                self.copy_count(conn, who, job, &plan)
             }
             Step::Snapshot => {
                 let point = self.ensure_restore_point(conn)?;
                 self.copy_note(job.id, json!({"restorePoint": point}))
             }
-            Step::Copy => self.copy_files(conn, gate, job, &plan),
+            Step::Copy => self.copy_files(conn, gate, who, job, &plan),
             Step::Check => self.copy_check(job),
             Step::Index => self.copy_index(conn, job),
             Step::End | Step::Bin => Ok(()),
@@ -362,7 +390,14 @@ impl Engine {
     }
 
     /// The copy step: every folder and file of the work list not done yet.
-    fn copy_files(&self, conn: &Connection, gate: &Gate, job: &FileJob, plan: &Plan) -> Result<()> {
+    fn copy_files(
+        &self,
+        conn: &Connection,
+        gate: &Gate,
+        who: &crate::safe::Who,
+        job: &FileJob,
+        plan: &Plan,
+    ) -> Result<()> {
         let id = job.id;
         let mut r = Replay::of(&self.files_journal().lines(id));
         let counted = r
@@ -393,6 +428,7 @@ impl Engine {
             set_mode: sides.set_mode(),
             to: sides.to.clone(),
             fs: sides.to_fs,
+            hidden: Vec::new(),
         };
         if let Some(up) = unsaved::on_the_way(conn, &sides.to, &sides.dst, &to_path)? {
             return Err(folder_unsaved(&up));
@@ -463,15 +499,25 @@ impl Engine {
                     None => return Err(anyhow!("the folder of item {} was not made", w.n)),
                 },
             };
+            // The person as they are now, for each file and folder (T10).
+            let person = match who.is_owner() {
+                true => None,
+                false => self.still_may(conn, who, &hex::decode(&w.from)?, &into, false)?,
+            };
             let now = crate::marks::version(conn)?;
             if now != shield_at {
                 shield = load_shield()?;
                 shield_at = now;
             }
             let name = hex::decode(&w.name)?;
+            // Its own place may be hidden since the count.
+            let hidden = person
+                .as_ref()
+                .and_then(|seen| super::guard::name_allowed(seen, &join(&into, &name)).err());
+            dirs.hidden = person.map(|seen| seen.hidden).unwrap_or_default();
             // A folder it goes inside is written into too (AX 6).
-            let refusal = super::instant::writes_into(&shield, &into)
-                .err()
+            let refusal = hidden
+                .or_else(|| super::instant::writes_into(&shield, &into).err())
                 .or_else(|| {
                     (w.folder && (w.inside || plan.taken.folder == FolderTaken::Inside))
                         .then(|| super::instant::writes_into(&shield, &join(&into, &name)).err())
@@ -618,7 +664,8 @@ impl Engine {
                         );
                         if back != Ok(disk::Renamed::Saved) {
                             // It may stand there under its name still: nothing goes into it later.
-                            unsaved::note(conn, &place, dir, &path, &st)?;
+                            let failed = back == Ok(disk::Renamed::Unsaved);
+                            unsaved::note_as(conn, &place, dir, &path, &st, failed)?;
                             return Err(folder_unsaved(&path));
                         }
                     }
@@ -657,6 +704,9 @@ impl Engine {
                 return done(path, st, false);
             }
         }
+        // Asked before anything is made: the name itself may be one that is refused.
+        let seen = self.seen_of_job(conn, id)?;
+        super::guard::name_allowed(&seen, &join(into, &name))?;
         let mode = (w.mode & 0o777) | 0o700;
         // Made under a part-name first, written down with its device and inode, then named.
         let (part, part_st) = match part_made {
@@ -679,7 +729,8 @@ impl Engine {
             }
         };
         for _ in 0..5 {
-            let free = super::instant::first_free_name(&names, &name, true)?;
+            let keys = names.iter().map(|n| crate::db::name_key(n)).collect();
+            let free = super::upload::free_and_allowed(&seen, into, &keys, &name, true)?;
             self.copy_note(
                 id,
                 json!({"making_folder": {"n": w.n, "as": hex::encode(&free), "part": hex::encode(&part), "dev": part_st.dev, "ino": part_st.ino, "in": hex::encode(into)}}),
@@ -707,7 +758,9 @@ impl Engine {
                 }
                 Ok(disk::Renamed::Saved) => {
                     let st = dir.stat(&free).map_err(|e| anyhow!("{e}"))?;
-                    return done(join(into, &free), st, true);
+                    let path = join(into, &free);
+                    unsaved::named(conn, &place, dir, &path, &st, true);
+                    return done(path, st, true);
                 }
                 // Made by someone else in this instant: the next free name.
                 Err(rustix::io::Errno::EXIST) => {
@@ -744,6 +797,7 @@ impl Engine {
         w: &Work,
         src: &std::os::fd::OwnedFd,
         taken: Taken,
+        hidden: &[Vec<String>],
     ) -> Result<Decided> {
         let Some(there_name) = there_as else {
             return Ok(Decided::Go(name.to_vec()));
@@ -779,9 +833,8 @@ impl Engine {
             ))),
             FileTaken::Number => {
                 let names = dir.names().map_err(|e| anyhow!("{e}"))?;
-                Ok(Decided::Go(super::instant::first_free_name(
-                    &names, name, false,
-                )?))
+                let free = free_name_in(&names, name, false, into, hidden)?;
+                Ok(Decided::Go(free))
             }
         }
     }
@@ -827,13 +880,13 @@ impl Engine {
             Err(e @ rustix::io::Errno::IO) => return Err(disk_error(e)),
             Err(e) => return left(format!("it cannot be read: {}", super::instant::plain(e))),
         };
-        if disk::open_for_writing(&src) == Some(true) {
+        if disk::open_for_writing(&src) == disk::Writer::Somebody {
             return left("it is open in another program".into());
         }
         let name = hex::decode(&w.name)?;
         let there_as = dirs.taken_as(into, &name)?;
         let (keep, set_mode, to_place) = (dirs.keep, dirs.set_mode, dirs.to.clone());
-        let fs = dirs.fs;
+        let (fs, hidden) = (dirs.fs, dirs.hidden.clone());
         let dir = dirs.at(into)?;
         let made_line =
             |saved: bool,
@@ -883,9 +936,9 @@ impl Engine {
                 return Ok((!saved).then_some(Decided::Unsaved));
             }
         }
-        let mut to_name = match self
-            .decide(conn, &to_place, into, dir, &name, there_as, w, &src, taken)?
-        {
+        let mut to_name = match self.decide(
+            conn, &to_place, into, dir, &name, there_as, w, &src, taken, &hidden,
+        )? {
             Decided::Go(n) => n,
             Decided::There(n) => {
                 // On a drive that was away the numbers are other ones: the same content at
@@ -988,9 +1041,9 @@ impl Engine {
                     // Taken in this instant: settled again, as before the copy, from the
                     // folder as it is now.
                     let there_as = name_keys(dir)?.remove(&crate::db::name_key(&name));
-                    match self
-                        .decide(conn, &to_place, into, dir, &name, there_as, w, &src, taken)?
-                    {
+                    match self.decide(
+                        conn, &to_place, into, dir, &name, there_as, w, &src, taken, &hidden,
+                    )? {
                         Decided::Go(n) => {
                             to_name = n;
                             self.copy_note(
@@ -1038,6 +1091,8 @@ impl Engine {
         if how == disk::Renamed::Unsaved {
             // Written down before anything else can read it as a copy like the others.
             unsaved::note(conn, &to_place, dir, &join(into, &to_name), &st)?;
+        } else {
+            unsaved::named(conn, &to_place, dir, &join(into, &to_name), &st, true);
         }
         // A test build can play the `made` line failing to be written after the naming.
         if crate::safe::failpoint::fails("files_made_write") {

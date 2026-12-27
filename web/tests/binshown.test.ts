@@ -53,6 +53,11 @@ test("Delete now on a drive says which plug-in was shown, at an address an older
   });
   assert.deepEqual(deleteAsk({ batch: "b1", n: 2, path: "Photos/a.jpg" }, "delete for good"), { to: "/api/safebin/delete-now", ask: { batch: "b1", n: 2, typed: "delete for good" } });
   assert.match(src("pages/SafeBin.svelte"), /deleting = \{ [^}]*place: d\.place, mark: d\.mark \}/);
+  // Which reason to stay the page showed goes with it, for one item and for all.
+  assert.equal(deleteAsk({ batch: "b1", n: 2, path: "Cam/a.jpg", place: "bin:7e57d71e", mark: "{plug}", held: "h1" }, "delete for good").ask.held, "h1");
+  assert.match(src("pages/SafeBin.svelte"), /deleting = \{ [^}]*held: it\.heldMark,/);
+  const held: DriveBinSection["shown"] = [{ batch: "b1", items: [[0, 1]], held: [[1, "h1"]] }];
+  assert.deepEqual(emptyAsk({ ...drive, shown: held }, "delete for good").shown, held);
 });
 
 test("a removal without a good answer never says that nothing was changed when it may go on", () => {

@@ -160,21 +160,41 @@ impl Engine {
             free: first.free,
             ..Default::default()
         };
+        let lone = n == 1;
         plan.lines.push(format!(
-            "{} stays. {} go into it, one merge after another, in this order: {}.",
+            "{} stays. {} into it{}: {}.",
             shown(&keep),
-            count(n, "folder", "folders"),
+            count(n, "folder goes", "folders go"),
+            if lone {
+                ""
+            } else {
+                ", one merge after another, in this order"
+            },
             names.join(", ")
         ));
         plan.lines.push(format!(
-            "{} they hold that {keep_name} lacks ({}) are copied into it, each in the same folders as where it was. A file that two of them hold is copied once.",
+            "{} {} that {keep_name} lacks ({}) {} copied into it, {} as where it was.{}",
             count(c.files, "file", "files"),
-            size_words(c.bytes)
+            if lone { "it holds" } else { "they hold" },
+            size_words(c.bytes),
+            if c.files == 1 { "is" } else { "are" },
+            if c.files == 1 {
+                "in the same folder"
+            } else {
+                "each in the same folders"
+            },
+            if lone {
+                ""
+            } else {
+                " A file that two of them hold is copied once."
+            }
         ));
         if c.already > 0 {
             plan.lines.push(format!(
-                "{} in {keep_name} already, matched by content wherever they are; nothing is copied for them.",
-                count(c.already, "file is", "files are")
+                "{} in {keep_name} already, matched by content wherever {}; nothing is copied for {}.",
+                count(c.already, "file is", "files are"),
+                if c.already == 1 { "it is" } else { "they are" },
+                if c.already == 1 { "it" } else { "them" }
             ));
         }
         let renamed: usize = pairs.iter().map(|p| p.renamed.len()).sum();
@@ -185,12 +205,26 @@ impl Engine {
             ));
         }
         plan.lines.push(format!(
-            "Then each folder goes to the Safe Bin {}, with its own folder layout, after its own copies are checked: {} in all.",
+            "Then {} folder goes to the Safe Bin {}, with its own folder layout, after its own copies are checked: {} in all.",
+            if lone { "the" } else { "each" },
             crate::safe::manifest::retention_word(retention_days),
             count(c.source_files, "file", "files"),
         ));
+        plan.stay = pairs.iter().map(|p| p.stay).sum();
+        if plan.stay > 0 {
+            plan.lines.push(format!(
+                "{} where {}, as another name of the same file is elsewhere or it is protected; the content is in {shown_to} too.",
+                count(plan.stay, "file stays", "files stay"),
+                if plan.stay == 1 { "it is" } else { "they are" },
+            ));
+        }
         plan.lines.push(
-            "Each merge is checked again when its turn comes, as one merge on its own is: if its folder changed, that merge is skipped and the others still run. Each has its own line in History and its own Undo merge.".into(),
+            if lone {
+                "The merge is checked again when its turn comes, as one merge on its own is: if its folder changed, it is skipped. It has its own line in History and its own Undo merge."
+            } else {
+                "Each merge is checked again when its turn comes, as one merge on its own is: if its folder changed, that merge is skipped and the others still run. Each has its own line in History and its own Undo merge."
+            }
+            .into(),
         );
         plan.lines.push(format!(
             "Before: {keep_name} {}. After: {shown_to} about {}, none missing.",
@@ -257,11 +291,12 @@ impl Engine {
             )
             .optional()?;
         let Some((kind, by, state, plan, expires)) = row else {
-            return refuse("That is not a Plan TidyDrive made. Make a Plan first.");
+            return refuse(super::NO_PLAN);
         };
         let saved: WhoSaved = serde_json::from_str(&by)?;
         if saved.key != who.key() {
-            return Err(Refusal::not_allowed("That Plan was made by someone else.").into());
+            // The same answer as for a number that is no Plan: trying numbers tells nothing.
+            return refuse(super::NO_PLAN);
         }
         if kind != "merge_many" {
             return refuse("That is not the Plan of a set of merges.");
@@ -294,7 +329,7 @@ impl Engine {
             ));
         }
         crate::safe::failpoint::slow("copy_press");
-        let tx = conn.unchecked_transaction()?;
+        let tx = crate::db::begin_write(conn)?;
         let claimed = tx.execute(
             "UPDATE copy_jobs SET state='done', step='', started=?2, finished=?2 WHERE id=?1 AND state='planned'",
             params![id, self.now()],
@@ -335,7 +370,7 @@ impl Engine {
         tx.commit()?;
         let text = format!(
             "{} set {} going: {} into {}. Each one waits its turn and is checked again when it starts.",
-            saved.name,
+            saved.name_now(conn),
             count(n as i64, "merge", "merges"),
             plan.pairs
                 .iter()
@@ -346,7 +381,7 @@ impl Engine {
         );
         self.log(
             Some(conn),
-            &saved.name,
+            &saved.name_now(conn),
             "copy",
             "",
             &text,
@@ -369,7 +404,7 @@ impl Engine {
                 Ok(_) => stopped += 1,
                 Err(e) => match e.downcast_ref::<Refusal>() {
                     Some(r) if r.not_allowed => return Err(e),
-                    Some(r) if r.text.contains("goes on to its end") => going += 1,
+                    Some(r) if r.begun => going += 1,
                     _ => {}
                 },
             }
@@ -411,14 +446,14 @@ pub(super) fn set_card(conn: &Connection, plan: &CopyPlan, result: &Value) -> Re
     let (mut done, mut going, mut waits, mut other) = (0, 0, 0, 0);
     let mut last: Option<(String, Value)> = None;
     for (k, j) in jobs.iter().enumerate() {
-        let row: Option<(String, String, String)> = conn
+        let row: Option<(String, String, String, Option<i64>, i64)> = conn
             .query_row(
-                "SELECT state,message,result FROM copy_jobs WHERE id=?1",
+                "SELECT state,message,result,started,done_files FROM copy_jobs WHERE id=?1",
                 [j],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
-        let Some((state, message, r)) = row else {
+        let Some((state, message, r, started, done_files)) = row else {
             continue;
         };
         let r: Value = serde_json::from_str(&r).unwrap_or_default();
@@ -428,24 +463,30 @@ pub(super) fn set_card(conn: &Connection, plan: &CopyPlan, result: &Value) -> Re
             "queued" => waits += 1,
             _ => other += 1,
         }
-        let name = plan
-            .pairs
-            .get(k)
-            .map(|p| p.source_name.clone())
+        let pair = plan.pairs.get(k);
+        let (name, source) = pair
+            .map(|p| (p.source_name.clone(), lossy(&p.source_bytes())))
             .unwrap_or_default();
         merges.push(json!({
-            "id": j, "state": state, "sourceName": name, "message": message,
+            "id": j, "state": state, "sourceName": name, "source": source, "message": message,
             "batch": r.get("batch"), "undone": r.get("undone").is_some(),
+            "begun": started.is_some() || done_files > 0,
+            "files": pair.map_or(0, |p| p.items.len()), "doneFiles": done_files,
         }));
         if k + 1 == jobs.len() {
             last = Some((state, r));
         }
     }
     let to = plan.new_name.as_deref().unwrap_or(&plan.target_name);
-    let mut words = format!(
-        "Merging {} into {to}:",
-        count(jobs.len() as i64, "folder", "folders")
-    );
+    // Once no merge is live the heading says so: nothing is going on any more.
+    let folders = count(jobs.len() as i64, "folder", "folders");
+    let mut words = if going + waits > 0 {
+        format!("Merging {folders} into {to}:")
+    } else if other == 0 {
+        format!("Merged {folders} into {to}:")
+    } else {
+        format!("The merge of {folders} into {to} is over:")
+    };
     let mut parts = Vec::new();
     if done > 0 {
         parts.push(format!("{done} done"));
@@ -479,6 +520,9 @@ pub(super) fn set_card(conn: &Connection, plan: &CopyPlan, result: &Value) -> Re
         (Some(n), Some((state, r))) if r.get("renamed").is_some() => {
             let _ = state;
             json!(format!("{} is now called {n}.", plan.target_name))
+        }
+        (Some(_), Some((_, r))) if r.get("nameBack").is_some() => {
+            json!(format!("{} has its old name again.", plan.target_name))
         }
         (Some(n), Some((state, r)))
             if matches!(state.as_str(), "done" | "failed" | "stopped" | "skipped") =>

@@ -21,7 +21,13 @@ use super::copy::{MOST_FILES, names_of, ours, refused};
 
 impl Engine {
     /// The count step: the work list, from the disk as it is now.
-    pub(super) fn copy_count(&self, conn: &Connection, job: &FileJob, plan: &Plan) -> Result<()> {
+    pub(super) fn copy_count(
+        &self,
+        conn: &Connection,
+        who: &crate::safe::Who,
+        job: &FileJob,
+        plan: &Plan,
+    ) -> Result<()> {
         // The Archive, or a drive held for this step with its identity checked (T8).
         let sides = self.copy_sides(job)?;
         let root = &sides.src;
@@ -68,7 +74,7 @@ impl Engine {
         for f in super::overlap::arrival_folders(plan) {
             super::instant::writes_into(&shield, &f)?;
         }
-        let (seen, root_id) = self.owner_seen(conn)?;
+        let (seen, root_id) = self.seen_for(conn, who)?;
         let cx = Ctx {
             conn,
             config: &self.config,
@@ -87,6 +93,7 @@ impl Engine {
         let mut shells: std::collections::HashMap<Vec<u8>, usize> = Default::default();
         for (i, t) in plan.things.iter().enumerate() {
             let path = t.path_bytes();
+            self.still_may(conn, who, &path, &to_path, false)?;
             let found = crate::safe::verify::find(root, &path).map_err(|_| {
                 refused(format!(
                     "{} is not there any more. Nothing was copied.",
@@ -111,6 +118,7 @@ impl Engine {
             if !rel.is_empty() {
                 let up = self.shell_works(root, &path, &rel, &mut shells, &mut c)?;
                 self.walk(
+                    &cx,
                     &found.parent,
                     &own,
                     &path,
@@ -132,7 +140,7 @@ impl Engine {
             }
             // The name it arrives under at the top, settled on the disk as it is now.
             let (name, inside) = if t.folder {
-                self.folder_arrival(&target, &decided, &own, plan)?
+                self.folder_arrival(&cx, &target, &decided, (&path, &own), &to_path, plan)?
             } else {
                 (own.clone(), None)
             };
@@ -151,6 +159,7 @@ impl Engine {
                 }
             }
             self.walk(
+                &cx,
                 &found.parent,
                 &own,
                 &path,
@@ -201,9 +210,11 @@ impl Engine {
     /// name (in any capitals).
     fn folder_arrival(
         &self,
+        cx: &Ctx,
         dir: &Folder,
         taken_names: &[Vec<u8>],
-        own: &[u8],
+        (from, own): (&[u8], &[u8]),
+        into: &[u8],
         plan: &Plan,
     ) -> Result<(Vec<u8>, Option<Folder>)> {
         let key = crate::db::name_key(own);
@@ -222,10 +233,9 @@ impl Engine {
                 let inner = dir.open(&there).map_err(|e| anyhow!("{e}"))?;
                 return Ok((there, Some(inner)));
             }
-            return Ok((
-                super::instant::first_free_name(taken_names, own, true)?,
-                None,
-            ));
+            let taken = taken_names.iter().map(|n| crate::db::name_key(n)).collect();
+            let may = |n: &[u8]| super::guard::may_land(cx, from, &join(into, n)).is_ok();
+            return Ok((super::guard::free_name(&taken, own, true, may)?, None));
         }
         Ok((own.to_vec(), None))
     }
@@ -285,6 +295,7 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn walk(
         &self,
+        cx: &Ctx,
         parent_dir: &Folder,
         own: &[u8],
         from: &[u8],
@@ -372,16 +383,21 @@ impl Engine {
                 };
                 for child in names.iter().filter(|c| !ours(c)) {
                     let child_from = join(from, child);
+                    // Nothing goes to a hidden place: asked of its own name before anything
+                    // says whether that name is taken there.
+                    super::guard::name_allowed(cx.seen, &join(at, child))?;
                     let kind = dir.stat(child).map(|s| s.kind).unwrap_or(Kind::Special);
                     let (child_name, child_inside) = match (&inside, kind) {
                         (Some(d), Kind::Folder) => {
-                            let (nm, ins) = self.folder_arrival(d, &there, child, plan)?;
+                            let (nm, ins) =
+                                self.folder_arrival(cx, d, &there, (&child_from, child), at, plan)?;
                             there.push(nm.clone());
                             (nm, ins)
                         }
                         _ => (child.clone(), None),
                     };
                     self.walk(
+                        cx,
                         &dir,
                         child,
                         &child_from,

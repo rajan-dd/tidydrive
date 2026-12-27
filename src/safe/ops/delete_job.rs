@@ -61,17 +61,16 @@ impl Engine {
         plan_id: &str,
         confirm: &str,
     ) -> Result<Pressed> {
-        // Only a delete (ask "things") by the owner runs as a job (planning AP MUST 1): a
-        // clean-up by findings or rules, and anything family run, answer in the request as
-        // before, for the pages that read that answer and the people who cannot see jobs.
-        let big = who.is_owner()
-            && cleanup::load(conn, plan_id)?
-                .is_some_and(|(_, _, b)| b.ask == cleanup::THINGS && runs_as_job(&b));
+        // Only a delete (ask "things") runs as a job (planning AP MUST 1), family's too since they
+        // see their own jobs (T10): a clean-up by findings or rules answers in the request as
+        // before, for the pages that read that answer.
+        let big = cleanup::load(conn, plan_id)?
+            .is_some_and(|(_, _, b)| b.ask == cleanup::THINGS && runs_as_job(&b));
         if !big {
             return Ok(Pressed::Ran(self.run(conn, who, plan_id, confirm)?));
         }
         let mut made = None;
-        self.refusal_logged(conn, who, plan_id, || {
+        self.refusal_logged(conn, who, plan_id, None, || {
             made = Some(self.press_job(conn, who, plan_id, confirm)?);
             Ok(RunOutcome::default())
         })?;
@@ -87,17 +86,14 @@ impl Engine {
         confirm: &str,
     ) -> Result<(i64, String)> {
         let Some((state, expires, body)) = cleanup::load(conn, plan_id)? else {
-            return Err(Refusal::new(
-                "That is not a Plan TidyDrive made. Make a Plan first; only a Plan can move files.",
-            )
-            .into());
+            return Err(Refusal::new(crate::safe::run::NO_PLAN).into());
         };
         // The checks of a run before anything moves (`run_inner`), at the press.
         self.may_run(conn, who, &state, "open", Some(expires), &body, confirm)?;
         if body.ask == cleanup::THINGS {
             self.things_again(conn, who, &body, None)?;
         }
-        let (seen, root_id) = self.owner_seen(conn)?;
+        let (seen, root_id) = self.seen_for(conn, who)?;
         let cx = Ctx {
             conn,
             config: &self.config,
@@ -123,7 +119,7 @@ impl Engine {
         hold.files = body.files;
         hold.bytes = body.bytes;
         let hold = serde_json::to_value(&hold)?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = crate::db::begin_write(conn)?;
         let pressed = conn.execute(
             "UPDATE cleanup_plans SET state=?2 WHERE id=?1 AND state='open'",
             params![plan_id, PRESSED],
@@ -195,7 +191,12 @@ impl Engine {
             // Begun before a restart: the start finished its batch off (AO 5).
             return Err(StopAsked.into());
         }
-        match self.run_job(conn, who, &plan_id, &confirm, job.id) {
+        // Refused, with its line, before a stop of the program: it is not tried again.
+        let ran = match refused_why(conn, job) {
+            Some(why) => Err(Refusal::new(why).into()),
+            None => self.run_job(conn, who, &plan_id, &confirm, job.id),
+        };
+        match ran {
             Ok(out) => {
                 let seq = out
                     .batch
@@ -312,6 +313,17 @@ pub(super) fn moved_line(conn: &Connection, batch: &str) -> Option<(i64, String,
                 serde_json::from_str(&detail).unwrap_or(Value::Null),
             ))
         },
+    )
+    .ok()
+}
+
+/// Why the run of this job was refused, when its History line says so already.
+fn refused_why(conn: &Connection, job: &FileJob) -> Option<String> {
+    conn.query_row(
+        "SELECT json_extract(detail,'$.why') FROM history
+          WHERE kind='refused' AND json_extract(detail,'$.job')=?1 AND at>=?2 ORDER BY seq LIMIT 1",
+        [job.id, job.created],
+        |r| r.get(0),
     )
     .ok()
 }

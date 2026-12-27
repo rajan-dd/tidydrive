@@ -230,6 +230,7 @@ fn undo_does_not_rename_a_thing_protected_since() {
         .unwrap();
     let e = w.undo(seq).unwrap_err();
     assert!(e.text.contains("is protected"), "{}", e.text);
+    assert!(!e.text.contains("It is protected"), "said once: {}", e.text);
     assert!(w.at("Keep/tax.txt").is_file());
 }
 
@@ -450,7 +451,7 @@ fn taking_things_out_of_a_hidden_folder_is_the_owners_and_asks_first() {
 
 #[test]
 fn a_family_member_may_not_give_a_name_below_a_hidden_prefix() {
-    // S addition 1: "That name is kept for the owner"; the same rule as copy landing.
+    // S addition 1, in words that do not say why; the same rule as copy landing.
     let w = world_with(&["Kids/Asha/Private"], |p| {
         p.put("Kids/Asha/Box/a.jpg", b"kkkk")
     });
@@ -458,14 +459,20 @@ fn a_family_member_may_not_give_a_name_below_a_hidden_prefix() {
     let e = w
         .act_as(&asha, json!({"action": "rename", "things": [rel("Kids/Asha/Box")], "name": hex_of(b"PRIVATE")}))
         .unwrap_err();
-    assert_eq!(e.text, "That name is kept for the owner.");
+    assert_eq!(
+        e.text,
+        "'PRIVATE' cannot be used as a name here. Choose another name."
+    );
     let e = w
         .act_as(
             &asha,
             json!({"action": "new_folder", "to": rel("Kids/Asha"), "name": hex_of(b"private")}),
         )
         .unwrap_err();
-    assert_eq!(e.text, "That name is kept for the owner.");
+    assert_eq!(
+        e.text,
+        "'private' cannot be used as a name here. Choose another name."
+    );
     assert!(!w.at("Kids/Asha/private").exists());
     // The owner may, through the dialog.
     let (_, plan) = w

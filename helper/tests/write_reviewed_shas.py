@@ -5,7 +5,8 @@ import os
 import re
 
 HELPER = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-FILES = ("tidydrive-drives.py", "tidydrive-drives.service", "conf-edit.sh", "ranges-check.py", "uninstall.sh")
+FILES = ("tidydrive-drives.py", "tidydrive-drives.service", "conf-edit.sh", "ranges-check.py", "uninstall.sh",
+         "12-tidydrive.rules")
 lines = []
 for name in FILES:
     with open(os.path.join(HELPER, name), "rb") as f:

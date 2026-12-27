@@ -36,6 +36,7 @@ test("without session storage it still opens the page", () => {
 
 import { dropChoice, intoOf, shareChoice } from "../src/sharecopy.ts";
 import { buildMenu, ON_A_SHARE, FROM_A_SHARE } from "../src/rowmenu.ts";
+import { whyMay, whyNever, type Person } from "../src/may.ts";
 
 const S = "share:0123456789abcdef";
 const ticks = (place: string, include: string[]) => ({ place, count: include.length, drivePick: () => ({ include, exclude: [] }) });
@@ -60,17 +61,19 @@ test("only an Archive folder is a place a copy from a share goes into", () => {
 });
 
 test("the row menu's Copy on a share opens Copy to Archive, not greyed (UI round 1, MUST 1)", () => {
-  const me = { owner: true, role: "owner", ownerName: "Sam" } as never;
-  const items = buildMenu({ me, n: 1, words: "'a.jpg'", placeWhy: ON_A_SHARE, folderWords: "", clip: null, main: null } as never);
+  // As fileacts.ts gives them (may.ts): on a share family may change and put nothing.
+  const may = (me: Person) => ({ never: whyNever(me), noChange: whyMay(me, "change", { place: "share:ab" }), noInto: whyMay(me, "into", { place: "share:ab" }), noTake: whyMay(me, "take", { place: "share:ab" }) });
+  const me: Person = { owner: true, role: "owner", ownerName: "Sam" };
+  const items = buildMenu({ ...may(me), n: 1, words: "'a.jpg'", placeWhy: ON_A_SHARE, folderWords: "", clip: null, main: null } as never);
   const copy = items.find((i) => i.id === "copy-to")!;
   assert.equal(copy.label, "Copy to Archive…");
   assert.equal(copy.why, "");
   assert.equal(items.find((i) => i.id === "clip-copy")!.why, FROM_A_SHARE);
   assert.equal(items.find((i) => i.id === "rename")!.why, ON_A_SHARE);
-  const family = { owner: false, role: "family", ownerName: "Sam" } as never;
-  assert.equal(buildMenu({ me: family, n: 1, words: "", placeWhy: ON_A_SHARE, folderWords: "", clip: null, main: null } as never).find((i) => i.id === "copy-to")!.why, "");
-  const viewer = { owner: false, role: "viewer", ownerName: "Sam" } as never;
-  assert.notEqual(buildMenu({ me: viewer, n: 1, words: "", placeWhy: ON_A_SHARE, folderWords: "", clip: null, main: null } as never).find((i) => i.id === "copy-to")!.why, "");
+  const family = { owner: false, role: "family", ownerName: "Sam" } as const;
+  assert.equal(buildMenu({ ...may(family), n: 1, words: "", placeWhy: ON_A_SHARE, folderWords: "", clip: null, main: null } as never).find((i) => i.id === "copy-to")!.why, "");
+  const viewer = { owner: false, role: "viewer", ownerName: "Sam" } as const;
+  assert.notEqual(buildMenu({ ...may(viewer), n: 1, words: "", placeWhy: ON_A_SHARE, folderWords: "", clip: null, main: null } as never).find((i) => i.id === "copy-to")!.why, "");
 });
 
 test("the Plan's count on a share says how far it got (planning, round 1 question 1)", () => {

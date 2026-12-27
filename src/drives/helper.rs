@@ -2,7 +2,8 @@
 //! each part, and Allow changes / Read-only / Eject.
 
 use super::ident::{
-    is_twin, may_miss, miss_words, missed, past_words, same_number, the_part_or_gone,
+    HIDDEN, copies, is_twin, may_miss, miss_words, missed, other_parts, parts_on, past_words,
+    set_word, the_part_or_gone,
 };
 use super::*;
 
@@ -27,18 +28,103 @@ pub fn call(socket: &Path, request: &Value, wait: Duration) -> Result<Value> {
     if super::change::held_here() {
         tracing::error!(op = %request["op"], "a drive helper call was made with a drive's lock held");
     }
+    let mut line = serde_json::to_vec(request)?;
+    line.push(b'\n');
+    send_line(socket, &line, wait)
+}
+
+/// One line to the helper, and its answer. No error of it repeats a part of the line.
+fn send_line(socket: &Path, line: &[u8], wait: Duration) -> Result<Value> {
     let mut stream = UnixStream::connect(socket).map_err(|_| Away)?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     stream.set_read_timeout(Some(wait))?;
-    let mut line = serde_json::to_vec(request)?;
-    line.push(b'\n');
-    stream.write_all(&line)?;
+    stream.write_all(line)?;
     let mut answer = String::new();
     BufReader::new(stream.take(4 << 20)).read_line(&mut answer)?;
     if answer.trim().is_empty() {
         return Err(anyhow!("the drive helper gave no answer"));
     }
     Ok(serde_json::from_str(answer.trim())?)
+}
+
+/// A password or recovery key on its way to the helper. It cannot be printed, compared or sent
+/// anywhere else, and this copy of its bytes is overwritten when it goes (copies the JSON reader
+/// made on the way are not).
+pub struct Secret(String);
+impl Secret {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+impl<'de> serde::Deserialize<'de> for Secret {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        String::deserialize(d).map(Secret)
+    }
+}
+impl Drop for Secret {
+    fn drop(&mut self) {
+        wipe(std::mem::take(&mut self.0).into_bytes());
+    }
+}
+
+/// Overwrites bytes that held a secret.
+fn wipe(mut bytes: Vec<u8>) {
+    bytes.fill(0);
+    std::hint::black_box(&bytes);
+}
+
+/// How long the helper may take to unlock a drive: its check of the password has a limit of two
+/// minutes, and what is inside is opened after it.
+const UNLOCK_WAIT: Duration = Duration::from_secs(240);
+
+/// Asks the helper to open a locked part, by the helper's own id of it, with what the owner
+/// typed. Gives the helper's answer, a refusal too.
+pub fn unlock(config: &Config, part: &str, kind: &str, secret: Secret) -> Result<Value> {
+    #[derive(serde::Serialize)]
+    struct Line<'a> {
+        op: &'a str,
+        part: &'a str,
+        kind: &'a str,
+        secret: &'a str,
+    }
+    // Room for all of it at once, so no smaller copy is left behind.
+    let mut line = Vec::with_capacity(6 * (part.len() + secret.0.len()) + 128);
+    serde_json::to_writer(
+        &mut line,
+        &Line {
+            op: "unlock",
+            part,
+            kind,
+            secret: &secret.0,
+        },
+    )?;
+    drop(secret);
+    line.push(b'\n');
+    let answer = send_line(&config.drives.socket, &line, UNLOCK_WAIT);
+    wipe(line);
+    answer
+}
+
+/// A part in the helper's list now, by the helper's own id of it or by its key. The id tells two
+/// copies of one drive apart; a key that fits both does not.
+pub fn part_to_unlock(config: &Config, name: &str) -> Result<Value> {
+    let mut answer = call(
+        &config.drives.socket,
+        &json!({"op": "list"}),
+        Duration::from_secs(60),
+    )
+    .map_err(|e| {
+        if e.is::<Away>() {
+            anyhow::Error::new(Refusal::new(NOT_RUNNING))
+        } else {
+            e
+        }
+    })?;
+    super::ident::note_sets(&mut answer);
+    if let Some((_, part)) = super::ident::parts(&answer).find(|(_, p)| p["id"] == *name) {
+        return Ok(part.clone());
+    }
+    Ok(the_part_or_gone(&answer, name)?.1.clone())
 }
 
 /// The helper's list, with what this program knows about each part added: the last scan, a
@@ -68,14 +154,22 @@ fn list_and(conn: &Connection, config: &Config, forget: bool) -> Result<Value> {
     // Shares: key, display name, state and device only, whatever the helper sent (MUST j).
     crate::shares::clean_list(&mut answer);
     super::mark::put_marks(&mut answer);
+    // Ejected, and still in the USB port: what "Connect again" is of. A helper from before that
+    // tells none.
+    let ejected: Vec<Value> = (answer["ejected"].as_array().into_iter().flatten())
+        .map(|e| json!({"id": e["id"], "disk": e["disk"], "name": ejected_name(e)}))
+        .collect();
+    answer["ejected"] = json!(ejected);
     let mut here = Vec::new();
     let all = answer.clone();
+    // What runs on each part, and what waits for it: said of every drive the part is on.
+    let mut work: std::collections::HashMap<String, (Vec<Value>, Vec<Value>)> = Default::default();
     if let Some(drives) = answer.get_mut("drives").and_then(Value::as_array_mut) {
         for drive in drives {
-            let mut busy = Vec::new();
-            let mut waits = Vec::new();
             if let Some(parts) = drive.get_mut("parts").and_then(Value::as_array_mut) {
                 for part in parts {
+                    let of_set = !set_word(part).is_empty();
+                    let mut busy = Vec::new();
                     let key = part_key(part);
                     super::change::remember_name(&key, &super::shown_name(part));
                     here.push(key.clone());
@@ -110,12 +204,18 @@ fn list_and(conn: &Connection, config: &Config, forget: bool) -> Result<Value> {
                     // Eject; ones waiting for the drive are said (UI review round 1 MUST 6).
                     let (jobs, waiting) = crate::safe::ops::file_jobs_on_drive(conn, &key)?;
                     busy.extend(jobs.into_iter().map(Value::from));
-                    waits.extend(waiting);
+                    let waits = waiting.into_iter().map(Value::from).collect();
+                    let id = part["id"].as_str().unwrap_or("").to_string();
+                    work.insert(id, (busy, waits));
                     // Only facts of the drive go into the list that every person's answer
                     // is made from; a copy is a person's, and `drive_copy::for_person` adds
                     // the one each person may see (design review 2b R3, NIT A).
-                    let miss = miss_words(may_miss(part), part);
-                    let same = same_number(&all, part);
+                    // (Files that do not show are said by `hiddenFiles`, in the helper's words.)
+                    let miss = match may_miss(part) {
+                        HIDDEN => "",
+                        code => miss_words(code, part),
+                    };
+                    let (beside, elsewhere) = copies(&all, part);
                     // Of a drive that is closed now nothing is known: no word on what it was.
                     let lost = if part["path"].is_string() {
                         lost
@@ -125,7 +225,11 @@ fn list_and(conn: &Connection, config: &Config, forget: bool) -> Result<Value> {
                     if let Some(o) = part.as_object_mut() {
                         o.insert("key".into(), json!(key));
                         o.insert("twin".into(), json!(if twin { TWINS } else { "" }));
-                        o.insert("sameNumber".into(), json!(same));
+                        o.insert("sameNumber".into(), json!(beside || elsewhere));
+                        o.insert("copyBeside".into(), json!(beside));
+                        o.insert("copyElsewhere".into(), json!(elsewhere));
+                        // One drive of a set: its files may show under another one.
+                        o.insert("ofSet".into(), json!(of_set));
                         // Why files on it may not show, in words ("" when none are held back).
                         o.insert("mayMiss".into(), json!(miss));
                         o.insert("checkLost".into(), lost);
@@ -136,9 +240,23 @@ fn list_and(conn: &Connection, config: &Config, forget: bool) -> Result<Value> {
                     }
                 }
             }
+        }
+        for drive in answer["drives"].as_array_mut().into_iter().flatten() {
+            let (mut busy, mut waits) = (Vec::new(), Vec::new());
+            let disk = drive["id"].as_str().unwrap_or("").to_string();
+            let on = parts_on(&all, &disk);
+            let shares = on.iter().any(|p| !is_on(p, &disk));
+            for part in on {
+                if let Some((b, w)) = work.get(part["id"].as_str().unwrap_or("")) {
+                    busy.extend(b.iter().cloned());
+                    waits.extend(w.iter().cloned());
+                }
+            }
             if let Some(o) = drive.as_object_mut() {
                 o.insert("busy".into(), json!(busy));
                 o.insert("waits".into(), json!(waits));
+                // Eject of it closes the files of other drives too.
+                o.insert("sharesSet".into(), json!(shares));
             }
         }
     }
@@ -154,6 +272,119 @@ fn list_and(conn: &Connection, config: &Config, forget: bool) -> Result<Value> {
         o.insert("keepFree".into(), json!(KEEP_FREE));
     }
     Ok(answer)
+}
+
+/// Whether a part is one of this disk's own, by the helper's id of it.
+pub(crate) fn is_on(part: &Value, disk: &str) -> bool {
+    part["id"]
+        .as_str()
+        .and_then(|id| id.strip_prefix(disk))
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Notes on each part of the list what is so of its whole drive: `hiddenFiles`, the helper's
+/// words on files of the drive that do not show; and `otherParts`, how many other parts of it
+/// hold files, or could: also one half of a set whose files show under another drive.
+pub(super) fn note_drives(answer: &mut Value) {
+    let all = answer.clone();
+    let drives = answer.get_mut("drives").and_then(Value::as_array_mut);
+    for drive in drives.into_iter().flatten() {
+        let hidden = not_shown(&all, drive["id"].as_str().unwrap_or(""));
+        let Some(parts) = drive.get_mut("parts").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let holds: Vec<bool> = parts
+            .iter()
+            .map(|p| is_row(p) || shows_elsewhere(p, parts))
+            .collect();
+        let count = holds.iter().filter(|h| **h).count();
+        for (part, own) in parts.iter_mut().zip(holds) {
+            if let Some(o) = part.as_object_mut() {
+                o.insert("hiddenFiles".into(), json!(hidden));
+                o.insert("otherParts".into(), json!(count - usize::from(own)));
+            }
+        }
+    }
+}
+
+/// Whether a part is one drive of a set whose files show under another drive: it holds volumes,
+/// or is of a set, and none of its volumes are among the `parts` of its own drive.
+fn shows_elsewhere(part: &Value, parts: &[Value]) -> bool {
+    let of_set =
+        part["state"] == "volumes" || (part["state"] == "no-files" && !set_word(part).is_empty());
+    of_set
+        && !parts
+            .iter()
+            .any(|v| v["inside"].is_string() && v["inside"] == part["id"])
+}
+
+/// What the helper says of files that do not show on this drive, though volumes of it, or of a
+/// set it is one drive of, opened: `hides` of the part that holds them ("Not shown until the
+/// others are plugged in: photos."). A helper that does not send it says it in the message of
+/// the part with the volumes, with other news. "" when it says nothing.
+fn not_shown(answer: &Value, disk: &str) -> String {
+    let on = parts_on(answer, disk);
+    let mut words: Vec<&str> = Vec::new();
+    for p in &on {
+        let said = if p["hides"].is_string() {
+            p["hides"].as_str()
+        } else {
+            let holds = p["state"] == "volumes"
+                && p["id"].is_string()
+                && on.iter().any(|v| v["inside"] == p["id"]);
+            p["message"].as_str().filter(|_| holds)
+        };
+        let said = said.unwrap_or("").trim();
+        if !said.is_empty() && !words.contains(&said) {
+            words.push(said);
+        }
+    }
+    words.join(" ")
+}
+
+/// The same for family and viewers, in plain words.
+pub(crate) const HIDDEN_FILES: &str = "Some files of this drive do not show here. Do not wipe it.";
+
+/// What a person sees of a whole drive: its maker and model.
+pub fn drive_name(drive: &Value) -> String {
+    let word = |k: &str| drive[k].as_str().unwrap_or("");
+    let name = super::ident::plain_line(&format!("{} {}", word("vendor"), word("model")));
+    if name.is_empty() {
+        "USB drive".into()
+    } else {
+        name
+    }
+}
+
+/// What an ejected drive is called: its label when only one part had one, else its make.
+pub fn ejected_name(e: &Value) -> String {
+    let label = super::ident::plain_line(e["label"].as_str().unwrap_or(""));
+    if label.is_empty() {
+        drive_name(e)
+    } else {
+        label
+    }
+}
+
+/// Whether a part is a row on the pages (`shownParts` in web/src/drivestate.ts): it holds files,
+/// or could.
+fn is_row(part: &Value) -> bool {
+    const SMALL: i64 = 1_000_000_000;
+    let empty = |k: &str| part[k].as_str().unwrap_or("").is_empty();
+    let unknown = part["state"] == "unsupported"
+        && empty("fstype")
+        && empty("format")
+        && part["size"].as_i64().unwrap_or(0) < SMALL;
+    let quiet = unknown || part["state"] == "volumes" || part["state"] == "no-files";
+    !quiet || !super::ident::unused(part).is_empty()
+}
+
+/// Whether a drive shows as several rows of which some are volumes: then the drive is named, and
+/// not one of them.
+pub fn has_volume_rows(drive: &Value) -> bool {
+    let parts = drive["parts"].as_array().map_or(&[][..], Vec::as_slice);
+    let rows: Vec<&Value> = parts.iter().filter(|p| is_row(p)).collect();
+    rows.len() > 1 && rows.iter().any(|p| p["inside"].is_string())
 }
 
 /// The helper's list is asked at most once a second, however many pages and routes look (the
@@ -255,11 +486,11 @@ pub fn find_part(config: &Config, key: &str) -> Result<(String, Value)> {
 
 /// What a person sees of a drive: its label, or what it is.
 pub fn shown_name(part: &Value) -> String {
-    let label = part["label"].as_str().unwrap_or("").trim();
+    let label = super::ident::plain_line(part["label"].as_str().unwrap_or(""));
     if label.is_empty() {
         "USB drive".into()
     } else {
-        label.to_string()
+        label
     }
 }
 
@@ -275,7 +506,7 @@ pub(crate) fn folder_name(label: &str) -> String {
             if c == '/'
                 || c.is_control()
                 || "\\:*?\"<>|".contains(c)
-                || matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+                || super::ident::turns_writing(c)
             {
                 ' '
             } else {
@@ -364,6 +595,9 @@ pub(super) fn last_scan(conn: &Connection, part: &Value) -> Result<Option<Value>
                 Ok(json!({
                     "lost": (!lost.is_empty()).then_some(lost),
                     "proved": proved, "changed": changed, "nothingNew": nothing_new, "all": nothing_new && left == 0,
+                    // What it was of, when the drive has other parts that were not looked at.
+                    "of": super::ident::plain_line(part["label"].as_str().unwrap_or("")),
+                    "otherParts": other_parts(part),
                     "proofBytes": r.get::<_, i64>(21)?, "notRead": not_read,
                     "mayMiss": past_words(&miss, asked, may_miss(part)), "online": online,
                     "leftOut": left.max(0), "leftNames": left_names,
@@ -542,6 +776,11 @@ pub fn forget_now(conn: &Connection, config: &Config) -> Result<()> {
 
 /// Lets go of what is known about drives that have not been seen for a month.
 pub(super) fn forget_old(conn: &Connection, config: &Config, here: &[String]) -> Result<()> {
+    // Whether a copy is still there is seen in the Archive (`may_show_later`): while its disk is
+    // away nothing is forgotten.
+    if !crate::mounted::is_there(conn, config) {
+        return Ok(());
+    }
     let before = db::now() - KEEP_DAYS * 86_400;
     let old: Vec<(i64, String)> = conn
         .prepare("SELECT id,drive FROM drive_scans WHERE coalesce(finished,created)<?1")?

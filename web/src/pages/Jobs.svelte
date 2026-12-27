@@ -2,7 +2,7 @@
   import { get, problemText, send, type FileJob, type JobLists } from "../api";
   import { fjobs, follow, loadJobs, older, stop } from "../filejobs.svelte";
   import { undoJob } from "../undo";
-  import { BIG_PAGE, leftOut, COPIED_HEAD, copiedCsv, csvName, hasLists, isLive, joinPages, nextOffset, sentenceOf, skippedCsv, chipOf, stopLabel, stopTitle, titleOf, undoWhyOf, canUndoNow, saidIsStale } from "../jobwords";
+  import { BIG_PAGE, leftOut, COPIED_HEAD, copiedCsv, csvName, hasLists, isLive, joinPages, nextOffset, sentenceOf, skippedCsv, chipOf, stopLabel, stopTitle, titleOf, undoWhyOf, canUndoNow, saidIsStale, stayedWords } from "../jobwords";
   import { count, plural, size, when } from "../words";
   import Empty from "./Empty.svelte";
   import Icon from "./Icon.svelte";
@@ -187,7 +187,7 @@
           </div>
         {:else}
           <p class={["fine", j.state === "failed" && "notice"]} role="status">{sentenceOf(j)}</p>
-          <p class="muted fine">{plural(j.files, "file", "files")} · {size(j.bytes)}{(j.action === "copy" ? leftOut(j) : j.skipped) ? (j.action === "copy" ? ` · ${plural(leftOut(j), "file", "files")} left out or already there` : ` · ${plural(j.skipped, "thing", "things")} stayed where they were`) : ""}</p>
+          <p class="muted fine">{plural(j.files, "file", "files")} · {size(j.bytes)}{(j.action === "copy" ? leftOut(j) : j.skipped) ? (j.action === "copy" ? ` · ${plural(leftOut(j), "file", "files")} left out or already there` : ` · ${stayedWords(j.skipped)}`) : ""}</p>
           <div class="buttons">
             {#if j.action === "delete"}
               <a class="small" href="#/safebin"><Icon name="shield" />Safe Bin · Put back</a>
@@ -205,7 +205,7 @@
         {:else if lists}
           <div class="buttons">
             <button class="small" disabled={lists.total.copied === 0 || reading === j.id} title={`A CSV file with the columns ${COPIED_HEAD.join(", ")}, of every copied file`} onclick={() => saveList(j, "copied")}><Icon name="save" />{reading === j.id ? "Preparing…" : "List of copied files"}</button>
-            <button class="small" disabled={lists.total.skipped === 0 || reading === j.id} title="A CSV file of every file left out, and why" onclick={() => saveList(j, "left-out")}><Icon name="save" />List of files left out</button>
+            <button class="small" disabled={lists.total.skipped === 0 || reading === j.id} title="A CSV file of every file left out or already there, and why" onclick={() => saveList(j, "left-out")}><Icon name="save" />List of files left out or already there</button>
           </div>
           <h2 class="fine">Copied · {count(lists.total.copied)}</h2>
           {#if lists.total.copied === 0}
@@ -218,7 +218,7 @@
             </ul>
             {#if lists.total.copied > (shown[`c${j.id}`] ?? STEP)}<button class="small quiet" onclick={() => showMore(j, "c")}>Show {count(Math.min(STEP, lists.total.copied - (shown[`c${j.id}`] ?? STEP)))} more</button>{/if}
           {/if}
-          <h2 class="fine">{j.unsaved ? "Left out or not saved" : "Left out"} · {count(lists.total.skipped)}</h2>
+          <h2 class="fine">{j.unsaved ? "Left out, already there or not saved" : "Left out or already there"} · {count(lists.total.skipped)}</h2>
           {#if lists.total.skipped === 0}
             <p class="muted fine">Nothing was left out.</p>
           {:else}

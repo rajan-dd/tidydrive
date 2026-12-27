@@ -359,12 +359,67 @@ fn a_file_touched_in_the_safe_bin_comes_back_not_checked() {
     }
 }
 
-/// One small rename in a whole copy of a big folder sets a finding free for each folder in it, and
-/// all their files say something else (measured: 13 s for 140,000 files, with the index locked).
-/// Nobody waits for that: it is left to the pass, which works it out without a lock, at once.
+/// The first rename in a whole copy of a big folder sets a finding free for each folder in it. But
+/// only the files of the changed folder and its twin say something else: only they are worked out,
+/// and the marks are right with the answer (it took the pass 5 to 16 s for 140,000 files). When
+/// the space of many folders has to be read, as they hold second names, it is left to the pass.
+/// Both leave what a whole scan leaves.
+#[test]
+fn the_first_rename_in_a_big_copy_works_out_only_the_folder_it_is_in() {
+    for second_names in [false, true] {
+        let w = world(&[("TIDYDRIVE_BLOCK", "50".into())], |p| {
+            for i in 0..400 {
+                for top in ["Old", "Keep"] {
+                    p.put(&format!("{top}/{}/{i}.jpg", i % 40), &noise(i, 300));
+                }
+            }
+            for i in 0..if second_names { 40 } else { 0 } {
+                for top in ["Old", "Keep"] {
+                    p.link(
+                        &format!("{top}/{i}/{i}.jpg"),
+                        &format!("{top}/{i}/again {i}.jpg"),
+                    );
+                }
+            }
+        });
+        let free = "SELECT count(*) FROM groups WHERE kind='folder' AND nested=0";
+        assert_eq!(w.n(free), 1);
+        let what = json!({"action": "rename", "things": [rel("Old/0/0.jpg")], "name": hex_of(b"new name.jpg")});
+        w.run(&what);
+        if second_names {
+            assert!(
+                w.late(),
+                "very many files were read while the person waited"
+            );
+            w.until_right();
+        } else {
+            w.right("the first rename");
+        }
+        assert_eq!(w.n(free), 39, "the other folders are findings of their own");
+        let look = || -> Vec<String> {
+            let mut stmt = w
+                .conn
+                .prepare(
+                    "SELECT g.kind||hex(g.key_hash)||' '||g.members||' '||g.reclaimable||' '||g.waiting||' '||g.nested
+                       ||g.guard||' '||g.rule||' '||g.confidence||' '||m.item_id||' '||m.keeper||m.role
+                       FROM groups g JOIN group_members m ON m.group_id=g.id
+                     UNION ALL SELECT 'plan '||dir_id||' '||state FROM plan_dirs ORDER BY 1",
+                )
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        let was = look();
+        w.server.scan(&w.owner);
+        assert!(was == look(), "a whole scan finds something else");
+    }
+}
+
+/// One small rename can change what more files say than a person waits for. Then it is left to the
+/// pass, which works it out without a lock, at once.
 #[test]
 fn a_small_rename_that_sets_very_many_findings_free_is_left_to_the_pass() {
-    let w = world(&[("TIDYDRIVE_BLOCK", "20".into())], |p| {
+    let w = world(&[("TIDYDRIVE_BLOCK", "15".into())], |p| {
         for i in 0..60 {
             for top in ["Old", "New"] {
                 p.put(&format!("{top}/{}/{i}.jpg", i % 6), &noise(i, 3000));
@@ -411,7 +466,7 @@ fn left_to_the_pass(why: &str) {
         &[
             (
                 "TIDYDRIVE_BLOCK",
-                if why == "findings" { "20" } else { "5000" }.into(),
+                if why == "findings" { "15" } else { "5000" }.into(),
             ),
             (
                 "TIDYDRIVE_FAILSTEP",

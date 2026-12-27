@@ -1,4 +1,4 @@
-# /etc/tidydrive/config.toml - mode 0600, owned by the tidydrive user.
+# /etc/tidydrive/config.toml - mode 0600, owned by the user the service runs as.
 data_dir = "/var/lib/tidydrive"
 
 # The exact addresses to listen on: your own network. Never 0.0.0.0 or [::].
@@ -68,3 +68,11 @@ day_utc_offset = "+00:00"
 default_retention_days = 30
 # Folders on a removable drive (removable_prefixes) may be cleaned up too.
 removable_allow_changes = false
+
+# USB drives and Windows shares, opened by the helper on the machine they are plugged into.
+# These are the defaults; without a helper the Drives page says it is not answering.
+# [drives]
+# socket = "/srv/drives-ctl/drives.sock"
+# root = "/srv/drives"
+# # The folder below the Archive's root that Copy to Archive offers first.
+# folder = "Drives"

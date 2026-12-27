@@ -64,7 +64,14 @@ impl BatchDir {
 
 /// Every batch in the Safe Bin, oldest first.
 pub fn all_batches(bin: &Folder) -> Result<Vec<BatchDir>> {
+    Ok(batches_and_unread(bin)?.0)
+}
+
+/// As `all_batches`, and the names of the batches whose manifest is not there, cannot be read or
+/// is no manifest: nobody knows from it what they were doing.
+pub(super) fn batches_and_unread(bin: &Folder) -> Result<(Vec<BatchDir>, Vec<String>)> {
     let mut out = Vec::new();
+    let mut unread = Vec::new();
     for name in bin
         .names()
         .map_err(|e| anyhow!("cannot read the Safe Bin: {e}"))?
@@ -74,14 +81,16 @@ pub fn all_batches(bin: &Folder) -> Result<Vec<BatchDir>> {
         };
         match BatchDir::open(bin, id) {
             Ok(Some(b)) => out.push(b),
-            Ok(None) => {}
+            Ok(None) if !manifest::valid_batch_name(&name) => {}
+            Ok(None) => unread.push(id.to_string()),
             // One batch that cannot be read must not stop the others; `batch_problems` says so.
             Err(e) => {
-                tracing::error!(batch = id, problem = %e, "a batch of the Safe Bin cannot be read")
+                tracing::error!(batch = id, problem = %e, "a batch of the Safe Bin cannot be read");
+                unread.push(id.to_string());
             }
         }
     }
-    Ok(out)
+    Ok((out, unread))
 }
 
 /// Batches of the Safe Bin that cannot be read, each with a plain sentence.
@@ -163,6 +172,12 @@ pub struct PutBackOutcome {
     pub files: i64,
     /// Plain sentences about items that did not come back.
     pub not_back: Vec<String>,
+    /// How many items stayed because they are outside the person's folders.
+    #[serde(skip)]
+    pub not_theirs: usize,
+    /// Plain sentences about items that still wait in the Safe Bin after it, and why.
+    #[serde(skip)]
+    pub stay: Vec<String>,
     pub text: String,
     /// "put back", "partly put back" or "in the Safe Bin".
     pub batch_state: String,
@@ -214,6 +229,26 @@ impl Engine {
         if let Some(conn) = &conn {
             self.settle_records(conn, &mut bd)?;
         }
+        // Hidden prefixes are the owner's when acting too (ruling I, J), and nothing tells a person
+        // that a folder of theirs holds one: an item from there counts as any other outside their
+        // folders, in the same words. Without the index the prefixes are those of the settings.
+        let hidden = if who.is_owner() {
+            Vec::new()
+        } else {
+            let mut keys = match &conn {
+                Some(conn) => crate::db::hidden_keys(conn)?,
+                None => Vec::new(),
+            };
+            keys.extend(
+                self.config
+                    .root
+                    .hidden_prefixes
+                    .iter()
+                    .map(|p| crate::db::prefix_keys(p))
+                    .filter(|k| !k.is_empty()),
+            );
+            keys
+        };
         let wanted: Vec<u32> = match target {
             Target::Batch(_) => put_back_order(&bd.batch),
             Target::UpTo(_, last) => {
@@ -230,7 +265,13 @@ impl Engine {
             Target::Under(_, folder) => {
                 let some: Vec<u32> = put_back_order(&bd.batch)
                     .into_iter()
-                    .filter(|n| crate::paths::within(&bd.batch.items[n].item.path_bytes(), folder))
+                    .filter(|n| {
+                        // Nor a word of a hidden one: the folder that was asked for is in sight,
+                        // so any word would tell that it held one.
+                        let path = bd.batch.items[n].item.path_bytes();
+                        crate::paths::within(&path, folder)
+                            && !crate::db::under_prefix(&path, &hidden)
+                    })
                     .collect();
                 if some.is_empty() {
                     return refuse("Nothing of that folder is in this batch.");
@@ -242,6 +283,7 @@ impl Engine {
         let mut out = PutBackOutcome::default();
         // Items of a batch outside the person's folders are counted, never named.
         let mut not_theirs: Vec<u32> = Vec::new();
+        let theirs = |path: &[u8]| who.may_touch(path) && !crate::db::under_prefix(path, &hidden);
         // The folders are written down once for all things, as each note is synced to the disk.
         // The way back never waits for the index: a note that cannot be written is logged (S-4),
         // and the follow below hears it.
@@ -250,7 +292,7 @@ impl Engine {
             .map(|n| &bd.batch.items[n])
             .filter(|s| s.state == State::Moved)
             .map(|s| s.item.path_bytes())
-            .filter(|path| who.may_touch(path))
+            .filter(|path| theirs(path))
             .collect();
         if let Some(conn) = &conn
             && !paths.is_empty()
@@ -262,7 +304,7 @@ impl Engine {
             let s = bd.batch.items[&n].clone();
             let path = s.item.path_bytes();
             let shown = lossy(&path);
-            if !who.may_touch(&path) {
+            if !theirs(&path) {
                 not_theirs.push(n);
                 continue;
             }
@@ -298,11 +340,19 @@ impl Engine {
             if let Some(why) = &s.held
                 && !who.is_owner()
             {
+                let keeper = s.item.keeper_bytes();
+                let seen = conn.as_ref().map(|c| self.seen_of(c, who)).transpose()?;
+                let why = match (&seen, &keeper) {
+                    (Some(seen), _) => seen.held_words(why, keeper.as_deref()),
+                    (None, None) => why,
+                    (None, Some(_)) => crate::access::HELD_UNSEEN,
+                };
                 out.not_back.push(format!(
                     "{shown} is held for {} to look at: {why}. {}",
                     self.owner(),
                     self.ask_owner()
                 ));
+                out.stay.extend(out.not_back.last().cloned());
                 continue;
             }
             self.changed_now();
@@ -311,9 +361,11 @@ impl Engine {
                     out.files += s.item.files;
                     out.back.push(r);
                 }
-                Err(why) => out
-                    .not_back
-                    .push(format!("{shown} stays in the Safe Bin: {why}.")),
+                Err(why) => {
+                    let why = format!("{shown} stays in the Safe Bin: {why}.");
+                    out.not_back.push(why.clone());
+                    out.stay.push(why);
+                }
             }
         }
         if !not_theirs.is_empty() {
@@ -334,6 +386,7 @@ impl Engine {
             } else {
                 "stay"
             };
+            out.not_theirs = not_theirs.len();
             out.not_back.push(format!(
                 "{items} outside your folders {stay} in the Safe Bin. {}",
                 self.ask_owner()
@@ -342,7 +395,7 @@ impl Engine {
         if let Target::UpTo(_, last) = target {
             let later = (bd.batch.items.values())
                 .filter(|s| s.item.n > last && s.state == State::Moved)
-                .filter(|s| who.may_touch(&s.item.path_bytes()))
+                .filter(|s| theirs(&s.item.path_bytes()))
                 .count();
             if later > 0 {
                 out.not_back.push(later_words(later));
@@ -384,6 +437,7 @@ impl Engine {
             t
         };
         if !out.back.is_empty() {
+            super::failpoint::hit("put_back_line");
             let detail = json!({
                 "items": out.back.iter().map(|r| json!({"n": r.n, "path": r.path, "now_at": r.now_at, "changed": r.changed_in_bin, "unsaved": r.unsaved})).collect::<Vec<_>>(),
                 "batch_state": out.batch_state,
@@ -442,6 +496,7 @@ impl Engine {
         };
         // Changed while it was in the bin? It still comes back, but never silently.
         let mut lost = None;
+        let mut part = None;
         let changed = if item.is_folder() {
             let look = Look {
                 now: self.now(),
@@ -456,14 +511,24 @@ impl Engine {
                     if s.removal_begun {
                         // Never offered as whole: while the kept copy has all of it, that one is
                         // to be used; else what is left comes back, and it is said.
-                        let keeper = item.keeper_bytes().unwrap_or_default();
                         match self.check_keeper(conn, root, &s, &items, &key) {
                             // Something in it was added or changed since: that comes back too.
-                            Ok(()) if !self.is_part(root, &s, &items, &key).unwrap_or(false) => {}
-                            Ok(()) => {
+                            Ok(kept)
+                                if !self
+                                    .is_part(root, &items, &key, kept.as_ref())
+                                    .unwrap_or(false) => {}
+                            Ok(kept) => {
+                                // Said with the place where the kept copy was read just now.
+                                let where_it_is = match &kept {
+                                    Some((at, _)) => {
+                                        format!("Its kept copy, {}, has all of it", lossy(at))
+                                    }
+                                    None => {
+                                        "It held only empty folders and empty files".to_string()
+                                    }
+                                };
                                 return Ok(Err(format!(
-                                    "a part of it is gone, as its removal was stopped. Its kept copy, {}, has all of it",
-                                    lossy(&keeper)
+                                    "a part of it is gone, as its removal was stopped. {where_it_is}"
                                 )));
                             }
                             Err(why) if why.later => {
@@ -473,6 +538,12 @@ impl Engine {
                             }
                             Err(_) => {}
                         }
+                        let fewer = read.as_ref().is_ok_and(|c| c.files < item.files);
+                        part = Some(if fewer {
+                            manifest::Part::Gone
+                        } else {
+                            manifest::Part::Maybe
+                        });
                         lost = Some(match read {
                             Ok(c) if c.files < item.files => format!(
                                 "only a part of {} is back: {} of its {}. The rest was removed for good",
@@ -530,6 +601,9 @@ impl Engine {
                         }
                         return may_be_gone();
                     }
+                    if let (Some(conn), Ok(st)) = (conn, at.stat(part)) {
+                        unsaved::named(conn, &Place::Archive, &at, &folder, &st, true);
+                    }
                     at = match at.open(part) {
                         Ok(next) => next,
                         Err(e) => return Ok(Err(format!("its folder could not be opened ({e})"))),
@@ -584,7 +658,7 @@ impl Engine {
                     // stop here, and names it again (`recover`).
                     let known = !unsaved
                         || match conn {
-                            Some(conn) => unsaved::note(conn, &Place::Archive, &at, &to_path, &in_bin)
+                            Some(conn) => unsaved::note_put_back(conn, &Place::Archive, &at, &to_path, &in_bin)
                                 .inspect_err(|e| {
                                     tracing::warn!(problem = %format!("{e:#}"), "a thing put back that may not be saved could not be written down");
                                 })
@@ -594,6 +668,9 @@ impl Engine {
                                 false
                             }
                         };
+                    if let (false, Some(conn), Ok(st)) = (unsaved, conn, at.stat(&target)) {
+                        unsaved::named(conn, &Place::Archive, &at, &to_path, &st, false);
+                    }
                     super::failpoint::hit("put_back_noted");
                     if known {
                         bd.add(Line::PutBack {
@@ -602,6 +679,11 @@ impl Engine {
                             to: hex::encode(&to_path),
                             by: who.key(),
                             changed,
+                            told: Some(manifest::Told {
+                                unsaved,
+                                part,
+                                ..Default::default()
+                            }),
                         })?;
                     }
                     return Ok(Ok(Returned {
@@ -707,9 +789,8 @@ impl Engine {
                 {
                     line.next_purge = Some(line.next_purge.map_or(p, |q: i64| q.min(p)));
                 }
-                if let Some(k) = s.item.keeper_bytes()
-                    && verify::find(&root, &k).is_err()
-                {
+                let kept = s.kept_places();
+                if !kept.is_empty() && kept.iter().all(|k| verify::find(&root, k).is_err()) {
                     line.keepers_missing += 1;
                 }
             }
@@ -722,7 +803,16 @@ impl Engine {
         } else {
             "Every file still has a verified copy".to_string()
         };
+        let wait = self
+            .healthy_db()
+            .and_then(|conn| super::purge::waits_until(&conn, self.now()))
+            .filter(|until| line.next_purge.is_some_and(|p| p < *until));
+        line.next_purge = wait.or(line.next_purge);
         let when = match line.next_purge {
+            Some(p) if wait.is_some() => format!(
+                "nothing goes for good before {}, as the clock jumped or TidyDrive was off for days",
+                date_words(p)
+            ),
             Some(p) => format!("nothing goes for good before {}", date_words(p)),
             None => "nothing is due to go for good".into(),
         };
@@ -865,10 +955,11 @@ impl Engine {
         } else {
             Kind::File
         };
-        if let Some(there) = verify::find(&root, &keeper)
-            .ok()
-            .filter(|f| f.stat.kind == want)
-        {
+        let standing = (s.kept_places().into_iter()).find_map(|at| {
+            let there = verify::find(&root, &at).ok()?;
+            (there.stat.kind == want).then_some((at, there))
+        });
+        if let Some((keeper, there)) = standing {
             // "Is" only by a mark that holds, as below: the page reads no file (ruling CL 6, Q4).
             let proved = match hex::decode(&s.item.hash) {
                 Ok(hash) if want == Kind::File => {

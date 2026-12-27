@@ -27,6 +27,12 @@ class Uploads {
   ask(want: UploadWant) {
     this.want = want;
   }
+
+  /** Files dropped on the page: they are read first, which takes a while for a big folder. They
+   *  go where `want` says, the folder shown at the drop, also when another is opened meanwhile. */
+  async drop(want: Omit<UploadWant, "files">, data: DataTransfer) {
+    this.ask({ ...want, files: await fromDrop(data) });
+  }
 }
 
 export const uploads = new Uploads();
@@ -71,22 +77,37 @@ export async function fromDrop(data: DataTransfer): Promise<Picked[]> {
 /** How one file's sending ended: its new name, or the server's words. */
 export type Sent = { ok: true; ended: boolean } | { ok: false; why: string; status: number };
 
+/** One request with a file as its body. XMLHttpRequest, because `fetch` cannot say how much of
+ *  the body has gone out. Status 0: no answer (the network, or Stop). */
+function post(url: string, body: File, cut: AbortSignal, out: (bytes: number) => void): Promise<{ status: number; text: string }> {
+  if (cut.aborted) return Promise.resolve({ status: 0, text: "" });
+  return new Promise((done) => {
+    const x = new XMLHttpRequest();
+    const stopIt = () => x.abort();
+    const end = (status: number, text: string) => {
+      cut.removeEventListener("abort", stopIt);
+      done({ status, text });
+    };
+    x.open("POST", url);
+    x.setRequestHeader("X-TidyDrive", "1");
+    x.setRequestHeader("Content-Type", "application/octet-stream");
+    x.upload.onprogress = (e) => out(e.loaded);
+    x.onload = () => end(x.status, x.responseText);
+    x.onerror = x.onabort = () => end(0, "");
+    cut.addEventListener("abort", stopIt);
+    x.send(body);
+  });
+}
+
 /** Sends file `n` of job `job`, again after a short wait while the server has too many streams
- *  open (429); `shown` is told how many bytes of it went out (as far as the browser says). */
-export async function sendOne(job: number, n: number, p: Picked, cut: AbortSignal): Promise<Sent> {
+ *  open (429); `shown` is told how many bytes of it have gone out (as far as the browser says),
+ *  from 0 at each try. */
+export async function sendOne(job: number, n: number, p: Picked, cut: AbortSignal, shown: (bytes: number) => void = () => {}): Promise<Sent> {
   const mtime = p.file.lastModified ? `&mtime=${p.file.lastModified}` : "";
   for (let tries = 0; ; tries++) {
-    let r: Response;
-    try {
-      r = await fetch(`/api/files/upload?job=${job}&n=${n}&size=${p.size}${mtime}`, {
-        method: "POST",
-        headers: { "X-TidyDrive": "1", "Content-Type": "application/octet-stream" },
-        body: p.file,
-        signal: cut,
-      });
-    } catch {
-      return { ok: false, status: 0, why: cut.aborted ? "Stopped." : "The server did not answer while the file was sent." };
-    }
+    shown(0);
+    const r = await post(`/api/files/upload?job=${job}&n=${n}&size=${p.size}${mtime}`, p.file, cut, (bytes) => shown(Math.min(bytes, p.size)));
+    if (r.status === 0) return { ok: false, status: 0, why: cut.aborted ? "Stopped." : "The server did not answer while the file was sent." };
     if (r.status === 429 && !cut.aborted) {
       await new Promise((ok) => setTimeout(ok, retryAfter(tries)));
       continue;
@@ -95,8 +116,13 @@ export async function sendOne(job: number, n: number, p: Picked, cut: AbortSigna
       location.replace("/login");
       return { ok: false, status: 401, why: "Please log in." };
     }
-    const body = await r.json().catch(() => null);
-    if (!r.ok) return { ok: false, status: r.status, why: body?.error ?? "The server did not answer properly." };
+    let body: { error?: string; ended?: boolean } | null = null;
+    try {
+      body = JSON.parse(r.text);
+    } catch {
+      // Not the server's own answer.
+    }
+    if (r.status < 200 || r.status > 299) return { ok: false, status: r.status, why: body?.error ?? "The server did not answer properly." };
     return { ok: true, ended: !!body?.ended };
   }
 }

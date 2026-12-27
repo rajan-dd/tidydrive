@@ -59,6 +59,9 @@
   const untilWords = $derived(until === null ? "until you delete it" : `until ${dateWords(until)}`);
   const kept = $derived(counterpart?.said ?? (plan?.keptIn?.length ? plan.keptIn.join(", ") : "the Main folder"));
   const many = $derived(!counterpart && (plan?.keptIn?.length ?? 0) > 1);
+  // Second names go with the folder: the same files stay in the Main folder.
+  const seconds = $derived(plan?.secondNames ?? 0);
+  const goes = $derived(plan ? [plan.files || !seconds ? plural(plan.files, "file", "files") : "", seconds ? plural(seconds, "second name", "second names") : ""].filter(Boolean).join(" and ") : "");
   const typedOk = $derived(!plan?.typed || typed === "MOVE");
   const choices = $derived(me.retention.map((d) => ({ d, text: d < 0 ? "until I delete it" : `${d} days` })));
 
@@ -93,7 +96,7 @@
           <b>{kept} {many ? "stay" : "stays"} exactly as {many ? "they are" : "it is"}</b>
           <span>
             {#if counterpart}
-              It holds all {count(plan?.files ?? counterpart.identical)} of these files{counterpart.onlyThere > 0 ? `, and ${count(counterpart.onlyThere)} more` : ""}.
+              It holds all {count(plan ? plan.files + seconds : counterpart.identical)} of these files{counterpart.onlyThere > 0 ? `, and ${count(counterpart.onlyThere)} more` : ""}.
             {:else}
               It holds every one of these files.
             {/if}
@@ -103,10 +106,10 @@
 
       <div class="flow">
         <div class="card from">
-          <Mark name="whole" />
+          <Mark name={seconds ? "whole-named" : "whole"} />
           <div>
             <b class="ell">{what}</b>
-            <span>{plan ? `${plural(plan.files, "file", "files")} · ${size(plan.bytes)} · the whole copy` : "Counting…"}</span>
+            <span>{plan ? `${goes} · ${seconds ? `frees ${size(plan.bytes)}` : size(plan.bytes)} · the whole copy` : "Counting…"}</span>
           </div>
         </div>
         <span class="arrow" aria-hidden="true">→</span>
@@ -121,7 +124,7 @@
 
       {#if plan}
         <ul class="checks">
-          <li><Icon name="check" /><span><b>No file here is the only one.</b> All {count(plan.files)} match a kept copy by content.</span></li>
+          <li><Icon name="check" /><span><b>No file here is the only one.</b> {#if !seconds}All {count(plan.files)} match a kept copy by content.{:else}{plan.files ? `${plural(plan.files, "file matches", "files match")} a kept copy by content. ` : ""}{plural(seconds, "is a second name", "are second names")} of {seconds === 1 ? "a file that stays, and frees" : "files that stay, and free"} no space.{/if}</span></li>
           <li><Icon name="check" /><span><b>Nothing has changed since the scan.</b> Sizes, dates and new files were checked just now.</span></li>
           <li><Icon name="check" /><span>Each file is read once more just before it moves. One that differs is skipped and listed for you.</span></li>
           <li><Icon name="check" /><span><b>Put back</b> returns the whole folder{until === null ? ", any time" : `, any time until ${dateWords(until)}`}.{until === null ? "" : ` After that it is removed for good only if ${kept} still checks out.`}</span></li>

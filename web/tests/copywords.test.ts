@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { copyingFiles, copyingInto, noMainWords } from "../src/copywords.ts";
+import { copyingFiles, copyingInto, noMainWords, otherFolderWords } from "../src/copywords.ts";
 
 test("the owner reads the drive and the folder, in that order", () => {
   assert.equal(copyingInto("Cam", "Drives/Cam/2026-12-12"), "Copying from Cam into Drives > Cam > 2026-12-12");
@@ -44,4 +44,10 @@ test("UI review of round 2, MUST 2: a merge whose rename was skipped says so on 
   assert.equal(renameStep(plain).show, false);
   assert.equal(endTone({ kind: "gather", state: "done", newName: null }), "ok");
   assert.equal(endTone({ kind: "merge", state: "stopped", newName: null }), "bad");
+});
+
+test("a copy that got another folder than its Plan named says so (DRIVES-10)", () => {
+  assert.equal(otherFolderWords(true), " The folder named in the Plan was taken by then, so this copy gets a new folder of its own.");
+  assert.equal(otherFolderWords(false), "");
+  assert.equal(otherFolderWords(undefined), "");
 });

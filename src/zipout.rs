@@ -59,6 +59,7 @@ struct Central {
     folder: bool,
     dos_time: u16,
     dos_date: u16,
+    stamp: Option<[u8; 9]>,
     /// Written with Zip64 fields in its local header and data descriptor.
     zip64: bool,
 }
@@ -68,7 +69,7 @@ struct Central {
 /// The plain form wherever it holds, for the readers built into systems (round 1, MUST 6:
 /// Windows Explorer): an entry gets Zip64 fields only when it needs them (its size when opened
 /// is 4 GiB or more, or it starts past 4 GiB), and the end gets the Zip64 records only when
-/// there are more than 65,535 entries or the central directory lies or ends past 4 GiB. Every
+/// there are 65,535 entries or more or the central directory lies or ends past 4 GiB. Every
 /// entry's CRC and sizes follow its data in a data descriptor (flag bit 3): 32-bit for a plain
 /// entry, 64-bit for a Zip64 one.
 #[derive(Default)]
@@ -86,8 +87,27 @@ const MAX32: u64 = 0xFFFF_FFFF;
 /// The longest name an entry can have.
 pub const MOST_NAME: usize = 0xFFFF;
 
-fn dos(mtime_ns: i64) -> (u16, u16) {
-    let secs = mtime_ns.div_euclid(1_000_000_000).max(315_532_800); // not before 1980
+/// The time field readers take as local time: this server's clock, which stands where the people
+/// are (docs/install.md). `stamp` gives the exact time beside it to the readers that know it.
+fn local(mtime_ns: i64) -> i64 {
+    use chrono::{Local, TimeZone};
+    let secs = mtime_ns.div_euclid(1_000_000_000);
+    let ahead = Local.timestamp_opt(secs, 0).earliest();
+    secs.saturating_add(ahead.map_or(0, |t| i64::from(t.offset().local_minus_utc())))
+}
+
+/// The "extended timestamp" field (0x5455): the modified time in UTC seconds. None for a time
+/// its 32 bits cannot hold.
+fn stamp(mtime_ns: i64) -> Option<[u8; 9]> {
+    let secs = i32::try_from(mtime_ns.div_euclid(1_000_000_000)).ok()?;
+    let mut f = [0x55, 0x54, 5, 0, 1, 0, 0, 0, 0];
+    f[5..].copy_from_slice(&secs.to_le_bytes());
+    Some(f)
+}
+
+/// The date and time fields for `secs`, seconds since 1970 on the clock they are read by.
+fn dos(secs: i64) -> (u16, u16) {
+    let secs = secs.max(315_532_800); // not before 1980
     let days = secs.div_euclid(86_400);
     let rest = secs.rem_euclid(86_400);
     // Civil from days (Howard Hinnant's algorithm).
@@ -142,7 +162,9 @@ impl Zip {
     fn header(&mut self, name: &[u8], mtime_ns: i64, folder: bool, size: u64) {
         assert!(self.open.is_none(), "an entry is still open");
         assert!(name.len() <= MOST_NAME, "a name too long for a zip entry");
-        let (dos_time, dos_date) = dos(mtime_ns);
+        let (dos_time, dos_date) = dos(local(mtime_ns));
+        let stamp = stamp(mtime_ns);
+        let more = stamp.map_or(0, |s| s.len() as u16);
         let offset = self.at;
         let zip64 = size >= MAX32 || offset >= MAX32;
         self.u32(0x0403_4b50);
@@ -160,7 +182,7 @@ impl Zip {
             self.u32(0);
         }
         self.u16(name.len() as u16);
-        self.u16(if zip64 { 20 } else { 0 });
+        self.u16(more + if zip64 { 20 } else { 0 });
         self.put(name);
         if zip64 {
             // Zip64 extra field: the sizes are in the descriptor.
@@ -169,6 +191,7 @@ impl Zip {
             self.u64(0);
             self.u64(0);
         }
+        self.put(stamp.as_ref().map_or(&[][..], |s| &s[..]));
         self.central.push(Central {
             name: name.to_vec(),
             crc: 0,
@@ -177,6 +200,7 @@ impl Zip {
             folder,
             dos_time,
             dos_date,
+            stamp,
             zip64,
         });
         self.open = Some((self.central.len() - 1, Crc32::default(), 0));
@@ -257,11 +281,14 @@ impl Zip {
             self.u32(size32);
             self.u32(size32);
             self.u16(c.name.len() as u16);
-            self.u16(if extra.is_empty() {
-                0
-            } else {
-                extra.len() as u16 + 4
-            });
+            let more = c.stamp.map_or(0, |s| s.len() as u16);
+            self.u16(
+                more + if extra.is_empty() {
+                    0
+                } else {
+                    extra.len() as u16 + 4
+                },
+            );
             self.u16(0); // comment
             self.u16(0); // disk
             self.u16(0); // internal attributes
@@ -278,10 +305,12 @@ impl Zip {
                 self.u16(extra.len() as u16);
                 self.put(&extra);
             }
+            self.put(c.stamp.as_ref().map_or(&[][..], |s| &s[..]));
         }
         let size = self.at - start;
         let n = central.len() as u64;
-        let zip64_end = n > 0xFFFF || start >= MAX32 || size >= MAX32;
+        // 0xFFFF in the plain record means "look in the Zip64 one", so exactly 65,535 needs it too.
+        let zip64_end = n >= 0xFFFF || start >= MAX32 || size >= MAX32;
         if zip64_end {
             let end64 = self.at;
             self.u32(0x0606_4b50);
@@ -302,7 +331,7 @@ impl Zip {
         self.u32(0x0605_4b50);
         self.u16(0);
         self.u16(0);
-        let n16 = if n > 0xFFFF { 0xFFFF } else { n as u16 };
+        let n16 = n.min(0xFFFF) as u16;
         self.u16(n16);
         self.u16(n16);
         self.u32(if size >= MAX32 {
@@ -364,10 +393,15 @@ fn zip_part(raw: &str) -> String {
     s
 }
 
+/// A name of the zip as Windows compares it: names that differ only in capitals are one there.
+pub fn name_key(name: &str) -> String {
+    crate::db::name_key(name.as_bytes())
+}
+
 /// The name at one folder of the zip not yet given there: "name (2)", "name (3)" … before the
-/// extension of a file.
+/// extension of a file. `taken` holds the names given so far, each as `name_key` makes it.
 pub fn free_in(taken: &mut std::collections::HashSet<String>, name: &str, folder: bool) -> String {
-    if taken.insert(name.to_string()) {
+    if taken.insert(name_key(name)) {
         return name.to_string();
     }
     let (stem, ext) = match name.rfind('.') {
@@ -377,7 +411,7 @@ pub fn free_in(taken: &mut std::collections::HashSet<String>, name: &str, folder
     let mut k = 2;
     loop {
         let candidate = format!("{stem} ({k}){ext}");
-        if taken.insert(candidate.clone()) {
+        if taken.insert(name_key(&candidate)) {
             return candidate;
         }
         k += 1;
@@ -434,9 +468,9 @@ mod tests {
         assert_eq!(locals.len(), 3);
         let version = |at: usize| u16::from_le_bytes([b[at + 4], b[at + 5]]);
         let extra = |at: usize| u16::from_le_bytes([b[at + 28], b[at + 29]]);
-        assert_eq!((version(locals[0]), extra(locals[0])), (20, 0));
-        assert_eq!((version(locals[1]), extra(locals[1])), (20, 0));
-        assert_eq!((version(locals[2]), extra(locals[2])), (45, 20));
+        assert_eq!((version(locals[0]), extra(locals[0])), (20, 9));
+        assert_eq!((version(locals[1]), extra(locals[1])), (20, 9));
+        assert_eq!((version(locals[2]), extra(locals[2])), (45, 29));
         // No Zip64 end records for three entries near the start.
         assert!(!b.windows(4).any(|w| w == [0x50, 0x4b, 0x06, 0x06]));
         let end = b.len() - 22;
@@ -444,10 +478,48 @@ mod tests {
         assert_eq!(u16::from_le_bytes([b[end + 10], b[end + 11]]), 3);
     }
 
+    /// Of `n` entries: whether the end has the Zip64 records, and the plain record's count.
+    fn end_of(n: usize) -> (bool, u16) {
+        let mut z = Zip::default();
+        for i in 0..n {
+            z.folder(format!("{i}").as_bytes(), 0);
+            z.bytes();
+        }
+        z.finish();
+        let b = z.bytes();
+        let end = b.len() - 22;
+        assert_eq!(&b[end..end + 4], &[0x50, 0x4b, 0x05, 0x06]);
+        // The Zip64 locator stands right before the plain record.
+        let zip64 = b[end - 20..end - 16] == [0x50, 0x4b, 0x06, 0x07];
+        (zip64, u16::from_le_bytes([b[end + 10], b[end + 11]]))
+    }
+
+    /// 0xFFFF in the plain end record means "look in the Zip64 one": from exactly 65,535 entries
+    /// on it is there (panel of group 3, code NIT 5).
+    #[test]
+    fn the_end_is_zip64_from_exactly_65535_entries() {
+        assert_eq!(end_of(65_534), (false, 65_534));
+        assert_eq!(end_of(65_535), (true, 0xFFFF));
+        assert_eq!(end_of(65_536), (true, 0xFFFF));
+    }
+
+    /// Windows puts names that differ only in capitals on one name: the second is numbered
+    /// (panel of group 3, security R2-1).
+    #[test]
+    fn names_that_differ_only_in_capitals_are_numbered() {
+        let mut taken = std::collections::HashSet::new();
+        assert_eq!(free_in(&mut taken, "A (2).jpg", false), "A (2).jpg");
+        assert_eq!(free_in(&mut taken, "A.jpg", false), "A.jpg");
+        assert_eq!(free_in(&mut taken, "a.jpg", false), "a (3).jpg");
+        assert_eq!(free_in(&mut taken, "Álbum", true), "Álbum");
+        assert_eq!(free_in(&mut taken, "álbum", true), "álbum (2)");
+        assert_eq!(free_in(&mut taken, "ALBUM", true), "ALBUM");
+    }
+
     #[test]
     fn dos_time_of_a_known_day() {
-        // 2024-02-29 13:45:30 UTC.
-        let (t, d) = dos(1_709_214_330 * 1_000_000_000);
+        // 2024-02-29 13:45:30 on the clock it is read by.
+        let (t, d) = dos(1_709_214_330);
         assert_eq!(d, ((2024 - 1980) << 9) | (2 << 5) | 29);
         assert_eq!(t, (13 << 11) | (45 << 5) | 15);
     }

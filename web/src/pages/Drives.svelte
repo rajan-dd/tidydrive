@@ -1,7 +1,7 @@
 <script lang="ts">
   import { key, match } from "../keytable";
   import { get, problemText, send, type Me } from "../api";
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import { count, plural, size, when } from "../words";
   import { copyingInto } from "../copywords";
   import { emptyFolder, folderChip, leftLines, nothingNewHead, proofLine, scanAgain, scanEnded, scanWarns, warnLines } from "../scanwords";
@@ -9,9 +9,13 @@
   import { shareTone as toneOf, shareWhy as whyOf, showsServerWords, type ShareState } from "../sharestate";
   import Crumbs from "./Crumbs.svelte";
   import CopyToArchive, { type CopyPlanAnswer } from "./CopyToArchive.svelte";
+  import EarlierCopies from "./EarlierCopies.svelte";
+  import { JobEnd } from "../jobend";
   import { busyWords, ejectWhy, rowKey, serialEnd, takeHanded } from "../drivewire";
+  import { badgeOf, canUnlock, ejectWords, formatName, isOpen, mayChange, newsLine, quietLine, rowAfter, shownParts, whyClosed } from "../drivestate";
   import Icon from "./Icon.svelte";
-  import { ops } from "../ops.svelte";
+  import UnlockDrive from "./UnlockDrive.svelte";
+  import { DRIVE_GONE, ops, SHARE_GONE } from "../ops.svelte";
 
   let { me }: { me: Me } = $props();
 
@@ -41,6 +45,9 @@
     notRead?: string[];
     leftOut?: number;
     leftNames?: string[];
+    /** The label of the part it was of, and how many other parts of the drive are not in it. */
+    of?: string;
+    otherParts?: number;
     /** Files whose content is not on the drive, and why files may not have shown. */
     online?: number;
     mayMiss?: string;
@@ -92,7 +99,6 @@
   interface Part {
     id: string;
     key: string;
-    uuid: string;
     label: string;
     fstype: string;
     size: number | null;
@@ -102,14 +108,28 @@
     message: string;
     path: string | null;
     can_allow_changes: boolean;
+    /** What people call the format; a helper before the drive formats update sends none of these. */
+    format?: string;
+    /** The part this volume is in; null for a partition. */
+    inside?: string | null;
+    /** What unlocks it, for the owner: "password", "recovery-key". */
+    unlock?: ("password" | "recovery-key")[];
     scan: Scan | null;
     /** Why an earlier check is not shown: it was not surely of this drive as it is now. */
     checkLost?: string | null;
     copy: CopyJob | null;
     /** Why files on it may not show (not closed properly), in words; "" when none are held back. */
     mayMiss?: string;
-    /** Another plugged-in drive has the same number: a copy of this one, most of the time. */
-    sameNumber?: boolean;
+    /** Why files of this drive do not show though this part is open, in words; "" when all do. */
+    hiddenFiles?: string;
+    /** Another part of this drive, or of another plugged-in drive, has the same number: a copy of
+     *  this one, most of the time. */
+    copyBeside?: boolean;
+    copyElsewhere?: boolean;
+    /** It is one drive of a set; and why its own files are not the ones shown. */
+    ofSet?: boolean;
+    unused?: string;
+    hides?: string;
     /** It cannot be told apart from another plugged-in drive: nothing is done on it. */
     twin?: string;
     /** Where this person's copy goes by default (ruling N1): a path, or they must pick. */
@@ -129,6 +149,8 @@
     /** File jobs that wait for the drive ("A copy to this drive waits for it: …"): Eject stays
      *  on, and the server asks first (planning BT.1 1). */
     waits?: string[];
+    /** Its set has other drives here: Eject closes their files too. */
+    sharesSet?: boolean;
   }
   /** A Windows share of another computer (group 4 T9): a place to look at and copy from. Family
    *  and viewers read its display name and state only (MUST j); the owner its details too. */
@@ -146,6 +168,8 @@
   interface DriveList {
     ok: boolean;
     drives: Drive[];
+    /** Ejected, and still in the USB port: each can be connected again. `disk`: its id before. */
+    ejected?: { id: string; disk: string; name: string }[];
     shares?: ShareRow[];
     /** False: the helper on the server has no share support yet (MUST n). */
     sharesReady?: boolean;
@@ -185,7 +209,9 @@
   /** The notice shown on Scan when Copy to Archive would be quicker. */
   let notice = $state(false);
   /** The button pressed last, while its answer is on the way. */
-  let pending = $state<"" | "scan" | "plan" | "copy">("");
+  let pending = $state<"" | "scan" | "plan" | "copy" | "ask">("");
+  /** Where Scan was pressed: only there its button says "Starting…". */
+  let scanAt = $state("");
   let noticeGo = $state<HTMLButtonElement | null>(null);
   /** The "?" beside "Decided by" is open. */
   let showWhy = $state(false);
@@ -208,10 +234,51 @@
   let addForm = $state({ name: "", host: "", share: "", user: "", password: "" });
   let forgetting = $state(false);
 
+  /** The share shown last, with its name. */
+  let shareWas: { id: string; name: string } | null = null;
+  /** What was said of a share that went, until it is on show again. */
+  let shareGone = "";
+  // A share on show that goes (it was forgotten in another window): none is shown, never a drive
+  // in its place, and the page says so. It is shown again when it comes back.
+  $effect(() => {
+    if (share) {
+      if (shareGone && untrack(() => said) === shareGone) say("");
+      shareGone = "";
+      shareWas = { id: share.id, name: share.name };
+    } else if (chosenShare && told && list?.sharesReady !== false) {
+      if (shareWas?.id === chosenShare && shareWas.id !== leaving && !adding) {
+        shareGone = `${shareWas.name} is not connected any more.`;
+        say(shareGone);
+      }
+      shareWas = null;
+      // Nothing left at all: the next drive plugged in is shown, as at the start.
+      if (rows.length + shares.length === 0) chosenShare = "";
+    }
+  });
+
   const shareTone = (s: ShareRow) => toneOf(s.state);
   const shareWhy = (s: ShareRow) => whyOf(s, owner);
 
+  /** What the page shows now. An answer that comes when it shows something else is said with the
+   *  name of what it is of, and never moves the page. */
+  const onShow = () => (adding ? "add" : chosenShare || chosen);
+  const startingHere = $derived(pending === "scan" && scanAt === onShow());
+  function sayLate(at: string, of: string, e: unknown) {
+    const text = problemText(e);
+    say(onShow() === at ? text : `${of}: ${text}`, true);
+  }
+
+  /** A drive chosen by the person: what was said of the place shown before goes. What the page
+   *  does by itself (an ejected drive that leaves, a part that was unlocked) keeps it. */
+  function chooseDrive(k: string) {
+    if (onShow() !== k) say("");
+    chosenShare = "";
+    adding = false;
+    chosen = k;
+  }
+
   function chooseShare(id: string) {
+    if (onShow() !== id) say("");
     adding = false;
     forgetting = false;
     sharePlan = null;
@@ -238,15 +305,14 @@
   async function addShare(e: SubmitEvent) {
     e.preventDefault();
     if (pending) return;
-    pending = "plan";
+    pending = "ask";
     const form = { ...addForm };
     try {
       const r = await send<{ ok: boolean; text: string; id: string }>("/api/shares/add", form, true);
       addForm = { name: "", host: "", share: "", user: "", password: "" };
-      adding = false;
-      say(r.text);
       await load();
-      chooseShare(r.id);
+      if (adding) chooseShare(r.id);
+      say(r.text);
     } catch (err) {
       // The password stays only in the form, for one more try.
       say(problemText(err), true);
@@ -257,80 +323,140 @@
 
   async function shareAsk(op: "connect" | "disconnect" | "forget") {
     if (!share || pending) return;
-    pending = "plan";
+    pending = "ask";
+    const { id, name } = share;
+    if (op === "forget") leaving = id;
     try {
-      const r = await send<{ ok: boolean; text: string }>(`/api/shares/${op}`, { share: share.id }, true);
+      const r = await send<{ ok: boolean; text: string }>(`/api/shares/${op}`, { share: id }, true);
       say(r.text);
-      if (op === "forget") chosenShare = "";
-      forgetting = false;
+      if (chosenShare === id) forgetting = false;
       await load();
+      await tick();
     } catch (err) {
-      say(problemText(err), true);
+      sayLate(id, name, err);
       await load();
     } finally {
+      if (leaving === id) leaving = "";
       pending = "";
     }
   }
 
   async function stopShareCopy() {
     if (!share) return;
+    const { id, name } = share;
     try {
-      await send("/api/drives/stop", { part: share.id });
-      say("Stopping after the file it is on.");
+      await send("/api/drives/stop", { part: id });
+      if (onShow() === id) say("Stopping after the file it is on.");
       await load();
     } catch (err) {
-      say(problemText(err), true);
+      sayLate(id, name, err);
     }
   }
 
   // A share copy that ends: the page says so once.
-  let lastShareCopy = "";
-  let shareCopyPressed: number | null = null;
+  const shareCopyEnd = new JobEnd();
   $effect(() => {
-    const c = shareCopy ? `${shareCopy.id}:${shareCopy.state}` : "";
-    if (shareCopyPressed !== null && shareCopy?.id !== shareCopyPressed) return;
-    if (lastShareCopy && c !== lastShareCopy && shareCopy && ["done", "failed", "stopped"].includes(shareCopy.state)) {
+    if (shareCopyEnd.news(share?.id ?? "", shareCopy) && shareCopy && ["done", "failed", "stopped"].includes(shareCopy.state)) {
       const tone = shareCopyTone(shareCopy);
       say(shareCopy.message, tone === "bad", tone === "warn");
       window.dispatchEvent(new CustomEvent("td:changed"));
     }
-    shareCopyPressed = null;
-    lastShareCopy = c;
   });
-  function sharePressed(id: number) {
-    lastShareCopy = "pressed";
-    shareCopyPressed = id;
-  }
+  const sharePressed = (id: number) => shareCopyEnd.pressed(id);
 
-  /** One row for each part that holds a file system; a drive without one still gets a row. */
+  /** One row for each part that holds a file system; a drive without one still gets a row
+   *  (drivestate.ts). `head`: the drive's own name goes above this row and the ones after it. */
   const rows = $derived.by(() => {
-    const out: { drive: Drive; part: Part | null }[] = [];
+    const out: { drive: Drive; part: Part | null; under: boolean; head: boolean }[] = [];
     for (const d of list?.drives ?? []) {
-      if (d.parts.length === 0) out.push({ drive: d, part: null });
-      for (const p of d.parts) out.push({ drive: d, part: p });
+      const s = shownParts(d.parts);
+      s.rows.forEach((part, i) => out.push({ drive: d, part, under: s.under, head: s.under && i === 0 }));
     }
     return out;
   });
-  const row = $derived(rows.find((r) => rowKey(r.drive, r.part) === chosen) ?? rows[0] ?? null);
+  /** The drive and part shown last, by the server's names of them. */
+  let was: { drive: string; part: string; key: string; open: boolean; name: string } | null = null;
+  /** The drive being ejected, or the share being forgotten: that it leaves the list is no news. */
+  let leaving = "";
+  /** What was said of a drive that was pulled, until one is on show again. */
+  let pulled = "";
+  /** The list tells what is plugged in: with the helper away it is empty, and tells nothing. */
+  const told = $derived(!!list?.ok && !list.away);
+  const row = $derived(rowAfter(rows, chosen, was));
+  // The chosen part is no row any more (it was unlocked, or its set is whole now): the page stays
+  // on its drive, and the focus with it when its row or button is gone.
+  $effect(() => {
+    if (!row) {
+      if (told) untrack(noneLeft);
+      return;
+    }
+    if (pulled && untrack(() => said) === pulled) say("");
+    pulled = "";
+    was = { drive: row.drive.id, part: row.part?.id ?? "", key: row.part ? row.part.key : "", open: !!row.part && isOpen(row.part.state), name: name(row.drive, row.part) };
+    const now = rowKey(row.drive, row.part);
+    if (now === chosen) return;
+    const moved = chosen !== "";
+    chosen = now;
+    if (moved) void tick().then(() => document.activeElement === document.body && document.querySelector<HTMLElement>('.drow[aria-selected="true"]')?.focus({ preventScroll: true }));
+  });
+  /** The drive on show is not plugged in any more: none is shown, and the page says so. With no
+   *  drive left at all, the next one plugged in is shown, as at the start. */
+  function noneLeft() {
+    if (was) {
+      closeViews();
+      if (was.drive !== leaving && onShow() === chosen) {
+        const at = was.drive;
+        // A drive known by its serial number can still be here, without what was open on it.
+        const here = !!serialEnd(at) && !!list?.drives.some((d) => d.id === at);
+        pulled = `${was.name} ${here ? "is not here any more" : "was unplugged"}.`;
+        say(pulled);
+      }
+      was = null;
+    }
+    if (rows.length === 0) chosen = "";
+  }
   const part = $derived(row?.part ?? null);
   const drive = $derived(row?.drive ?? null);
-  const scan = $derived(part?.scan ?? null);
+  /** The last scan; while files of the drive do not show, nothing it found reads as all of them. */
+  const scan = $derived.by(() => {
+    const s = part?.scan ?? null;
+    return s && { ...s, mayMiss: s.mayMiss || part?.hiddenFiles };
+  });
   const copy = $derived(part?.copy ?? null);
   const scanning = $derived(!!scan && ["waiting", "running", "stopping"].includes(scan.state));
   const copying = $derived(!!copy && ["waiting", "running", "stopping"].includes(copy.state));
-  const open = $derived(!!part?.path && (part.state === "mounted-ro" || part.state === "mounted-rw"));
+  const open = $derived(!!part?.path && isOpen(part.state));
+  /** The keys of every drive and share that has a card: the earlier copies of the others are listed
+   *  below them. */
+  const connected = $derived([...rows.flatMap((r) => (r.part?.key ? [r.part.key] : [])), ...shares.map((s) => s.id)]);
+  /** The parts of this drive without files: one quiet line. */
+  const quiet = $derived(drive ? quietLine(shownParts(drive.parts).quiet, drive.parts) : "");
+  /** The part whose Unlock was pressed, with the name it had then: the dialog never speaks of
+   *  another drive. It goes when that part is unplugged. */
+  let unlocking = $state<{ id: string; fstype: string; unlock: ("password" | "recovery-key")[]; name: string } | null>(null);
+  $effect(() => {
+    const id = unlocking?.id;
+    if (id && told && !list!.drives.some((d) => d.parts.some((p) => p.id === id))) unlocking = null;
+  });
   const scanned = $derived(scan?.state === "done");
   /** What the drive holds, as the server says. */
   const usedOn = $derived(part ? (part.used ?? (part.size != null && part.free != null ? Math.max(0, part.size - part.free) : null)) : null);
   /** Copy to Archive can take the whole drive, so it is offered before a scan. */
   const roomForAll = $derived(list?.archiveFree != null && usedOn != null && list.archiveFree >= usedOn + (list.keepFree ?? 0));
 
+  /** The looks at the drives, by number: an older answer never takes the place of a newer one. */
+  let looks = 0;
+  let newest = 0;
   async function load() {
+    const mine = ++looks;
     try {
-      list = await get<DriveList>("/api/drives", true);
-      problem = list.ok ? "" : (list.message ?? "The drive helper did not answer.");
+      const l = await get<DriveList>("/api/drives", true);
+      if (mine < newest) return;
+      newest = mine;
+      list = l;
+      problem = l.ok ? "" : (l.message ?? "The drive helper did not answer.");
     } catch (e) {
-      problem = problemText(e);
+      if (mine >= newest) problem = problemText(e);
     }
   }
   void load();
@@ -344,41 +470,39 @@
     return () => clearInterval(timer);
   });
 
-  // A new drive chosen: what was said about the last one goes.
+  // A new drive chosen: what was open for the last one goes.
   $effect(() => {
     void chosen;
+    untrack(closeViews);
+  });
+  function closeViews() {
     plan = null;
     notice = false;
     looking = false;
     inside = null;
+    insideProblem = "";
     folder = "";
-  });
+    looked += 1;
+  }
 
   // A scan or a copy that ends: the page says so once.
-  let lastScanState = "";
-  let lastCopyState = "";
+  const onKey = $derived(row ? rowKey(row.drive, row.part) : "");
+  const scanEnd = new JobEnd();
+  const copyEnd = new JobEnd();
   $effect(() => {
-    const s = scan ? `${scan.id}:${scan.state}` : "";
-    if (lastScanState && s !== lastScanState && scan?.state === "done" && !scan.byCopy) {
+    if (!scanEnd.news(onKey, scan)) return;
+    if (scan?.state === "done" && !scan.byCopy) {
       say(scanEnded(scan), false, scanWarns(scan));
       if (looking) void look(folder);
-    } else if (lastScanState && s !== lastScanState && scan?.state === "failed") {
+    } else if (scan?.state === "failed") {
       say(scan.message, true);
     }
-    lastScanState = s;
   });
-  /** The copy pressed here, until the page sees it: a late answer about the copy before it is
-   *  never taken for this one (Stage 1 UI review #6). */
-  let pressedId: number | null = null;
   $effect(() => {
-    const c = copy ? `${copy.id}:${copy.state}` : "";
-    if (pressedId !== null && copy?.id !== pressedId) return;
-    if (lastCopyState && c !== lastCopyState && copy && ["done", "failed", "stopped"].includes(copy.state)) {
+    if (copyEnd.news(onKey, copy) && copy && ["done", "failed", "stopped"].includes(copy.state)) {
       say(copy.message, copy.state === "failed", copy.state === "done" && shareCopyTone(copy) === "warn");
       window.dispatchEvent(new CustomEvent("td:changed"));
     }
-    pressedId = null;
-    lastCopyState = c;
   });
 
   // The last copy's result, in the panel only while the status line is not saying it already.
@@ -390,16 +514,6 @@
     saidWarn = warn && !bad;
   }
 
-  function kind(fstype: string): string {
-    const t = fstype.toLowerCase();
-    if (t === "ntfs" || t === "ntfs3") return "Windows (NTFS)";
-    if (t === "exfat") return "exFAT";
-    if (t === "vfat" || t === "fat32" || t === "msdos") return "FAT32";
-    if (t.startsWith("ext")) return `Linux (${t})`;
-    if (t === "apfs") return "Mac (APFS)";
-    if (t === "hfsplus" || t === "hfs") return "Mac (HFS+)";
-    return t ? t.toUpperCase() : "Unknown format";
-  }
   /** A drive's size the way it is sold: "500 GB", "1 TB", "1.5 TB". */
   function cap(bytes: number): string {
     const units = ["bytes", "KB", "MB", "GB", "TB"];
@@ -411,9 +525,6 @@
     }
     return `${n >= 10 ? Math.round(n) : Number(n.toFixed(1))} ${units[i]}`;
   }
-  const isMac = (p: Part) => ["apfs", "hfsplus", "hfs"].includes(p.fstype.toLowerCase());
-  const isWindows = (p: Part) => ["ntfs", "ntfs3", "exfat", "vfat", "fat32", "msdos"].includes(p.fstype.toLowerCase());
-
   function name(d: Drive, p: Part | null): string {
     const label = p?.label.trim();
     if (label) return label;
@@ -421,41 +532,24 @@
     return m || "USB drive";
   }
 
-  function badge(p: Part | null): { text: string; tone: "ok" | "warn" | "bad" | "grey" } {
-    if (!p) return { text: "No files", tone: "grey" };
-    if (p.twin) return { text: "Cannot be told apart", tone: "warn" };
-    if (p.mayMiss && p.state === "mounted-ro") return { text: "Files may not show", tone: "warn" };
-    switch (p.state) {
-      case "mounted-ro":
-        return isMac(p) ? { text: "Read-only · Mac", tone: "grey" } : { text: "Read-only", tone: "ok" };
-      case "mounted-rw":
-        return { text: "Changes allowed", tone: "warn" };
-      case "needs-repair":
-        return { text: "Needs repair", tone: "bad" };
-      case "locked":
-        return { text: "Locked", tone: "warn" };
-      case "unsupported":
-        return { text: "Can't open", tone: "grey" };
-      case "server":
-        return { text: "Server disk", tone: "grey" };
-      case "busy-elsewhere":
-        return { text: "In use", tone: "warn" };
-      case "ejected":
-        return { text: "Safe to unplug", tone: "ok" };
-      case "closed":
-        return { text: "Closed", tone: "grey" };
-      default:
-        return { text: "Problem", tone: "bad" };
-    }
-  }
+  /** What is said of a part that is not open: the owner reads the server's own words. */
+  const closedWhy = (p: Part) => whyClosed(p, owner, me.ownerName);
+  /** Whether that is something to see to, and not just how the drive is. */
+  const amiss = (p: Part) => ["warn", "bad"].includes(badgeOf(p).tone);
 
-  /** The grey line under a drive's name, or what is wrong with it. */
-  function facts(d: Drive, p: Part | null): { text: string; bad: boolean } {
-    if (p && p.message && !["mounted-ro", "mounted-rw"].includes(p.state)) return { text: p.message, bad: true };
-    const bits = [p ? kind(p.fstype) : "", [d.vendor, d.size ? cap(d.size) : ""].filter(Boolean).join(" ")];
+  /** The grey line under a drive's name, or what is wrong with it. `under`: its drive is named
+   *  just above it, so the part says its own size. */
+  function facts(d: Drive, p: Part | null, under = false): { text: string; bad: boolean } {
+    if (p && !isOpen(p.state)) return { text: closedWhy(p), bad: amiss(p) };
+    const bits = [p ? formatName(p) : "", under ? (p?.size ? cap(p.size) : "") : [d.vendor, d.size ? cap(d.size) : ""].filter(Boolean).join(" ")];
     if (p?.free != null) bits.push(`${size(p.free)} free`);
     return { text: bits.filter(Boolean).join(" · "), bad: false };
   }
+
+  /** What Eject is of. */
+  const ejects = $derived(drive ? ejectWords(name(drive, part), name(drive, null), shownParts(drive.parts)) : "");
+  /** The drive itself in a few words: "Acme Portable · 500 GB". */
+  const driveWords = (d: Drive) => [name(d, null), d.size ? cap(d.size) : ""].filter(Boolean).join(" · ");
 
   function health(d: Drive): { word: string; tone: string } {
     const h = d.health;
@@ -477,44 +571,52 @@
   }
 
   async function startScan() {
-    if (!part || pending) return;
+    if (!part || !drive || pending) return;
     notice = false;
     pending = "scan";
+    const at = onShow();
+    scanAt = at;
+    const of = name(drive, part);
+    let text = `Scanning ${of}. It only reads the drive.`;
+    if (!roomForAll && list?.archiveFree != null && usedOn != null) {
+      text += ` Copy to Archive was not offered first: the Archive has ${size(list.archiveFree)} free, and this drive holds ${size(usedOn)}.`;
+    }
     try {
       await send("/api/drives/scan", { part: part.key });
-      let text = `Scanning ${name(drive!, part)}. It only reads the drive.`;
-      if (!roomForAll && list?.archiveFree != null && usedOn != null) {
-        text += ` Copy to Archive was not offered first: the Archive has ${size(list.archiveFree)} free, and this drive holds ${size(usedOn)}.`;
-      }
       say(text);
-      plan = null;
+      if (onShow() === at) plan = null;
       await load();
     } catch (e) {
-      say(problemText(e), true);
+      sayLate(at, of, e);
     } finally {
       pending = "";
     }
   }
 
   async function stopWork() {
-    if (!part) return;
+    if (!part || !drive) return;
+    const at = onShow();
+    const of = name(drive, part);
     try {
       await send("/api/drives/stop", { part: part.key });
-      say("Stopping after the file it is on.");
+      if (onShow() === at) say("Stopping after the file it is on.");
       await load();
     } catch (e) {
-      say(problemText(e), true);
+      sayLate(at, of, e);
     }
   }
 
   /** File 15 G: the files a finished copy left out, shown in its folder as second names. */
   async function showNames(id: number) {
+    if (!drive) return;
+    const at = onShow();
+    const of = name(drive, part);
     try {
       await send(`/api/drives/copy/${id}/names`, {});
-      say("Showing the left-out files as second names. History says when it is done.");
+      if (onShow() === at) say("Showing the left-out files as second names. History says when it is done.");
       await load();
     } catch (e) {
-      say(problemText(e), true);
+      sayLate(at, of, e);
     }
   }
 
@@ -545,15 +647,32 @@
     // and the folder. Taken first; any other hand-off is left for takeHanded.
     const fromShare = takeShareHanded(store);
     if (fromShare) {
+      // Removed meanwhile: said, as for a drive that is gone.
+      if (!shares.some((s) => s.id === fromShare.place)) return say(SHARE_GONE, true);
       chooseShare(fromShare.place);
-      void tick().then(() => void shareCopier?.makePlan(fromShare.pick ?? undefined, fromShare.into));
+      void tick().then(() => {
+        if (share?.id !== fromShare.place || share.state !== "connected" || !shareCopier) {
+          say("The share you chose from is not open here now. Nothing was copied.", true);
+          return;
+        }
+        void shareCopier.makePlan(fromShare.pick ?? undefined, fromShare.into);
+      });
       return;
     }
     const wanted = takeHanded(store);
     if (!wanted) return;
     const handed = wanted.pick;
-    chosen = wanted.place.slice("drive:".length);
+    const from = wanted.place.slice("drive:".length);
+    // Only the drive it was chosen on will do: the one shown last does not stand in for it.
+    was = null;
+    chooseDrive(from);
     void tick().then(() => {
+      // Taken out meanwhile: the drive that shows instead never gets its choice (PAGES-1).
+      if (!list?.drives.some((d) => d.parts.some((p) => p.key === from))) return say(DRIVE_GONE, true);
+      if (part?.key !== from || !copier) {
+        say("The drive you chose from is not open here now. Nothing was copied.", true);
+        return;
+      }
       looking = false;
       notice = false;
       void copier?.makePlan(handed, wanted.into);
@@ -561,19 +680,27 @@
   });
 
   /** A copy pressed here: its end is said even when it ends before the page first sees it run. */
-  function pressed(id: number) {
-    lastCopyState = "pressed";
-    pressedId = id;
+  const pressed = (id: number) => copyEnd.pressed(id);
+
+  /** The switch was pressed. It shows how the drive is, not what was asked: it turns when the
+   *  drive has turned, and a refusal leaves it as it is. */
+  function flipChanges(box: HTMLInputElement) {
+    const allow = box.checked;
+    box.checked = part?.state === "mounted-rw";
+    void switchChanges(allow);
   }
 
   async function switchChanges(allow: boolean) {
-    if (!part) return;
+    if (!part || !drive) return;
+    const at = onShow();
+    const of = name(drive, part);
+    say(allow ? `Allowing changes on ${of}…` : `Making ${of} read-only…`);
     try {
       const r = await send<{ ok: boolean; text: string }>(allow ? "/api/drives/allow-changes" : "/api/drives/read-only", { part: part.key });
       say(r.text);
       await load();
     } catch (e) {
-      say(problemText(e), true);
+      sayLate(at, of, e);
       await load();
     }
   }
@@ -588,17 +715,21 @@
 
   async function eject() {
     if (!drive) return;
-    const n = name(drive, part);
+    const n = ejects;
     const id = drive.id;
+    const at = onShow();
+    leaving = id;
     try {
       const r = await send<{ ok: boolean; text: string; name: string; ask?: string }>("/api/drives/eject", { disk: id });
       if (r.ask) {
+        leaving = "";
         ejectAsk = { id, name: n, text: r.ask };
         return;
       }
       await ejected(id, n, r.text);
     } catch (e) {
-      say(problemText(e), true);
+      leaving = "";
+      sayLate(at, n, e);
     }
   }
 
@@ -606,30 +737,62 @@
     const a = ejectAsk;
     ejectBox?.close();
     if (!a) return;
+    const at = onShow();
+    leaving = a.id;
     try {
       const r = await send<{ ok: boolean; text: string; name: string }>("/api/drives/eject", { disk: a.id, anyway: true });
       await ejected(a.id, a.name, r.text);
     } catch (e) {
-      say(problemText(e), true);
+      leaving = "";
+      sayLate(at, a.name, e);
     }
   }
 
   async function ejected(id: string, n: string, text: string) {
     gone = [...gone, { id, name: n, at: Date.now() }];
     say(text);
-    chosen = "";
     await load();
+    await tick();
+    leaving = "";
   }
 
+  const out = $derived(list?.ejected ?? []);
+  /** Ejected a moment ago, and not on the page in another way: the drive was unplugged since. */
+  const goneNow = $derived(gone.filter((g) => !out.some((e) => e.disk === g.id) && !list?.drives.some((d) => d.id === g.id)));
+  /** The ejected drives that are being connected again. */
+  let joining = $state<string[]>([]);
+  async function connectAgain(e: { id: string; disk: string; name: string }) {
+    if (joining.includes(e.id)) return;
+    const at = onShow();
+    joining = [...joining, e.id];
+    try {
+      const r = await send<{ ok: boolean; text: string }>("/api/drives/reconnect", { id: e.id });
+      gone = gone.filter((g) => g.id !== e.disk);
+      say(r.text);
+    } catch (err) {
+      sayLate(at, e.name, err);
+    } finally {
+      await load();
+      joining = joining.filter((id) => id !== e.id);
+    }
+  }
+
+  /** The looks inside, by number: only the answer to the last one is shown. */
+  let looked = 0;
   async function look(at: string) {
     if (!part) return;
+    const mine = ++looked;
     looking = true;
     plan = null;
     folder = at;
     try {
-      inside = await get<Inside>(`/api/drives/inside?${new URLSearchParams({ part: part.key, folder: at })}`);
+      const found = await get<Inside>(`/api/drives/inside?${new URLSearchParams({ part: part.key, folder: at })}`);
+      if (mine !== looked) return;
+      inside = found;
       insideProblem = "";
     } catch (e) {
+      if (mine !== looked) return;
+      inside = null;
       insideProblem = problemText(e);
     }
   }
@@ -643,8 +806,8 @@
     if (!list) return "";
     if (share) return `${share.name}: ${share.words.toLowerCase()} · ${shareCopying ? "copying to the Archive" : busyWords([], [])}`;
     if (list.away) return "Drive support is not running on the server.";
-    if (!drive) return shares.length ? "Choose a drive or a share to see it." : "No USB drive is connected.";
-    if (part?.twin) return `${name(drive, part)} cannot be told apart from another drive`;
+    if (!drive || chosenShare) return shares.length ? "Choose a drive or a share to see it." : rows.length ? "Choose a drive to see it." : "No USB drive is connected.";
+    if (part?.twin && open) return `${name(drive, part)} cannot be told apart from another drive`;
     const busy = busyWords(drive.busy, drive.waits ?? []);
     return `${name(drive, part)} is ${part?.state === "mounted-rw" ? "open with changes allowed" : open ? "open read-only" : "not open"} · ${busy}`;
   });
@@ -697,30 +860,28 @@
   <section class="pane list-pane" aria-label="Connected drives">
     <div class="ph">
       <b>Connected</b>
-      <span class="muted">{list ? plural(rows.length, "drive", "drives") : ""}</span>
+      <span class="muted">{list ? plural(list.drives.length, "drive", "drives") : ""}</span>
     </div>
     <ul class="drives" role="listbox" aria-label="Drives">
       {#each rows as r (rowKey(r.drive, r.part))}
-        {@const b = badge(r.part)}
-        {@const f = facts(r.drive, r.part)}
+        {@const b = badgeOf(r.part)}
+        {@const f = facts(r.drive, r.part, r.under)}
         {@const h = health(r.drive)}
-        {@const on = r === row && !share && !adding}
+        {@const on = r === row && !chosenShare && !adding}
+        {#if r.head}
+          <li class="dhead" role="presentation" id={`on-${r.drive.id}`}>{driveWords(r.drive)}</li>
+        {/if}
         <li
-          class={["drow", on && "on"]}
+          class={["drow", on && "on", r.under && "in"]}
+          aria-describedby={r.under ? `on-${r.drive.id}` : undefined}
           role="option"
           aria-selected={on}
           tabindex="0"
-          onclick={() => {
-            chosenShare = "";
-            adding = false;
-            chosen = rowKey(r.drive, r.part);
-          }}
+          onclick={() => chooseDrive(rowKey(r.drive, r.part))}
           onkeydown={(e) => {
             if (match(e, "drives") === "drive-choose") {
               e.preventDefault();
-              chosenShare = "";
-              adding = false;
-              chosen = rowKey(r.drive, r.part);
+              chooseDrive(rowKey(r.drive, r.part));
             }
           }}
         >
@@ -733,7 +894,7 @@
           <span class={["hdot", h.tone]} title={h.word} aria-label={h.word}></span>
         </li>
       {/each}
-      {#each gone as g (g.id)}
+      {#each goneNow as g (g.id)}
         <li class="drow ghost" aria-label={`${g.name}: safe to unplug`}>
           <span class="dicon ok"><Icon name="check" /></span>
           <span class="dname"><b>{g.name}</b><span class="dfacts">Ejected. You can unplug it now.</span></span>
@@ -741,7 +902,23 @@
         </li>
       {/each}
     </ul>
-    {#if list && rows.length === 0 && gone.length === 0}
+    {#if out.length}
+      <ul class="drives" aria-label="Ejected drives">
+        {#each out as e (e.id)}
+          {@const busy = joining.includes(e.id)}
+          <li class="drow ghost again">
+            <span class="dicon ok"><Icon name="check" /></span>
+            <span class="dname"><b>{e.name}</b><span class="dfacts">Ejected. Safe to unplug.</span></span>
+            {#if !viewer}
+              <button type="button" class="ib" onclick={() => connectAgain(e)} disabled={busy} aria-busy={busy} aria-label={`Connect ${e.name} again`} title="Opens it again, read-only, without unplugging it">
+                {#if busy}<span class="spin"></span>Connecting…{:else}<Icon name="undo" />Connect again{/if}
+              </button>
+            {/if}
+          </li>
+        {/each}
+      </ul>
+    {/if}
+    {#if list && rows.length === 0 && goneNow.length === 0 && out.length === 0}
       <div class="empty">
         <span class="big-icon"><Icon name="drive" /></span>
         {#if list.away}
@@ -793,11 +970,14 @@
       {/if}
       {#if owner && list.sharesStuck}<p class="lp muted small">{plural(list.sharesStuck, "read on a share is", "reads on shares are")} stuck after the computer stopped answering. They hold nothing, and end when it answers or TidyDrive restarts.</p>{/if}
     {/if}
+    {#if told && !viewer}
+      <div class="away-copies"><EarlierCopies {me} {say} {connected} changed={() => void load()} /></div>
+    {/if}
     <div class="sp"></div>
     <p class="hint">Plug in any USB drive. It appears here in a few seconds, opened read-only.</p>
   </section>
 
-  <section class="pane detail" aria-label={adding || share ? "The share" : "The drive"} bind:this={detailPane}>
+  <section class="pane detail" aria-label={adding || chosenShare ? "The share" : "The drive"} bind:this={detailPane}>
     {#if adding && owner}
       <div class="dh"><div class="title"><h2>Add a Windows share</h2><p class="muted">A shared folder of another computer at home, to look at and copy from.</p></div></div>
       <form class="box share-form" onsubmit={addShare}>
@@ -808,7 +988,7 @@
         <label>Password on that computer<input name="share-password" type="password" bind:value={addForm.password} required maxlength="256" autocomplete="new-password" /></label>
         <p class="small muted">If the computer's name is not found, type its address (like 192.0.2.20). The share is opened read-only: TidyDrive can look and copy from it, but never changes it. The password is kept in a locked file on the server, never in TidyDrive's lists or History.</p>
         <div class="btns">
-          <button type="button" class="ib" onclick={() => (adding = false)}>Cancel</button>
+          <button type="button" class="ib" onclick={() => { say(""); adding = false; }}>Cancel</button>
           <button class="ib pri" disabled={!!pending} aria-busy={!!pending}>{#if pending}<span class="spin light"></span>Connecting…{:else}<Icon name="plus" />Add and connect{/if}</button>
         </div>
       </form>
@@ -865,6 +1045,7 @@
       {:else if shareCopy && !sharePlan && ["done", "failed", "stopped"].includes(shareCopy.state) && said !== shareCopy.message}
         <div class="box quiet-box"><p class={["small", { ok: "muted", warn: "warnt", bad: "bad" }[shareCopyTone(shareCopy)]]}>Last copy: {shareCopy.message}</p></div>
       {/if}
+      {#if !viewer}<EarlierCopies {me} {say} drive={share.id} changed={() => void load()} />{/if}
       {#if owner}
         <div class="acts share-acts">
           {#if share.state === "connected" || share.state === "not-reachable"}
@@ -881,12 +1062,12 @@
         </div>
       {/if}
       <div class="sp"></div>
-    {:else if drive}
+    {:else if drive && !chosenShare}
       {@const h = health(drive)}
       <div class="dh">
         <div class="title">
           <h2>{name(drive, part)}</h2>
-          <p class="muted">{[[drive.vendor, drive.model].filter(Boolean).join(" "), drive.size ? cap(drive.size) : "", part ? kind(part.fstype) : ""].filter(Boolean).join(" · ")}</p>
+          <p class="muted">{[[drive.vendor, drive.model].filter(Boolean).join(" "), drive.size ? cap(drive.size) : "", part && (open || (owner && part.format)) ? formatName(part) : ""].filter(Boolean).join(" · ")}</p>
         </div>
         <span class={["hchip", h.tone]}><span class={["hdot", h.tone]}></span>{h.word}</span>
       </div>
@@ -901,10 +1082,19 @@
         {/if}
       {/if}
 
-      {#if part && part.message && !open}
+      {#if part?.hiddenFiles}
         <div class="state-box warn" role="status">
           <Icon name="warn" />
-          <div><b>{badge(part).text}</b><p>{part.message}</p></div>
+          <div><b>Some files of this drive do not show</b><p>{part.hiddenFiles}{owner ? " Do not wipe it." : ""}</p></div>
+        </div>
+      {/if}
+      {#if part && !isOpen(part.state)}
+        <div class={["state-box", amiss(part) && "warn"]} role="status">
+          <Icon name={["locked", "needs-password"].includes(part.state) ? "lock" : amiss(part) ? "warn" : "drive"} />
+          <div><b>{badgeOf(part).text}</b><p>{closedWhy(part)}</p></div>
+          {#if canUnlock(part, owner)}
+            <button class="ib pri unlock" onclick={() => (unlocking = { id: part.id, fstype: part.fstype, unlock: part.unlock ?? [], name: name(drive, part) })}><Icon name="unlock" />Unlock…</button>
+          {/if}
         </div>
       {:else if part && part.twin}
         <div class="state-box warn" role="status">
@@ -918,7 +1108,19 @@
             <div><b>Some files may not show</b><p>{part.mayMiss}</p></div>
           </div>
         {/if}
-        {#if part.sameNumber}
+        {#if part.message?.trim()}
+          <div class="state-box" role="note">
+            <Icon name="info" />
+            <div><b>Good to know</b><p>{part.message}</p></div>
+          </div>
+        {/if}
+        {#if part.copyBeside}
+          <div class="state-box warn" role="status">
+            <Icon name="warn" />
+            <div><b>A copy of another part</b><p>Another part of this drive holds the same, as it was at some time. Look at what each holds before you copy.</p></div>
+          </div>
+        {/if}
+        {#if part.copyElsewhere}
           <div class="state-box warn" role="status">
             <Icon name="warn" />
             <div><b>One of two copies</b><p>Another drive that is plugged in looks like a copy of this one. TidyDrive keeps them apart, but their names may be the same. {drive && serialEnd(drive.id) ? `This one's serial number ends in ${serialEnd(drive.id)}. ` : ""}Unplug the one you do not need before you change or eject anything.</p></div>
@@ -931,9 +1133,7 @@
             <p>
               {#if part.state === "mounted-rw"}
                 Programs on the server may change this drive now. Switch back when you are done.
-              {:else if isMac(part)}
-                Mac drives always open read-only. TidyDrive can look and copy from it.
-              {:else if !isWindows(part)}
+              {:else if !mayChange(part)}
                 Drives of this format always open read-only. TidyDrive can look and copy from it.
               {:else if !owner}
                 TidyDrive only reads this drive. Only {me.ownerName} can allow changes.
@@ -942,20 +1142,24 @@
               {/if}
             </p>
           </div>
-          {#if owner && isWindows(part)}
+          {#if owner && mayChange(part)}
             <label class="switch" title={copying || scanning ? "Wait until TidyDrive is done with the drive." : ""}>
               <input
                 type="checkbox"
                 role="switch"
                 checked={part.state === "mounted-rw"}
                 disabled={copying || scanning || (part.state === "mounted-ro" && !part.can_allow_changes)}
-                onchange={(e) => switchChanges((e.currentTarget as HTMLInputElement).checked)}
+                onchange={(e) => flipChanges(e.currentTarget as HTMLInputElement)}
               />
               <span>Allow changes</span>
             </label>
           {/if}
         </div>
       {/if}
+
+      {#if quiet}<p class="small muted">{quiet}</p>{/if}
+      {#if newsLine(drive.parts)}<p class="small muted">{newsLine(drive.parts)}</p>{/if}
+      {#if drive.sharesSet && !viewer}<p class="small muted">This drive is one of a set. Eject closes the files of the other drives of the set too.</p>{/if}
 
       {#if part && open && !viewer && !part.twin}
         <div class="acts">
@@ -965,8 +1169,8 @@
               <span>Reading the drive. Nothing is changed on it.</span>
             </button>
           {:else}
-            <button class="act" onclick={askScan} disabled={copying || !!pending} aria-busy={pending === "scan"}>
-              <b>{#if pending === "scan"}<span class="spin"></span>Starting…{:else}<Icon name="search" />{scanned && !scan?.byCopy ? "Scan again" : "Scan"}{/if}</b>
+            <button class="act" onclick={askScan} disabled={copying || !!pending} aria-busy={startingHere}>
+              <b>{#if startingHere}<span class="spin"></span>Starting…{:else}<Icon name="search" />{scanned && !scan?.byCopy ? "Scan again" : "Scan"}{/if}</b>
               <span>Only looks: which files the Archive has already. Changes nothing.</span>
             </button>
           {/if}
@@ -1005,7 +1209,7 @@
               <p class="small muted">When you only want to look: Scan only lists what is new and what the Archive has, and changes nothing. A later Copy to Archive reads the drive's files again, to be sure.</p>
             </details>
             <div class="btns">
-              <button class="ib" onclick={startScan} disabled={!!pending}>{#if pending === "scan"}<span class="spin"></span>Starting…{:else}<Icon name="search" />Scan only{/if}</button>
+              <button class="ib" onclick={startScan} disabled={!!pending}>{#if startingHere}<span class="spin"></span>Starting…{:else}<Icon name="search" />Scan only{/if}</button>
               <button class="ib pri" bind:this={noticeGo} onclick={makePlan} disabled={!!pending}>{#if pending === "plan"}<span class="spin light"></span>Making the Plan…{:else}<Icon name="gather" />Copy to Archive{/if}</button>
             </div>
           </div>
@@ -1095,8 +1299,8 @@
         {:else if scanned && scan && nothingNewHead(scan)}
           <div class="box all-in">
             <h3><Icon name="check" />{nothingNewHead(scan)}</h3>
-            <p class="small muted">{plural(scan.haveFiles, "file was", "files were")} matched by content{scan.emptyFiles ? `, and ${plural(scan.emptyFiles, "empty file holds", "empty files hold")} nothing` : ""}.{scan.all && !viewer ? " You can eject it." : ""}</p>
-            {#each warnLines(scan, !!part.mayMiss) as line}<p class="warnline small names"><Icon name="warn" />{line}</p>{/each}
+            <p class="small muted">{plural(scan.haveFiles, "file was", "files were")} matched by content{scan.emptyFiles ? `, and ${plural(scan.emptyFiles, "empty file holds", "empty files hold")} nothing` : ""}.{scan.all && !scan.otherParts && !viewer ? " You can eject it." : ""}</p>
+            {#each warnLines(scan, !!part.mayMiss || !!part.hiddenFiles) as line}<p class="warnline small names"><Icon name="warn" />{line}</p>{/each}
             {#each leftLines(scan) as line}<p class="small names">{line}</p>{/each}
             {@render proof(scan)}
             {@render decided(scan.by)}
@@ -1121,7 +1325,7 @@
               {/if}
             </div>
             <p class="small muted">{scan.byCopy ? "Last copied" : "Scanned"} {when(scan.finished)}. Matched by content, never by name.{viewer ? "" : " You get a list of every skipped file and where its copy is."}</p>
-            {#each warnLines(scan, !!part.mayMiss) as line}<p class="warnline small names"><Icon name="warn" />{line}</p>{/each}
+            {#each warnLines(scan, !!part.mayMiss || !!part.hiddenFiles) as line}<p class="warnline small names"><Icon name="warn" />{line}</p>{/each}
             {#each leftLines(scan) as line}<p class="small names">{line}</p>{/each}
             {@render proof(scan)}
             {@render decided(scan.by)}
@@ -1148,12 +1352,13 @@
           </div>
         {/if}
       {/if}
+      {#if part?.key && !viewer && !part.twin}<EarlierCopies {me} {say} drive={part.key} changed={() => void load()} />{/if}
       <div class="sp"></div>
     {:else if list}
       <div class="empty">
         <span class="big-icon"><Icon name="drive" /></span>
-        <b>{list.away ? "Drive support is not running" : shares.length ? "Choose a drive or a share to see it" : "Nothing to show yet"}</b>
-        <p class="muted">{list.away ? "Ask whoever set up the server to start the drive helper." : shares.length ? "Its facts and buttons show here." : "When you plug a USB drive into the server, it shows here: its health, its space, and what the Archive lacks."}</p>
+        <b>{list.away ? "Drive support is not running" : shares.length ? "Choose a drive or a share to see it" : rows.length ? "Choose a drive to see it" : "Nothing to show yet"}</b>
+        <p class="muted">{list.away ? "Ask whoever set up the server to start the drive helper." : shares.length || rows.length ? "Its facts and buttons show here." : "When you plug a USB drive into the server, it shows here: its health, its space, and what the Archive lacks."}</p>
       </div>
     {/if}
   </section>
@@ -1162,12 +1367,24 @@
 <div class="st" data-since={since}>
   <span class={["sdot", saidBad && "bad", saidWarn && "warn"]}></span>
   <p class={["msg", saidBad && "bad", saidWarn && "warn"]} role="status" aria-live="polite">{status}</p>
-  {#if drive && !viewer && !share && !adding}
-    <button class="ib" onclick={eject} disabled={!!ejectBlock} title={ejectBlock || `Safely remove ${name(drive, part)}`} data-tip={ejectBlock || undefined}>
-      <Icon name="eject" />Eject {name(drive, part)}
+  {#if drive && !viewer && !chosenShare && !adding}
+    <button class="ib" onclick={eject} disabled={!!ejectBlock} title={ejectBlock || `Safely remove ${ejects}`} data-tip={ejectBlock || undefined}>
+      <Icon name="eject" />Eject {ejects}
     </button>
   {/if}
 </div>
+
+{#if unlocking && owner}
+  <UnlockDrive
+    part={unlocking}
+    name={unlocking.name}
+    onclose={() => (unlocking = null)}
+    ondone={(text) => {
+      say(text);
+      void load();
+    }}
+  />
+{/if}
 
 {#if ejectAsk}
   <dialog bind:this={ejectBox} onclose={() => (ejectAsk = null)} closedby="any" aria-labelledby="eject-title">
@@ -1198,11 +1415,18 @@
     .srow { flex-wrap: wrap; }
     .srow .dname { flex: 1 1 60%; }
     .srow .dbadge { margin-left: auto; }
+    .again { flex-wrap: wrap; }
+    .again .dname { flex: 1 1 60%; }
+    .again .ib { margin: 0 0 0.3rem auto; }
   }
   .drow { display: flex; align-items: center; gap: 0.7rem; min-height: 3.6rem; padding: 0.3rem 0.8rem !important; border-bottom: 1px solid var(--line) !important; cursor: pointer; outline-offset: -3px; transition: background var(--quick); }
+  /* A drive with several volumes: its own name once, its volumes below it. */
+  .dhead { padding: 0.45rem 0.8rem 0.2rem !important; border: 0 !important; color: var(--muted); font-size: 0.82rem; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .drow.in { padding-left: 1.7rem !important; }
   .drow:hover { background: var(--sunk); }
   .drow.on { background: var(--accent-soft); box-shadow: inset 4px 0 0 var(--accent); }
   .drow.ghost { cursor: default; opacity: 0.85; animation: popin 260ms ease-out; }
+  .drow.again { opacity: 1; }
   /* A share a viewer sees by name only: greyed, as the Folders tree greys it (UI round 2 NIT). */
   .drow.shut { cursor: default; opacity: 0.6; }
   .dicon { display: inline-flex; color: var(--muted); }
@@ -1224,6 +1448,12 @@
   .hdot.unknown { background: none; border: 2px solid var(--muted); }
   .hint { margin: 0; padding: 0.6rem 0.8rem; border-top: 1px solid var(--line); color: var(--muted); font-size: 0.82rem; }
   .lp { margin: 0.6rem 0.8rem; }
+  /* In the narrow pane: the path on a line of its own, and a long list scrolls. */
+  .away-copies { flex: 0 1 auto; min-height: 2.75rem; padding: 0 0.8rem 0.5rem; overflow: auto; }
+  .away-copies:empty { display: none; }
+  .away-copies :global(.line) { flex-wrap: wrap; gap: 0.15rem 0.6rem; }
+  .away-copies :global(.path) { flex-basis: 100%; order: 3; }
+  .away-copies :global(.facts) { flex: 1; }
   .bad { color: var(--danger); }
   .empty { display: grid; justify-items: center; text-align: center; gap: 0.35rem; padding: 2.5rem 1.5rem; }
   .empty p { margin: 0; max-width: 24rem; }
@@ -1355,7 +1585,8 @@
     .st .msg { flex-basis: calc(100% - 1.5rem); }
     .st .ib { flex: 1; }
     .hint { display: none; }
-    .switch { flex-basis: 100%; justify-content: flex-end; }
+    .switch, .unlock { flex-basis: 100%; justify-content: flex-end; }
+    .unlock { justify-content: center; }
     .dh { flex-wrap: wrap; gap: 0.5rem; }
     .title { flex-basis: 100%; }
     .title h2 { font-size: 1.25rem; }

@@ -8,7 +8,7 @@
   import { plural, size } from "../words";
   import DeleteNowDialog from "./DeleteNowDialog.svelte";
   import Icon from "./Icon.svelte";
-  import { ops } from "../ops.svelte";
+  import { ops, untickLater } from "../ops.svelte";
   import { fjobs, follow, pickUp, stop } from "../filejobs.svelte";
   import { clip } from "../clipboard.svelte";
   import { clipWords } from "../clipboard";
@@ -16,8 +16,10 @@
   import { NOTHING_TO_UNDO, nextUndoable, undoJob, undoStep } from "../undo";
   import UndoConfirm from "./UndoConfirm.svelte";
   import { isLive, liveWords, stopTitle, titleOf } from "../jobwords";
-  import type { Snippet } from "svelte";
+  import { untrack, type Snippet } from "svelte";
+  import { copying, ended, pickUp as pickUpCopy, setBarWords, stopRest, type SetJob } from "../copyjob.svelte";
   import type { ZipAnswer } from "../api";
+  import { mayAct as mayDo, whyMerge } from "../may";
   import { zipRefs } from "../transfer";
   import MergeSet from "./MergeSet.svelte";
   import { setFrom, setWhy } from "../mergeset";
@@ -29,7 +31,8 @@
   // 2.3). The last file action's words stay here with their Undo until the next one.
   let { me = null, acted, tools, copies = "", paste, hint = "Nothing ticked: an action works on the row you are on." }: { me?: Me | null; acted?: (text: string) => void; tools?: Snippet; /** The place whose Copy to Archive button `tools` holds already. */ copies?: string; hint?: string; /** Paste into the folder shown (Ctrl+V): the Copy or Move dialog opens. */ paste?: () => void } = $props();
 
-  let said = $state<Selected | null>(null);
+  // Family and viewers of some folders get the count and size inside their own view only.
+  let said = $state<(Selected & { bytes?: number }) | null>(null);
   let problem = $state("");
   let done = $state("");
   // The old figures stay, dimmed, while the new ones are counted: nothing jumps.
@@ -38,15 +41,38 @@
   let deleting = $state<{ batch: string; n: number; path: string } | null>(null);
 
   // A file job that runs: its line with Stop, wherever the dialog was closed (05 section 10).
-  const live = $derived(me?.owner && fjobs.live && isLive(fjobs.live) ? fjobs.live : null);
+  // The owner's, or a family member's own (the server lists no other).
+  const acts = $derived(mayDo(me));
+  const live = $derived(acts && fjobs.live && isLive(fjobs.live) ? fjobs.live : null);
   $effect(() => {
-    if (me?.owner) void pickUp((j) => acted?.(j.message));
+    if (acts) void pickUp((j) => acted?.(j.message));
   });
   async function stopLive() {
     if (!live || busy) return;
     busy = true;
     const why = await stop(live.id);
     if (why) done = why;
+    busy = false;
+  }
+
+  // A merge of a set that goes or waits: the bar says so, wherever the set's dialog was closed,
+  // and leads back to its card and Stop the rest.
+  const setJob = $derived.by((): SetJob | null => {
+    const j = copying.job as SetJob | null;
+    return me && me.role !== "viewer" && j?.inSet && !ended(j) ? j : null;
+  });
+  let showSet = $state<number | null>(null);
+  $effect(() => {
+    if (me && me.role !== "viewer") untrack(() => void pickUpCopy());
+  });
+  async function stopSetRest(id: number) {
+    if (busy) return;
+    busy = true;
+    try {
+      done = await stopRest(id);
+    } catch (e) {
+      done = problemText(e);
+    }
     busy = false;
   }
 
@@ -58,10 +84,9 @@
   $effect(() => {
     void selection.version;
     problem = "";
-    // The figures of the Plan are for whoever sees every folder (the owner, a viewer of
-    // everything): the route is theirs only. Family and viewers of some folders see the
-    // words of what is ticked, without figures (3a must-fix c).
-    if (!ticked || where !== "archive" || !me?.everything) {
+    // Whoever sees every folder gets what a move to the Safe Bin would mean; others get how
+    // many files of their own view are ticked (the server answers no more to them).
+    if (!ticked || where !== "archive" || !me) {
       said = null;
       return;
     }
@@ -69,7 +94,7 @@
     counting = true;
     let late = false;
     const timer = setTimeout(() => {
-      send<Selected>("/api/selection", ask, true).then(
+      send<Selected & { bytes?: number }>("/api/selection", ask, true).then(
         (s) => {
           if (late) return;
           said = s;
@@ -99,9 +124,10 @@
   async function putBack() {
     if (busy || mayAct.length === 0) return;
     busy = true;
+    const untick = untickLater();
     const text = await putBackItems(mayAct.map((x) => ({ batch: x.ref.batch!, n: x.ref.n })));
     busy = false;
-    selection.clear();
+    untick();
     say(text);
   }
 
@@ -120,7 +146,7 @@
   const outside = $derived(where.startsWith("drive:") || where.startsWith("share:"));
   const mayZip = $derived(ticked && where !== "bin" && !(outside && me?.role === "viewer"));
   async function zipTicked() {
-    if (busy) return;
+    if (busy || selection.waiting) return;
     const ask = zipRefs(where, selection.list());
     if (!ask.things) {
       done = ask.why;
@@ -148,8 +174,8 @@
   const mayMergeSet = $derived(!!me && me.role !== "viewer" && !!set && set.folders.length >= 2);
   let merging = $state<ReturnType<typeof setFrom> | null>(null);
   function mergeTicked() {
-    if (!set) return;
-    const why = setWhy(set);
+    if (!set || !me || selection.waiting) return;
+    const why = setWhy(set) || whyMerge(me, set.facts);
     if (why) {
       done = why;
       return;
@@ -218,8 +244,8 @@
   /** Ctrl+Z: Undo of the last action, or Put back after a delete: what the buttons beside the
    *  last action's words do (05 section 1). */
   function undoKey(event: Event) {
-    if ((event as CustomEvent<string>).detail !== "edit-undo" || !me?.owner) return;
-    const step = undoStep(ops.last, !!me?.owner);
+    if ((event as CustomEvent<string>).detail !== "edit-undo" || !acts) return;
+    const step = undoStep(ops.last, acts);
     if (step === "undo") void undoLast();
     else if (step === "put-back") void putBackLast();
     else if (step === "confirm") void askNext();
@@ -254,18 +280,18 @@
   {#if ops.last}
     <p class="muted fine last-done" role="status">
       <span class="last-words">{ops.last.text}</span>
-      {#if ops.last.seq != null && me?.owner}<button class="small quiet" disabled={busy} title="Put it back as it was before" onclick={undoLast}><Icon name="undo" />Undo</button>{/if}
-      {#if ops.last.batch && me?.owner}<button class="small quiet" disabled={busy} title="Bring back everything this delete moved to the Safe Bin" onclick={putBackLast}><Icon name="undo" />Put back</button>{/if}
+      {#if ops.last.seq != null && acts}<button class="small quiet" disabled={busy} title="Put it back as it was before" onclick={undoLast}><Icon name="undo" />Undo</button>{/if}
+      {#if ops.last.batch && acts}<button class="small quiet" disabled={busy} title="Bring back everything this delete moved to the Safe Bin" onclick={putBackLast}><Icon name="undo" />Put back</button>{/if}
     </p>
   {/if}
 {/snippet}
 
 {#snippet clipChip()}
-  {#if clip.value && me?.owner}
+  {#if clip.value && acts}
     <p class="muted fine last-done clip-chip" role="status">
       <Icon name="copies" />
       <span class="last-words">{clipWords(clip.value)}</span>
-      {#if paste}<button class="small quiet" title={tip("edit-paste", `Paste opens the ${clip.value.mode === "cut" ? "Move" : "Copy"} dialog into the folder shown. Nothing happens before its button`)} onclick={paste}><Icon name="back" />Paste</button>{/if}
+      {#if paste}<button class="small quiet" title={tip("edit-paste", `Paste opens the ${clip.value.mode === "cut" ? "Move" : "Copy"} dialog into the folder shown. Nothing happens before its button`)} onclick={paste}><Icon name="paste" />Paste</button>{/if}
       <button class="small quiet" aria-label="Forget what was cut or copied" title="Forget what was cut or copied" onclick={() => clip.clear()}><Icon name="close" /></button>
     </p>
   {/if}
@@ -282,12 +308,28 @@
   {/if}
 {/snippet}
 
+{#snippet liveSet()}
+  {#if setJob?.inSet}
+    {@const s = setJob.inSet}
+    <p class="muted fine last-done live-set" role="status">
+      <span class="spin" aria-hidden="true"></span>
+      <span class="last-words">{setBarWords(setJob)}</span>
+      <button class="small quiet" title="Each merge's line, Stop the rest and Undo merge" onclick={() => (showSet = s.id)}><Icon name="merge" />Show</button>
+      {#if s.nth < s.of}<button class="small quiet" disabled={busy} title="Merges still waiting will not start. One that has begun goes on to its end" onclick={() => stopSetRest(s.id)}><Icon name="close" />Stop the rest</button>{/if}
+    </p>
+  {/if}
+{/snippet}
+
 {#if ticked || tools}
   <div class="action-bar" bind:this={bar} role="region" aria-label={ticked ? "Ticked" : "Actions"}>
-    <p role="status">
+    <p role="status" title={ticked && where === "archive" && me?.everything ? `The figures are what a move to the Safe Bin would mean.${me?.owner ? " Nothing moves until a button is pressed." : ""}` : undefined}>
       {#if ticked}<b class="act-count">{selection.words(places.name(where))}</b>{:else}<span class="muted hint">{hint}</span>{/if}
-      {#if ticked && where === "archive" && me?.everything}
-        {#if said}
+      {#if selection.waiting}· <span class="waits">{selection.waiting}</span>{/if}
+      {#if ticked && where === "archive" && me}
+        {#if said && !me.everything}
+          <span class={["counted", counting && "counting"]}>· {plural(said.files, "file", "files")} · {size(said.bytes ?? 0)}</span>
+          {#if counting}<span class="muted">· counting…</span>{/if}
+        {:else if said}
           <span class={["counted", counting && "counting"]}>· {plural(said.files, "file", "files")} · would free {size(said.frees)}
           · {#if said.without === 0}<span class="ok-word"><Icon name="shield" />every file still has a copy kept</span>{:else}<span class="bad-word"><Icon name="warn" />{plural(said.without, "file has", "files have")} no other copy</span>{/if}
           {#if said.skipped}· {plural(said.skipped, "protected or left-alone file", "protected or left-alone files")} skipped{/if}</span>
@@ -313,29 +355,37 @@
       {:else if outside && where !== copies && me?.role !== "viewer"}
         <button class="small" title="Copy what is ticked to the Archive: only what the Archive does not have yet" onclick={copyChosen}><Icon name="copies" />Copy to Archive…</button>
       {/if}
-      {#if mayZip}<button class="small quiet" disabled={busy} title="Download what is ticked as one zip file" onclick={zipTicked}><Icon name="save" />Download zip</button>{/if}
-      {#if mayMergeSet}<button class="small quiet" title="Merge the ticked folders into one of them: you choose which stays, and see the Plan first" onclick={mergeTicked}><Icon name="merge" />Merge folders…</button>{/if}
-      {#if ticked}<button class="small quiet" data-key={key("clear-marks")} title={tip("clear-marks", "Unselect all")} onclick={() => selection.clear()}><Icon name="close" />Unselect all</button>{/if}
+      <span class="tick-tools">
+        {#if mayZip}<button class="small quiet" disabled={busy || !!selection.waiting} aria-label="Download zip" title={selection.waiting || "Download what is ticked as one zip file"} onclick={zipTicked}><Icon name="save" /><span class="word">Download zip</span></button>{/if}
+        {#if mayMergeSet}<button class="small quiet" aria-label="Merge folders…" disabled={!!selection.waiting} title={selection.waiting || "Merge the ticked folders into one of them: you choose which stays, and see the Plan first"} onclick={mergeTicked}><Icon name="merge" /><span class="word">Merge folders…</span></button>{/if}
+        {#if ticked}<button class="small quiet" data-key={key("clear-marks")} aria-label="Unselect all" title={tip("clear-marks", "Unselect all")} onclick={() => selection.clear()}><Icon name="close" /><span class="word">Unselect all</span></button>{/if}
+      </span>
     </div>
-    {#if ticked && where === "archive" && me?.everything}<p class="muted fine figures-note">The figures are what a move to the Safe Bin would mean.{me?.owner ? " Nothing moves until a button is pressed." : ""}</p>{/if}
     {@render clipChip()}
     {@render lastDone()}
     {@render liveJob()}
+    {@render liveSet()}
     {#if where === "bin" && me?.owner && mayAct.length > 1}<p class="muted fine">{deleteWhy}</p>{/if}
     {#if done}<p class="muted fine" role="status">{done}</p>{/if}
   </div>
-{:else if done || ops.last || live || (clip.value && me?.owner)}
+{:else if done || ops.last || live || setJob || (clip.value && acts)}
   <div class="action-bar" bind:this={bar} role="status">
     {#if done}<p>{done}</p>{/if}
     {@render clipChip()}
     {@render lastDone()}
     {@render liveJob()}
-    <div class="buttons"><button class="small quiet" onclick={() => { done = ""; ops.last = null; }}><Icon name="check" />OK</button></div>
+    {@render liveSet()}
+    {#if done || ops.last || !setJob}<div class="buttons"><button class="small quiet" onclick={() => { done = ""; ops.last = null; }}><Icon name="check" />OK</button></div>{/if}
   </div>
 {/if}
 
 {#if merging && me}
-  <MergeSet folders={merging.folders} files={merging.files} {me} close={() => { merging = null; selection.clear(); }} />
+  <!-- Cancel and Esc leave the ticks as they were; a pressed set is done with them. -->
+  <MergeSet folders={merging.folders} files={merging.files} {me} close={(pressed) => { merging = null; if (pressed) selection.clear(); }} />
+{/if}
+
+{#if showSet !== null && me}
+  <MergeSet running={showSet} {me} close={() => (showSet = null)} />
 {/if}
 
 {#if confirming}
@@ -354,7 +404,8 @@
   <DeleteNowDialog
     item={deleting}
     done={(text) => {
-      selection.clear();
+      // The bin's ticks only: ticks made elsewhere while it ran stay.
+      if (selection.place === "bin") selection.clear();
       say(text);
     }}
     close={(why) => {
@@ -365,17 +416,20 @@
 {/if}
 
 <style>
-  .file-tools { display: contents; }
+  .file-tools, .tick-tools { display: contents; }
   .last-done { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; margin: 0.25rem 0 0; }
   /* On a phone the file actions are their icons, each at least 44 px (05 section 12). */
   @media (max-width: 760px) {
-    .file-tools :global(.word) { display: none; }
-    .file-tools :global(button), .last-done button { min-width: 44px; min-height: 44px; justify-content: center; }
+    .file-tools :global(.word), .tick-tools .word { display: none; }
+    .file-tools :global(button), .tick-tools button, .last-done button { min-width: 44px; min-height: 44px; justify-content: center; }
     /* The bar stays small on a phone (UI review 3a R2-3): the hint is the buttons' own, the
        figures note stays on the desk, and Undo sits beside the last action's words. */
-    .hint, .figures-note { display: none; }
+    .hint { display: none; }
     .last-done { flex-wrap: nowrap; }
     .last-words { flex: 1 1 0; min-width: 0; }
     .last-done button { flex: none; }
+    /* The set of merges has two buttons: its words get a line of their own. */
+    .live-set { flex-wrap: wrap; }
+    .live-set .last-words { flex-basis: 70%; }
   }
 </style>

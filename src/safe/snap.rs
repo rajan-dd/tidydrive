@@ -4,12 +4,16 @@
 
 use super::back::restored_name;
 use super::disk::{self, Folder, Kind};
+use super::journal::Journal;
+use super::ops::recover::{made, making, open_parts};
+use super::spot::Place;
+use super::transfer::{self, Part};
 use super::verify;
 use super::{Engine, Lock, Refusal, Who, count, date_words, lossy, refuse, size_words};
 use anyhow::{Result, anyhow};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -444,7 +448,8 @@ impl Engine {
     }
 
     /// Copies one file from a restore point back to its place, never over anything: a taken
-    /// name gets "(restored)". The copy is read again and must match. Logged.
+    /// name gets "(restored)". It is made in a part-file and read again, and must match before it
+    /// gets its name. Logged.
     pub fn copy_back(
         &self,
         conn: &Connection,
@@ -492,6 +497,8 @@ impl Engine {
                 "The root folder is mounted read-only, so nothing can be copied back now.",
             );
         }
+        // What an earlier one left when it was cut goes first.
+        self.settle_copies_back(&root, Some(conn))?;
         super::reindex::want(conn, &[(&above.join(&b'/'), false)])?;
         self.changed_now();
         // The folders on the way, made again like they are in the restore point.
@@ -533,32 +540,44 @@ impl Engine {
         let src = src_dir
             .open_file(file)
             .map_err(|e| anyhow!("cannot read the file: {e}"))?;
-        let mut k = 0;
-        let (target, hash) = loop {
-            let target = restored_name(file, k, false);
-            match disk::copy_new(&src, &at, &target, st.mode, st.mtime_ns) {
-                Ok(h) => break (target, h),
-                Err(rustix::io::Errno::EXIST) if k < 999 => k += 1,
-                Err(e) => return refuse(format!("The file could not be copied back ({e}).")),
+        let into = above.join(&b'/');
+        let journal = Journal::copies_back(&self.config.data_dir);
+        let base = [transfer::prefix("back", self.now()), b"0".to_vec()].concat();
+        let part_name = transfer::free_name(&at, &base, "-", "no free name for a part-file")?;
+        let (out, new) = disk::make_part_file(&at, &part_name)
+            .map_err(|e| Refusal::new(format!("The file could not be copied back ({e}).")))?;
+        let part = Part::made(part_name, &new);
+        // Nothing with the file's real name is there before it is whole.
+        let gone = || {
+            if part.remove(&at).is_ok() {
+                let _ = journal.add(0, made(&part), self.now());
             }
         };
-        let (src_hash, _) =
-            disk::hash_open(&src).map_err(|e| anyhow!("cannot read the file again: {e}"))?;
-        let written = at
-            .open_file(&target)
-            .map_err(|e| anyhow!("cannot read the copy: {e}"))?;
-        let (copy_hash, _) =
-            disk::hash_open(&written).map_err(|e| anyhow!("cannot read the copy: {e}"))?;
-        let mut to = above.join(&b'/');
-        if !to.is_empty() {
-            to.push(b'/');
+        // Written down before anything goes into it: only that lets the next start take it away.
+        let mut line = making(&Place::Archive, &into, &part);
+        line["making"]["file"] = json!(hex::encode(names.join(&b'/')));
+        line["making"]["point"] = json!(name);
+        if let Err(e) = journal.add(0, line, self.now()) {
+            gone();
+            return Err(e);
         }
-        to.extend_from_slice(&target);
-        if copy_hash != src_hash || hash != src_hash {
+        let whole = match disk::fill_part_file(&out, &src, &at, &st) {
+            Ok((_, whole)) => whole,
+            Err(e) => {
+                gone();
+                return refuse(format!("The file could not be copied back ({e})."));
+            }
+        };
+        drop(out);
+        // Read back what is on the disk now, and the file in the restore point again.
+        let want = disk::hash_open(&src).map(|(h, _)| h);
+        let got = part.open(&at).and_then(|fd| disk::hash_open(&fd));
+        if !matches!((&got, &want), (Ok((h, is)), Ok(want)) if part.read_back_as(h, Some(is.ino), want))
+        {
+            gone();
             let text = format!(
-                "The copy of {} from restore point {name} does not match it; it is at {} and should be looked at.",
-                lossy(rel),
-                lossy(&to)
+                "The copy of {} from restore point {name} did not match it, so it was taken away again.",
+                lossy(rel)
             );
             self.log(
                 Some(conn),
@@ -570,20 +589,183 @@ impl Engine {
             )?;
             return refuse(text);
         }
-        let text = if k == 0 {
-            format!("Copied {} back from restore point {name}.", lossy(rel))
-        } else {
-            format!(
-                "Copied {} back from restore point {name} as {}, because something new has the old name.",
-                lossy(rel),
-                lossy(&to)
-            )
+        let mut k = 0;
+        let (to, saved) = loop {
+            let target = restored_name(file, k, false);
+            let to = crate::paths::join(&into, &target);
+            let done = match at.stat_maybe(&target) {
+                Ok(None) => {
+                    // Which name it is about to get, for a stop before History has its line.
+                    let naming = json!({"naming": {
+                        "part": hex::encode(&part.name), "to": hex::encode(&to),
+                        "size": st.size, "mtime": st.mtime_ns, "whole": whole,
+                    }});
+                    if let Err(e) = journal.add(0, naming, self.now()) {
+                        gone();
+                        return Err(e);
+                    }
+                    part.name_as(&at, &at, &target, "copy_back")
+                }
+                Ok(Some(_)) => Err(rustix::io::Errno::EXIST),
+                Err(e) => Err(e),
+            };
+            match done {
+                Ok(saved) => break (to, saved),
+                Err(rustix::io::Errno::EXIST) if k < 999 => k += 1,
+                Err(e) => {
+                    gone();
+                    return refuse(format!("The file could not be copied back ({e})."));
+                }
+            }
         };
-        self.log(Some(conn), &who.name(self.owner()), "copied_back", "", &text, json!({"from": name, "path": lossy(rel), "to": lossy(&to), "date": date_words(st.mtime_ns / 1_000_000_000)}))?;
+        if saved == disk::Renamed::Unsaved {
+            let (_, target) = verify::split(&to);
+            let is = at
+                .stat(&target)
+                .map_err(|e| anyhow!("cannot look at the copy: {e}"))?;
+            super::unsaved::note(conn, &Place::Archive, &at, &to, &is)?;
+        }
+        let saved = saved == disk::Renamed::Saved;
+        let file = names.join(&b'/');
+        let text = self.log_copied_back(conn, name, &file, &to, st.mtime_ns, saved, whole)?;
+        let _ = journal.add(0, made(&part), self.now());
         let got = super::reindex::came_back(conn, &self.config, &root, &to, None);
         let _heard = super::reindex::heard(conn, "copy back", &to, got);
         self.marks_now(conn);
         let _ = verify::DAY;
         Ok(text)
+    }
+
+    /// The History line of a file copied back to `to`; gives its words. `whole`: all that programs
+    /// keep beside it went along.
+    #[allow(clippy::too_many_arguments)]
+    fn log_copied_back(
+        &self,
+        conn: &Connection,
+        point: &str,
+        file: &[u8],
+        to: &[u8],
+        mtime_ns: i64,
+        saved: bool,
+        whole: bool,
+    ) -> Result<String> {
+        let (rel, to_words) = (lossy(file), lossy(to));
+        let mut text = if to == file {
+            format!("Copied {rel} back from restore point {point}.")
+        } else {
+            format!(
+                "Copied {rel} back from restore point {point} as {to_words}, because something new has the old name."
+            )
+        };
+        if !saved {
+            text.push_str(" But it may not be saved on the disk. Check the disk.");
+        }
+        if !whole {
+            text.push_str(" Some of the extra attributes that programs keep beside it (for example the Hidden mark of Windows) could not go along; what is in the file is whole.");
+        }
+        self.log(
+            Some(conn),
+            self.owner(),
+            "copied_back",
+            "",
+            &text,
+            json!({"from": point, "path": rel, "to": to_words, "date": date_words(mtime_ns / 1_000_000_000)}),
+        )?;
+        Ok(text)
+    }
+
+    /// Ends what a copy back left when the program stopped in the middle of it: its part-file is
+    /// taken away, only by the name, device and inode written down before anything went into it
+    /// (ruling M2), and a copy that has its name already gets its History line. The caller holds
+    /// the Safe Bin lock, so no copy back runs now.
+    pub(super) fn settle_copies_back(
+        &self,
+        root: &Folder,
+        conn: Option<&Connection>,
+    ) -> Result<Vec<String>> {
+        let mut said = Vec::new();
+        let journal = Journal::copies_back(&self.config.data_dir);
+        let lines = journal.lines(0);
+        for open in open_parts(&lines) {
+            let part = &open.part;
+            let hexed = hex::encode(&part.name);
+            let line = |what: &str| {
+                let mut all = lines.iter().rev().filter_map(|l| l.get(what));
+                all.find(|l| l["part"] == json!(hexed))
+            };
+            let text = |v: Option<&Value>, k: &str| -> Vec<u8> {
+                let v = v.and_then(|v| v[k].as_str());
+                v.and_then(|t| hex::decode(t).ok()).unwrap_or_default()
+            };
+            let making = line("making");
+            let file = text(making, "file");
+            let point = making.and_then(|m| m["point"].as_str()).unwrap_or_default();
+            // A folder that cannot be opened now, or has another name: the next start looks again.
+            let Ok(dir) = root.open_names(&crate::drives::split_all(&open.dir)) else {
+                continue;
+            };
+            let naming = line("naming");
+            let begun = lines
+                .iter()
+                .rev()
+                .find(|l| l["making"]["part"] == json!(hexed));
+            let begun = begun.and_then(|l| l["at"].as_i64()).unwrap_or(0);
+            let to = text(naming, "to");
+            let (_, target) = verify::split(&to);
+            let named = (dir.stat_maybe(&target).ok().flatten())
+                .filter(|st| (st.dev, st.ino) == (part.dev, part.ino));
+            if let (Some(naming), Some(st)) = (naming, named) {
+                // Its line may be written already: the stop came after that.
+                let known = self.history.read_all()?.0.iter().any(|l| {
+                    l.kind == "copied_back"
+                        && l.at >= begun
+                        && l.detail["from"] == json!(point)
+                        && l.detail["to"] == json!(lossy(&to))
+                });
+                let Some(conn) = conn else { continue };
+                if !known {
+                    use super::unsaved::Again;
+                    let as_copied = |k: &str| naming[k].as_i64().unwrap_or(-1);
+                    let as_copied = (as_copied("size"), as_copied("mtime"));
+                    // Nobody knows whether its name was saved: it is named once more.
+                    let place = Place::Archive;
+                    let again = super::unsaved::name_again(
+                        conn, &place, &dir, &to, &part.name, &st, as_copied,
+                    )?;
+                    let saved = match again {
+                        Again::Saved => Some(true),
+                        Again::Unsaved => Some(false),
+                        // Something new took the name in that instant: it is in the restore point.
+                        Again::Gone => None,
+                    };
+                    if let Some(saved) = saved {
+                        said.push(self.log_copied_back(
+                            conn,
+                            point,
+                            &file,
+                            &to,
+                            as_copied.1,
+                            saved,
+                            naming["whole"] != json!(false),
+                        )?);
+                    }
+                }
+            } else {
+                match part.remove(&dir) {
+                    Ok(true) => {
+                        let text = format!(
+                            "{} was being copied back from restore point {point} when the program stopped. The part that was written was taken away. The file is still in the restore point: copy it back again.",
+                            lossy(&file)
+                        );
+                        self.log(conn, "TidyDrive", "recovered", "", &text, json!({}))?;
+                        said.push(text);
+                    }
+                    Ok(false) => {}
+                    Err(_) => continue,
+                }
+            }
+            journal.add(0, made(part), self.now())?;
+        }
+        Ok(said)
     }
 }

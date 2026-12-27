@@ -4,6 +4,7 @@
 use crate::beside;
 use crate::config::Config;
 use crate::db;
+use crate::findings::View;
 use crate::marks;
 use crate::scan::groups::{self, Scope, Touched};
 use crate::shield::folder_word;
@@ -148,7 +149,10 @@ pub fn remove(
     })
 }
 
-pub fn list(conn: &Connection, config: &Config, root_id: i64) -> Result<Value> {
+/// To a reader who is not the owner a hidden folder is in none of it.
+pub fn list(view: &View, config: &Config) -> Result<Value> {
+    let conn = view.conn;
+    view.load_hidden()?;
     let rows: Vec<(i64, Vec<u8>, String, String, i64)> = conn
         .prepare(
             "SELECT id,path,label,set_by,created FROM leave_marks ORDER BY created DESC,id DESC",
@@ -159,7 +163,10 @@ pub fn list(conn: &Connection, config: &Config, root_id: i64) -> Result<Value> {
         .collect::<Result<_, _>>()?;
     let mut out = Vec::new();
     for (id, path, label, set_by, created) in rows {
-        let there = marks::there(conn, root_id, &path)?;
+        if view.hides(&path) {
+            continue;
+        }
+        let there = marks::there(view, &path)?;
         out.push(json!({
             "id": id, "path": folder_word(&path), "label": label, "setBy": set_by, "created": created,
             "there": there.0, "files": there.1, "bytes": there.2,
@@ -169,6 +176,7 @@ pub fn list(conn: &Connection, config: &Config, root_id: i64) -> Result<Value> {
         .root
         .leave_rules()
         .into_iter()
+        .filter(|r| !r.path.as_ref().is_some_and(|p| view.hides(p.as_bytes())))
         .map(|r| json!({"name": r.name, "path": r.path, "label": r.label}))
         .collect();
     Ok(json!({"rows": out, "rules": rules}))

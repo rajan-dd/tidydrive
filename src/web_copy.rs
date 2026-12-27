@@ -1,6 +1,7 @@
 //! Copying into a Main folder, and merging two folders: a Plan, a press, then the worker does
 //! it step by step while the page follows.
 
+use crate::access::{OUTSIDE, Seen};
 use crate::safe::copy;
 use crate::web::{Answer, App, Shared, problem, with_db};
 use crate::web_safe::{Access, Caller, answer, who};
@@ -9,8 +10,9 @@ use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use rusqlite::OptionalExtension;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub fn routes() -> Router<Arc<App>> {
@@ -135,14 +137,23 @@ async fn run(
 ) -> Answer {
     with_db(&app, move |conn, app| {
         let who = who(conn, caller)?;
-        let typed: Option<bool> = conn
-            .query_row("SELECT plan FROM copy_jobs WHERE id=?1", [form.id], |r| {
-                r.get::<_, String>(0)
-            })
-            .ok()
-            .and_then(|p| serde_json::from_str::<copy::CopyPlan>(&p).ok())
-            .map(|p| p.typed);
-        if typed == Some(true) && form.typed.trim() != "MOVE" {
+        // Whose Plan it is comes first: a number that is no Plan and another person's Plan get one
+        // answer, before the typed word or anything else is asked.
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT who,plan FROM copy_jobs WHERE id=?1",
+                [form.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let own = row.filter(|(by, _)| {
+            serde_json::from_str::<copy::WhoSaved>(by).is_ok_and(|by| by.key == who.key())
+        });
+        let Some((_, plan)) = own else {
+            return Err(problem(StatusCode::CONFLICT, copy::NO_PLAN));
+        };
+        let typed = serde_json::from_str::<copy::CopyPlan>(&plan).is_ok_and(|p| p.typed);
+        if typed && form.typed.trim() != "MOVE" {
             return Err(problem(
                 StatusCode::CONFLICT,
                 "Type MOVE in capital letters to confirm this Plan.",
@@ -176,10 +187,95 @@ async fn run(
     .await
 }
 
-async fn jobs(State(app): Shared, Extension(caller): Extension<Caller>) -> Answer {
+/// A copy or merge as this person may read it now: their folders, or the hidden ones, can be
+/// others than when they planned it, and no answer names a place its reader may not see. The
+/// scan it waits for counts the whole index, so its figures are the owner's.
+fn shown_job(seen: &Seen, job: &mut Value) {
+    if seen.is_owner() {
+        return;
+    }
+    if job.get("scan").is_some() {
+        job["scan"] = Value::Null;
+    }
+    let mut unseen = false;
+    for (path, name) in [
+        ("source", Some("sourceName")),
+        ("target", Some("targetName")),
+        ("dest", None),
+        ("renamed", Some("newName")),
+        ("renameSkippedTo", None),
+    ] {
+        // A set of merges has no one folder it comes from: its merges say theirs, below.
+        let Some(at) = job[path].as_str().filter(|at| !at.is_empty()) else {
+            continue;
+        };
+        if seen.sees_binned(at.as_bytes()) {
+            continue;
+        }
+        unseen = true;
+        job[path] = json!(OUTSIDE);
+        if let Some(name) = name {
+            job[name] = json!(UNSEEN_FOLDER);
+        }
+    }
+    for merge in job["set"]["merges"].as_array().into_iter().flatten() {
+        let at = merge["source"].as_str().unwrap_or("");
+        unseen |= !seen.sees_binned(at.as_bytes());
+    }
+    if !unseen {
+        // Nor a file in it whose folder is out of their sight.
+        let less = |v: &mut Value| {
+            let words = v["message"].as_str().unwrap_or("");
+            if let Some(less) = crate::safe::copy::words_seen(words, |p| seen.sees_binned(p)) {
+                v["message"] = json!(less);
+            }
+        };
+        less(job);
+        for merge in job["set"]["merges"].as_array_mut().into_iter().flatten() {
+            less(merge);
+        }
+        return;
+    }
+    // Every sentence of it names its folders.
+    let text = |v: &mut Value| {
+        if v["message"].as_str().is_some_and(|m| !m.is_empty()) {
+            v["message"] = json!(UNSEEN_JOB);
+        }
+    };
+    text(job);
+    // Nor how much the job holds or has done.
+    for figure in ["files", "bytes", "doneFiles", "doneBytes", "clonedBytes"] {
+        job[figure] = json!(0);
+    }
+    if job.get("set").is_some_and(Value::is_object) {
+        // What became of the name says a folder's name.
+        job["set"]["nameWords"] = Value::Null;
+        job["sourceName"] = json!(UNSEEN_FOLDER);
+        job["set"]["words"] = json!(UNSEEN_JOB);
+        for merge in job["set"]["merges"].as_array_mut().into_iter().flatten() {
+            merge["source"] = json!(OUTSIDE);
+            merge["sourceName"] = json!(UNSEEN_FOLDER);
+            // Nor how much is in them.
+            merge["files"] = json!(0);
+            merge["doneFiles"] = json!(0);
+            text(merge);
+        }
+    }
+}
+
+const UNSEEN_FOLDER: &str = "a folder outside your folders";
+const UNSEEN_JOB: &str = "Its folders are not all in your folders any more.";
+
+async fn jobs(
+    State(app): Shared,
+    Extension(caller): Extension<Caller>,
+    Extension(access): Extension<Access>,
+) -> Answer {
     with_db(&app, move |conn, _| {
-        let who = who(conn, caller)?;
-        Ok(Json(json!(copy::jobs(conn, &who, 20)?)))
+        let seen = crate::access::seen(conn, caller, access)?;
+        let mut list = copy::jobs(conn, &seen.who, 20)?;
+        list.iter_mut().for_each(|j| shown_job(&seen, j));
+        Ok(Json(json!(list)))
     })
     .await
 }
@@ -187,12 +283,16 @@ async fn jobs(State(app): Shared, Extension(caller): Extension<Caller>) -> Answe
 async fn job(
     State(app): Shared,
     Extension(caller): Extension<Caller>,
+    Extension(access): Extension<Access>,
     Path(id): Path<i64>,
 ) -> Answer {
     with_db(&app, move |conn, _| {
-        let who = who(conn, caller)?;
-        copy::job(conn, &who, id)?
-            .map(Json)
+        let seen = crate::access::seen(conn, caller, access)?;
+        copy::job(conn, &seen.who, id)?
+            .map(|mut j| {
+                shown_job(&seen, &mut j);
+                Json(j)
+            })
             .ok_or_else(|| problem(StatusCode::NOT_FOUND, "There is no such copy."))
     })
     .await
@@ -200,10 +300,16 @@ async fn job(
 
 /// The copies and merges that are not over, in their order: the one going on first, then those
 /// waiting their turn. Family see only their own, as with every job list.
-async fn queue(State(app): Shared, Extension(caller): Extension<Caller>) -> Answer {
+async fn queue(
+    State(app): Shared,
+    Extension(caller): Extension<Caller>,
+    Extension(access): Extension<Access>,
+) -> Answer {
     with_db(&app, move |conn, _| {
-        let who = who(conn, caller)?;
-        Ok(Json(json!(copy::in_line(conn, &who)?)))
+        let seen = crate::access::seen(conn, caller, access)?;
+        let mut list = copy::in_line(conn, &seen.who)?;
+        list.iter_mut().for_each(|j| shown_job(&seen, j));
+        Ok(Json(json!(list)))
     })
     .await
 }

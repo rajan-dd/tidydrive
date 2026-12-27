@@ -1,10 +1,45 @@
-/** What a row does with the mouse: the right-click menu, and (later) drag and drop. Attached
- *  to a row with `{@attach}`; the page says what the row is and what its menu holds. */
+/** What a row does with the mouse: the right-click menu, and drag and drop. Attached to a row
+ *  with `{@attach}`; the page says what the row is and what its menu holds. Also the names of
+ *  the things an action was asked on, for its dialog to list. */
 import type { Attachment } from "svelte/attachments";
 import type { FileRef } from "./api";
 import { DRAG_TYPE, dropAction, fromDesktop, mayDropOn, type Dragging } from "./dnd";
 import { rowMenu } from "./menu.svelte";
 import type { MenuId, MenuItem } from "./rowmenu";
+import type { TickRef } from "./selection.svelte";
+
+export interface Acted {
+  kind: "file" | "folder";
+  name: string;
+  /** Unticked inside a ticked folder: it stays where it is. */
+  left: boolean;
+}
+
+/** The names of what an action is on, taken from the ticks (05 section 2.3: the dialog lists
+ *  what it acts on). Null when there is one thing only (the words name it), or when a thing
+ *  is not among the ticks any more: better no list than part of one. */
+export function actedNames(
+  want: { things?: FileRef[]; pick?: { include: FileRef[]; exclude: FileRef[] } },
+  place: string,
+  ticks: { ref: TickRef }[],
+): Acted[] | null {
+  const include = want.pick?.include ?? want.things ?? [];
+  const exclude = want.pick?.exclude ?? [];
+  if (include.length + exclude.length < 2) return null;
+  const same = (t: FileRef, r: TickRef) =>
+    t.id !== undefined
+      ? place === "archive" && t.id === `${r.kind === "file" ? "f" : "d"}${r.id}`
+      : t.place === place && t.rel !== undefined && t.rel === r.rel;
+  const out: Acted[] = [];
+  for (const [list, left] of [[include, false], [exclude, true]] as const) {
+    for (const t of list) {
+      const r = ticks.find((x) => same(t, x.ref))?.ref;
+      if (!r) return null;
+      out.push({ kind: r.kind, name: r.name, left });
+    }
+  }
+  return out;
+}
 
 export interface MenuSpec {
   items: MenuItem[];

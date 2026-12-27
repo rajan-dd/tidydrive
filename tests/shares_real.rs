@@ -731,7 +731,7 @@ fn real_8b_a_loop_on_the_server_ends_at_a_cap() {
     // The loop's too-deep folders are passed by and named; the rest of the share after Keep
     // (Many, Old, Photos, Video) is still copied (safety round 1, MUST 2).
     let message = job["message"].as_str().unwrap();
-    assert!(message.contains("passed by or not looked at"), "{job}");
+    assert!(message.contains("passed by: too deep"), "{job}");
     assert!(message.contains("tick a smaller folder"), "{job}");
     assert!(job["copied"].as_i64().unwrap() >= 2000, "{job}");
     let target = app.place.root().join(job["target"].as_str().unwrap());

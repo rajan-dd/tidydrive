@@ -2,7 +2,7 @@
   import { get, type Compared } from "../api";
   import type { Panels } from "../panels.svelte";
   import { places } from "../places.svelte";
-  import { count, place } from "../words";
+  import { archivePlace, count } from "../words";
   import { panelsLine } from "../foldstatus";
   import Icon from "./Icon.svelte";
 
@@ -46,7 +46,7 @@
     }
     const c = compared;
     if (!c) return "";
-    const [a, b] = [place(c.a), place(c.b)];
+    const [a, b] = [c.a, c.b].map((x) => archivePlace(x, places.name("archive")));
     if (c.same) return `Both sides show ${a}.`;
     if (c.tooLarge) return `${a} and ${b} are too large to compare as a whole.`;
     const [na, nb, s] = [c.aFiles ?? 0, c.bFiles ?? 0, c.shared ?? 0];

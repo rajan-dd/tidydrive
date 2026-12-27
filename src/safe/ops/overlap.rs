@@ -144,8 +144,8 @@ pub fn hold_words(who: &crate::safe::Who, why: String) -> String {
     }
 }
 
-/// Whether a file job that waits or runs (not `except`) has a thing or its target that `hits`
-/// (given the place and the path) says is in the way: its words, or None.
+/// Whether a file job that waits or runs (not `except`) has a thing or its target (an instant
+/// action: the new path of a thing too) that `hits` (given the place and the path) says is in the way: its words, or None.
 fn file_job_over(
     conn: &Connection,
     except: Option<i64>,
@@ -179,6 +179,11 @@ fn file_job_over(
                 return Ok(Some(format!("Wait for {what}{into} to finish.")));
             }
         }
+        // An instant action whose end still waits (`recover::finish_ends`): what it did stands at
+        // the new path, while its marks and its History line do not say so yet.
+        if other.instant && arrivals(&other).iter().any(|(_, to, at)| hits(at, to)) {
+            return Ok(Some("Wait for the change to finish.".into()));
+        }
     }
     Ok(None)
 }
@@ -211,9 +216,20 @@ impl Engine {
     /// The overlap rule (04 E): an action or a new job is refused when one of its things or its
     /// target lies inside the things or the target of a busy job; and when a thing it moves,
     /// renames or deletes holds one of them (a folder renamed above a copy would pull the copy's
-    /// folders away). Things elsewhere in the same place are not held. Words name the job; None
-    /// when nothing overlaps.
+    /// folders away). Things elsewhere in the same place are not held. Words name the job, for
+    /// the owner's Plan only (`hold_words`); None when nothing overlaps.
     pub fn overlap_of(
+        &self,
+        conn: &Connection,
+        plan: &Plan,
+        except: Option<i64>,
+    ) -> Result<Option<String>> {
+        let why = self.overlap_words(conn, plan, except)?;
+        let who = crate::safe::Who::from_key(conn, &plan.by)?;
+        Ok(why.map(|why| hold_words(&who.unwrap_or(crate::safe::Who::System), why)))
+    }
+
+    fn overlap_words(
         &self,
         conn: &Connection,
         plan: &Plan,

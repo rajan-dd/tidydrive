@@ -283,6 +283,18 @@ fn a_file_of_4_gib_is_left_out_of_a_copy_to_fat32() {
     assert_eq!(line["detail"]["left"], 1, "{line}");
 }
 
+/// (T8 17) A small file going to FAT32 under an ordinary name is affected by neither of the
+/// drive's limits, so the Plan says neither line.
+#[test]
+fn a_small_plain_file_to_fat32_has_no_limit_lines() {
+    let b = bench_as("vfat", &[], |_| {});
+    let plan = b.plan(
+        json!({"action": "copy", "things": [in_archive("Trip/7.jpg")], "to": on_drive("Cam")}),
+    );
+    let t = text(&plan);
+    assert!(!t.contains("4 GiB") && !t.contains("cannot hold"), "{t}");
+}
+
 /// (i; BT.1 1, 2) The drive goes away in the middle of a copy: the job waits as "The drive is
 /// gone" with the Jobs page words, never holds other work (an Archive copy runs and ends),
 /// Allow changes is not refused because of it, Eject asks a plain question; plugged in and
@@ -301,6 +313,14 @@ fn a_drive_pulled_mid_copy_waits_and_goes_on_when_it_is_back() {
     assert!(
         said.contains("Waiting for Test Drive. Plug it in and allow changes, or press Stop."),
         "{job}"
+    );
+    // The job view says how many of the chosen things are folders (the Jobs title).
+    assert_eq!(job["folders"], 1, "{job}");
+    // The Drives page says it once: "is waiting", not "waits for it" (T8 R2-3).
+    let list = b.server.get("/api/drives", &b.owner).json().to_string();
+    assert!(
+        list.contains("is waiting: allow changes to let it go on"),
+        "{list}"
     );
     // Other work goes on: a copy inside the Archive runs to its end meanwhile.
     let other = b.start(
@@ -703,6 +723,290 @@ fn a_file_new_or_changed_after_the_check_of_a_move_keeps_its_folder() {
             "{said}"
         );
     }
+}
+
+/// A move from the Archive to a drive that a stop of the program cut just before the first
+/// original went: the program is off, and its Safe Bin batch is there and holds nothing.
+fn cut_before_the_first_original() -> Bench {
+    let mut b = bench(&[("TIDYDRIVE_FAILPOINT", "journal_write:1".into())], |_| {});
+    let plan =
+        b.plan(json!({"action": "move", "things": [in_archive("Trip")], "to": on_drive("Cam")}));
+    let plan = plan.json();
+    let _ = b.server.post(
+        "/api/files/run",
+        &b.owner,
+        &json!({"id": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
+    );
+    b.env.retain(|(k, _)| *k != "TIDYDRIVE_FAILPOINT");
+    b.crashed();
+    assert!(b.drive.join("Cam/Trip/7.jpg").exists());
+    assert!(b.place.root().join("Trip/7.jpg").exists());
+    b
+}
+
+/// Its Undo takes only the copies away, and says truly where the originals are: "still in" when
+/// none of them ever moved, "back in" when one was put back (by a press before or by hand).
+fn undo_takes_only_the_copies(b: &Bench, originals: &str) {
+    let line = moved_across(b);
+    let r = undo(b, line["seq"].as_i64().unwrap());
+    assert_eq!(r.code, 200, "{}", text(&r));
+    let said = format!("The originals are {originals} ");
+    assert!(text(&r).contains(&said), "{said}: {}", text(&r));
+    if let Some(id) = r.json()["job"].as_i64() {
+        assert_eq!(b.wait_end(id)["state"], "done");
+    }
+    assert!(!b.drive.join("Cam/Trip").exists());
+    for i in 0..8 {
+        let one = b.place.root().join(format!("Trip/{i}.jpg"));
+        assert_eq!(std::fs::read(one).unwrap(), noise(10 + i, 3000));
+    }
+}
+
+#[test]
+fn a_move_cut_before_any_original_went_has_no_batch_and_can_be_undone() {
+    let mut b = cut_before_the_first_original();
+    b.restart_after_crash();
+    let id = b.server.get("/api/files/jobs", &b.owner).json()["jobs"][0]["id"].clone();
+    b.wait_end(id.as_i64().unwrap());
+    let line = moved_across(&b);
+    assert!(line["detail"]["batch"].is_null(), "{line}");
+    let said = line["text"].as_str().unwrap();
+    assert!(
+        said.contains("The originals stayed where they were"),
+        "{said}"
+    );
+    undo_takes_only_the_copies(&b, "still in");
+}
+
+/// The line was written while the batch could not be read: Undo asks the batch at the press.
+#[test]
+fn undo_of_a_cut_move_decides_from_the_batch_at_the_press() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut b = cut_before_the_first_original();
+    let bin = b.place.root().join(".tidydrive-safebin");
+    let mode = |m| std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0);
+    b.restart_after_crash();
+    let id = b.server.get("/api/files/jobs", &b.owner).json()["jobs"][0]["id"].clone();
+    let r = b.server.post(
+        "/api/files/jobs/stop",
+        &b.owner,
+        &json!({"id": id}).to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", text(&r));
+    b.wait_end(id.as_i64().unwrap());
+    let line = moved_across(&b);
+    assert!(line["detail"]["batch"].is_string(), "{line}");
+    let r = undo(&b, line["seq"].as_i64().unwrap());
+    assert_eq!(r.code, 409, "{}", text(&r));
+    assert!(text(&r).contains("Try again later"), "{}", text(&r));
+    mode(0o700);
+    undo_takes_only_the_copies(&b, "still in");
+}
+
+/// The one Undo of a move is refused: the words name `one`, and no copy goes.
+fn undo_keeps_the_copies(b: &Bench, copies: &Path, one: &str, why: &str) {
+    let many = files_below(copies).len();
+    let r = undo(b, moved_across(b)["seq"].as_i64().unwrap());
+    if let Some(id) = r.json()["job"].as_i64() {
+        b.wait_end(id);
+    }
+    assert_eq!(files_below(copies).len(), many, "{}", text(&r));
+    assert_eq!(r.code, 409, "{}", text(&r));
+    for word in [one, why, "Nothing was changed"] {
+        assert!(text(&r).contains(word), "{word}: {}", text(&r));
+    }
+}
+
+/// Of an original that is another file now than the one copied.
+const CHANGED: &str = "is not the file that was copied any more";
+
+/// (Review S1) The originals stayed, and one of them was changed or deleted since: its copy may be
+/// the only one, so Undo takes none. With the original back as it was, the same Undo ends.
+#[test]
+fn undo_of_a_move_whose_originals_stayed_looks_at_each_of_them() {
+    let mut b = cut_before_the_first_original();
+    b.restart_after_crash();
+    let id = b.server.get("/api/files/jobs", &b.owner).json()["jobs"][0]["id"].clone();
+    b.wait_end(id.as_i64().unwrap());
+    let one = b.place.root().join("Trip/3.jpg");
+    let kept = b.place.root().join("Photos/kept.jpg");
+    let copies = b.drive.join("Cam/Trip");
+    std::fs::rename(&one, &kept).unwrap();
+    let gone = "is not there any more";
+    undo_keeps_the_copies(&b, &copies, "its original, Trip > 3.jpg,", gone);
+    std::fs::write(&one, noise(99, 3000)).unwrap();
+    undo_keeps_the_copies(&b, &copies, "its original, Trip > 3.jpg,", CHANGED);
+    std::fs::rename(&kept, &one).unwrap();
+    undo_takes_only_the_copies(&b, "still in");
+}
+
+/// (Review S1) After the stop the original is neither in its place nor in the Safe Bin: History
+/// does not say that it stayed, and Undo keeps the copies until it is there again.
+#[test]
+fn a_cut_move_whose_original_is_gone_keeps_the_copies() {
+    let mut b = cut_before_the_first_original();
+    let (trip, aside) = (
+        b.place.root().join("Trip"),
+        b.place.root().join("Photos/Aside"),
+    );
+    std::fs::rename(&trip, &aside).unwrap();
+    b.restart_after_crash();
+    let id = b.server.get("/api/files/jobs", &b.owner).json()["jobs"][0]["id"].clone();
+    b.wait_end(id.as_i64().unwrap());
+    let line = moved_across(&b);
+    let said = line["text"].as_str().unwrap();
+    assert!(!said.contains("stayed where they were"), "{said}");
+    assert!(
+        said.contains("Trip: after a restart it was found neither in its place nor"),
+        "{said}"
+    );
+    let copies = b.drive.join("Cam/Trip");
+    undo_keeps_the_copies(&b, &copies, "its original, Trip,", "is not there any more");
+    std::fs::rename(&aside, &trip).unwrap();
+    undo_takes_only_the_copies(&b, "back in");
+}
+
+/// (Review S2) One of two originals was deleted for good in the drive's Safe Bin: Undo puts the
+/// other back and takes its copy; the copy of the deleted one stays, also at a second press.
+#[test]
+fn undo_of_a_move_keeps_the_copy_when_its_original_was_deleted_for_good() {
+    let b = bench(&[], |d| {
+        put_on(d, "Cam/x.jpg", &noise(70, 5000));
+        put_on(d, "Cam/y.jpg", &noise(71, 5000));
+    });
+    let id = b.start(json!({"action": "move",
+        "things": [on_drive("Cam/x.jpg"), on_drive("Cam/y.jpg")], "to": in_archive("Photos")}));
+    assert_eq!(b.wait_end(id)["state"], "done");
+    let page = b.server.get("/api/safebin", &b.owner).json();
+    let row = (page["drives"][0]["rows"].as_array().unwrap().iter())
+        .find(|r| r.to_string().contains("x.jpg"))
+        .unwrap();
+    let r = b.server.post(
+        "/api/safebin/delete-shown",
+        &b.owner,
+        &json!({"batch": row["batch"], "n": row["n"], "place": format!("bin:{KEY}"),
+                "mark": page["drives"][0]["mark"], "typed": "delete for good"})
+        .to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", text(&r));
+    let seq = moved_across(&b)["seq"].as_i64().unwrap();
+    let r = undo(&b, seq);
+    let photos = b.place.root().join("Photos");
+    assert!(photos.join("x.jpg").exists(), "{}", text(&r));
+    assert!(!photos.join("y.jpg").exists(), "{}", text(&r));
+    assert_eq!(
+        std::fs::read(b.drive.join("Cam/y.jpg")).unwrap(),
+        noise(71, 5000)
+    );
+    assert_eq!(r.code, 200, "{}", text(&r));
+    for word in [
+        "Undone in part: Photos > x.jpg stays where it is",
+        "Cam > x.jpg, was deleted for good, so this copy may be the only one",
+    ] {
+        assert!(text(&r).contains(word), "{word}: {}", text(&r));
+    }
+    // The drive's batch went with its last item, so the next press cannot say more than this.
+    undo_keeps_the_copies(
+        &b,
+        &photos,
+        "its original, Cam > x.jpg,",
+        "is not there any more",
+    );
+}
+
+/// The Archive's originals: one put back by hand before the Undo is no reason to press twice; one
+/// deleted for good keeps its own copy, and the words do not say to press again.
+#[test]
+fn undo_of_a_move_from_the_archive_with_a_part_put_back_or_deleted() {
+    for (deleted, path) in [(false, "put-back"), (true, "delete-now")] {
+        let b = bench(&[], |_| {});
+        let id = b.start(json!({"action": "move",
+            "things": [in_archive("Trip/0.jpg"), in_archive("Trip/1.jpg")], "to": on_drive("Cam")}));
+        assert_eq!(b.wait_end(id)["state"], "done");
+        let line = moved_across(&b);
+        let batch = &line["detail"]["batch"];
+        let n = (0..2)
+            .find(|n| line["detail"]["binned"][*n] == json!(hex_of(b"Trip/0.jpg")))
+            .unwrap();
+        let words = b.server.get(
+            &format!("/api/safebin/delete-words/{}/{n}", batch.as_str().unwrap()),
+            &b.owner,
+        );
+        let r = b.server.post(
+            &format!("/api/safebin/{path}"),
+            &b.owner,
+            &json!({"batch": batch, "n": n, "typed": words.json()["words"]}).to_string(),
+        );
+        assert_eq!(r.code, 200, "{path}: {}", text(&r));
+        let r = undo(&b, line["seq"].as_i64().unwrap());
+        assert_eq!(r.code, 200, "{path}: {}", text(&r));
+        if let Some(id) = r.json()["job"].as_i64() {
+            b.wait_end(id);
+        }
+        assert!(b.place.root().join("Trip/1.jpg").exists());
+        for one in ["0.jpg", "1.jpg"] {
+            let copy = b.drive.join("Cam").join(one);
+            let stays = deleted && one == "0.jpg";
+            assert_eq!(copy.exists(), stays, "{path} {one}: {}", text(&r));
+        }
+        if deleted {
+            assert!(
+                text(&r).contains(
+                    "Trip > 0.jpg, was deleted for good, so this copy may be the only one"
+                ),
+                "{}",
+                text(&r)
+            );
+            assert!(!text(&r).contains("pressed again"), "{}", text(&r));
+        }
+    }
+}
+
+/// One original was put back by hand before the Undo and may not be saved: the copies stay, also
+/// when the Undo itself puts the other one back.
+#[test]
+fn undo_of_a_move_asks_also_of_an_original_put_back_before() {
+    let b = bench(&fail_sync("put_back_rename"), |_| {});
+    let id = b.start(json!({"action": "move",
+        "things": [in_archive("Trip/0.jpg"), in_archive("Trip/1.jpg")], "to": on_drive("Cam")}));
+    assert_eq!(b.wait_end(id)["state"], "done");
+    let line = moved_across(&b);
+    let r = b.server.post(
+        "/api/safebin/put-back",
+        &b.owner,
+        &json!({"batch": line["detail"]["batch"], "n": 0}).to_string(),
+    );
+    assert!(text(&r).contains("may not be saved"), "{}", text(&r));
+    let r = undo(&b, line["seq"].as_i64().unwrap());
+    if let Some(id) = r.json()["job"].as_i64() {
+        b.wait_end(id);
+    }
+    assert!(text(&r).contains("may not be saved"), "{}", text(&r));
+    for one in ["0.jpg", "1.jpg"] {
+        assert!(b.place.root().join("Trip").join(one).exists());
+        assert!(b.drive.join("Cam").join(one).exists(), "{}", text(&r));
+    }
+}
+
+/// A stop of the program cuts an Undo as it puts the originals back: pressed again it ends.
+#[test]
+fn an_undo_of_a_move_cut_half_way_ends_at_the_next_press() {
+    let mut b = bench(&[], |_| {});
+    let id =
+        b.start(json!({"action": "move", "things": [in_archive("Trip")], "to": on_drive("Cam")}));
+    assert_eq!(b.wait_end(id)["state"], "done");
+    let seq = moved_across(&b)["seq"].as_i64().unwrap();
+    b.server.child.kill().unwrap();
+    b.env
+        .push(("TIDYDRIVE_FAILPOINT", "after_put_back_rename:1".into()));
+    b.restart_after_crash();
+    // The program stops before it answers.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| undo(&b, seq)));
+    b.env.retain(|(k, _)| *k != "TIDYDRIVE_FAILPOINT");
+    b.restart_after_crash();
+    assert!(b.drive.join("Cam/Trip/7.jpg").exists());
+    undo_takes_only_the_copies(&b, "back in");
 }
 
 /// (j, l) Undo of a move across while its drive is away: refused in words, nothing changed.
@@ -2420,4 +2724,478 @@ fn undo_of_a_move_keeps_the_copies_while_an_original_may_not_be_saved() {
             text(&r)
         );
     }
+}
+
+/// A copy of two files onto the drive, and its Undo cut by a stop of the program just after the
+/// first of them went and before the job wrote that down (`stop`: Stop was pressed before). The
+/// program runs again; the line of the copy, the job and the two paths, first the one that went.
+fn an_undo_cut_after_its_first_file(b: &mut Bench, stop: bool) -> (i64, i64, Vec<String>) {
+    let id = b.start(
+        json!({"action": "copy", "things": [in_archive("Trip/0.jpg"), in_archive("Trip/1.jpg")],
+               "to": on_drive("")}),
+    );
+    assert_eq!(b.wait_end(id)["state"], "done");
+    let line = b
+        .history()
+        .into_iter()
+        .find(|l| l["kind"] == "copied_to")
+        .unwrap();
+    let seq = line["seq"].as_i64().unwrap();
+    let mut made: Vec<String> = line["detail"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| String::from_utf8(hex::decode(i["to"].as_str().unwrap()).unwrap()).unwrap())
+        .collect();
+    let r = undo(b, seq);
+    assert_eq!(r.code, 200, "{}", text(&r));
+    let job = r.json()["job"].as_i64().unwrap();
+    if stop {
+        // While the first thing waits just before its rename.
+        b.wait_job(job, |j| j["step"] == "bin");
+        std::thread::sleep(Duration::from_millis(500));
+        let r = b.server.post(
+            "/api/files/jobs/stop",
+            &b.owner,
+            &json!({"id": job}).to_string(),
+        );
+        assert_eq!(r.code, 200, "{}", text(&r));
+    }
+    b.crashed();
+    b.env
+        .retain(|(k, _)| !["TIDYDRIVE_FAILPOINT", "TIDYDRIVE_SLOW"].contains(k));
+    b.restart_after_crash();
+    made.sort_by_key(|p| b.drive.join(p).exists());
+    assert!(!b.drive.join(&made[0]).exists() && b.drive.join(&made[1]).exists() || !stop);
+    (seq, job, made)
+}
+
+fn cut_after_a_rename() -> [(&'static str, String); 2] {
+    [
+        ("TIDYDRIVE_SLOW", "drive_bin_move:2500".into()),
+        ("TIDYDRIVE_FAILPOINT", "drive_bin_move_done:1".into()),
+    ]
+}
+
+/// Review N1: a thing that went just before the program stopped, with no line in the job's
+/// journal yet, counts as gone when the job then ends as stopped; the rest can be undone.
+#[test]
+fn a_stopped_undo_counts_what_went_just_before_a_crash() {
+    let mut b = bench(&cut_after_a_rename(), |_| {});
+    let (seq, job, made) = an_undo_cut_after_its_first_file(&mut b, true);
+    assert_eq!(b.wait_end(job)["state"], "stopped");
+    let lines = b.lines_of_job("moved", job);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["detail"]["of"], seq, "{lines:?}");
+    assert_eq!(
+        lines[0]["detail"]["items"],
+        json!([{"from": hex_of(made[0].as_bytes())}]),
+        "{lines:?}"
+    );
+    let r = undo(&b, seq);
+    assert_eq!(r.code, 200, "{}", text(&r));
+    assert_eq!(
+        b.wait_end(r.json()["job"].as_i64().unwrap())["state"],
+        "done"
+    );
+    assert!(!b.drive.join(&made[1]).exists());
+    let r = undo(&b, seq);
+    assert!(text(&r).contains("undone already"), "{}", text(&r));
+}
+
+/// Review N1: the same when the job goes on after the restart: that thing did not stay.
+#[test]
+fn an_undo_that_goes_on_after_a_crash_does_not_say_that_a_thing_stayed() {
+    let mut b = bench(&cut_after_a_rename(), |_| {});
+    let (seq, job, made) = an_undo_cut_after_its_first_file(&mut b, false);
+    assert_eq!(b.wait_end(job)["state"], "done");
+    assert!(made.iter().all(|p| !b.drive.join(p).exists()));
+    let lines = b.lines_of_job("moved", job);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let said = lines[0]["text"].as_str().unwrap();
+    assert!(
+        said.contains("moved 2 files") && !said.contains("stayed"),
+        "{said}"
+    );
+    let r = undo(&b, seq);
+    assert!(text(&r).contains("undone already"), "{}", text(&r));
+}
+
+impl Bench {
+    /// The end of a job, and that it stays so with its one line of this kind.
+    fn ended_with_one_line(&self, id: i64, kind: &str, state: &str) -> (Value, Value) {
+        let job = self.wait_end(id);
+        assert_eq!(job["state"], state, "{job}");
+        let lines = self.lines_of_job(kind, id);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(job["seq"], lines[0]["seq"], "{job}");
+        (job, lines[0].clone())
+    }
+}
+
+/// A move between a drive and the Archive that ended stopped, and the program stopped dead
+/// between its line and its row: it does not go on at the next start, which would send the
+/// originals to the Safe Bin with no line that says so.
+#[test]
+fn a_move_across_cut_after_its_line_does_not_go_on() {
+    let env = [
+        ("TIDYDRIVE_FAILSTEP", "drive_bin_eio:1+".into()),
+        ("TIDYDRIVE_FAILPOINT", "files_logged:1".into()),
+    ];
+    let mut b = bench(&env, |d| {
+        put_on(d, "Cam/x.jpg", &noise(70, 5000));
+        put_on(d, "Cam/y.jpg", &noise(71, 5000));
+    });
+    let things = [on_drive("Cam/x.jpg"), on_drive("Cam/y.jpg")];
+    let id = b.start(json!({"action": "move", "things": things, "to": in_archive("Photos")}));
+    b.env
+        .retain(|(k, _)| !matches!(*k, "TIDYDRIVE_FAILSTEP" | "TIDYDRIVE_FAILPOINT"));
+    b.restart_after_crash();
+    b.allow_changes();
+    b.ended_with_one_line(id, "moved_across", "stopped");
+    assert!(b.drive.join("Cam/x.jpg").exists());
+    assert!(b.drive.join("Cam/y.jpg").exists());
+}
+
+/// Stop was pressed on a move between the Archive and a drive, and the program stopped dead
+/// before the move did: it ends stopped, and History says what it copied.
+#[test]
+fn a_move_across_asked_to_stop_before_a_kill_is_in_history() {
+    let mut b = bench(&[("TIDYDRIVE_FAILPOINT", "files_making:2".into())], |d| {
+        put_on(d, "Cam/x.jpg", &noise(70, 5000));
+        put_on(d, "Cam/y.jpg", &noise(71, 5000));
+    });
+    let things = [on_drive("Cam/x.jpg"), on_drive("Cam/y.jpg")];
+    let id = b.start(json!({"action": "move", "things": things, "to": in_archive("Photos")}));
+    b.crashed();
+    let n = db_of(&b)
+        .execute("UPDATE file_jobs SET state='stopping' WHERE id=?1", [id])
+        .unwrap();
+    assert_eq!(n, 1);
+    b.env.retain(|(k, _)| *k != "TIDYDRIVE_FAILPOINT");
+    b.restart_after_crash();
+    let (_, line) = b.ended_with_one_line(id, "moved_across", "stopped");
+    assert!(b.place.root().join("Photos/x.jpg").exists());
+    assert_eq!(line["detail"]["files"], 1, "{line}");
+    assert!(b.drive.join("Cam/x.jpg").exists());
+}
+
+/// A whole delete on a drive wrote its line, Stop was pressed, and the program stopped dead
+/// before the journal had the line: the line it has is its one line.
+#[test]
+fn a_drive_delete_asked_to_stop_after_its_line_gets_no_second_one() {
+    let mut b = bench(
+        &[("TIDYDRIVE_FAILPOINT", "drive_line_between:1".into())],
+        |d| {
+            put_on(d, "Cam/a.jpg", b"aaaa");
+            put_on(d, "Cam/b.jpg", b"bbbb");
+        },
+    );
+    let id = b.drive_delete(&["Cam/a.jpg", "Cam/b.jpg"]);
+    b.crashed();
+    db_of(&b)
+        .execute("UPDATE file_jobs SET state='stopping' WHERE id=?1", [id])
+        .unwrap();
+    b.env.retain(|(k, _)| *k != "TIDYDRIVE_FAILPOINT");
+    b.restart_after_crash();
+    b.wait_end(id);
+    let lines = b.lines_of_job("moved", id);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+}
+
+/// A delete on a drive that ended part-way, and the program stopped dead between its line and
+/// its row: it does not go on at the next start, and ends as its line says.
+#[test]
+fn a_drive_delete_cut_after_its_line_does_not_go_on() {
+    let env = [
+        ("TIDYDRIVE_FAILSTEP", "drive_bin_eio:2+".into()),
+        ("TIDYDRIVE_FAILPOINT", "drive_end_between:1".into()),
+    ];
+    let mut b = bench(&env, |d| {
+        put_on(d, "Cam/a.jpg", b"aaaa");
+        put_on(d, "Cam/b.jpg", b"bbbb");
+    });
+    let id = b.drive_delete(&["Cam/a.jpg", "Cam/b.jpg"]);
+    b.env
+        .retain(|(k, _)| !matches!(*k, "TIDYDRIVE_FAILSTEP" | "TIDYDRIVE_FAILPOINT"));
+    b.restart_after_crash();
+    b.allow_changes();
+    let job = b.wait_end(id);
+    assert_eq!(job["state"], "stopped", "{job}");
+    let said = job["message"].as_str().unwrap();
+    assert!(
+        said.contains(IO_WORDS) && said.contains("1 of 2 things"),
+        "{job}"
+    );
+    assert_eq!(b.lines_of_job("moved", id).len(), 1);
+    assert!(!b.drive.join("Cam/a.jpg").exists());
+    assert!(b.drive.join("Cam/b.jpg").exists());
+}
+
+// ---------------------------------------------------------------------------------------------
+// The copy looked at again, and a job taken up again (safety review of T8, round 2: R2-3, R2-4,
+// R2-5).
+
+impl Bench {
+    /// Waits until every file of the job was copied, checked and is about to see its original go.
+    fn wait_bin_step(&self, id: i64) {
+        self.wait_journal(id, "\"step\":\"bin\"");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// A copy that was deleted, cut or replaced after it was made: its original stays, both ways.
+#[test]
+fn a_copy_gone_or_changed_since_it_was_made_keeps_its_original() {
+    let slow = [("TIDYDRIVE_SLOW", "across_bin:2500".to_string())];
+    for (fs, what) in [("exfat", "gone"), ("exfat", "cut"), ("ext4", "replaced")] {
+        let b = bench_as(fs, &slow, |d| put_on(d, "Src/x.jpg", &noise(70, 5000)));
+        let root = b.place.root();
+        for (from, to, file) in [
+            (in_archive("Trip"), on_drive("Cam"), "Trip/0.jpg"),
+            (on_drive("Src"), in_archive("Photos"), "Src/x.jpg"),
+        ] {
+            let away = file.starts_with("Trip");
+            let copy = match away {
+                true => b.drive.join("Cam").join(file),
+                false => root.join("Photos").join(file),
+            };
+            let id = b.start(json!({"action": "move", "things": [from], "to": to}));
+            b.wait_bin_step(id);
+            match what {
+                "gone" => std::fs::remove_file(&copy).unwrap(),
+                "cut" => {
+                    let f = std::fs::File::options().write(true).open(&copy).unwrap();
+                    let when = f.metadata().unwrap().modified().unwrap();
+                    f.set_len(100).unwrap();
+                    f.set_modified(when).unwrap();
+                }
+                // Another file of the same size and time.
+                _ => {
+                    let when = copy.metadata().unwrap().modified().unwrap();
+                    let other = copy.with_extension("other");
+                    std::fs::write(&other, noise(7, 5000)).unwrap();
+                    let f = std::fs::File::options().write(true).open(&other).unwrap();
+                    f.set_len(copy.metadata().unwrap().len()).unwrap();
+                    f.set_modified(when).unwrap();
+                    std::fs::rename(&other, &copy).unwrap();
+                }
+            }
+            let job = b.wait_end(id);
+            let original = if away { &root } else { &b.drive }.join(file);
+            assert!(original.exists(), "{fs} {what} {file}: {job}");
+            let said = job["message"].as_str().unwrap();
+            let why = match what {
+                "gone" => "is not there any more",
+                _ => "changed after it was made",
+            };
+            assert!(said.contains(why), "{fs} {what} {file}: {said}");
+        }
+    }
+}
+
+/// The program stopped dead after an original went into the drive's Safe Bin and before the
+/// journal had its line, and the drive was away meanwhile: that original went, and is not said to
+/// have stayed.
+#[test]
+fn an_original_binned_just_before_a_kill_is_not_said_to_have_stayed() {
+    let mut b = bench(&[("TIDYDRIVE_FAILPOINT", "across_binned:1".into())], |d| {
+        put_on(d, "Src/x.jpg", &noise(70, 5000));
+        put_on(d, "Src/y.jpg", &noise(71, 5000));
+    });
+    let things = [on_drive("Src/x.jpg"), on_drive("Src/y.jpg")];
+    let id = b.start(json!({"action": "move", "things": things, "to": in_archive("Photos")}));
+    b.crashed();
+    assert!(!b.drive.join("Src/x.jpg").exists());
+    b.env.retain(|(k, _)| *k != "TIDYDRIVE_FAILPOINT");
+    b.helper.set("state", json!("mounted-ro"));
+    b.restart_after_crash();
+    b.wait_job(id, |j| j["state"] == "waiting");
+    b.allow_changes();
+    let job = b.wait_end(id);
+    assert_eq!(job["state"], "done", "{job}");
+    assert!(!b.drive.join("Src/y.jpg").exists(), "{job}");
+    let line = moved_across(&b);
+    assert!(!line["text"].as_str().unwrap().contains("stayed"), "{line}");
+    let binned = json!([hex_of(b"Src/x.jpg"), hex_of(b"Src/y.jpg")]);
+    assert_eq!(line["detail"]["binned"], binned, "{line}");
+}
+
+/// The program stopped dead in the bin step of a move from a drive, and a chosen folder was
+/// changed on another computer before the program started again: the folder is checked again,
+/// and stays. The one that is as it was copied goes.
+#[test]
+fn a_folder_changed_while_the_program_was_stopped_is_checked_again_and_stays() {
+    let mut b = bench(&[("TIDYDRIVE_FAILPOINT", "across_binned:1".into())], |d| {
+        for f in ["A", "B", "C"] {
+            put_on(d, &format!("Src/{f}/1.jpg"), &noise(70, 5000));
+        }
+    });
+    let things = ["A", "B", "C"].map(|f| on_drive(&format!("Src/{f}")));
+    let id = b.start(json!({"action": "move", "things": things, "to": in_archive("Photos")}));
+    b.crashed();
+    put_on(&b.drive, "Src/B/new.jpg", &noise(72, 5000));
+    b.env.retain(|(k, _)| *k != "TIDYDRIVE_FAILPOINT");
+    b.restart_after_crash();
+    let job = b.wait_end(id);
+    assert_eq!(job["state"], "done", "{job}");
+    assert!(b.drive.join("Src/B/new.jpg").exists(), "{job}");
+    assert!(b.drive.join("Src/B/1.jpg").exists(), "{job}");
+    assert!(!b.drive.join("Src/A").exists(), "{job}");
+    assert!(!b.drive.join("Src/C").exists(), "{job}");
+    let said = job["message"].as_str().unwrap();
+    assert!(said.contains("something new is in it"), "{said}");
+}
+
+/// The other way: the program stopped dead with the check done and the Plan for the Archive's
+/// Safe Bin written, and a copy went from the drive before the start. The original of that copy
+/// stays; the other goes. Also when the drive is away at the start.
+#[test]
+fn a_copy_gone_while_the_program_was_stopped_keeps_its_original() {
+    for away in [false, true] {
+        let mut b = bench(
+            &[("TIDYDRIVE_FAILPOINT", "across_planned:1".into())],
+            |_| {},
+        );
+        let root = b.place.root();
+        let things = [in_archive("Trip"), in_archive("Photos")];
+        let id = b.start(json!({"action": "move", "things": things, "to": on_drive("Cam")}));
+        b.crashed();
+        assert_eq!(files_below(&root.join("Trip")).len(), 8);
+        std::fs::remove_file(b.drive.join("Cam/Trip/3.jpg")).unwrap();
+        b.env.retain(|(k, _)| *k != "TIDYDRIVE_FAILPOINT");
+        if away {
+            b.helper.set("state", json!("mounted-ro"));
+        }
+        b.restart_after_crash();
+        if away {
+            b.wait_job(id, |j| j["state"] == "waiting");
+            b.allow_changes();
+        }
+        let job = b.wait_end(id);
+        assert_eq!(job["state"], "done", "{job}");
+        assert_eq!(files_below(&root.join("Trip")).len(), 8, "{job}");
+        assert!(!root.join("Photos").exists(), "{job}");
+        let said = job["message"].as_str().unwrap();
+        assert!(said.contains("is not there any more"), "{said}");
+    }
+}
+
+/// Writes zeros over a file, with its size and its modified time as before.
+fn zeros_over(path: &Path) {
+    let f = std::fs::File::options().write(true).open(path).unwrap();
+    let is = f.metadata().unwrap();
+    std::fs::write(path, vec![0; is.len() as usize]).unwrap();
+    f.set_modified(is.modified().unwrap()).unwrap();
+}
+
+/// The program stopped dead in the bin step, or before it with the copies checked, and a copy was
+/// written over before the start, with its size and time as before: the copy is read again, and
+/// its original stays. Also when the drive is away at the start, and both ways.
+#[test]
+fn a_copy_written_over_while_the_program_was_stopped_keeps_its_original() {
+    for (point, away) in [
+        ("across_planned:1", false),
+        ("across_planned:1", true),
+        ("files_bin:1", false),
+    ] {
+        let mut b = bench(&[("TIDYDRIVE_FAILPOINT", point.into())], |_| {});
+        let root = b.place.root();
+        let things = [in_archive("Trip"), in_archive("Photos")];
+        let id = b.start(json!({"action": "move", "things": things, "to": on_drive("Cam")}));
+        b.crashed();
+        zeros_over(&b.drive.join("Cam/Trip/3.jpg"));
+        b.env.retain(|(k, _)| *k != "TIDYDRIVE_FAILPOINT");
+        if away {
+            b.helper.set("state", json!("mounted-ro"));
+        }
+        b.restart_after_crash();
+        if away {
+            b.wait_job(id, |j| j["state"] == "waiting");
+            b.allow_changes();
+        }
+        let job = b.wait_end(id);
+        assert_eq!(files_below(&root.join("Trip")).len(), 8, "{point}: {job}");
+        assert!(!root.join("Photos").exists(), "{point}: {job}");
+        let said = job["message"].as_str().unwrap();
+        assert!(said.contains("changed after it was made"), "{said}");
+    }
+    let mut b = bench(&[("TIDYDRIVE_FAILPOINT", "across_binned:1".into())], |d| {
+        for n in 0..3 {
+            put_on(d, &format!("Src/{n}.jpg"), &noise(70 + n, 5000));
+        }
+    });
+    let things = [0, 1, 2].map(|n| on_drive(&format!("Src/{n}.jpg")));
+    let id = b.start(json!({"action": "move", "things": things, "to": in_archive("Photos")}));
+    b.crashed();
+    zeros_over(&b.place.root().join("Photos/1.jpg"));
+    b.env.retain(|(k, _)| *k != "TIDYDRIVE_FAILPOINT");
+    b.restart_after_crash();
+    let job = b.wait_end(id);
+    assert!(b.drive.join("Src/1.jpg").exists(), "{job}");
+    assert!(!b.drive.join("Src/2.jpg").exists(), "{job}");
+}
+
+/// A move is checked again after a stop: the Safe Bin Plan of the check before is refused before
+/// the new check is written down. So a stop between the two leaves no Plan that a program from
+/// before could still run.
+#[test]
+fn the_plan_of_a_check_before_a_stop_is_refused_before_the_new_check_counts() {
+    let mut b = bench(
+        &[("TIDYDRIVE_FAILPOINT", "across_planned:1".into())],
+        |_| {},
+    );
+    let id =
+        b.start(json!({"action": "move", "things": [in_archive("Trip")], "to": on_drive("Cam")}));
+    b.crashed();
+    let plans = |b: &Bench, state: &str| -> i64 {
+        let sql = "SELECT count(*) FROM cleanup_plans WHERE state=?1";
+        db_of(b).query_row(sql, [state], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(plans(&b, "pressed"), 1);
+    b.env.retain(|(k, _)| *k != "TIDYDRIVE_FAILPOINT");
+    b.env
+        .push(("TIDYDRIVE_FAILPOINT", "across_checked_again:1".into()));
+    b.server.child.wait().unwrap();
+    b.server = launch(&b.path, b.port, &b.env);
+    b.crashed();
+    assert_eq!(plans(&b, "pressed"), 0);
+    b.env.retain(|(k, _)| *k != "TIDYDRIVE_FAILPOINT");
+    b.restart_after_crash();
+    let job = b.wait_end(id);
+    assert_eq!(job["state"], "done", "{job}");
+    assert!(!b.place.root().join("Trip").exists(), "{job}");
+}
+
+/// Things of the Archive and of a drive in one Copy or Move are refused at the Plan (T8 safety
+/// review, 7).
+#[test]
+fn things_of_two_places_in_one_copy_or_move_are_refused() {
+    let b = bench(&[], |d| put_on(d, "Src/x.jpg", &noise(70, 5000)));
+    for action in ["copy", "move"] {
+        let r = b.plan(json!({"action": action, "to": on_drive("Cam"),
+            "things": [in_archive("Photos/a.jpg"), on_drive("Src/x.jpg")]}));
+        assert_eq!(r.code, 409, "{action}: {}", text(&r));
+        assert!(text(&r).contains("not both"), "{action}: {}", text(&r));
+    }
+}
+
+/// The target of an upload is renamed on the drive by hand while a file comes: the file is not
+/// kept, and is not in the renamed folder.
+#[test]
+fn an_upload_whose_target_on_a_drive_was_renamed_by_hand_keeps_nothing() {
+    let slow = ("TIDYDRIVE_SLOW", "upload_named:1500".to_string());
+    let b = bench(&[slow], |_| {});
+    let data = noise(80, 3000);
+    let job = b.start_upload(json!([upload_file("x.jpg", data.len())]), "Cam");
+    let r = std::thread::scope(|s| {
+        let sent = s.spawn(|| b.send(job, 0, &data).expect("an answer"));
+        std::thread::sleep(Duration::from_millis(700));
+        std::fs::rename(b.drive.join("Cam"), b.drive.join("Old")).unwrap();
+        sent.join().unwrap()
+    });
+    assert_eq!(r.code, 409, "{}", text(&r));
+    assert!(text(&r).contains("the folder was moved"), "{}", text(&r));
+    assert_eq!(std::fs::read_dir(b.drive.join("Old")).unwrap().count(), 0);
+    b.wait_end(job);
 }

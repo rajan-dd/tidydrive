@@ -1,5 +1,6 @@
 <script lang="ts">
   import { get, problemText, send, type CrossPair, type PeoplePage, type Person } from "../api";
+  import { notAdded, notYet, toSave, type PersonForm } from "../people";
   import { place, plural, size, when } from "../words";
   import CopyButton from "./CopyButton.svelte";
   import FolderTree from "./FolderTree.svelte";
@@ -15,7 +16,7 @@
   let bad = $state(false);
 
   // The form on the right: a new person (id null) or one being changed.
-  let editing = $state<{ id: number | null; name: string; role: "family" | "viewer"; folders: string[] } | null>(null);
+  let editing = $state<PersonForm | null>(null);
   let picking = $state<"person" | "shared" | null>(null);
   let picked = $state("");
   let links = $state<Record<number, { link: string; until: number }>>({});
@@ -38,13 +39,13 @@
   }
 
   function fresh() {
-    editing = { id: null, name: "", role: "family", folders: [] };
+    editing = { id: null, name: "", role: "family", folders: [], everything: false };
     picking = "person";
     picked = "";
   }
 
   function change(p: Person) {
-    editing = { id: p.id, name: p.name, role: p.role, folders: [...p.folders] };
+    editing = { id: p.id, name: p.name, role: p.role, folders: [...p.folders], everything: p.role === "viewer" && !p.folders.length };
     picking = null;
     picked = "";
   }
@@ -58,9 +59,14 @@
   async function save(event: SubmitEvent) {
     event.preventDefault();
     if (!editing) return;
+    const chosen = picking === "person" ? picked : "";
+    if (notAdded(editing, chosen)) return say(`${place(chosen)} is chosen but not added. Press Add, or Not now below the folders.`, true);
+    const form = toSave(editing, chosen);
+    const why = notYet(form);
+    if (why) return say(why, true);
     try {
-      const done = await send<{ ok: boolean; id: number; text: string }>("/api/people/save", editing);
-      const wasNew = editing.id === null;
+      const done = await send<{ ok: boolean; id: number; text: string }>("/api/people/save", form);
+      const wasNew = form.id === null;
       editing = null;
       picking = null;
       await load();
@@ -207,11 +213,18 @@
             </label>
             <label class="choice">
               <input type="radio" name="role" value="viewer" bind:group={editing.role} />
-              <span><b>Viewer</b><span class="muted">Looks and changes nothing. With no folder chosen, sees everything.</span></span>
+              <span><b>Viewer</b><span class="muted">Looks and changes nothing, in the folders you choose or in everything.</span></span>
             </label>
           </fieldset>
           <div class="field">
             <span>{editing.role === "family" ? "Their folders" : "Folders they may see"}</span>
+            {#if editing.role === "viewer"}
+              <label class="choice">
+                <input type="checkbox" bind:checked={editing.everything} />
+                <span><b>Everything</b><span class="muted">All folders, and the ones added later. Only folders you have hidden stay out.</span></span>
+              </label>
+            {/if}
+            {#if editing.role === "family" || !editing.everything}
             <ul class="plain chips">
               {#each editing.folders as f (f)}
                 <li class="chip keep">
@@ -219,14 +232,18 @@
                   <button type="button" class="bare-x" aria-label={`Take ${f} away`} onclick={() => editing && (editing.folders = editing.folders.filter((x) => x !== f))}><Icon name="close" /></button>
                 </li>
               {:else}
-                <li class="muted">{editing.role === "family" ? "Choose at least one folder below." : "None: they see everything."}</li>
+                <li class="muted">Choose at least one folder below.</li>
               {/each}
             </ul>
             {#if picking === "person"}
               <div class="pick"><FolderTree pick={(_, path) => (picked = path)} /></div>
-              <button type="button" class="small" disabled={!picked} onclick={addPicked}><Icon name="plus" /><span>{picked ? `Add ${place(picked)}` : "Choose a folder above"}</span></button>
+              <div class="buttons">
+                {#if editing.folders.length}<button type="button" class="small quiet" onclick={() => { picking = null; picked = ""; }}>Not now</button>{/if}
+                <button type="button" class="small" disabled={!picked} onclick={addPicked}><Icon name="plus" /><span>{picked ? `Add ${place(picked)}` : "Choose a folder above"}</span></button>
+              </div>
             {:else}
-              <button type="button" class="small quiet" onclick={() => (picking = "person")}><Icon name="plus" /><span>Add a folder</span></button>
+              <button type="button" class="small quiet" onclick={() => { picking = "person"; picked = ""; }}><Icon name="plus" /><span>Add a folder</span></button>
+            {/if}
             {/if}
           </div>
           {#if editing.id !== null}<p class="muted small-line">{editing.name} logs in again after a change.</p>{/if}

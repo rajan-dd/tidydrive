@@ -4,7 +4,8 @@ use crate::findings::View;
 use crate::panels::Ask;
 use crate::scan::plan::Away;
 use crate::web::{Answer, App, Problem, Shared, problem, with_db};
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use crate::web_safe::Access;
+use axum::extract::{DefaultBodyLimit, Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -31,8 +32,8 @@ pub fn routes() -> Router<Arc<App>> {
         )
 }
 
-fn view<'c>(conn: &'c Connection, app: &App) -> Result<View<'c>, Problem> {
-    Ok(View::new(conn, &app.config.root, app.root_id)?)
+fn view<'c>(conn: &'c Connection, app: &App, access: Access) -> Result<View<'c>, Problem> {
+    Ok(View::new(conn, &app.config.root, app.root_id)?.for_reader(access)?)
 }
 
 fn gone(what: &str) -> Problem {
@@ -77,7 +78,12 @@ fn sixty() -> usize {
     60
 }
 
-async fn panel(State(app): Shared, Path(dir): Path<i64>, Query(q): Query<PanelAsk>) -> Answer {
+async fn panel(
+    State(app): Shared,
+    Extension(access): Extension<Access>,
+    Path(dir): Path<i64>,
+    Query(q): Query<PanelAsk>,
+) -> Answer {
     with_db(&app, move |conn, app| {
         let name = q.name.trim().to_lowercase();
         let order = crate::places::Order::parse(&q.sort, &q.desc)
@@ -97,31 +103,43 @@ async fn panel(State(app): Shared, Path(dir): Path<i64>, Query(q): Query<PanelAs
                 _ => None,
             },
         };
-        found(view(conn, app)?.panel(dir, &ask)?, "folder")
+        found(view(conn, app, access)?.panel(dir, &ask)?, "folder")
     })
     .await
 }
 
-async fn copies(State(app): Shared, Path((kind, item)): Path<(String, i64)>) -> Answer {
+async fn copies(
+    State(app): Shared,
+    Extension(access): Extension<Access>,
+    Path((kind, item)): Path<(String, i64)>,
+) -> Answer {
     with_db(&app, move |conn, app| {
         if kind != "file" && kind != "folder" {
             return Err(gone("copy"));
         }
-        found(view(conn, app)?.copies(&kind, item)?, "copy")
+        found(view(conn, app, access)?.copies(&kind, item)?, "copy")
     })
     .await
 }
 
-async fn file(State(app): Shared, Path(id): Path<i64>) -> Answer {
+async fn file(
+    State(app): Shared,
+    Extension(access): Extension<Access>,
+    Path(id): Path<i64>,
+) -> Answer {
     with_db(&app, move |conn, app| {
-        found(view(conn, app)?.file_facts(id)?, "file")
+        found(view(conn, app, access)?.file_facts(id)?, "file")
     })
     .await
 }
 
-async fn compare(State(app): Shared, Path((a, b)): Path<(i64, i64)>) -> Answer {
+async fn compare(
+    State(app): Shared,
+    Extension(access): Extension<Access>,
+    Path((a, b)): Path<(i64, i64)>,
+) -> Answer {
     with_db(&app, move |conn, app| {
-        found(view(conn, app)?.compare(a, b)?, "folder")
+        found(view(conn, app, access)?.compare(a, b)?, "folder")
     })
     .await
 }
@@ -132,9 +150,13 @@ struct Search {
     q: String,
 }
 
-async fn search(State(app): Shared, Query(s): Query<Search>) -> Answer {
+async fn search(
+    State(app): Shared,
+    Extension(access): Extension<Access>,
+    Query(s): Query<Search>,
+) -> Answer {
     with_db(&app, move |conn, app| {
-        Ok(Json(view(conn, app)?.search(&s.q)?))
+        Ok(Json(view(conn, app, access)?.search(&s.q)?))
     })
     .await
 }
@@ -152,12 +174,13 @@ struct Marked {
     ex_dirs: Vec<i64>,
 }
 
-/// What a tick selection would mean in the Plan. The middleware lets only the owner and a
-/// viewer of everything ask (`viewer_may_use`); below a hidden prefix nothing counts for anyone
-/// but the owner (3a must-fix c).
+/// What a tick selection would mean in the Plan. Below a hidden prefix nothing counts for anyone
+/// but the owner (3a must-fix c). Family and a viewer of some folders get the count and size of
+/// what is inside their own view, and nothing else (`View::selection`).
 async fn selection(
     State(app): Shared,
-    axum::extract::Extension(access): axum::extract::Extension<crate::web_safe::Access>,
+    Extension(access): Extension<Access>,
+    Extension(caller): Extension<crate::web_safe::Caller>,
     m: Result<Json<Marked>, axum::extract::rejection::JsonRejection>,
 ) -> Answer {
     // A body over the limit is too many ticks too, in the same words (design review 2b #7).
@@ -176,8 +199,11 @@ async fn selection(
             ));
         }
         let away = Away::new(&app.config.root);
-        Ok(Json(view(conn, app)?.selection(
-            access == crate::web_safe::Access::Owner,
+        let seen = crate::access::seen(conn, caller, access)?;
+        let only = (!seen.sees_everything()).then_some(&seen);
+        Ok(Json(view(conn, app, access)?.selection(
+            access == Access::Owner,
+            only,
             &away,
             &m.files,
             &m.dirs,

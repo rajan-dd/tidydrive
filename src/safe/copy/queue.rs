@@ -242,6 +242,14 @@ pub(super) fn scan_progress(conn: &Connection) -> Result<Value> {
     }))
 }
 
+/// Held while a job that waits its turn begins, is skipped or is stopped: only one of these
+/// happens to it, and its History line is written for that one.
+static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(super) fn turn() -> std::sync::MutexGuard<'static, ()> {
+    TURN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl Engine {
     /// The worker's turn on copies and merges: the job going on goes on; else the next one
     /// begins. Runs until one job is over (done, failed or skipped), or nothing is left. The
@@ -437,6 +445,16 @@ impl Engine {
         crate::scan::run(db::open(&self.config.db_path())?, &self.config, gate, run)
     }
 
+    /// Whether this job still waits its turn. Asked with the turn held (`turn`).
+    fn waits_its_turn(&self, conn: &Connection, id: i64) -> Result<bool> {
+        Ok(conn.query_row(
+            "SELECT state='queued' OR (state='waiting' AND step='snapshot' AND started IS NULL)
+               FROM copy_jobs WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+
     /// A queued job's turn: planned again from scratch, for the person as they are now. True
     /// when it goes on with the new Plan; false when it was skipped (or stopped just now).
     fn begin_queued(&self, conn: &Connection, gate: &Gate, id: i64) -> Result<bool> {
@@ -450,6 +468,15 @@ impl Engine {
         let Some((by, plan)) = row else {
             return Ok(false);
         };
+        // Stopped or skipped, and the program stopped before its row said so: it ends as its
+        // line says.
+        if let Some((ended, text)) = self.end_line(conn, id)? {
+            conn.execute(
+                "UPDATE copy_jobs SET state=?3, finished=?2, message=?4 WHERE id=?1 AND state='queued'",
+                params![id, self.now(), ended, text],
+            )?;
+            return Ok(false);
+        }
         let saved: WhoSaved = serde_json::from_str(&by)?;
         let old: CopyPlan = serde_json::from_str(&plan)?;
         // Its folders scanned again first; a scan that fails (not a stop) skips the job with
@@ -481,20 +508,12 @@ impl Engine {
                     "{} was skipped at its turn: {why} Nothing was done; make a new Plan if it is still wanted.",
                     first_up(&what(&old))
                 );
-                let n = conn.execute(
-                    "UPDATE copy_jobs SET state='skipped', finished=?2, message=?3 WHERE id=?1 AND state='queued'",
-                    params![id, self.now(), text],
-                )?;
-                if n > 0 {
+                let _turn = turn();
+                if self.waits_its_turn(conn, id)? {
                     self.journal(id, json!({"skipped": why}))?;
-                    self.log(
-                        Some(conn),
-                        &saved.name,
-                        "copy",
-                        "",
-                        &text,
-                        json!({"job": id}),
-                    )?;
+                    let detail = json!({"job": id});
+                    let name = saved.name_now(conn);
+                    self.end_job(conn, id, "skipped", &name, "copy", "", &text, detail)?;
                 }
                 Ok(false)
             }
@@ -604,12 +623,13 @@ impl Engine {
         }
         let waits = state == "queued" || (state == "waiting" && step == "snapshot");
         if !waits {
-            return refuse(match state.as_str() {
-                "running" | "parked" | "waiting" => {
-                    "It has begun, so it goes on to its end. A merge can be undone afterwards."
-                }
-                _ => "It is not waiting any more.",
-            });
+            return match state.as_str() {
+                "running" | "parked" | "waiting" => Err(Refusal::begun(
+                    "It has begun, so it goes on to its end. A merge can be undone afterwards.",
+                )
+                .into()),
+                _ => refuse("It is not waiting any more."),
+            };
         }
         let plan: CopyPlan = serde_json::from_str(&plan)?;
         let name = who.name(self.owner());
@@ -617,16 +637,15 @@ impl Engine {
             "{name} stopped {} before it began. Nothing was done.",
             what(&plan)
         );
-        let n = conn.execute(
-            "UPDATE copy_jobs SET state='stopped', finished=?2, message=?3
-              WHERE id=?1 AND (state='queued' OR (state='waiting' AND step='snapshot' AND started IS NULL))",
-            params![id, self.now(), text],
-        )?;
-        if n == 0 {
-            return refuse("It has just begun, so it goes on to its end.");
+        // Its line is written before its row says that it is over. The turn is held, so the
+        // worker does not begin it between the two.
+        let _turn = turn();
+        if !self.waits_its_turn(conn, id)? {
+            return Err(Refusal::begun("It has just begun, so it goes on to its end.").into());
         }
+        let detail = json!({"job": id});
+        let text = self.end_job(conn, id, "stopped", &name, "copy", "", &text, detail)?;
         self.journal(id, json!({"stopped before it began": true}))?;
-        self.log(Some(conn), &name, "copy", "", &text, json!({"job": id}))?;
         Ok(text)
     }
 }

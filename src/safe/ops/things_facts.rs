@@ -317,6 +317,7 @@ pub(crate) fn delete_plan(cx: &Ctx, chosen: &[Vec<u8>]) -> OpsPlan {
         problem: String::new(),
         left_out: Vec::new(),
         undo_of: None,
+        undo_part: false,
         names: Vec::new(),
         leaves_hidden: false,
         enters_hidden: false,

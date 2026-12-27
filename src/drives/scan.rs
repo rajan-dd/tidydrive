@@ -158,7 +158,12 @@ pub(super) fn scan_steps(
         conn.query_row("SELECT mark FROM drive_scans WHERE id=?1", [id], |r| {
             r.get(0)
         })?;
-    let (path, miss) = super::open_now(config, key, kept.as_deref())?;
+    let super::ident::OpenNow {
+        path,
+        miss,
+        kept: drive_kept,
+        ..
+    } = super::open_now(config, key, kept.as_deref())?;
     conn.execute(
         "UPDATE drive_scans SET path=?2, incomplete=?3 WHERE id=?1",
         params![id, path, miss],
@@ -169,7 +174,11 @@ pub(super) fn scan_steps(
         conn,
         &drive,
         id,
-        || stopping(conn, "drive_scans", id, gate),
+        id,
+        || {
+            drive_kept.still_here()?;
+            stopping(conn, "drive_scans", id, gate)
+        },
         |_, _| Ok(()),
     )?;
     if listed.is_none() {
@@ -209,6 +218,7 @@ pub(super) fn scan_steps(
     let mut since = std::time::Instant::now();
     for (k, (fnum, rel, size)) in rows.iter().enumerate() {
         if since.elapsed() > Duration::from_millis(700) || k + 1 == rows.len() {
+            drive_kept.still_here()?;
             if stopping(conn, "drive_scans", id, gate)? {
                 return Ok(false);
             }
@@ -297,6 +307,13 @@ pub(super) fn scan_steps(
     }
     t.save(conn, id)?;
     watch.flush();
+    // Read to its end: is it still that drive, and could the kernel read all of it?
+    drive_kept.still_here()?;
+    let miss = super::ident::miss_at_end(config, key, kept.as_deref())?;
+    conn.execute(
+        "UPDATE drive_scans SET incomplete=?2 WHERE id=?1 AND coalesce(incomplete,'')=''",
+        params![id, miss],
+    )?;
     conn.execute(
         "UPDATE drive_scans SET state='done', step='', finished=?2, unread=unread+?3, proved=1, message='' WHERE id=?1",
         params![id, db::now(), t.unread],
@@ -311,21 +328,25 @@ pub(super) fn scan_steps(
     Ok(true)
 }
 
-/// Lists every file on a drive into drive_files under `scan`, folder by folder, as 'listed', or
-/// as 'reserved' when its path holds a name kept for TidyDrive (see `reserved`).
+/// Lists every file on a drive into drive_files under `rows` (the scan itself, or a list made
+/// beside it), the figures into `scan`, folder by folder, as 'listed', or as 'reserved' when its path holds a name kept for TidyDrive (see `reserved`).
 /// `stop` is asked before each folder; `saved` is told the files and bytes so far after each
 /// batch. Returns the files, bytes and unreadable entries, or None when asked to stop.
 pub(crate) fn list_into(
     conn: &Connection,
     drive: &Folder,
     scan: i64,
+    rows: i64,
     mut stop: impl FnMut() -> Result<bool>,
     mut saved: impl FnMut(i64, i64) -> Result<()>,
 ) -> Result<Option<(i64, i64, i64)>> {
-    conn.execute("DELETE FROM drive_files WHERE scan=?1", [scan])?;
+    conn.execute("DELETE FROM drive_files WHERE scan=?1", [rows])?;
     let mut todo: Vec<Vec<u8>> = vec![Vec::new()];
     let (mut n, mut bytes, mut unread, mut online) = (0i64, 0i64, 0i64, 0i64);
     let mut batch: Vec<(Vec<u8>, disk::Stat, &str)> = Vec::new();
+    // Folders written down as not read by the look at their marks: one row each, not a second
+    // when they cannot be opened either.
+    let mut noted: std::collections::HashSet<Vec<u8>> = Default::default();
     // What is not listed is counted, and the first of it named: a drive with such a thing is
     // never said to be in the Archive whole (ruling CL 3).
     let (mut left_n, mut left): (i64, Vec<String>) = (0, Vec::new());
@@ -350,7 +371,9 @@ pub(crate) fn list_into(
         let (folder, mut names) = match read {
             Ok((folder, names)) => (Some(folder), names),
             Err(_) => {
-                unread_row(&mut batch, &rel, &mut unread);
+                if !noted.contains(&rel) {
+                    unread_row(&mut batch, &rel, &mut unread);
+                }
                 (None, Vec::new())
             }
         };
@@ -392,7 +415,12 @@ pub(crate) fn list_into(
                     };
                     batch.push((child.clone(), st, ONLINE));
                 }
-                Here::Unsure => unread_row(&mut batch, &child, &mut unread),
+                Here::Unsure | Here::Packed | Here::Fails(_) => {
+                    unread_row(&mut batch, &child, &mut unread);
+                    if st.kind == Kind::Folder {
+                        noted.insert(child.clone());
+                    }
+                }
             }
             match st.kind {
                 Kind::Folder => below.push(child),
@@ -412,7 +440,7 @@ pub(crate) fn list_into(
         below.reverse();
         todo.extend(below);
         if batch.len() >= 2000 || todo.is_empty() {
-            let tx = conn.unchecked_transaction()?;
+            let tx = db::begin_write(conn)?;
             {
                 let mut put = tx.prepare_cached(
                     "INSERT INTO drive_files(scan,n,rel,size,mtime_ns,ctime_ns,ino,state)
@@ -420,7 +448,7 @@ pub(crate) fn list_into(
                 )?;
                 for (rel, st, state) in batch.drain(..) {
                     put.execute(params![
-                        scan,
+                        rows,
                         n,
                         rel,
                         st.size,
@@ -508,7 +536,7 @@ pub(crate) fn list_share_into(
     // A failed read: the folder's own problem while the share's top answers (Ok), else the end.
     let failed = |e: ReadError| -> Result<()> { crate::shares::read_or_end(name, top, e) };
     let mut todo: Vec<(Vec<u8>, usize)> = vec![(Vec::new(), 0)];
-    let (mut n, mut bytes, mut unread) = (0i64, 0i64, 0i64);
+    let (mut n, mut bytes, mut unread, mut online) = (0i64, 0i64, 0i64, 0i64);
     let (mut folders, mut names_seen) = (0usize, 0usize);
     let mut cap = None;
     let mut left: Vec<(Vec<u8>, String)> = Vec::new();
@@ -566,7 +594,7 @@ pub(crate) fn list_share_into(
         // In name order, so of two same files the first by name is the one kept.
         names.sort();
         names.retain(|name| !super::share_passed_by(&rel, name));
-        let looked = match crate::shares::busy_retry(|| folder.stat_many(names.clone())) {
+        let looked = match crate::shares::busy_retry(|| folder.look_many(names.clone())) {
             Ok(l) => l,
             Err(e) => {
                 failed(e)?;
@@ -581,12 +609,25 @@ pub(crate) fn list_share_into(
             } else {
                 [rel.as_slice(), b"/", &name].concat()
             };
-            let Ok(st) = st else {
-                // A name that cannot be looked at (file or folder, not known): named too.
-                if chosen.is_none_or(|c| c.holds(&child) || c.may_hold_below(&child)) {
-                    record_unread(&mut left, &mut unread, child);
+            // Content that is not there is never taken for what a read of it gives; whether it
+            // is there must be known (`crate::online`). A folder is opened all the same, and says
+            // itself when it cannot be read.
+            let st = st.and_then(|(st, here)| match here {
+                Here::Unsure if st.kind == K::File => Err(ReadError::Denied),
+                Here::Fails(e) if st.kind == K::File => Err(e.into()),
+                here => Ok((st, here)),
+            });
+            let (st, here) = match st {
+                Ok(got) => got,
+                Err(e) => {
+                    // A name that cannot be looked at (file or folder, not known): named too,
+                    // while the share itself still answers.
+                    if chosen.is_none_or(|c| c.holds(&child) || c.may_hold_below(&child)) {
+                        failed(e)?;
+                        record_unread(&mut left, &mut unread, child);
+                    }
+                    continue;
                 }
-                continue;
             };
             match st.kind {
                 // Another disk mounted inside the share is never walked into (MUST i), and is
@@ -597,9 +638,20 @@ pub(crate) fn list_share_into(
                     }
                 }
                 K::Folder if chosen.is_none_or(|c| c.may_hold_below(&child)) => {
+                    // As on a drive: written down too, and what does show of it is looked at.
+                    // Not a folder on the way to what was ticked: that is not left out.
+                    if here == Here::No && chosen.is_none_or(|c| c.holds(&child)) {
+                        online += 1;
+                        let empty = crate::fsread::Facts { size: 0, ..st };
+                        batch.push((child.clone(), share_stat(&empty), ONLINE));
+                    }
                     below.push((child, depth + 1))
                 }
                 K::File if chosen.is_some_and(|c| !c.holds(&child)) => {}
+                K::File if here == Here::No => {
+                    online += 1;
+                    batch.push((child, share_stat(&st), ONLINE));
+                }
                 K::File => {
                     bytes += st.size;
                     let state = if reserved(&child) {
@@ -607,17 +659,7 @@ pub(crate) fn list_share_into(
                     } else {
                         "listed"
                     };
-                    let st = disk::Stat {
-                        kind: Kind::File,
-                        size: st.size,
-                        mtime_ns: st.mtime_ns,
-                        ctime_ns: st.ctime_ns,
-                        dev: st.dev,
-                        ino: st.ino,
-                        nlink: st.nlink,
-                        ..Default::default()
-                    };
-                    batch.push((child, st, state));
+                    batch.push((child, share_stat(&st), state));
                 }
                 _ => {}
             }
@@ -625,7 +667,7 @@ pub(crate) fn list_share_into(
         below.reverse();
         todo.extend(below);
         if batch.len() >= 2000 || todo.is_empty() {
-            put_batch(conn, scan, &mut n, &mut batch, bytes, unread)?;
+            put_batch(conn, scan, &mut n, &mut batch, [bytes, unread, online])?;
             saved(n, bytes)?;
         }
     }
@@ -635,7 +677,7 @@ pub(crate) fn list_share_into(
             left.push((folder_rel(rel), crate::shares::NOT_LOOKED_AT.into()));
         }
     }
-    put_batch(conn, scan, &mut n, &mut batch, bytes, unread)?;
+    put_batch(conn, scan, &mut n, &mut batch, [bytes, unread, online])?;
     saved(n, bytes)?;
     Ok(Some(ShareListed {
         files: n,
@@ -644,6 +686,20 @@ pub(crate) fn list_share_into(
         left,
         cap,
     }))
+}
+
+/// What a look at a file of a share found, as the list of a drive keeps it.
+fn share_stat(st: &crate::fsread::Facts) -> disk::Stat {
+    disk::Stat {
+        kind: Kind::File,
+        size: st.size,
+        mtime_ns: st.mtime_ns,
+        ctime_ns: st.ctime_ns,
+        dev: st.dev,
+        ino: st.ino,
+        nlink: st.nlink,
+        ..Default::default()
+    }
 }
 
 /// A folder of a walk as the list of files not copied names it: with a "/" at its end.
@@ -664,10 +720,9 @@ fn put_batch(
     scan: i64,
     n: &mut i64,
     batch: &mut Vec<(Vec<u8>, disk::Stat, &str)>,
-    bytes: i64,
-    unread: i64,
+    [bytes, unread, online]: [i64; 3],
 ) -> Result<()> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = db::begin_write(conn)?;
     {
         let mut put = tx.prepare_cached(
             "INSERT INTO drive_files(scan,n,rel,size,mtime_ns,ctime_ns,ino,state)
@@ -688,8 +743,8 @@ fn put_batch(
         }
     }
     tx.execute(
-        "UPDATE drive_scans SET files=?2, bytes=?3, unread=?4 WHERE id=?1",
-        params![scan, *n, bytes, unread],
+        "UPDATE drive_scans SET files=?2, bytes=?3, unread=?4, online=?5 WHERE id=?1",
+        params![scan, *n, bytes, unread, online],
     )?;
     tx.commit()?;
     Ok(())

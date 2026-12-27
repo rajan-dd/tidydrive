@@ -53,9 +53,14 @@ struct Paged {
     probably: String,
 }
 
-async fn folder(State(app): Shared, Path(dir): Path<i64>) -> Answer {
+async fn folder(
+    State(app): Shared,
+    Extension(access): Extension<Access>,
+    Path(dir): Path<i64>,
+) -> Answer {
     with_db(&app, move |conn, app| {
         view(conn, app)?
+            .for_reader(access)?
             .folder(dir)?
             .map(Json)
             .ok_or_else(no_folder)
@@ -63,9 +68,15 @@ async fn folder(State(app): Shared, Path(dir): Path<i64>) -> Answer {
     .await
 }
 
-async fn by_folder(State(app): Shared, Path(dir): Path<i64>, Query(q): Query<Paged>) -> Answer {
+async fn by_folder(
+    State(app): Shared,
+    Extension(access): Extension<Access>,
+    Path(dir): Path<i64>,
+    Query(q): Query<Paged>,
+) -> Answer {
     with_db(&app, move |conn, app| {
         view(conn, app)?
+            .for_reader(access)?
             .by_folder(dir, q.page)?
             .map(Json)
             .ok_or_else(no_folder)
@@ -75,9 +86,10 @@ async fn by_folder(State(app): Shared, Path(dir): Path<i64>, Query(q): Query<Pag
 
 // ---- Leave alone ----
 
-async fn left_alone(State(app): Shared) -> Answer {
-    with_db(&app, |conn, app| {
-        Ok(Json(leave::list(conn, &app.config, app.root_id)?))
+async fn left_alone(State(app): Shared, Extension(access): Extension<Access>) -> Answer {
+    with_db(&app, move |conn, app| {
+        let view = view(conn, app)?.for_reader(access)?;
+        Ok(Json(leave::list(&view, &app.config)?))
     })
     .await
 }
@@ -150,9 +162,9 @@ async fn stop_leaving(State(app): Shared, Path(id): Path<i64>, Json(s): Json<Sur
 
 // ---- Homes ----
 
-async fn homes_page(State(app): Shared) -> Answer {
-    with_db(&app, |conn, app| {
-        let view = view(conn, app)?;
+async fn homes_page(State(app): Shared, Extension(access): Extension<Access>) -> Answer {
+    with_db(&app, move |conn, app| {
+        let view = view(conn, app)?.for_reader(access)?;
         view.load_hidden()?;
         let hidden = |path: &[u8]| -> anyhow::Result<bool> {
             match db::dir_at(conn, app.root_id, path)? {
@@ -160,7 +172,7 @@ async fn homes_page(State(app): Shared) -> Answer {
                 None => Ok(false),
             }
         };
-        Ok(Json(homes::list(conn, app.root_id, hidden)?))
+        Ok(Json(homes::list(&view, hidden)?))
     })
     .await
 }
@@ -203,11 +215,25 @@ async fn set_label(
             },
         )?;
         match done.change {
-            Change::Preview { before, after, ready } => Ok(Json(json!({
-                "path": folder_word(&done.path), "before": before.json(), "after": after.json(), "ready": ready,
-                "twin": done.twin.map(|t| folder_word(&t)),
-            }))),
-            Change::Done { settled } => Ok(Json(json!({"ok": true, "settled": settled, "text": done.text}))),
+            Change::Preview {
+                before,
+                after,
+                ready,
+            } => {
+                let mut out = json!({
+                    "path": folder_word(&done.path), "ready": ready,
+                    "twin": done.twin.map(|t| folder_word(&t)),
+                });
+                // The figures are of the whole Archive: the owner's to know.
+                if access == Access::Owner {
+                    out["before"] = before.json();
+                    out["after"] = after.json();
+                }
+                Ok(Json(out))
+            }
+            Change::Done { settled } => Ok(Json(
+                json!({"ok": true, "settled": settled, "text": done.text}),
+            )),
             Change::Twin(_) | Change::Same => unreachable!("refused by label_folder"),
         }
     })
@@ -216,9 +242,13 @@ async fn set_label(
 
 // ---- The Plan ----
 
-async fn plan(State(app): Shared, Query(q): Query<Paged>) -> Answer {
+async fn plan(
+    State(app): Shared,
+    Extension(access): Extension<Access>,
+    Query(q): Query<Paged>,
+) -> Answer {
     with_db(&app, move |conn, app| {
-        Ok(Json(view(conn, app)?.plan(
+        Ok(Json(view(conn, app)?.for_reader(access)?.plan(
             &app.config.root,
             q.probably == "1",
             q.page,

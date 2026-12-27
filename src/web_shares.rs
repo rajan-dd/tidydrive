@@ -98,7 +98,7 @@ fn helper_away() -> Problem {
     )
 }
 
-/// Writes the History lines a share's own threads left (`shares::io::take_events`): a share that
+/// Writes the History lines a share's own threads left (`share_lines`): a share that
 /// stopped answering and was closed.
 pub fn write_events(conn: &rusqlite::Connection, app: &App) {
     // The count of stuck share reads, for doctor (file 12 P 3), when it changed.
@@ -112,18 +112,7 @@ pub fn write_events(conn: &rusqlite::Connection, app: &App) {
     {
         tracing::warn!("the count of stuck share reads was not written: {e}");
     }
-    for text in crate::shares::io::take_events() {
-        if let Err(e) = app.engine.log(
-            Some(conn),
-            &app.config.safety.owner_name,
-            "share",
-            "",
-            &text,
-            json!({}),
-        ) {
-            tracing::warn!("a share line of History was not written: {e}");
-        }
-    }
+    crate::share_lines::write(&app.engine, &app.config.safety.owner_name, || Ok(conn));
 }
 
 async fn add(

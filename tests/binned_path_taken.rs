@@ -249,3 +249,78 @@ fn a_binned_path_with_nothing_at_it_still_counts_as_binned() {
         .cloned();
     assert!(c.as_ref().is_none_or(|c| c["state"] == "binned"), "{rows}");
 }
+
+/// The same for a folder: one made again at the path of a binned folder is a new one at once, by
+/// every mark, also while the index still has the rows of the binned one (the step that takes
+/// them out fails here, as after a very big delete), and after a small check, with no whole scan.
+#[test]
+fn a_folder_made_again_at_a_binned_path_is_not_binned() {
+    for normal in [true, false] {
+        let place = Place::new();
+        place.put("Photos/p.jpg", &noise(2, 3000));
+        place.put("Old/a.jpg", &noise(1, 3000));
+        place.put("Old/Sub/b.jpg", &noise(4, 3000));
+        let (server, _config) = serve_env(
+            &place,
+            "data",
+            "",
+            &safety_extra(""),
+            &[(
+                "TIDYDRIVE_FAILSTEP",
+                if normal { "none:1" } else { "bin_rows:1+" }.into(),
+            )],
+        );
+        let owner = server.login();
+        server.scan(&owner);
+        let old = |r: Value| -> Option<Value> {
+            r["children"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["name"] == "Old")
+                .cloned()
+        };
+        let mark = |r: Value| old(r).map(|o| o["roll"]["mark"].as_str().unwrap().to_string());
+        let (code, plan) = bin_plan(&server, &owner, &["Old"]);
+        assert_eq!(code, 200, "{plan}");
+        run_bin(&server, &owner, &plan);
+        assert!(!place.root().join("Old").exists());
+        let tree = || server.get("/api/tree/0", &owner).json();
+        let before = mark(tree());
+        assert!(
+            before.is_none() || before.as_deref() == Some("binned"),
+            "normal {normal}: {before:?}"
+        );
+        // Made again, with a new file in it: looked at before anything lists it.
+        place.put("Old/new.jpg", &noise(9, 2500));
+        let now = mark(tree());
+        assert_ne!(now.as_deref(), Some("binned"), "normal {normal}, at once");
+        let panel = server.get("/api/panel/0?hideBin=1", &owner).json();
+        if now.is_some() {
+            assert!(
+                panel["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["name"] == "Old"),
+                "{panel}"
+            );
+        }
+        // "Check this folder", on the one above while the index has no row of it: no whole scan.
+        let id = old(tree()).map_or(json!(0), |o| o["id"].clone());
+        let asked = server.post(&format!("/api/tree/{id}/check"), &owner, "{}");
+        assert_eq!(asked.code, 200, "{}", String::from_utf8_lossy(&asked.body));
+        let seen = server.wait_for(&owner, "/api/tree/0", |r| {
+            old(r.clone())
+                .is_some_and(|o| o["roll"]["bytes"] == 2500 && o["roll"]["mark"] != "unchecked")
+        });
+        let row = old(seen).unwrap();
+        assert_eq!(row["roll"]["mark"], "only", "normal {normal}: {row}");
+        assert_eq!(row["roll"]["binned"], 0, "{row}");
+        let rows = server
+            .get(&format!("/api/tree/{}/rows", row["id"]), &owner)
+            .json();
+        assert_eq!(rows["rows"].as_array().unwrap().len(), 1, "{rows}");
+        assert_eq!(rows["rows"][0]["state"], "only", "{rows}");
+    }
+}

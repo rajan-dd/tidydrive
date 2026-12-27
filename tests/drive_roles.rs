@@ -298,6 +298,9 @@ fn every_drive_job_route_by_role() {
     let all = b.server.person(&b.owner, "Tara", "viewer", &[]);
     let some = b.server.person(&b.owner, "Neha", "viewer", &["Photos"]);
     let others = [(1, &family), (2, &all), (3, &some)];
+    // To family (role 1) another person's Plan or job is one that is not there (T10); a viewer
+    // is refused before that.
+    let missing = |role: i32, code: u16| if role == 1 { code } else { 403 };
 
     // A drive delete Plan (a planned file_jobs row "drive-<id>"), pressed by each role.
     let plan = b.delete_plan(&b.owner, vec![on_drive("Cam/b.jpg")]).json();
@@ -309,7 +312,16 @@ fn every_drive_job_route_by_role() {
     let press = json!({"plan": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string();
     for (i, who) in others {
         let r = b.server.post("/api/cleanup/run", who, &press);
-        assert_eq!(r.code, 403, "cleanup/run as role {i}: {}", text(&r));
+        assert_eq!(
+            r.code,
+            missing(i, 409),
+            "cleanup/run as role {i}: {}",
+            text(&r)
+        );
+        // One that is not there, in the same words.
+        let none = json!({"plan": "drive-999999", "confirm": "", "typed": ""}).to_string();
+        let none = b.server.post("/api/cleanup/run", who, &none);
+        assert_eq!((none.code, text(&none)), (r.code, text(&r)), "role {i}");
         assert_eq!(b.row_state(id), "planned", "role {i}");
     }
     assert!(b.drive.join("Cam/b.jpg").exists());
@@ -328,7 +340,12 @@ fn every_drive_job_route_by_role() {
     let run = json!({"id": copy["id"], "confirm": copy["button"]}).to_string();
     for (i, who) in others {
         let r = b.server.post("/api/files/run", who, &run);
-        assert_eq!(r.code, 403, "files/run as role {i}: {}", text(&r));
+        assert_eq!(
+            r.code,
+            missing(i, 409),
+            "files/run as role {i}: {}",
+            text(&r)
+        );
     }
     // An upload Plan to the drive: made by the owner only; its file sent by another is refused.
     let up = json!({"action": "upload", "to": on_drive("Cam"),
@@ -347,7 +364,8 @@ fn every_drive_job_route_by_role() {
     assert_eq!(r.code, 200, "{}", text(&r));
     let job = p["id"].as_i64().unwrap();
     for (i, who) in others {
-        assert_eq!(b.upload_as(who, job, b"uuuu"), 403, "upload as role {i}");
+        let code = b.upload_as(who, job, b"uuuu");
+        assert_eq!(code, missing(i, 404), "upload as role {i}");
     }
     assert!(!b.drive.join("Cam/u.jpg").exists());
     assert_eq!(b.upload_as(&b.owner, job, b"uuuu"), 200);
@@ -363,7 +381,12 @@ fn every_drive_job_route_by_role() {
     let undo = json!({"seq": line["seq"]}).to_string();
     for (i, who) in others {
         let r = b.server.post("/api/files/undo", who, &undo);
-        assert_eq!(r.code, 403, "files/undo as role {i}: {}", text(&r));
+        assert_eq!(
+            r.code,
+            missing(i, 409),
+            "files/undo as role {i}: {}",
+            text(&r)
+        );
     }
     assert!(b.drive.join("Cam/u.jpg").exists());
 
@@ -396,7 +419,12 @@ fn every_drive_job_route_by_role() {
     let stop = json!({"id": away}).to_string();
     for (i, who) in [(1, &family), (2, &all), (3, &some)] {
         let r = b.server.post("/api/files/jobs/stop", who, &stop);
-        assert_eq!(r.code, 403, "jobs/stop as role {i}: {}", text(&r));
+        assert_eq!(
+            r.code,
+            missing(i, 409),
+            "jobs/stop as role {i}: {}",
+            text(&r)
+        );
         assert_eq!(b.row_state(away), "planned", "role {i}");
     }
     let disk = json!({"disk": "usb-Test_Model_TESTSERIAL01", "anyway": true}).to_string();

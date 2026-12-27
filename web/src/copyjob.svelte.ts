@@ -1,7 +1,7 @@
 /** A copy or a merge that is going on: the dialog shows it, and so does the status line of the
  *  page after the dialog is closed. One job at a time goes, as the server allows; the others
  *  wait their turn in the queue, which is followed here too. */
-import { get, send, type CopyJob } from "./api";
+import { get, notThere, send, type CopyJob } from "./api";
 import { count } from "./words";
 import { renameStep } from "./copywords";
 
@@ -9,7 +9,38 @@ export const copying = $state<{ job: CopyJob | null; line: CopyJob[] }>({ job: n
 
 let timer: ReturnType<typeof setTimeout> | null = null;
 let following = 0;
-const ends: ((job: CopyJob) => void)[] = [];
+/** Who waits for the end of which job. */
+const ends = new Map<number, ((job: CopyJob) => void)[]>();
+const waiting = new Set<number>();
+
+function tell(job: CopyJob): void {
+  const list = ends.get(job.id) ?? [];
+  ends.delete(job.id);
+  for (const f of list) f(job);
+}
+
+/** A job someone waits for, no longer the one shown, is still looked at until it is over. */
+async function awaitEnd(id: number): Promise<void> {
+  if (waiting.has(id)) return;
+  waiting.add(id);
+  while (ends.has(id) && following !== id) {
+    try {
+      const j = await get<CopyJob>(`/api/copy/jobs/${id}`, true);
+      if (ended(j)) {
+        window.dispatchEvent(new CustomEvent("td:changed"));
+        tell(j);
+        break;
+      }
+    } catch (e) {
+      if (notThere(e)) {
+        ends.delete(id);
+        break;
+      }
+    }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  waiting.delete(id);
+}
 
 export function ended(job: CopyJob): boolean {
   return job.state === "done" || job.state === "failed" || job.state === "skipped" || job.state === "stopped";
@@ -31,11 +62,27 @@ export async function stopWaiting(id: number): Promise<string> {
   return r.text;
 }
 
+/** A merge of a set says which set, and where in it (`jobs` of the server). */
+export type SetJob = CopyJob & { inSet?: { id: number; nth: number; of: number } };
+
+/** The bar's line while a set of merges goes on. */
+export function setBarWords(job: SetJob): string {
+  const s = job.inSet!;
+  return `Merging folders into ${job.newName ?? job.targetName} · merge ${s.nth} of ${s.of}`;
+}
+
+/** "Stop the rest" of a set: every merge of it that still waits leaves the queue. */
+export async function stopRest(set: number): Promise<string> {
+  return stopWaiting(set);
+}
+
 /** Follows job `id` once a second until it ends; `then` hears the end once. */
 export function follow(id: number, then?: (job: CopyJob) => void): void {
-  if (then) ends.push(then);
+  if (then) ends.set(id, [...(ends.get(id) ?? []), then]);
   if (following === id && timer) return;
+  const left = following;
   following = id;
+  if (left !== id && ends.has(left)) void awaitEnd(left);
   if (timer) clearTimeout(timer);
   const look = async () => {
     timer = null;
@@ -46,7 +93,7 @@ export function follow(id: number, then?: (job: CopyJob) => void): void {
       await lookAtLine();
       if (ended(j)) {
         window.dispatchEvent(new CustomEvent("td:changed"));
-        for (const f of ends.splice(0)) f(j);
+        tell(j);
         // The next in the queue, if any, is followed from here on.
         setTimeout(() => {
           if (following === id) void pickUp();

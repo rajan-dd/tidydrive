@@ -1,6 +1,8 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { allOfBatch, binHolds, notDrawn, type BackAsk, type DeleteItem } from "../binshown";
   import { putBackItems } from "../safebin";
+  import { dayEnd, findDate } from "../safebinjump";
   import { ARCHIVE_BIN_EMPTY, bigEmpty, binActs, lockedLine } from "../drivewire";
   import { said as pathWords } from "../delete";
   import { get, problemText, send, type DriveBinSection, type Me, type PutBackOutcome, type SafeBinPage, type SafeItem, type SafetyLine } from "../api";
@@ -70,6 +72,37 @@
     return out;
   });
 
+  // Jump by date (item 24): find the page, then bring that clean-up into view.
+  let jumpDay = $state("");
+  let seeking = $state(false);
+  let seek = $state<{ page: number; at: number | null } | null>(null);
+  let list = $state<HTMLElement>();
+
+  async function jump(e: SubmitEvent) {
+    e.preventDefault();
+    const end = dayEnd(jumpDay);
+    if (end === null || !data) return;
+    seeking = true;
+    said = "";
+    try {
+      const to = await findDate((p) => get<SafeBinPage>(`/api/safebin?page=${p}`), end, data.total, data.perPage);
+      if (to.at === null) said = "Nothing is that old. These are the oldest.";
+      seek = to;
+      page = to.page;
+    } catch (err) {
+      said = problemText(err);
+    }
+    seeking = false;
+  }
+
+  $effect(() => {
+    if (!seek || data?.page !== seek.page) return;
+    const { at } = seek;
+    seek = null;
+    const b = at === null ? batches.at(-1) : batches.find((x) => x.created === at);
+    if (b) void tick().then(() => list?.querySelector(`[data-batch="${CSS.escape(b.id)}"]`)?.scrollIntoView({ block: "start" }));
+  });
+
   async function putBack(ask: BackAsk) {
     said = "";
     said = await putBackItems([ask]);
@@ -102,6 +135,7 @@
 <p class="lead">
   What was cleaned up waits here, on the same disk, and can be put back. Nothing goes for good before its date, and only
   after its kept copy is read again.
+  {#if data?.drives?.length}What was cleaned up on a drive waits on that drive until you delete it; a drive has no restore points.{/if}
 </p>
 {#if problem}<Notice text={problem} again={() => (tries += 1)} />{/if}
 {#each data?.waits ?? [] as w (w)}<p class="held"><Icon name="warn" />{w}</p>{/each}
@@ -128,8 +162,20 @@
   {:else if data.items.length === 0}
     {#if !line}<p class="muted">{ARCHIVE_BIN_EMPTY}</p>{/if}
   {:else}
+    {#if data.total > data.perPage}
+      <form class="jump" onsubmit={jump} aria-label="Pages of the Safe Bin">
+        {#if page > 0}<button type="button" class="quiet small" onclick={() => (page -= 1)}><Icon name="back" />Back</button>{/if}
+        <span class="muted fine">Page {page + 1} of {Math.ceil(data.total / data.perPage)}</span>
+        {#if (page + 1) * data.perPage < data.total}<button type="button" class="quiet small" onclick={() => (page += 1)}>Next<Icon name="next" /></button>{/if}
+        <label for="bin-jump">Go to date</label>
+        <input type="date" id="bin-jump" bind:value={jumpDay} title="Shows what was cleaned up on this day or before it" />
+        <button class="quiet small" disabled={!jumpDay || seeking}>{seeking ? "Looking…" : "Go"}</button>
+        {#if page > 0}<button type="button" class="quiet small" onclick={() => (page = 0)}>Newest</button>{/if}
+      </form>
+    {/if}
+    <div bind:this={list}>
     {#each batches as b (b.id)}
-      <section class="card batch">
+      <section class="card batch" data-batch={b.id}>
         <header>
           <h2>{when(b.created)}</h2>
           {#if b.items.some((i) => i.state === "in_bin" && i.canAct)}
@@ -162,13 +208,7 @@
         </ul>
       </section>
     {/each}
-    {#if data.total > data.perPage}
-      <nav class="pager" aria-label="Pages of the Safe Bin">
-        {#if page > 0}<button class="quiet small" onclick={() => (page -= 1)}><Icon name="back" />Back</button>{/if}
-        <span>Page {page + 1} of {Math.ceil(data.total / data.perPage)}</span>
-        {#if (page + 1) * data.perPage < data.total}<button class="quiet small" onclick={() => (page += 1)}>Next<Icon name="next" /></button>{/if}
-      </nav>
-    {/if}
+    </div>
   {/if}
   {#each data.drives ?? [] as d (d.place)}
     {@const sec = binActs(me, d)}
@@ -192,7 +232,7 @@
             </div>
             <div class="buttons">
               {#if acts.put}<button class="quiet small" disabled={!!acts.why} title={acts.why || "Put back where it was, on the drive"} onclick={() => putBackOnDrive(d, it.batch, it.n)}><Icon name="undo" /><span class="word">Put back</span></button>{/if}
-              {#if acts.del}<button class="quiet small danger apart" disabled={!!acts.why} title={acts.why || "Delete now, for good. It asks you to type a confirmation."} onclick={() => (deleting = { batch: it.batch, n: it.n, path: it.path, place: d.place, mark: d.mark })}><Icon name="bin" /><span class="word">Delete now</span></button>{/if}
+              {#if acts.del}<button class="quiet small danger apart" disabled={!!acts.why} title={acts.why || "Delete now, for good. It asks you to type a confirmation."} onclick={() => (deleting = { batch: it.batch, n: it.n, path: it.path, held: it.heldMark, place: d.place, mark: d.mark })}><Icon name="bin" /><span class="word">Delete now</span></button>{/if}
             </div>
           </li>
         {/each}
@@ -243,6 +283,11 @@
   .item .what p { margin: 0; overflow-wrap: anywhere; }
   .item.put_back, .item.purged { opacity: 0.7; }
   .drive h2 { display: flex; align-items: center; gap: 0.4rem; }
+  .jump { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin: 0 0 0.5rem; }
+  .jump input { width: auto; min-width: 0; }
+  @media (max-width: 760px) {
+    .jump button { min-height: 2.75rem; }
+  }
   .place-head { display: flex; align-items: center; gap: 0.4rem; font-size: 1rem; margin: 0.25rem 0; }
   .held { display: flex; gap: 0.35rem; align-items: center; color: var(--danger); }
 </style>

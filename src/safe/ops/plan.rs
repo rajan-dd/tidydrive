@@ -2,9 +2,9 @@
 //! asks, kept as a `planned` row, and the run of that Plan, which checks everything again. The
 //! page never decides whether an action is instant or a job, nor what its button says.
 
-use super::refs::{CHANGED, Found, resolve_for};
+use super::refs::{CHANGED, Found, resolve_back};
 use super::{Action, NewJob, State, load};
-use crate::places::{self, Ctx, FsKind, Place, Ref, names_from_hex};
+use crate::places::{self, Ctx, FsKind, Open, Place, Ref, names_from_hex};
 use crate::safe::{Engine, Refusal, count, size_words};
 use crate::shield::parent;
 use anyhow::Result;
@@ -21,6 +21,7 @@ pub const INSTANT_MOST: usize = 200;
 /// A delete of at most this many files and bytes runs in the request (03 section 6).
 pub const INSTANT_FILES: i64 = 200;
 pub const INSTANT_BYTES: i64 = 1 << 30;
+const NO_PLAN: &str = "That is not a Plan TidyDrive made. Make a Plan first.";
 /// The word a person types when a Plan asks for it.
 pub const TYPED: &str = "MOVE";
 
@@ -30,7 +31,9 @@ pub use super::plan_wire::*;
 /// folder holds it already in any capitals), with a line for each numbered one (UI review 3a
 /// U3: the real name, not a pattern). None when the folder cannot be read.
 fn arrival_names(
+    cx: &Ctx,
     dir: &crate::fsread::Folder,
+    to: &[u8],
     things: &[Thing],
     leave: bool,
 ) -> Option<(Vec<Vec<u8>>, Vec<String>)> {
@@ -45,7 +48,8 @@ fn arrival_names(
     for t in things {
         let path = t.path_bytes();
         let name = path.rsplit(|b| *b == b'/').next().unwrap_or(&[]).to_vec();
-        let free = super::instant::first_free_in(&keys, &name, t.folder).ok()?;
+        let may = |n: &[u8]| super::guard::may_land(cx, &path, &crate::paths::join(to, n)).is_ok();
+        let free = super::guard::free_name(&keys, &name, t.folder, may).ok()?;
         // A file whose name is taken stays where it is, when the person chose so.
         if free != name && leave && !t.folder {
             lines.push(format!(
@@ -73,6 +77,29 @@ pub fn enough(free: i64, bytes: i64) -> bool {
     free >= bytes.saturating_add(crate::drives::KEEP_FREE)
 }
 
+/// The formats on which the kernel refuses a rename that changes only the capitals of a name
+/// (OPS2-6): it finds the old name at the new one, and TidyDrive never replaces. EMPTY until the
+/// test guest has shown it; then put here
+/// what it says: `&[places::WinFs::Vfat, places::WinFs::Exfat]`. Until then the run answers "that
+/// name is taken", with nothing changed.
+const ONE_NAME: &[places::WinFs] = &[];
+
+/// Why `old` cannot become `new` on a drive of kind `fs` when one of the formats `one` keeps both
+/// as one name; None when it can. No name for a while in between (as in Rename many).
+fn capitals_only(one: &[places::WinFs], fs: FsKind, old: &[u8], new: &[u8]) -> Option<String> {
+    let FsKind::Windows(win) = fs else {
+        return None;
+    };
+    (one.contains(&win) && old != new && crate::db::name_key(old) == crate::db::name_key(new))
+        .then(|| {
+            format!(
+                "This drive's format keeps {} and {} as one name, so TidyDrive cannot change only the capitals. Give it another name first, then the one you want. Nothing was changed.",
+                super::instant::quoted(old),
+                super::instant::quoted(new)
+            )
+        })
+}
+
 /// What a run did: an instant action done in the request, or a job now waiting for the worker
 /// (the caller hands `Job::Files(id)` to it).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +111,10 @@ pub enum Ran {
 pub(super) fn changed() -> anyhow::Error {
     Refusal::new(CHANGED).into()
 }
+
+/// Things of the Archive and of a drive, or of two drives, in one Copy or Move.
+const ONE_PLACE: &str =
+    "Choose things of the Archive or of one drive, not both. Nothing was changed.";
 
 fn refused(text: &str) -> anyhow::Error {
     Refusal::new(text).into()
@@ -117,6 +148,21 @@ fn things_words(things: &[Thing]) -> String {
     }
 }
 
+/// Whether a FAT32 drive's size limit, and a Windows drive's name rules, can touch what is
+/// chosen (T8 17). A folder's insides are not looked through here, so with one both can.
+fn limits_touched(plan: &Plan, fs: FsKind) -> (bool, bool) {
+    if plan.things.iter().any(|t| t.folder) {
+        return (true, true);
+    }
+    let size = plan.bytes >= 4 << 30;
+    let name = plan.things.iter().any(|t| {
+        let path = t.path_bytes();
+        let last = path.rsplit(|b| *b == b'/').next().unwrap_or_default();
+        places::check_name(last, fs).is_err()
+    });
+    (size, name)
+}
+
 /// The one new name of a rename, new folder or new file, checked for the place it goes to.
 fn new_name(req: &Request, fs: FsKind) -> Result<Option<String>> {
     // An Undo gives a thing back the name it had: that name was its own, not one typed.
@@ -142,6 +188,51 @@ fn new_name(req: &Request, fs: FsKind) -> Result<Option<String>> {
             Ok(Some(hex::encode(name)))
         }
     }
+}
+
+/// S addition 1 for every name this would put into the Archive, asked before any word about names
+/// that are taken there: those words tell of what is there.
+fn names_allowed(
+    seen: &crate::access::Seen,
+    req: &Request,
+    found: &super::refs::Found,
+    name: Option<&str>,
+    layout: &[Vec<u8>],
+) -> Result<()> {
+    if seen.is_owner() {
+        return Ok(());
+    }
+    let archive = |o: &&Open| o.place == Place::Archive;
+    let allowed = |folder: &[u8], name: &[u8]| {
+        super::guard::name_allowed(seen, &crate::paths::join(folder, name))
+    };
+    let typed = name.and_then(|h| hex::decode(h).ok());
+    match req.action {
+        Action::Rename | Action::RenameMany => {
+            let names = typed.iter().chain(&req.names);
+            for (o, n) in found.things.iter().filter(archive).zip(names) {
+                allowed(parent(&o.path), n)?;
+            }
+        }
+        Action::NewFolder | Action::NewFile => {
+            if let (Some(to), Some(n)) = (found.to.as_ref().filter(archive), &typed) {
+                allowed(&to.path, n)?;
+            }
+        }
+        Action::Move | Action::Copy => {
+            let Some(to) = found.to.as_ref().filter(archive) else {
+                return Ok(());
+            };
+            for (i, o) in found.things.iter().enumerate() {
+                let below = layout.get(i).map(Vec::as_slice).unwrap_or_default();
+                let own = req.names.get(i).map(Vec::as_slice);
+                let own = own.unwrap_or_else(|| crate::paths::last_name(&o.path));
+                allowed(&crate::paths::join(&to.path, below), own)?;
+            }
+        }
+        Action::Upload | Action::Delete => {}
+    }
+    Ok(())
 }
 
 impl Engine {
@@ -241,7 +332,17 @@ impl Engine {
                 },
             ));
         }
-        let found = resolve_for(cx, req.action, &wires, to_ref.as_ref())?;
+        let below: Vec<Vec<u8>> = (layout.iter())
+            .map(|h: &String| hex::decode(h).unwrap_or_default())
+            .collect();
+        let found = resolve_back(
+            cx,
+            req.action,
+            &wires,
+            to_ref.as_ref(),
+            req.undo_of.is_some(),
+            &below,
+        )?;
         if req.taken.is_some() && !matches!(req.action, Action::Copy | Action::Move) {
             return Err(refused(
                 "Only a copy or a move takes an answer for names that are taken.",
@@ -296,6 +397,13 @@ impl Engine {
                 return Err(refused(COPY_INTO_ITSELF));
             }
         }
+        // The job reads all its things from one place: one of another would be looked for there.
+        if matches!(req.action, Action::Copy | Action::Move)
+            && let Some(first) = found.things.first()
+            && found.things.iter().any(|t| t.place != first.place)
+        {
+            return Err(refused(ONE_PLACE));
+        }
         // A move takes the things of one folder (the page's ticks are of one folder; an Undo
         // puts things back into one folder).
         if req.action == Action::Move
@@ -321,6 +429,19 @@ impl Engine {
                 _ => o.fs_kind,
             });
         let name = new_name(req, fs)?;
+        if let Some(first) = found.things.first() {
+            let news: Vec<Vec<u8>> = match req.action {
+                Action::Rename => name.iter().filter_map(|h| hex::decode(h).ok()).collect(),
+                Action::RenameMany => req.names.clone(),
+                _ => Vec::new(),
+            };
+            for (thing, new) in found.things.iter().zip(&news) {
+                let old = crate::paths::last_name(&thing.path);
+                if let Some(why) = capitals_only(ONE_NAME, first.fs_kind, old, new) {
+                    return Err(refused(&why));
+                }
+            }
+        }
         // Rename many: things of one folder, each with a new name it may have (file 17 s. 7).
         if req.action == Action::RenameMany {
             if req.names.is_empty() {
@@ -345,6 +466,7 @@ impl Engine {
                 }
             }
         }
+        names_allowed(cx.seen, req, &found, name.as_deref(), &below)?;
         let days = match (req.action, req.days) {
             (_, None) => None,
             (Action::Delete, Some(d)) if (1..=3650).contains(&d) => Some(d),
@@ -370,8 +492,18 @@ impl Engine {
         if req.action == Action::Move
             && let Some(to) = &to
         {
-            for t in things.iter().filter(|t| t.place == to.place) {
-                super::instant::same_place_move_allowed(&t.path_bytes(), &to.path_bytes())?;
+            for (i, t) in things.iter().enumerate() {
+                if t.place == to.place {
+                    let to = to.path_bytes();
+                    super::instant::same_place_move_allowed(&t.path_bytes(), &to)?;
+                    // With a layout, not into the folder below the target it is in already.
+                    if let Some(rel) = layout.get(i).and_then(|h| hex::decode(h).ok())
+                        && !rel.is_empty()
+                    {
+                        let into = crate::paths::join(&to, &rel);
+                        super::instant::same_place_move_allowed(&t.path_bytes(), &into)?;
+                    }
+                }
             }
         }
         let instant = match req.action {
@@ -427,6 +559,7 @@ impl Engine {
             problem: String::new(),
             left_out: Vec::new(),
             undo_of: req.undo_of,
+            undo_part: false,
             names: req.names.iter().map(hex::encode).collect(),
             leaves_hidden: false,
             enters_hidden: false,
@@ -451,9 +584,15 @@ impl Engine {
         if plan.action == Action::Move
             && plan.names.is_empty()
             && plan.layout.is_empty()
-            && let Some(places::Thing::Folder(dir)) = found.to.as_ref().map(|o| &o.thing)
-            && let Some((arrive, lines)) =
-                arrival_names(dir, &plan.things, plan.taken.file == FileTaken::Leave)
+            && let Some(to) = found.to.as_ref()
+            && let places::Thing::Folder(dir) = &to.thing
+            && let Some((arrive, lines)) = arrival_names(
+                cx,
+                dir,
+                &to.path,
+                &plan.things,
+                plan.taken.file == FileTaken::Leave,
+            )
         {
             plan.arrive_as = arrive.iter().map(hex::encode).collect();
             numbered = Some(lines);
@@ -461,7 +600,8 @@ impl Engine {
         if plan.action == Action::Copy {
             if plan.layout.is_empty()
                 && let Some(places::Thing::Folder(dir)) = found.to.as_ref().map(|o| &o.thing)
-                && let Some((arrive, clashes, lines)) = super::copy_plan::copy_arrivals(dir, &plan)
+                && let Some((arrive, clashes, lines)) =
+                    super::copy_plan::copy_arrivals(cx, dir, &plan)
             {
                 plan.arrive_as = arrive.iter().map(hex::encode).collect();
                 plan.clashes = clashes;
@@ -477,10 +617,11 @@ impl Engine {
             if let Some(to) = found.to.as_ref()
                 && to.place != Place::Archive
             {
-                if to.fs_kind == FsKind::Windows(places::WinFs::Vfat) {
+                let (size, name) = limits_touched(&plan, to.fs_kind);
+                if size && to.fs_kind == FsKind::Windows(places::WinFs::Vfat) {
                     plan.lines.push(super::copy_sides::FAT_LINE.into());
                 }
-                if to.fs_kind.windows() {
+                if name && to.fs_kind.windows() {
                     plan.lines.push(
                         "A name this drive's format cannot hold is left out and listed.".into(),
                     );
@@ -528,10 +669,11 @@ impl Engine {
                 &drive,
             ));
             if to.place != Place::Archive {
-                if to.fs_kind == FsKind::Windows(places::WinFs::Vfat) {
+                let (size, name) = limits_touched(&plan, to.fs_kind);
+                if size && to.fs_kind == FsKind::Windows(places::WinFs::Vfat) {
                     plan.lines.push(super::copy_sides::FAT_LINE.into());
                 }
-                if to.fs_kind.windows() {
+                if name && to.fs_kind.windows() {
                     plan.lines.push(
                         "A name this drive's format cannot hold is left out and listed, and its original stays.".into(),
                     );
@@ -556,7 +698,7 @@ impl Engine {
                     "Files are uploaded into a folder of the Archive or of a drive. Nothing was changed.",
                 ));
             }
-            self.upload_plan(&mut plan, &req.files, found.to.as_ref(), fs)?;
+            self.upload_plan(cx, &mut plan, &req.files, found.to.as_ref(), fs)?;
         } else if !req.files.is_empty() {
             return Err(refused("Only an upload takes files from the browser."));
         }
@@ -878,13 +1020,12 @@ impl Engine {
         typed: Option<&str>,
     ) -> Result<Ran> {
         let Some(job) = load(conn, id)? else {
-            return Err(refused(
-                "That is not a Plan TidyDrive made. Make a Plan first.",
-            ));
+            return Err(refused(NO_PLAN));
         };
         let plan: Plan = serde_json::from_value(job.body.clone())?;
+        // Another person's Plan answers as a missing one (T10).
         if plan.by != cx.seen.who.key() || job.who.key != plan.by {
-            return Err(Refusal::not_allowed("That Plan was made by someone else.").into());
+            return Err(refused(NO_PLAN));
         }
         if job.state != State::Planned {
             return Err(refused("That Plan was used already. Make a new one."));
@@ -924,7 +1065,10 @@ impl Engine {
             }
             // Never waiting behind a long Safe Bin run (design review of the handover #15).
             let Some(_lock) = self.try_lock()? else {
-                return Err(refused(&self.busy_words()));
+                return Err(refused(&super::overlap::hold_words(
+                    &cx.seen.who,
+                    self.busy_words(),
+                )));
             };
             // Then each drive's own lock, and its top checked again: the same drive, on the
             // device of the Plan, on a mount whose write probe passed (brief 18 a, b, g).
@@ -952,7 +1096,9 @@ impl Engine {
             let out = self
                 .checked_again(conn, cx, id, &plan)
                 .and_then(|()| self.run_instant(conn, cx, id, &plan, found));
-            if let Err(e) = &out {
+            if let Err(e) = &out
+                && !self.ends_waiting().contains(&id)
+            {
                 // Nothing was done (what was done is ended by `run_instant` itself).
                 let words = match e.downcast_ref::<Refusal>() {
                     Some(r) => r.text.clone(),
@@ -1009,7 +1155,11 @@ impl Engine {
             .map(|t| t.r.parse())
             .collect::<Result<_, _>>()?;
         let to = plan.to.as_ref().map(|t| t.r.parse()).transpose()?;
-        let found = resolve_for(cx, plan.action, &things, to.as_ref())?;
+        let layout: Vec<Vec<u8>> = (plan.layout.iter())
+            .map(|h| hex::decode(h).unwrap_or_default())
+            .collect();
+        let back = plan.undo_of.is_some();
+        let found = resolve_back(cx, plan.action, &things, to.as_ref(), back, &layout)?;
         for (was, open) in plan.things.iter().zip(&found.things) {
             if !was.same_as(&Thing::of(&was.r, open)?) {
                 return Err(refused(
@@ -1039,4 +1189,26 @@ pub(super) fn plan_drives(plan: &Plan) -> Vec<(String, i64)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::places::WinFs;
+
+    #[test]
+    fn capitals_only_is_refused_where_the_format_keeps_one_name() {
+        let both = [WinFs::Vfat, WinFs::Exfat];
+        let ask = |fs: &str, old: &str, new: &str| {
+            capitals_only(&both, FsKind::of_fstype(fs), old.as_bytes(), new.as_bytes())
+        };
+        for fs in ["vfat", "exfat"] {
+            let why = ask(fs, "a.JPG", "a.jpg").expect("one name there");
+            assert!(why.contains("'a.JPG' and 'a.jpg' as one name"), "{why}");
+            assert!(ask(fs, "a.JPG", "b.jpg").is_none());
+        }
+        assert!(ask("ntfs", "a.JPG", "a.jpg").is_none());
+        assert!(ask("ext4", "a.JPG", "a.jpg").is_none());
+        assert!(capitals_only(&[], FsKind::of_fstype("vfat"), b"a.JPG", b"a.jpg").is_none());
+    }
 }

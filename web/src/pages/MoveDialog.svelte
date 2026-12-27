@@ -72,7 +72,9 @@
   <form onsubmit={move}>
     <h1 id="move-title"><Icon name="bin" />The Plan</h1>
     {#if outcome}
-      <p class="proof good"><Icon name="check" /><span>{outcome.text}</span></p>
+      {@const none = outcome.moved_items === 0}
+      {@const bad = none || !!outcome.stopped}
+      <p class={["proof", bad ? "bad" : "good"]}><Icon name={bad ? "warn" : "check"} /><span>{none ? "Nothing was moved. " : ""}{outcome.text}</span></p>
       {#if outcome.skipped.length}
         <details>
           <summary>{plural(outcome.skipped.length, "thing stayed", "things stayed")} where {outcome.skipped.length === 1 ? "it was" : "they were"}</summary>

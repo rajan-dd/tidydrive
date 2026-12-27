@@ -29,7 +29,7 @@ impl Why {
             Why::Outside => "This file is not in the Archive (Immich keeps it elsewhere).",
             Why::Leads => "This path leads outside the Archive.",
             Why::TooLong => "A name in this path is too long.",
-            Why::Ours => "That is TidyDrive's own and is not shown.",
+            Why::Ours => "That is TidyDrive's own; it is never offered for Delete.",
             Why::Top => "This is the top of the Archive.",
             // Planning ruling 1: refused for everyone, the owner too.
             Why::Hidden => {

@@ -7,7 +7,7 @@ use crate::paths::at_or_below;
 use crate::rollup::shared_folders;
 use crate::safe::size_words;
 use crate::web::{Answer, App, Problem, Shared, problem, with_db};
-use crate::web_safe::Caller;
+use crate::web_safe::{Access, Caller};
 use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
@@ -214,6 +214,9 @@ struct SaveForm {
     role: String,
     #[serde(default)]
     folders: Vec<String>,
+    /// A viewer with no folder of their own sees everything: only when it is said outright.
+    #[serde(default)]
+    everything: bool,
 }
 
 async fn save(
@@ -256,6 +259,12 @@ async fn save(
                 "A family member needs at least one folder of their own.",
             ));
         }
+        if role == Role::Viewer && folders.is_empty() && !form.everything {
+            return Err(problem(
+                StatusCode::BAD_REQUEST,
+                "Choose at least one folder for this viewer, or tick that they may see everything.",
+            ));
+        }
         let taken: Option<i64> = conn
             .query_row(
                 "SELECT id FROM people WHERE name=?1 COLLATE NOCASE",
@@ -271,6 +280,7 @@ async fn save(
         }
         let id = match form.id {
             Some(id) => {
+                crate::safe::history::named_now(conn, id, &name)?;
                 let n = conn.execute(
                     "UPDATE people SET name=?2, role=?3, folders=?4 WHERE id=?1",
                     params![
@@ -443,16 +453,25 @@ async fn tell(
     .await
 }
 
-async fn notes(State(app): Shared, Extension(caller): Extension<Caller>) -> Answer {
+async fn notes(
+    State(app): Shared,
+    Extension(caller): Extension<Caller>,
+    Extension(access): Extension<Access>,
+) -> Answer {
     with_db(&app, move |conn, app| {
+        // By what they may see now: their folders or the hidden ones can be others than when the
+        // note was written. A note about a place they do not see is not shown.
+        let seen = crate::access::seen(conn, caller, access)?;
         let rows: Vec<(i64, String, String, i64, i64)> = conn
             .prepare("SELECT id,path,other,files,bytes FROM people_notes WHERE person=?1 AND state='open' ORDER BY id")?
             .query_map([caller.0], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
             .collect::<Result<_, _>>()?;
         let owner = &app.config.safety.owner_name;
-        Ok(Json(json!(rows.into_iter().map(|(id, path, other, files, bytes)| json!({
-            "id": id, "path": path, "other": other, "files": files, "bytes": bytes,
-            "text": format!("{owner} noticed that {files} files in {path} ({}) are also in {other}. Only if you want: you can look at them.", size_words(bytes)),
+        let shown = rows.into_iter().filter(|r| seen.sees_binned(r.1.as_bytes()));
+        Ok(Json(json!(shown.map(|(id, path, other, files, bytes)| json!({
+            "id": id, "path": path, "other": seen.path_words(other.as_bytes()), "files": files, "bytes": bytes,
+            "text": format!("{owner} noticed that {files} files in {path} ({}) are also {}. Only if you want: you can look at them.", size_words(bytes),
+                if seen.sees_binned(other.as_bytes()) { format!("in {other}") } else { crate::access::OUTSIDE.to_string() }),
         })).collect::<Vec<_>>())))
     })
     .await

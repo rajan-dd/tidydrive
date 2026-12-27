@@ -9,6 +9,10 @@ for file in src/fsread.rs src/gate.rs src/keeper.rs src/findings.rs src/explore.
     echo "PROBLEM: $file has a call that could write"; bad=1
   fi
 done
+# online.rs reads marks and the mount table by path, and nothing else of a drive or share.
+if sed '/^mod tests/,$d' src/online.rs | grep -nE 'setxattr|removexattr|File::|OpenOptions|OFlags|pwrite|Command::new|unsafe|fs::(write|rename|remove|create|copy|set_|hard)'; then
+  echo "PROBLEM: src/online.rs has a call that could write"; bad=1
+fi
 # rename and remove in any other spelling, in the one module that touches the tree.
 if grep -v 'f.write_str\|write!(f' src/fsread.rs | grep -nE '\b(rename|remove|write|create|delete|truncate)[a-z_]*\('; then
   echo "PROBLEM: src/fsread.rs has a writing word"; bad=1

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { keyboard } from "../keys";
   import { match, pressName } from "../keytable";
   import { get, type Found } from "../api";
   import { place } from "../words";
@@ -21,6 +22,8 @@
   let words = $state("");
   let names = $state<Found[]>([]);
   let at = $state(0);
+  // A finger has no keys: they show only once a keyboard was used, as in the help.
+  const showKeys = !matchMedia("(hover: none) and (pointer: coarse)").matches || keyboard.seen;
 
   $effect(() => {
     dialog?.showModal();
@@ -76,7 +79,7 @@
   <ul id="palette-list" class="plain palette-list" role="listbox">
     {#each shown as c, n (c.name)}
       <li id={`pal-${n}`} role="option" aria-selected={at === n} class={[at === n && "on"]} onclick={() => run(n)} onkeydown={() => {}}>
-        <Icon name="next" /><span>{c.name}</span>{#if c.key}<kbd>{c.key}</kbd>{/if}
+        <Icon name="next" /><span>{c.name}</span>{#if c.key && showKeys}<kbd>{c.key}</kbd>{/if}
       </li>
     {/each}
     {#each names as f, n (f.kind + f.id)}
@@ -87,5 +90,5 @@
     {/each}
     {#if words.trim().length >= 2 && total === 0}<li class="muted">Nothing found.</li>{/if}
   </ul>
-  <p class="muted fine">Up and down choose, Enter runs, Esc closes.</p>
+  {#if showKeys}<p class="muted fine">Up and down choose, Enter runs, Esc closes.</p>{/if}
 </dialog>

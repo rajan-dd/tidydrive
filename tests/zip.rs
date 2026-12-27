@@ -929,7 +929,117 @@ fn a_zip_takes_a_stream_slot_and_eject_cuts_a_drive_zip() {
     }
 }
 
-/// The wall lets everyone who may browse ask for a zip; the upload stays the owner's.
+/// Reads the rest of a chunked answer, waiting `wait` after each block as a slow line does: how
+/// many bytes came, and whether the answer ended as a whole one (with its last chunk).
+fn rest_of(mut stream: BufReader<TcpStream>, wait: Duration) -> (u64, bool) {
+    let limit = Some(Duration::from_secs(20));
+    stream.get_ref().set_read_timeout(limit).unwrap();
+    let (mut got, mut block) = (0u64, vec![0u8; 256 << 10]);
+    loop {
+        let mut line = String::new();
+        if stream.read_line(&mut line).unwrap_or(0) == 0 {
+            return (got, false);
+        }
+        let mut left = usize::from_str_radix(line.trim(), 16).unwrap();
+        if left == 0 {
+            return (got, true);
+        }
+        left += 2;
+        while left > 0 {
+            let want = left.min(block.len());
+            if stream.read_exact(&mut block[..want]).is_err() {
+                return (got, false);
+            }
+            got += want as u64;
+            left -= want;
+            std::thread::sleep(wait);
+        }
+    }
+}
+
+/// A folder of 64 MB asked for as one zip, by a program with these test hooks: the open answer.
+fn big_zip(env: &[(&'static str, String)]) -> (World, BufReader<TcpStream>) {
+    let w = world("", env, |p| {
+        p.put("Photos/a.txt", b"a");
+        let big = std::fs::File::create(p.root().join("Photos/big.bin")).unwrap();
+        big.set_len(64 << 20).unwrap();
+    });
+    let t = w.token(&w.owner, json!([rel("Photos")]));
+    let path = format!("/api/zip/{}", t["token"].as_str().unwrap());
+    let (stream, code, _) = open_stream(&w.server, &path, &w.owner);
+    assert_eq!(code, 200);
+    (w, stream)
+}
+
+/// UPLOAD-1: a zip has no length, so only a broken end tells the browser that it was cut. The
+/// person's side is slower than the disk here, as it nearly always is.
+#[test]
+fn a_zip_ends_whole_only_when_it_is_whole() {
+    let slow = Duration::from_millis(4);
+    let (_w, stream) = big_zip(&[]);
+    let (got, whole) = rest_of(stream, slow);
+    assert!(whole && got > 64 << 20, "a whole zip: {got} bytes, {whole}");
+    let wrong: Vec<&str> = [
+        ("a disk error", "zip_read:41"),
+        ("a fault of the program", "zip_panic:41"),
+    ]
+    .into_iter()
+    .filter_map(|(what, step)| {
+        let (_w, stream) = big_zip(&[("TIDYDRIVE_FAILSTEP", step.into())]);
+        let (got, whole) = rest_of(stream, slow);
+        assert!(got < 64 << 20, "{what}: the zip was cut");
+        whole.then_some(what)
+    })
+    .collect();
+    assert!(wrong.is_empty(), "ended as a whole zip after {wrong:?}");
+}
+
+#[test]
+fn a_zip_whose_reader_stopped_for_too_long_does_not_end_as_a_whole_one() {
+    let (_w, stream) = big_zip(&[("TIDYDRIVE_ZIP_MOST_STALL_MS", "700".into())]);
+    std::thread::sleep(Duration::from_secs(3));
+    let (got, whole) = rest_of(stream, Duration::ZERO);
+    assert!(got < 64 << 20, "the zip was cut");
+    assert!(!whole, "{got} bytes of 64 MB ended as a whole zip");
+}
+
+/// As the test above of the slots, but the Eject comes when the person's side is full already.
+#[test]
+fn an_eject_after_a_while_does_not_end_a_drive_zip_as_a_whole_one() {
+    let place = Place::new();
+    let drives = place.dir.path().join("drives");
+    let drive = drives.join("Test Drive (7E57D71E)");
+    std::fs::create_dir_all(drive.join("Photos")).unwrap();
+    let big = std::fs::File::create(drive.join("Photos/big.bin")).unwrap();
+    big.set_len(64 << 20).unwrap();
+    let socket = place.dir.path().join("drives.sock");
+    let _helper = fake_drives(&socket, vec![test_part(&drive, "mounted-ro", "exfat")]);
+    let extra = format!(
+        "{}[drives]\nsocket='{}'\nroot='{}'\n",
+        safety_extra(""),
+        socket.display(),
+        drives.display()
+    );
+    let env = [("TIDYDRIVE_FAKE_MOUNT", drive.display().to_string())];
+    let (server, _config) = serve_env(&place, "data", "", &extra, &env);
+    let owner = server.login();
+    server.scan(&owner);
+    let thing = json!({"place": "drive:7e57d71e_fde44e5888ba", "rel": hex_of(b"Photos")});
+    let ask = json!({"things": [thing]}).to_string();
+    let t = server.post("/api/zip", &owner, &ask).json();
+    let path = format!("/api/zip/{}", t["token"].as_str().unwrap());
+    let (stream, code, _) = open_stream(&server, &path, &owner);
+    assert_eq!(code, 200);
+    std::thread::sleep(Duration::from_secs(2));
+    let disk = r#"{"disk":"usb-Test_Model_TESTSERIAL01"}"#;
+    let eject = server.post("/api/drives/eject", &owner, disk);
+    assert_eq!(eject.code, 200, "{}", String::from_utf8_lossy(&eject.body));
+    let (got, whole) = rest_of(stream, Duration::ZERO);
+    assert!(got < 64 << 20, "the zip was cut");
+    assert!(!whole, "{got} bytes of 64 MB ended as a whole zip");
+}
+
+/// The wall lets everyone who may browse ask for a zip; an upload is never a viewer's (T10).
 #[test]
 fn the_wall_lets_family_and_viewers_ask_for_a_zip() {
     use tidydrive::web_safe::{family_may_use, viewer_may_use};
@@ -940,7 +1050,7 @@ fn the_wall_lets_family_and_viewers_ask_for_a_zip() {
         assert!(viewer_may_use("/api/zip/abc", true, everything));
         assert!(!viewer_may_use("/api/files/upload", false, everything));
     }
-    assert!(!family_may_use("/api/files/upload"));
+    assert!(family_may_use("/api/files/upload"));
 }
 
 /// Round 1, SHOULD 10: at most 20 tokens wait to be used, per login.
@@ -1042,4 +1152,375 @@ fn names_in_a_zip_are_plain_names_for_windows() {
         assert_eq!(one(plain), plain);
     }
     assert_eq!(zip_name(&[b"..".to_vec(), b"x".to_vec()]), "x");
+}
+
+/// Reads the head of a zip whose first file is big, lets `meanwhile` change something, waits
+/// until the walk must have seen it, and reads the rest into `name`: the path, and whether the
+/// answer ended as a whole one.
+fn with_a_change_meanwhile(
+    w: &World,
+    cookie: &str,
+    things: Value,
+    name: &str,
+    meanwhile: impl FnOnce(),
+) -> (PathBuf, bool) {
+    let t = w.token(cookie, things);
+    let (mut reader, code, _) = open_stream(
+        &w.server,
+        &format!("/api/zip/{}", t["token"].as_str().unwrap()),
+        cookie,
+    );
+    assert_eq!(code, 200);
+    let mut first = vec![0u8; 4096];
+    reader.read_exact(&mut first).unwrap();
+    // Longer than the walk goes without asking again, so what comes next is asked anew.
+    std::thread::sleep(Duration::from_millis(300));
+    meanwhile();
+    std::thread::sleep(Duration::from_millis(1500));
+    let path = w.place.dir.path().join(name);
+    let mut whole = std::io::Cursor::new(first).chain(reader);
+    let (_, ended) = save_sparse(&mut BufReader::new(&mut whole), &path);
+    (path, ended)
+}
+
+fn big_file(w: &World, path: &str, mib: u64) {
+    let at = w.place.root().join(path);
+    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+    std::fs::File::create(at)
+        .unwrap()
+        .set_len(mib << 20)
+        .unwrap();
+}
+
+/// BL.2 h, security SHOULD 3 of the group 3 panel: what is hidden while the zip is being sent is
+/// not given any more, in a folder walked into later and in a thing chosen later.
+#[test]
+fn what_is_hidden_while_the_zip_is_sent_is_left_out() {
+    let w = world("", &[], |p| {
+        p.put("Photos/z.jpg", &noise(1, 100));
+        p.put("Owner/open.jpg", &noise(2, 100));
+        p.put("Owner/Private/b.jpg", &noise(3, 100));
+    });
+    big_file(&w, "Photos/a-big.bin", 96);
+    let viewer = w.server.person(&w.owner, "Mira", "viewer", &[]);
+    let things = json!([rel("Photos"), rel("Owner"), rel("Owner/Private/b.jpg")]);
+    let (zip, ended) = with_a_change_meanwhile(&w, &viewer, things.clone(), "hid.zip", || {
+        w.hide(&["Owner/Private"]);
+    });
+    assert!(ended);
+    unzip_ok(&zip);
+    assert_eq!(
+        python_names(&zip),
+        [
+            "Photos/",
+            "Photos/a-big.bin",
+            "Photos/z.jpg",
+            "Owner/",
+            "Owner/open.jpg"
+        ]
+    );
+    // The owner is shown hidden folders: the same change takes nothing from them.
+    w.hide(&[]);
+    let (zip, ended) = with_a_change_meanwhile(&w, &w.owner, things, "own.zip", || {
+        w.hide(&["Owner/Private"]);
+    });
+    assert!(ended);
+    assert_eq!(python_names(&zip).len(), 8);
+}
+
+/// The file being sent when it is hidden ends there, and the zip says so and stays whole.
+#[test]
+fn a_file_hidden_while_it_is_sent_ends_there_and_is_listed() {
+    let w = world("", &[], |p| p.put("Owner/Private/z.jpg", &noise(1, 100)));
+    big_file(&w, "Owner/Private/a-big.bin", 96);
+    let viewer = w.server.person(&w.owner, "Mira", "viewer", &[]);
+    let (zip, ended) =
+        with_a_change_meanwhile(&w, &viewer, json!([rel("Owner")]), "mid.zip", || {
+            w.hide(&["Owner/Private"]);
+        });
+    assert!(ended);
+    unzip_ok(&zip);
+    assert_eq!(
+        python_names(&zip),
+        [
+            "Owner/",
+            "Owner/Private/",
+            "Owner/Private/a-big.bin",
+            "TidyDrive - read this.txt"
+        ]
+    );
+    assert!(python_size(&zip, "Owner/Private/a-big.bin") < 96 << 20);
+    let text = String::from_utf8(python_read(&zip, "TidyDrive - read this.txt")).unwrap();
+    assert!(
+        text.contains(
+            "Not yours to see any more while they were read (only the first part is in the zip):\r\n  Owner/Private/a-big.bin"
+        ),
+        "{text}"
+    );
+}
+
+/// A person who logs out, is taken off the People list, or gets other folders while their zip
+/// is sent: the stream of the first two is cut, the third gets only what is theirs now.
+#[test]
+fn a_person_gone_or_with_other_folders_gets_no_more_of_a_zip() {
+    let w = world("", &[], |p| {
+        p.put("Kids/Asha/z.jpg", &noise(1, 100));
+        p.put("Work/a.jpg", &noise(2, 100));
+    });
+    big_file(&w, "Kids/Asha/a-big.bin", 96);
+    let both = || json!([rel("Kids/Asha"), rel("Work")]);
+    let neha = w
+        .server
+        .person(&w.owner, "Neha", "family", &["Kids/Asha", "Work"]);
+    let (_, ended) = with_a_change_meanwhile(&w, &neha, both(), "out.zip", || {
+        assert_eq!(w.server.post("/api/logout", &neha, "{}").code, 200);
+    });
+    assert!(!ended, "a zip goes on after its login ended");
+    let ravi = w
+        .server
+        .person(&w.owner, "Ravi", "family", &["Kids/Asha", "Work"]);
+    let sql = |sql: &str| {
+        let conn = tidydrive::db::open(&w.config.db_path()).unwrap();
+        conn.execute(sql, []).unwrap();
+    };
+    let (_, ended) = with_a_change_meanwhile(&w, &ravi, both(), "gone.zip", || {
+        sql("DELETE FROM people WHERE name='Ravi'");
+    });
+    assert!(!ended, "a zip goes on for a person who is gone");
+    let asha = w
+        .server
+        .person(&w.owner, "Asha", "family", &["Kids/Asha", "Work"]);
+    let (zip, ended) = with_a_change_meanwhile(&w, &asha, both(), "less.zip", || {
+        sql("UPDATE people SET folders='[\"Kids/Asha\"]' WHERE name='Asha'");
+    });
+    assert!(ended);
+    assert_eq!(
+        python_names(&zip),
+        ["Asha/", "Asha/a-big.bin", "Asha/z.jpg"]
+    );
+}
+
+/// Security NIT 4 of the group 3 panel: a login with 20 downloads waiting is refused before
+/// anything is counted.
+#[test]
+fn the_waiting_downloads_are_asked_before_the_count() {
+    let w = world("", &[("TIDYDRIVE_ZIP_MOST_ENTRIES", "2".into())], |p| {
+        for i in 0..4 {
+            p.put(&format!("Photos/{i}.jpg"), &noise(i, 100));
+        }
+    });
+    for _ in 0..20 {
+        w.token(&w.owner, json!([rel("Photos/0.jpg")]));
+    }
+    // Counted, this would say that it is too much for one download.
+    let r = w.ask(&w.owner, json!([rel("Photos")]));
+    assert_eq!(r.code, 429, "{}", String::from_utf8_lossy(&r.body));
+    assert!(String::from_utf8_lossy(&r.body).contains("Too many downloads are waiting"));
+}
+
+/// The same NIT: one count at a time per login; another login has its own.
+#[test]
+fn one_login_counts_one_download_at_a_time() {
+    let w = world("", &[("TIDYDRIVE_SLOW", "zip_count:1500".into())], |p| {
+        p.put("Photos/a.jpg", &noise(1, 100))
+    });
+    let other = w.server.login();
+    std::thread::scope(|s| {
+        let first = s.spawn(|| w.ask(&w.owner, json!([rel("Photos")])));
+        std::thread::sleep(Duration::from_millis(400));
+        let elsewhere = s.spawn(|| w.ask(&other, json!([rel("Photos")])));
+        let r = w.ask(&w.owner, json!([rel("Photos")]));
+        assert_eq!(r.code, 429, "{}", String::from_utf8_lossy(&r.body));
+        assert_eq!(
+            r.json()["error"],
+            "TidyDrive is still counting your last download. Wait until it is ready, then press Download again."
+        );
+        assert_eq!(first.join().unwrap().code, 200);
+        assert_eq!(elsewhere.join().unwrap().code, 200);
+    });
+    // Over, so the next one is counted; a refused choice frees the login too.
+    assert_eq!(w.ask(&w.owner, json!([rel("Photos/none.jpg")])).code, 404);
+    assert_eq!(w.ask(&w.owner, json!([rel("Photos")])).code, 200);
+}
+
+/// Security R2-1 of the group 3 panel: names that differ only in capitals get two names in the
+/// zip, whole folders too, as Windows would put them on one.
+#[test]
+fn names_that_differ_only_in_capitals_do_not_meet_in_a_zip() {
+    let w = world("", &[], |p| {
+        p.put("Set/A.txt", b"one");
+        p.put("Set/a.txt", b"two");
+        p.put("Set/Trip/x.txt", b"three");
+        p.put("Set/trip/x.txt", b"four");
+    });
+    let t = w.token(&w.owner, json!([rel("Set")]));
+    let zip = saved(
+        &w,
+        &w.fetch(&w.owner, t["token"].as_str().unwrap()),
+        "c.zip",
+    );
+    assert_eq!(
+        python_names(&zip),
+        [
+            "Set/",
+            "Set/A.txt",
+            "Set/Trip/",
+            "Set/Trip/x.txt",
+            "Set/a (2).txt",
+            "Set/trip (2)/",
+            "Set/trip (2)/x.txt"
+        ]
+    );
+    assert_eq!(python_read(&zip, "Set/a (2).txt"), b"two");
+    assert_eq!(python_read(&zip, "Set/trip (2)/x.txt"), b"four");
+}
+
+/// A move by Sam, planned and pressed.
+fn move_to(w: &World, from: &str, to: &str) {
+    let ask = json!({"action": "move", "things": [rel(from)], "to": rel(to)}).to_string();
+    let r = w.server.post("/api/files/plan", &w.owner, &ask);
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    let p = r.json();
+    assert_eq!(p["problem"], "", "{p}");
+    let press = json!({"id": p["id"], "confirm": p["button"], "shown": true}).to_string();
+    let r = w.server.post("/api/files/run", &w.owner, &press);
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+}
+
+/// Kids/Asha with Album and more, and a hidden folder of Sam's to move things to.
+fn world_to_move_in(env: &[(&'static str, String)], big: &str) -> (World, String) {
+    let w = world("", env, |p| {
+        for name in ["Album/Sub/z.jpg", "Album/b.jpg", "Album/z.jpg", "end.jpg"] {
+            p.put(&format!("Kids/Asha/{name}"), &noise(1, 100));
+        }
+        p.put("Owner/Private/b.jpg", &noise(3, 100));
+    });
+    if !big.is_empty() {
+        big_file(&w, big, 96);
+    }
+    w.hide(&["Owner/Private"]);
+    let asha = w.server.person(&w.owner, "Asha", "family", &["Kids/Asha"]);
+    (w, asha)
+}
+
+/// A file whose folder is moved out of sight while it is sent: the download fails, and nothing
+/// of the folder's new place is in what came.
+#[test]
+fn a_file_moved_out_of_sight_while_it_is_sent_cuts_the_zip() {
+    let (w, asha) = world_to_move_in(&[], "Kids/Asha/Album/A-big.bin");
+    let things = json!([rel("Kids/Asha")]);
+    let (zip, ended) = with_a_change_meanwhile(&w, &asha, things, "cut.zip", || {
+        move_to(&w, "Kids/Asha/Album", "Owner/Private");
+        w.place
+            .put("Owner/Private/Album/Sub/secret.txt", b"only for Sam");
+    });
+    assert!(!ended, "the download looks whole");
+    let came = std::fs::read(&zip).unwrap();
+    assert!(came.len() < 96 << 20);
+    for name in [&b"secret.txt"[..], b"z.jpg"] {
+        assert!(!came.windows(name.len()).any(|x| x == name));
+    }
+}
+
+/// A chosen folder that is moved out of sight before its turn is left out and named by its old
+/// path. The owner, who is shown everything, gets it as before.
+#[test]
+fn a_folder_moved_out_of_sight_before_its_turn_is_left_out_of_the_zip() {
+    for owner in [false, true] {
+        let (w, asha) = world_to_move_in(&[], "Kids/Asha/A-big.bin");
+        let who = if owner { &w.owner } else { &asha };
+        let things = json!([rel("Kids/Asha/A-big.bin"), rel("Kids/Asha/Album")]);
+        let (zip, ended) = with_a_change_meanwhile(&w, who, things, "left.zip", || {
+            move_to(&w, "Kids/Asha/Album", "Owner/Private");
+            w.place
+                .put("Owner/Private/Album/secret.txt", b"only for Sam");
+        });
+        assert!(ended);
+        unzip_ok(&zip);
+        let names = python_names(&zip);
+        if owner {
+            assert!(names.contains(&"Album/secret.txt".to_string()), "{names:?}");
+            continue;
+        }
+        assert_eq!(names, ["A-big.bin", "TidyDrive - read this.txt"]);
+        let text = String::from_utf8(python_read(&zip, "TidyDrive - read this.txt")).unwrap();
+        assert!(
+            text.contains("Folders that were not at their place any more (nothing after that is in the zip):\r\n  Album\r\n"),
+            "{text}"
+        );
+        assert!(!text.contains("Private"), "{text}");
+    }
+}
+
+/// A folder moved out of sight between two of its files: the rest of it is left out, and what
+/// follows it is in the zip.
+#[test]
+fn a_folder_moved_out_of_sight_between_two_files_gives_no_more() {
+    let (w, asha) = world_to_move_in(&[("TIDYDRIVE_SLOW", "zip_next:1500".into())], "");
+    let t = w.token(&asha, json!([rel("Kids/Asha")]));
+    let path = format!("/api/zip/{}", t["token"].as_str().unwrap());
+    let (mut reader, code, _) = open_stream(&w.server, &path, &asha);
+    assert_eq!(code, 200);
+    // The entries come one after another: the head of Album/ is there, so its first name waits.
+    let mut came = Vec::new();
+    let mut one = [0u8; 1];
+    while !came.windows(11).any(|x| x == b"Asha/Album/") {
+        reader.read_exact(&mut one).unwrap();
+        came.push(one[0]);
+    }
+    let root = w.place.root();
+    std::fs::rename(
+        root.join("Kids/Asha/Album"),
+        root.join("Owner/Private/Album"),
+    )
+    .unwrap();
+    let zip = w.place.dir.path().join("between.zip");
+    let mut whole = std::io::Cursor::new(came).chain(reader);
+    let (_, ended) = save_sparse(&mut BufReader::new(&mut whole), &zip);
+    assert!(ended);
+    unzip_ok(&zip);
+    assert_eq!(
+        python_names(&zip),
+        [
+            "Asha/",
+            "Asha/Album/",
+            "Asha/end.jpg",
+            "TidyDrive - read this.txt"
+        ]
+    );
+    let text = String::from_utf8(python_read(&zip, "TidyDrive - read this.txt")).unwrap();
+    assert!(text.contains("\r\n  Asha/Album\r\n"), "{text}");
+}
+
+/// A file that is replaced by a new one while it is sent was not moved: the zip stays whole and
+/// lists it as changed, for a family member as for the owner.
+#[test]
+fn a_file_replaced_while_it_is_sent_does_not_cut_the_zip() {
+    let (w, asha) = world_to_move_in(&[], "Kids/Asha/A-big.bin");
+    let things = json!([rel("Kids/Asha")]);
+    let (zip, ended) = with_a_change_meanwhile(&w, &asha, things, "new.zip", || {
+        w.place.put("Kids/Asha/new.bin", b"new");
+        let at = w.place.root().join("Kids/Asha");
+        std::fs::rename(at.join("new.bin"), at.join("A-big.bin")).unwrap();
+    });
+    assert!(ended);
+    unzip_ok(&zip);
+    assert_eq!(python_size(&zip, "Asha/A-big.bin"), 96 << 20);
+    let text = String::from_utf8(python_read(&zip, "TidyDrive - read this.txt")).unwrap();
+    assert!(text.contains("changed while they were read"), "{text}");
+}
+
+/// Review 2: one of two names of a file is removed while the file is sent. It is no move: the zip
+/// stays whole.
+#[test]
+fn a_second_name_removed_while_its_file_is_sent_does_not_cut_the_zip() {
+    let (w, asha) = world_to_move_in(&[], "Kids/Asha/Album/A-big.bin");
+    w.place.link("Kids/Asha/Album/A-big.bin", "Owner/other.bin");
+    let things = json!([rel("Kids/Asha/Album")]);
+    let (zip, ended) = with_a_change_meanwhile(&w, &asha, things, "names.zip", || {
+        std::fs::remove_file(w.place.root().join("Kids/Asha/Album/A-big.bin")).unwrap();
+    });
+    assert!(ended, "the zip was cut");
+    unzip_ok(&zip);
+    assert!(python_names(&zip).contains(&"Album/z.jpg".to_string()));
 }

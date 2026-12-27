@@ -36,7 +36,7 @@ fn parent_of(path: &[u8]) -> &[u8] {
 
 /// The folders copy `old` had below its own, as on the drive: every folder above a file that
 /// arrived, copied or as a second name (backlog 19 a).
-fn folders_had(
+pub(super) fn folders_had(
     conn: &Connection,
     old: i64,
     own: i64,
@@ -99,21 +99,23 @@ pub fn may_show_later(conn: &Connection, config: &crate::config::Config, old: i6
 }
 
 /// Said when the folder of an old copy is gone (planning AG MUST 1).
-pub const COPY_FOLDER_GONE: &str = "The folder of this copy is not there any more: it was moved, removed, or renamed outside TidyDrive. No second name was made.";
+pub const COPY_FOLDER_GONE: &str = "The folder of this copy is not there any more: it was moved, removed, or renamed outside TidyDrive. No second name was made. The owner can say where it is now, below Earlier copies on the Drives and shares page.";
 
 /// Said when another folder stands where the folder of an old copy was (planning AG MUST 1).
 pub const COPY_FOLDER_OTHER: &str = "The folder at the place of this copy is not the folder this copy made: it was replaced outside TidyDrive. No second name was made.";
 
 /// The folder of copy `old` now, as the very folder it must be (planning AG MUST 1, the rule
 /// of 3a must-fix b), with that folder open when it is there:
-/// - a picked folder is found again by its index id (followed after a rename by TidyDrive);
+/// - a picked folder is found again by its index id (followed after a rename by TidyDrive); a
+///   new folder made below a picked one, by its written-down place, which follows its own
+///   renames too, and only where that is not it by the pick's id and the new name;
 /// - a folder the copy made must be on the disk at that path with the device and inode the
 ///   copy wrote down for it (`drive_copy_folders`);
 /// - a copy that made no folder (nothing arrived) has none yet: nothing may stand there, and
 ///   the first second name makes it, written down with this copy.
 ///
 /// Gone, or another folder there: refused. The top folder is never made again.
-fn copy_folder(
+pub(super) fn copy_folder(
     conn: &Connection,
     engine: &Engine,
     root: &Folder,
@@ -124,7 +126,23 @@ fn copy_folder(
         [old],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    let now = if picked {
+    let open = |path: &[u8]| root.open_names(&split_all(path));
+    // The folder the copy made at its top, as it wrote it down when it made it.
+    let made = made_top(conn, old, &stored)?;
+    let new_below_pick = new.as_deref().is_some_and(|n| n != "[]");
+    let at_stored = picked
+        && new_below_pick
+        && match (&made, open(&stored)) {
+            (_, Err(_)) => false,
+            (Some((Some(dev), Some(ino))), Ok(f)) => f
+                .stat_self()
+                .is_ok_and(|st| (st.dev, st.ino) == (*dev, *ino)),
+            (Some(_), Ok(_)) => false,
+            (None, Ok(f)) => {
+                holds_a_copied_file(conn, engine, &f, &stored, &copied_files(conn, old)?)?
+            }
+        };
+    let now = if picked && !at_stored {
         match super::plan::refind_target(conn, engine, old) {
             Ok(p) => p,
             Err(e)
@@ -138,17 +156,6 @@ fn copy_folder(
     } else {
         stored.clone()
     };
-    let open = |path: &[u8]| root.open_names(&split_all(path));
-    // The folder the copy made at its top, as it wrote it down when it made it (by the path
-    // it had then).
-    let made: Option<(Option<i64>, Option<i64>)> = conn
-        .query_row(
-            "SELECT dev,ino FROM drive_copy_folders WHERE copy=?1 AND path=?2",
-            params![old, stored],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let new_below_pick = new.as_deref().is_some_and(|n| n != "[]");
     match made {
         Some((Some(dev), Some(ino))) => {
             let Ok(f) = open(&now) else {
@@ -185,7 +192,7 @@ fn copy_folder(
             let Ok(top) = open(&now) else {
                 return refuse(COPY_FOLDER_GONE);
             };
-            if holds_a_copied_file(conn, engine, &top, &stored, &now, &copied)? {
+            if holds_a_copied_file(conn, engine, &top, &now, &copied)? {
                 Ok((now, Some(top)))
             } else {
                 refuse(COPY_FOLDER_UNPROVEN)
@@ -194,52 +201,65 @@ fn copy_folder(
     }
 }
 
+/// What copy `old` wrote down of its own folder, which is at `at` now: (device, inode).
+pub(super) type Made = (Option<i64>, Option<i64>);
+
+pub(super) fn made_top(conn: &Connection, old: i64, at: &[u8]) -> Result<Option<Made>> {
+    Ok(conn
+        .query_row(
+            "SELECT dev,ino FROM drive_copy_folders WHERE copy=?1 AND path=?2",
+            params![old, at],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
 /// How many of the files a copy copied are looked at, at most, to prove its folder (planning AI).
 pub const PROOF_FILES: usize = 20;
 
 /// The files copy `old` copied, as its own list wrote them down: where each was put in the
-/// Archive (its path then), its size and the fingerprint the copy read back.
-type Copied = Vec<(Vec<u8>, i64, Vec<u8>)>;
+/// Archive (its place below the copy's own folder), its size and the fingerprint the copy read
+/// back. The path written down is the one of that day; the copy's folder may have a new name or
+/// place since, so of it only as many names as the file's place on the drive has are taken.
+pub(super) type Copied = Vec<(Vec<u8>, i64, Vec<u8>)>;
 
-fn copied_files(conn: &Connection, old: i64) -> Result<Copied> {
+pub(super) fn copied_files(conn: &Connection, old: i64) -> Result<Copied> {
     Ok(conn
         .prepare(
-            "SELECT f.archive,f.size,f.hash FROM drive_files f JOIN drive_copies c ON c.own_scan=f.scan
+            "SELECT f.archive,f.size,f.hash,f.rel FROM drive_files f JOIN drive_copies c ON c.own_scan=f.scan
               WHERE c.id=?1 AND f.state='copied' AND f.archive IS NOT NULL AND f.hash IS NOT NULL
               ORDER BY f.n",
         )?
-        .query_map([old], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map([old], |r| {
+            let (at, rel): (Vec<u8>, Vec<u8>) = (r.get(0)?, r.get(3)?);
+            Ok((last_names(&at, split_all(&rel).len()), r.get(1)?, r.get(2)?))
+        })?
         .collect::<Result<_, _>>()?)
 }
 
-/// Whether the folder found at the copy's place (`top`, at `now`; written down as `stored`)
-/// holds, at its written-down place, at least one file the copy copied: a plain file of the
-/// size written down, whose index row (the same device and inode as on the disk) has the
+/// The last `k` names of a path.
+fn last_names(path: &[u8], k: usize) -> Vec<u8> {
+    let names = split_all(path);
+    names[names.len().saturating_sub(k)..].join(&b'/')
+}
+
+/// Whether the folder found at the copy's place (`top`, at `now`) holds, at its written-down
+/// place, at least one file the copy copied: a plain file of the size written down, whose index row (the same device and inode as on the disk) has the
 /// fingerprint the copy read back (planning AH MUST 1); the first PROOF_FILES of them, in the
 /// copy's order (planning AI). The index keeps no fingerprint of a
 /// file whose size no other file has; for such a row the file is read now (read only) and its
 /// BLAKE3 must be the copy's, read from that very file (device and inode).
-fn holds_a_copied_file(
+pub(super) fn holds_a_copied_file(
     conn: &Connection,
     engine: &Engine,
     top: &Folder,
-    stored: &[u8],
     now: &[u8],
     copied: &Copied,
 ) -> Result<bool> {
     let root_id = crate::scan::root_id(conn, &engine.config)?;
     // At most PROOF_FILES of them are looked at, so a press stays quick (planning AI); then the
     // folder is not known to be the copy's (COPY_FOLDER_UNPROVEN).
-    for (at, size, hash) in copied.iter().take(PROOF_FILES) {
-        // Its place below the copy's folder, as written down.
-        let rel: &[u8] = if stored.is_empty() {
-            at
-        } else if at.len() > stored.len() + 1 && at.starts_with(stored) && at[stored.len()] == b'/'
-        {
-            &at[stored.len() + 1..]
-        } else {
-            continue;
-        };
+    for (rel, size, hash) in copied.iter().take(PROOF_FILES) {
         let (above, name) = split(rel);
         let Ok(dir) = top.open_names(&above) else {
             continue;
@@ -378,11 +398,7 @@ pub(super) fn run_names(
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
     if state == "stopping" {
-        conn.execute(
-            "UPDATE drive_copies SET state='stopped', finished=?2, message='Stopped before it began.' WHERE id=?1",
-            params![id, db::now()],
-        )?;
-        return Ok(false);
+        return super::ended::stop_waiting(conn, engine, id);
     }
     if !matches!(state.as_str(), "waiting" | "running") {
         return Ok(false);
@@ -483,6 +499,7 @@ fn names_steps(
         root: &root,
         top: top.map(|f| (target.clone(), f)),
         had: Some(folders_had(conn, old, own)?),
+        to_make: Default::default(),
     };
     let read_before: i64 = conn.query_row(
         "SELECT proof_bytes FROM drive_copies WHERE id=?1",
@@ -556,15 +573,20 @@ fn names_steps(
     let lists = Lists {
         parts: &parts,
         root: &root,
-        target: &target,
+        target: target.clone(),
         // The lists of a copy follow what the person who made the copy may see now, also when
         // someone else (the owner) asked for the second names (planning AG MUST 2).
         paths: archive_paths_for(conn, &maker_key)?,
         data: picked.then(|| list_path(&engine.config, old)),
         kept: list_path(&engine.config, old),
+        to_make: None,
         copy: old,
         names: true,
+        // Said only in the list of files not copied, which is not written here.
+        share: false,
         left: Default::default(),
+        gaps: Default::default(),
+        ticks: Default::default(),
     };
     if let Err(e) = write_linked(conn, &lists, own) {
         tracing::warn!(copy = old, "linked.csv was not written: {e}");

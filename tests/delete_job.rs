@@ -285,3 +285,51 @@ fn a_run_that_ended_just_before_a_restart_ends_its_job_done() {
     assert_eq!(message, lines[0].1);
     assert_eq!(seq, Some(lines[0].0));
 }
+
+/// An index made anew can give a number again that an old line of History names: a line from
+/// before the job was made never ends it and never refuses it.
+#[test]
+fn an_older_line_with_its_number_does_not_end_a_delete_job() {
+    for old in [
+        ("refused", json!({"why": "It changed."})),
+        ("moved", json!({"partly": true, "ended": "stopped"})),
+    ] {
+        let place = place();
+        let config = place.config(&safety_extra(""));
+        let conn = place.scan(&config);
+        let (engine, clock) = engine(&config);
+        clock.set(tidydrive::db::now());
+        let gate = place.gate(&config);
+        let things: Vec<Value> = (0..MANY)
+            .map(|i| rel(&format!("Old notes/{i:03}.txt")))
+            .collect();
+        let ask: tidydrive::safe::plan::Ask =
+            serde_json::from_value(json!({"kind": "things", "things": things})).unwrap();
+        let who = tidydrive::safe::Who::Owner;
+        let a = engine.plan(&conn, &who, &ask, 30).unwrap();
+        let tidydrive::safe::ops::delete_job::Pressed::Job { id, .. } = engine
+            .press_delete(&conn, &who, &a.id, &a.body.button)
+            .unwrap()
+        else {
+            panic!("a job");
+        };
+        let mut detail = old.1.clone();
+        detail["job"] = json!(id);
+        (engine.history)
+            .add(Some(&conn), 1_600_000_000, "Sam", old.0, "", "Old.", detail)
+            .unwrap();
+        // Taken up again after a restart.
+        conn.execute("UPDATE file_jobs SET state='running' WHERE id=?1", [id])
+            .unwrap();
+        engine.run_files_job(&conn, &gate, id).unwrap();
+        let (state, message): (String, String) = conn
+            .query_row(
+                "SELECT state,message FROM file_jobs WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "done", "{}: {message}", old.0);
+        assert_eq!(left(&place), 0);
+    }
+}

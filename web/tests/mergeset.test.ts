@@ -1,7 +1,7 @@
 // Merging several folders into one (group 3 T6): the pure parts of the page.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { looseWords, othersOf, setFrom, setWhy } from "../src/mergeset.ts";
+import { looseWords, mergeWords, othersOf, setFrom, setOver, setWhy } from "../src/mergeset.ts";
 import { jobHeading } from "../src/copywords.ts";
 
 const folder = (id: number, name: string, on = true) => ({ on, ref: { kind: "folder" as const, id, name } });
@@ -27,4 +27,22 @@ test("a set needs two folders, whole, and at most 21", () => {
 test("the record of a set has its own heading", () => {
   const job = { kind: "merge_many", state: "done", step: "", sourceName: "A, B", targetName: "K", newName: "Album", started: 1, doneFiles: 0 };
   assert.equal(jobHeading(job), "Merge A, B into Album");
+});
+
+test("each merge of a set stands in words, never its raw state, and says when undone", () => {
+  const m = (state: string, more: object = {}) => mergeWords({ state, undone: false, ...more });
+  assert.equal(m("queued"), "waits its turn");
+  assert.equal(m("waiting"), "starts next");
+  assert.equal(m("parked"), "copies made, waits for a scan");
+  assert.equal(m("running", { files: 9, doneFiles: 3 }), "going on · 3 of 9 files");
+  assert.equal(m("running", { files: 0 }), "going on");
+  assert.equal(m("stopped", { begun: false }), "taken out of the queue");
+  assert.equal(m("stopped", { begun: true }), "stopped");
+  assert.equal(m("done"), "done");
+  assert.equal(m("done", { undone: true }), "undone");
+});
+
+test("a set is over once no merge goes or waits", () => {
+  assert.equal(setOver([{ state: "done" }, { state: "skipped" }, { state: "stopped" }, { state: "failed" }]), true);
+  for (const state of ["waiting", "running", "parked", "queued"]) assert.equal(setOver([{ state: "done" }, { state }]), false);
 });

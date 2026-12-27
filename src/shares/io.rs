@@ -139,8 +139,8 @@ struct Mark {
 static MARKS: Mutex<Option<HashMap<String, Mark>>> = Mutex::new(None);
 
 /// Things that happened on a share's threads, for History: written by the next look that has
-/// the database at hand (`take_events`).
-static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// the database at hand (`share_lines`).
+static EVENTS: Mutex<Vec<(Instant, String)>> = Mutex::new(Vec::new());
 
 fn marks<T>(f: impl FnOnce(&mut HashMap<String, Mark>) -> T) -> T {
     let mut m = MARKS.lock().unwrap_or_else(|p| p.into_inner());
@@ -169,8 +169,9 @@ pub fn mark_stopped(key: &str, dev: i64) {
     });
 }
 
-/// The History lines waiting to be written.
-pub fn take_events() -> Vec<String> {
+/// The History lines waiting to be written, each with when it happened. Each is given once
+/// (`share_lines` keeps them from there).
+pub fn take_events() -> Vec<(Instant, String)> {
     std::mem::take(&mut *EVENTS.lock().unwrap_or_else(|p| p.into_inner()))
 }
 
@@ -370,10 +371,10 @@ impl Guard {
         EVENTS
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .push(format!(
+            .push((Instant::now(), format!(
                 "{} stopped answering. Nothing was changed there. TidyDrive closed it; connect it again on the Drives and shares page.",
                 self.inner.name
-            ));
+            )));
         let (socket, name) = (self.inner.socket.clone(), self.inner.name.clone());
         let _ = std::thread::Builder::new()
             .name("share-close".into())
@@ -669,7 +670,7 @@ pub(crate) mod tests {
         assert!(
             take_events()
                 .iter()
-                .any(|e| e.starts_with("Kids stopped answering."))
+                .any(|(_, e)| e.starts_with("Kids stopped answering."))
         );
         drop(hold);
         connected_again("b2");

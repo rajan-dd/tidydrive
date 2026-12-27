@@ -20,7 +20,7 @@ cannot change a single file, even if it wanted to.
 - [8. The first scan, and checking it](#8-the-first-scan-and-checking-it)
 - [9. Allow clean-ups](#9-allow-clean-ups)
 - [10. Restore points on ZFS](#10-restore-points-on-zfs)
-- [USB drives](#usb-drives)
+- [USB drives and Windows shares](#usb-drives-and-windows-shares)
 - [11. Family and viewer logins](#11-family-and-viewer-logins)
 - [12. Back up, upgrade, remove](#12-back-up-upgrade-remove)
 
@@ -54,8 +54,10 @@ Build on any Linux machine with:
 git clone https://github.com/rajan-dd/tidydrive && cd tidydrive
 (cd web && npm ci --ignore-scripts && npm run build)
 cargo build --release --locked
-./test.sh            # optional, but it is the promise: everything must pass
+./test.sh            # optional; some steps need sudo, Docker, rmlint and cargo-audit
 ```
+
+`test.sh` ends with "NOT ALL CHECKS RAN" when a step could not run; `--allow-not-run "STEP"` allows one by name.
 
 The result is one file: `target/release/tidydrive`. The web pages and the database engine are inside it.
 
@@ -114,7 +116,8 @@ Open `/etc/tidydrive/config.toml`. Every line has a comment. Change at least the
 data_dir = "/var/lib/tidydrive"
 bind = ["192.0.2.10:8420"]                    # this machine's own address on your network
 allowed_cidrs = ["127.0.0.0/8", "::1/128", "192.0.2.0/24"]   # the networks that may open the pages
-expected_utc_offset = "+01:00"                # your clock's offset from UTC
+expected_utc_offset = "+05:30"                # your clock's offset from UTC; delete the line if your
+                                              # zone changes with summer time
 
 [root]
 name = "Archive"                              # the name the pages use for the tree
@@ -169,7 +172,7 @@ journalctl -u tidydrive -f        # it should say "listening"
 ```
 
 The service file that ships with TidyDrive names a different folder in `ReadOnlyPaths=`. Change it to `/srv/photos-archive`, or to wherever your tree is, to match.
-Run TidyDrive as root only if a normal user cannot read the files.
+Do not run it as root to get round file rights: this service file gives root no extra rights.
 
 ## 8. The first scan, and checking it
 
@@ -200,14 +203,21 @@ None of it moves a file.
 Only when you are ready. A clean-up moves extra copies into a hidden `.tidydrive-safebin` folder at the
 top of the tree, by a rename on the same disk.
 
-1. Mount the tree writable. In Proxmox: `pct set CTID -mp0 /pool/archive,mp=/srv/photos-archive` and restart the
-   container.
-2. In the config, set `require_read_only = false`. In the service file, move the tree's path from
-   `ReadOnlyPaths=` to `ReadWritePaths=`. Run `systemctl daemon-reload && systemctl restart tidydrive`.
-3. **Run TidyDrive as the user who owns the files.** Before each move TidyDrive takes a read lease on the
-   file, to be sure nobody has it open for writing, and Linux grants that only to the file's owner (or
-   root). If the files belong to one user, run the service as that user (`User=` and `Group=` in the
-   service file). Otherwise each move is refused and nothing happens; History says why.
+1. Stop the service: `systemctl stop tidydrive`.
+2. Mount the tree writable. In Proxmox: `pct set CTID -mp0 /pool/archive,mp=/srv/photos-archive` and restart the
+   container (then stop the service again).
+3. In the config, set `require_read_only = false`. In the service file, move the tree's path from
+   `ReadOnlyPaths=` to `ReadWritePaths=`.
+   **Run TidyDrive as the user who owns the files.** Before each clean-up move TidyDrive takes a read lease
+   on the file, to be sure nobody has it open for writing, and Linux grants that only to the file's owner.
+   Being allowed to write through a group is not enough, and with this service file `root` is not enough
+   either. If the files belong to another user than `tidydrive`, set `User=` and `Group=` to that user, and
+   give them the data folder and config (`chown -R USER: /etc/tidydrive /var/lib/tidydrive`). Otherwise each
+   move is refused, saying it cannot tell whether another program is writing to the file. In an unprivileged
+   container, map the owner's user id into the container first (step 3). That user must also be able to
+   write in the root folder, where the Safe Bin is made. A tree under `/home` is hidden by `ProtectHome=yes`.
+   Then `systemctl daemon-reload && systemctl start tidydrive`.
+
 4. If the tree is also shared with Samba, hide the Safe Bin from Windows users:
 
    ```ini
@@ -215,10 +225,37 @@ top of the tree, by a rename on the same disk.
    veto files = /.tidydrive-safebin/
    ```
 
-5. Run `tidydrive doctor` again. It now says "clean-ups to the Safe Bin are possible".
+5. Run `tidydrive doctor` again, **as the user the service runs as** (`runuser -u USER -- tidydrive doctor
+   --config /etc/tidydrive/config.toml`). There must be no PROBLEM line. doctor sees the mount, not the
+   service file's sandbox: check `ReadWritePaths=` yourself.
+
+In the steps below, where the commands say `tidydrive` as the user, use the user you chose here.
 
 Start small: one folder pair, the Plan's **Only what is Sure**, 30 days in the Safe Bin. Check the result,
 try **Put back** once, then go on.
+
+### When the disk is not mounted
+
+If the tree's disk is not mounted at a start, the folder it is mounted on is often still there, and empty.
+TidyDrive then changes nothing: every action and scan says "The Archive does not look mounted", and jobs that
+were cut wait. It knows the tree by its root folder, or by at least half of the folders it knows at the top (one
+left over in the empty folder is not enough). Once the disk is there it goes on by itself (a bind mount into a
+container needs a restart of the container).
+
+If you put a new disk in place and nothing of the old tree is on it, TidyDrive cannot tell that from a disk that
+is missing. Check that the new disk is mounted, then tell it:
+
+```sh
+# Shows what the tree holds and changes nothing.
+runuser -u tidydrive -- tidydrive this-is-the-archive --config /etc/tidydrive/config.toml
+
+# Yes, this is it. TidyDrive may go on running.
+runuser -u tidydrive -- tidydrive this-is-the-archive yes --config /etc/tidydrive/config.toml
+```
+
+Then press **Scan now**. An empty tree is refused: put a file in it first.
+
+To be safe also without TidyDrive's check, let root own the empty folder below the mount (mode 755).
 
 ## 10. Restore points on ZFS
 
@@ -262,12 +299,14 @@ Add its public key to root's `authorized_keys` on the host, locked to the wrappe
 command="/usr/local/sbin/tidydrive-snap-ssh",restrict ssh-ed25519 AAAA... tidydrive-snap
 ```
 
-Connect once by hand as the tidydrive user to accept the host key, then set in the config:
+Connect once by hand as that user to accept the host key, keeping it in the data folder (the service cannot
+read home folders): `ssh -i /var/lib/tidydrive/snap_key -o UserKnownHostsFile=/var/lib/tidydrive/known_hosts
+root@192.0.2.1`. Then set in the config:
 
 ```toml
 [safety]
 snapshots = "required"
-snapshot_helper = ["ssh", "-i", "/var/lib/tidydrive/snap_key", "-o", "BatchMode=yes", "root@192.0.2.1"]
+snapshot_helper = ["ssh", "-i", "/var/lib/tidydrive/snap_key", "-o", "BatchMode=yes", "-o", "UserKnownHostsFile=/var/lib/tidydrive/known_hosts", "root@192.0.2.1"]
 snapshot_dir = ".zfs/snapshot"
 ```
 
@@ -277,13 +316,27 @@ its sandbox, so SSH is the better choice.
 
 You can open a restore point read-only from the Restore points page and copy a file back.
 
-## USB drives
+## USB drives and Windows shares
 
-The Drives page and the drive places in Two panels show USB drives plugged into the server, read-only.
-Opening a drive needs root on the machine the drive is plugged into, so it is done by a small helper on
-that machine, which TidyDrive talks to through a socket (`[drives]` in the config). That helper is not in
-this repository yet; it will be published with a later file manager stage. Without it, everything else works and the
-Drives page simply shows no drives.
+Opening a drive or a share needs root on the machine the drive is plugged into, so a small helper on that
+machine does it, and TidyDrive talks to it through a socket. Without a helper everything else works, and the
+Drives page says it is not answering.
+
+**Which drive formats open:** _this list will be added here._
+
+The helper is in `helper/`, with the USB-only version it builds on in `helper-base/`. **It is not yet a general
+installer.** `helper/install.sh` adds Windows shares to an already installed USB helper, and both are written
+for one layout: a Proxmox host, with the container number and service user id set at the top of the files. It
+stops that container and rewrites its config. It refuses a helper file that was edited, unless you also update
+the `REVIEWED_SHAS` list in it. Read all of it before you run anything as root on your host.
+
+What TidyDrive expects:
+
+- The helper's socket, and a folder in which opened drives appear (`[drives]` in the config; the defaults are
+  `/srv/drives-ctl/drives.sock` and `/srv/drives`). Shares appear under `/srv/shares`.
+- Drives open read-only. Shares are always read-only, SMB 3 or newer, and only from the address ranges
+  listed in `/etc/tidydrive-shares/ranges.json` on the host.
+- If you turn on **Allow changes** for drives, add the drives folder to `ReadWritePaths=` in the service file.
 
 ## 11. Family and viewer logins
 
@@ -300,7 +353,8 @@ the name empty.
 
 ## 12. Back up, upgrade, remove
 
-**Back up** the data folder (`/var/lib/tidydrive`): it holds the index, History and your choices. The
+**Back up** the data folder (`/var/lib/tidydrive`): it holds the index, History, your choices and, if you set
+up Immich, its key (`immich.json`). The
 choices are also kept in small files beside the index (`protect-marks.json`, `leave-alone.json`,
 `folder-labels.json`, `trust-tests.json`), so a lost index can be rebuilt by a new scan without losing them.
 The Safe Bin needs no backup of its own: it lives inside the tree, and each batch carries its own manifest.
@@ -308,10 +362,13 @@ The Safe Bin needs no backup of its own: it lives inside the tree, and each batc
 **Upgrade:**
 
 ```sh
+# First look at More, Jobs: let running jobs end, or stop them.
 systemctl stop tidydrive
-cp /usr/local/bin/tidydrive /usr/local/bin/tidydrive.old       # your way back
+cp /usr/local/bin/tidydrive /usr/local/bin/tidydrive.old       # the old program
+cp -a /var/lib/tidydrive /var/lib/tidydrive.before-upgrade      # and its index, taken while stopped
 install -m 755 tidydrive /usr/local/bin/tidydrive
 systemctl start tidydrive
+journalctl -u tidydrive -n 30      # "listening", and no errors
 runuser -u tidydrive -- tidydrive doctor --config /etc/tidydrive/config.toml
 ```
 

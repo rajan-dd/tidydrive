@@ -178,11 +178,20 @@ fn an_only_copy_is_only_copy_kept_until_deleted_by_hand_and_the_owners() {
     // Not the owner: refused before anything, in words, and nothing moves.
     let r = refusal(
         w.engine
-            .plan(&w.conn, &family(&["Old"]), &things(&["Old/only.txt"]), 30)
+            .plan(
+                &w.conn,
+                &known_family(&w.conn, &["Old"]),
+                &things(&["Old/only.txt"]),
+                30,
+            )
             .unwrap_err(),
     );
     assert!(r.not_allowed, "{}", r.text);
-    assert!(r.text.contains("Only Sam"), "{}", r.text);
+    assert!(
+        r.text.contains("only Sam can move an only copy"),
+        "{}",
+        r.text
+    );
     assert!(w.at("Old/only.txt").is_file());
     // The owner.
     let plan = w.plan(&["Old/only.txt"], 30).unwrap();
@@ -194,14 +203,14 @@ fn an_only_copy_is_only_copy_kept_until_deleted_by_hand_and_the_owners() {
     assert_eq!(out.moved_items, 1, "{out:?}");
     let (_, group, days, only, keeper, _) = w.row("Old/only.txt");
     assert_eq!((group, days, only, keeper), (0, NEVER, true, None));
-    // And a family member cannot run the owner's Plan either.
+    // And a family member cannot run the owner's Plan either: it answers as one that is not there.
     let plan = w.plan(&["Single/one.txt"], 30).unwrap();
     let r = refusal(
         w.engine
             .run(&w.conn, &family(&["Single"]), &plan.id, &plan.body.button)
             .unwrap_err(),
     );
-    assert!(r.not_allowed, "{}", r.text);
+    assert_eq!(r.text, tidydrive::safe::run::NO_PLAN);
     assert!(w.at("Single/one.txt").is_file());
 }
 
@@ -548,14 +557,14 @@ fn the_delete_route_is_the_owners_against_every_role() {
     assert_eq!(plan["ask"], "things");
     assert_eq!(plan["typed"], true);
     assert_eq!(plan["onlyCopies"]["files"], 1);
-    // Nobody else runs it.
-    for cookie in [&family, &viewer_all, &viewer_some] {
+    // Nobody else runs it; to a family member it answers as one that is not there (T10).
+    for (cookie, code) in [(&family, 409), (&viewer_all, 403), (&viewer_some, 403)] {
         let got = server.post(
             "/api/cleanup/run",
             cookie,
             &json!({"plan": plan["id"], "confirm": plan["button"], "typed": "MOVE"}).to_string(),
         );
-        assert_eq!(got.code, 403, "{}", String::from_utf8_lossy(&got.body));
+        assert_eq!(got.code, code, "{}", String::from_utf8_lossy(&got.body));
     }
     let untyped = server.post(
         "/api/cleanup/run",

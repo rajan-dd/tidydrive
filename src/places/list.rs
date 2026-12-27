@@ -254,7 +254,7 @@ fn list_live(cx: &Ctx, r: &Ref, ask: &ListAsk) -> Result<Value> {
     };
     // Files whose content is not on the drive, by their marks now, whatever a scan said.
     let away: std::collections::HashMap<Vec<u8>, crate::online::Here> = match &open.place {
-        Place::Drive(_) | Place::DriveBin(_) if dir.may_hold_online() => dir
+        Place::Drive(_) | Place::DriveBin(_) | Place::Share(_) if dir.may_hold_online() => dir
             .here_many(
                 rows.iter()
                     .filter(|r| matches!(r.kind, Kind::File | Kind::Folder))
@@ -262,7 +262,11 @@ fn list_live(cx: &Ctx, r: &Ref, ask: &ListAsk) -> Result<Value> {
                     .collect(),
             )
             .into_iter()
-            .filter(|(_, h)| *h != crate::online::Here::Yes)
+            // Not asked, as too many looks at shares were under way: nothing is said of them.
+            .filter(|(_, h)| {
+                use crate::online::Here;
+                !matches!(h, Here::Yes | Here::Fails(rustix::io::Errno::AGAIN))
+            })
             .collect(),
         _ => Default::default(),
     };
@@ -277,10 +281,13 @@ fn list_live(cx: &Ctx, r: &Ref, ask: &ListAsk) -> Result<Value> {
             // A word only while the file has the size and modified time the scan wrote (brief
             // 18 m, rule 1): a file changed since, by TidyDrive or anything else, gets none.
             if let Some(here) = away.get(&row.name) {
-                v["note"] = json!(if *here == crate::online::Here::No {
-                    crate::online::ONLINE
-                } else {
-                    crate::online::UNSURE
+                let on_share = matches!(open.place, Place::Share(_));
+                v["note"] = json!(match (*here == crate::online::Here::No, on_share) {
+                    _ if *here == crate::online::Here::Packed => crate::online::PACKED_MAC,
+                    (true, false) => crate::online::ONLINE,
+                    (true, true) => crate::online::ONLINE_SHARE,
+                    (false, false) => crate::online::UNSURE,
+                    (false, true) => crate::online::MARK_SHARE,
                 });
             } else if let Some((note, at, size, mtime)) = notes.get(&row.name)
                 && row.kind == Kind::File
@@ -324,7 +331,7 @@ fn place_name(cx: &Ctx, place: &Place) -> Result<(String, Option<Part>)> {
         Place::Archive => (cx.config.root.name.clone(), None),
         Place::Bin => ("Safe Bin".into(), None),
         Place::Drive(key) | Place::DriveBin(key) => {
-            let part = find_part(cx.conn, cx.config, key)?;
+            let part = find_part(cx, key)?;
             (drives::shown_name(&part.info), Some(part))
         }
         Place::Share(key) => (crate::shares::find(cx.conn, cx.config, key)?.name, None),
@@ -464,6 +471,7 @@ fn bin_items_seen(cx: &Ctx) -> Result<Vec<(Row, Value)>> {
         "SELECT batch,n,kind,path,size,mtime_ns,files,bytes,purge_after,only_copy FROM bin_items
           WHERE state='in_bin'",
     )?;
+    let wait = crate::safe::purge::waits_until(cx.conn, db::now()).unwrap_or(0);
     let mut rows = stmt.query([])?;
     let mut items = Vec::new();
     while let Some(r) = rows.next()? {
@@ -488,7 +496,7 @@ fn bin_items_seen(cx: &Ctx) -> Result<Vec<(Row, Value)>> {
             },
             json!({
                 "batch": r.get::<_, String>(0)?, "n": r.get::<_, i64>(1)?,
-                "daysLeft": days_left(r.get(8)?), "onlyCopy": r.get::<_, bool>(9)?,
+                "daysLeft": days_left(r.get::<_, Option<i64>>(8)?.map(|p| p.max(wait))), "onlyCopy": r.get::<_, bool>(9)?,
                 "files": r.get::<_, i64>(6)?, "bytes": r.get::<_, i64>(7)?,
                 "canAct": can_act,
             }),
@@ -625,6 +633,14 @@ pub fn all(cx: &Ctx) -> Result<Value> {
                 continue;
             }
             let state = part["state"].as_str().unwrap_or("");
+            // What holds no files itself is no place to look at.
+            let unknown = state == "unsupported"
+                && ["fstype", "format"]
+                    .iter()
+                    .all(|k| part[k].as_str().unwrap_or("").is_empty());
+            if unknown || matches!(state, "volumes" | "no-files" | "no-disc") {
+                continue;
+            }
             let path = part["path"].as_str().unwrap_or("");
             let mounted = (state == "mounted-ro" || state == "mounted-rw")
                 && drives::under(&cx.config.drives.root, path);
@@ -635,8 +651,24 @@ pub fn all(cx: &Ctx) -> Result<Value> {
                 VIEWERS.to_string()
             } else if !twin.is_empty() {
                 twin.to_string()
-            } else {
+            } else if seen.is_owner() && !state.starts_with("mounted-") {
                 part["message"].as_str().unwrap_or("").to_string()
+            } else {
+                // Why it is not open is said here, and nothing else (a note of an open drive is on
+                // the Drives page). The helper's words are for the owner; the page has plain ones
+                // for each state.
+                String::new()
+            };
+            // Files that do not show, as the Drives page says it to this person.
+            let hidden = match part["hiddenFiles"].as_str() {
+                Some(words) if !words.is_empty() && !seen.is_owner() => json!(drives::HIDDEN_FILES),
+                _ => part["hiddenFiles"].clone(),
+            };
+            // What a closed drive is locked or made with is the owner's to know.
+            let said = if mounted || seen.is_owner() {
+                part
+            } else {
+                &Value::Null
             };
             places.push(json!({
                 // Two that cannot be told apart have one key: each still has a line of its own,
@@ -649,8 +681,13 @@ pub fn all(cx: &Ctx) -> Result<Value> {
                 "name": drives::shown_name(part), "kind": "drive",
                 "state": state, "message": message, "open": mounted && may,
                 "writable": state == "mounted-rw" && seen.is_owner(),
-                "free": part["free"], "size": part["size"], "fstype": part["fstype"],
-                "canAllowChanges": part["can_allow_changes"], "mayMiss": part["mayMiss"],
+                "free": part["free"], "size": part["size"], "fstype": said["fstype"],
+                "format": said["format"],
+                "canAllowChanges": part["can_allow_changes"], "mayMiss": if part["mayMiss"].as_str().is_none_or(str::is_empty) {
+                    hidden.clone()
+                } else {
+                    part["mayMiss"].clone()
+                },
             }));
         }
     }

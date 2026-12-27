@@ -23,7 +23,7 @@ const src = (name: string) => readFileSync(new URL(`../src/${name}`, import.meta
 const cam = "drive:7e57d71e";
 const owner = { owner: true, role: "owner", everything: true, name: "Sam", ownerName: "Sam", folders: [], snapshots: true, retention: [30], defaultRetention: 30 } as const;
 const photos = { ref: { place: "archive", id: "d42" }, words: "Archive > Photos" };
-const where = { start: () => 0, after: () => {} };
+const where = { me: { owner: true } as never, start: () => 0, after: () => {} };
 /** The body of a function in a page's source, up to the next function at the same depth. */
 function body(text: string, head: string): string {
   const at = text.indexOf(head);
@@ -198,7 +198,7 @@ test("ui7: Copy to Archive's line on files the Archive holds follows the choice"
   const dialog = src("pages/CopyToArchive.svelte");
   assert.match(
     dialog,
-    /<p class="small">\{plan\.names \? "Files the Archive already holds are not copied again\. They show here as second names, so this folder is whole as on the drive\." : "Files the Archive already holds are not copied again, and are left out of this folder\."\}<\/p>/,
+    /<p class="small">\{plan\.names \? `Files the Archive already holds are not copied again\. They show here as second names, so this folder is whole as on the \$\{thing\}\.` : "Files the Archive already holds are not copied again, and are left out of this folder\."\}<\/p>/,
   );
   assert.ok(!dialog.includes("shown here as second names, this folder is whole"), "the old fixed line is gone");
 });
@@ -208,7 +208,7 @@ test("ui8: the Drives page's Read-only box says the true rule (05 section 8)", (
   const page = src("pages/Drives.svelte");
   const RULE = "TidyDrive only reads this drive. Turn on Allow changes to rename, move, delete or copy to it. Deleted things go to a Safe Bin on the drive.";
   assert.ok(!page.includes("can't change it"));
-  const box = page.slice(page.indexOf('{:else if isMac(part)}'), page.indexOf("{/if}", page.indexOf('{:else if isMac(part)}')));
+  const box = page.slice(page.indexOf('{:else if !mayChange(part)}'), page.indexOf("{/if}", page.indexOf('{:else if !mayChange(part)}')));
   assert.ok(box.includes(`{:else}\n                ${RULE}`), box);
   assert.ok(page.includes(`Each opens read-only: ${RULE}`), "the page's help says it too");
 });
@@ -224,9 +224,9 @@ test("ui8: NOT_ARCHIVE is the Safe Bin's rule, and no page says it where it is f
 
 test("ui8: on a drive the hint and Delete's tooltip say Delete needs ticks; a locked drive says its words first", async () => {
   const folders = src("pages/Folders.svelte");
-  assert.match(folders, /`Nothing ticked: Rename and Move work on \$\{chosen\.words\}; tick what to delete\.`/);
+  assert.match(folders, /`Nothing ticked: Rename, Copy and Move work on \$\{chosen\.words\}; tick what to delete\.`/);
   const tools = src("pages/FileTools.svelte");
-  assert.match(tools, /title=\{delWhy \|\| tip\("file-delete", `Delete \$\{chosen\?\.words \?\? "what is ticked"\}: see the Plan first`\)\} aria-label="Delete…"/);
+  assert.match(tools, /title=\{delWhy \|\| noChange \|\| tip\("file-delete", `Delete \$\{chosen\?\.words \?\? "what is ticked"\}: see the Plan first`\)\} aria-label="Delete…"/);
   const esc = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   for (const [page, onDrive, guard] of [
     ["pages/Folders.svelte", "placeId", "placeId && locked"],
@@ -247,7 +247,7 @@ test("ui8: on a drive the hint and Delete's tooltip say Delete needs ticks; a lo
 // ---- SHOULD 9 ----
 test("ui9: Copy and Move to a drive name the drive: the panel's words are its name and path", () => {
   const panel = src("pages/Panel.svelte");
-  assert.match(panel, /data-words=\{archive \? \(head\?\.path \? place\(head\.path\) : places\.name\("archive"\)\) : me\.place\.startsWith\("drive:"\) \? \(live\?\.crumbs \?\? \[\]\)\.map\(\(c\) => c\.name\)\.join\(" > "\) \|\| places\.name\(me\.place\) : ""\}/);
+  assert.match(panel, /data-words=\{archive \? \(me\.mode === "list" && head && \(!me\.dir \|\| head\.id === me\.dir\) \? folderWords\(head\.crumbs \?\? \[\], places\.name\("archive"\)\) : ""\) : me\.mode === "list" && me\.place\.startsWith\("drive:"\) \? \(live\?\.crumbs \?\? \[\]\)\.map\(\(c\) => c\.name\)\.join\(" > "\) \|\| \(me\.rel \? relName\(me\.rel\) : places\.name\(me\.place\)\) : ""\}/);
   const panels = src("pages/TwoPanels.svelte");
   for (const fn of ["function moveIt()", "function copyIt()"]) assert.match(body(panels, fn), /to: thereRef,\s*toWords: wordsOf\(p\.other\(p\.active\)\) \|\| undefined,/, fn);
   assert.match(panels, /other: \(\) => \(thereRef \? \{ ref: thereRef, words: wordsOf\(p\.other\(p\.active\)\) \} : null\)/);
@@ -266,14 +266,15 @@ test("ui11: on a ticked drive row the menu and a drag take every tick of the dri
 });
 
 // ---- SHOULD 12 ----
-test("ui12: the folder picker of Copy and Move says where a copy or move inside or to a drive is done", () => {
-  assert.match(src("pages/OpsDialog.svelte"), /note="Nothing happens until you press the button of the Plan\. A copy or a move inside a drive, or to a drive, is done on Two panels\."/);
+test("ui12: the folder picker of Copy and Move offers the drives itself (T8 item 12)", () => {
+  assert.doesNotMatch(src("pages/OpsDialog.svelte"), /is done on Two panels/);
+  assert.match(src("pages/OpsDialog.svelte"), /<FolderPick[\s\S]*\{from\}/);
 });
 
 // ---- SHOULD 13 ----
 test("ui13: Two panels greys Copy and Move to a locked drive opposite, with its words", () => {
   const panels = src("pages/TwoPanels.svelte");
-  assert.match(panels, /const toLocked = \$derived\(there\.place\.startsWith\("drive:"\) && \(side\.place === "archive" \|\| side\.place === there\.place\) \? lockedWhy\(there\.place, places\.find\(there\.place\)\) : ""\);/);
+  assert.match(panels, /const toLocked = \$derived\.by\(\(\) => \{\s*const from = chosen \? fromPlace\(chosen\) : side\.place;\s*return there\.place\.startsWith\("drive:"\) && \(from === "archive" \|\| from === there\.place\) \? lockedWhy\(there\.place, places\.find\(there\.place\)\) : "";/);
   assert.match(panels, /<FileTools [^\n]*\{toLocked\}/);
   for (const fn of ["function moveIt()", "function copyIt()"]) assert.match(body(panels, fn), /if \(toLocked\) \{\s*ops\.last = \{ text: toLocked, seq: null \};\s*return;\s*\}/, fn);
   const tools = src("pages/FileTools.svelte");
@@ -317,4 +318,22 @@ test("ui18: the drive's Safe Bin section: a gap after the icon, paths as the app
 
 test("ui19: FileTools no longer has the unused onlyDelete", () => {
   assert.ok(!src("pages/FileTools.svelte").includes("onlyDelete"));
+});
+
+// ---- T10: a folder of a drive ticked in part ----
+test("t10: a drive folder with something in it unticked goes as the choice, never as the whole folder", () => {
+  tickOnCam("4443494d", "DCIM", "folder"); // DCIM, then DCIM/a.jpg off again
+  tickOnCam("4443494d2f612e6a7067", "a.jpg");
+  const row = { kind: "folder" as const, name: "DCIM", ref: { place: cam, rel: "4443494d" } };
+  const pick = { base: { place: cam, rel: "" }, include: [row.ref], exclude: [{ place: cam, rel: "4443494d2f612e6a7067" }] };
+  const chosen = chosenFor(row);
+  assert.deepEqual([chosen.pick, chosen.things], [pick, undefined]);
+  assert.deepEqual(dragOf(row).pick, pick);
+  menuSpec(ctxOf(), row).run("delete");
+  assert.deepEqual([ops.deleting?.why, ops.deleting?.pick, ops.deleting?.things], ["", pick, undefined]);
+  menuSpec(ctxOf({ other: () => ({ ref: { place: cam, rel: "4f6c64" }, words: "Cam > Old" }) }), row).run("move-to");
+  assert.deepEqual([ops.want?.pick, ops.want?.things], [pick, undefined]);
+  // Into the Archive: Copy to Archive gets the same choice.
+  menuSpec(ctxOf(), row).run("copy-to");
+  assert.deepEqual(dw.takeHanded(sessionStorage)?.pick, { include: ["4443494d"], exclude: ["4443494d2f612e6a7067"] });
 });

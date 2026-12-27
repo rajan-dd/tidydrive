@@ -11,6 +11,11 @@
 //! `making`, `made`, `dropped`, `left`), so the end, History, Undo and the clean-up after a
 //! restart are a copy's.
 //!
+//! Family uploads into their own folders (T10). The rules are asked as the person the job
+//! belongs to is at that moment (`upload_rights`): at the Plan, before each file, again just
+//! before it gets its name, and by the timer between files. A right that is gone ends the job in
+//! words; what arrived stays and is in History.
+//!
 //! The job ends by one rule (BL.2 f): when every file of the Plan is made or refused, the
 //! server ends it; Stop ends it early; no file for `IDLE_SECS` ends it as stopped (BL.2 b).
 
@@ -43,10 +48,19 @@ pub const IDLE_SECS: i64 = 600;
 pub const NOT_WAITING: &str = "There is no upload like that waiting for files.";
 /// Said when a file of the Plan comes a second time.
 pub const SENT_ALREADY: &str = "That file of the upload was sent already.";
+/// A file that was left out: this upload has said so and does not take it again.
+pub const NOT_KEPT: &str = "This file was not kept and is not in the folder. Once this upload has ended, Try again sends it.";
 /// Said in the job's words and History when no file came for `IDLE_SECS`.
 pub const IDLE_WORDS: &str = "No file arrived for 10 minutes, so the upload ended";
 /// Said when the person stopped the upload.
 pub const STOPPED_WORDS: &str = "Stopped by the person";
+/// Why an upload ended when the person may not write there any more: their folder was taken
+/// away, or they were removed or made a viewer. It does not say which.
+pub const RIGHTS_GONE: &str = "The person may not change that folder any more";
+/// Why a file that was still coming is not kept.
+pub const ENDED_MEANWHILE: &str = "the upload ended while it came";
+/// Why a file is not kept when its folder was moved, renamed or taken away while it came.
+const FOLDER_MOVED: &str = "the folder was moved";
 /// Why an upload to a drive ended when the drive went away (planning BT.1 5).
 pub const DRIVE_GONE: &str = "The drive is gone";
 
@@ -85,11 +99,11 @@ impl std::error::Error for BadRequest {}
 /// What the program keeps of the uploads that are receiving, in memory while they receive
 /// (round 1, MUST 4: no file reads the journal or parses the Plan again): each job's work list,
 /// the files made or refused ("settled") and those in flight, asked under one lock; when the
-/// last byte came; the files being named; whether the job is being ended.
+/// last byte came; the files being named or left out; whether the job is being ended.
 #[derive(Default)]
 pub struct Uploads {
     inner: Mutex<HashMap<i64, Live>>,
-    /// Told when a file has been named (`upload_end` waits for files being named).
+    /// Told when a file has been named or left out (`upload_end` waits for that).
     named: Condvar,
     /// Folders of a dropped folder are made one at a time, so two files cannot both make one.
     folders: Mutex<()>,
@@ -106,9 +120,16 @@ struct Live {
     files: usize,
     /// Made or refused: each file is settled once (the end rule, BL.2 f).
     settled: HashSet<usize>,
+    /// The settled ones that were not kept.
+    left: HashSet<usize>,
+    /// Files begun and not settled. Whoever takes a file out of here says what became of it, so
+    /// each is written down once: its writer, or the end of the upload.
     flight: HashSet<usize>,
-    /// Files past their last check and being named now (round 1, MUST 1).
+    /// Files past their last check and being named, or being written down as left out, now
+    /// (round 1, MUST 1); and requests that make the folders of a file.
     naming: usize,
+    /// Files whose request is not over: their part-file may still be there.
+    writing: HashSet<usize>,
     last: i64,
     ending: bool,
     folders: HashMap<usize, FolderDone>,
@@ -126,15 +147,55 @@ impl Uploads {
         self.with(|m| m.get(&job).is_none_or(|l| l.ending))
     }
 
-    /// A file left out (or cut): not in flight, settled.
-    fn settle(&self, job: i64, n: usize) {
+    /// Holds the end of the upload back until dropped; none when it is being ended or over.
+    fn hold(&self, job: i64) -> Option<Hold<'_>> {
+        self.with(|m| {
+            let l = m.get_mut(&job).filter(|l| !l.ending)?;
+            l.naming += 1;
+            Some(Hold { of: self, job })
+        })
+    }
+
+    /// A file that did not arrive is left out, `note` writes that down, and its request is over.
+    /// The end of the upload waits for it. When the end came first, it has written it down
+    /// already, and nothing is done.
+    fn leave(&self, job: i64, n: usize, note: impl FnOnce()) {
+        let mine = self.with(|m| {
+            m.get_mut(&job).is_some_and(|l| {
+                let mine = l.flight.remove(&n);
+                l.naming += usize::from(mine);
+                mine
+            })
+        });
+        if mine {
+            note();
+        }
         self.with(|m| {
             if let Some(l) = m.get_mut(&job) {
-                l.flight.remove(&n);
+                l.naming -= usize::from(mine);
                 l.settled.insert(n);
+                l.left.insert(n);
+                l.writing.remove(&n);
             }
         });
         self.named.notify_all();
+    }
+}
+
+/// The end of an upload waits while one of these is there (`Uploads::hold`).
+struct Hold<'a> {
+    of: &'a Uploads,
+    job: i64,
+}
+
+impl Drop for Hold<'_> {
+    fn drop(&mut self) {
+        self.of.with(|m| {
+            if let Some(l) = m.get_mut(&self.job) {
+                l.naming -= 1;
+            }
+        });
+        self.of.named.notify_all();
     }
 }
 
@@ -147,6 +208,42 @@ fn join(a: &[u8], b: &[u8]) -> Vec<u8> {
         b.to_vec()
     } else {
         [a, b"/", b].concat()
+    }
+}
+
+/// The first free name like `name` in the folder `into` that the person may use: a numbered name
+/// at or below a hidden folder is passed by as if it were taken, whether something is there or
+/// not, so nothing tells of it. `keys`: the names there (`db::name_key`).
+pub(super) fn free_and_allowed(
+    seen: &crate::access::Seen,
+    into: &[u8],
+    keys: &HashSet<String>,
+    name: &[u8],
+    folder: bool,
+) -> Result<Vec<u8>> {
+    super::guard::name_allowed(seen, &join(into, name))?;
+    super::guard::free_name(keys, name, folder, |n| {
+        super::guard::name_allowed(seen, &join(into, n)).is_ok()
+    })
+}
+
+/// Whether `path` below `top` still leads to the open folder `dir`.
+fn still_at(
+    top: &disk::Folder,
+    path: &[u8],
+    dir: &disk::Folder,
+) -> Result<bool, rustix::io::Errno> {
+    use rustix::io::Errno;
+    let there = top
+        .open_names(&crate::drives::split_all(path))
+        .and_then(|d| d.stat_self());
+    match there {
+        Ok(there) => {
+            let ours = dir.stat_self()?;
+            Ok((there.dev, there.ino) == (ours.dev, ours.ino))
+        }
+        Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
@@ -300,6 +397,8 @@ pub struct Receiving {
     file: Option<NewFile>,
     part: Part,
     written: i64,
+    /// The modified time the browser sent, in nanoseconds: it is in the `making` line.
+    mtime: Option<i64>,
     uploads: Arc<Uploads>,
     data_dir: PathBuf,
     at: i64,
@@ -353,12 +452,13 @@ impl Drop for Receiving {
             json!({"dropped": {"part": hex::encode(&self.part.name), "removed": removed}}),
             self.at,
         );
-        let _ = journal.add(
-            self.job,
-            json!({"left": {"n": self.n, "why": "the browser stopped sending it before it began"}}),
-            self.at,
-        );
-        self.uploads.settle(self.job, self.n);
+        self.uploads.leave(self.job, self.n, || {
+            let _ = journal.add(
+                self.job,
+                json!({"left": {"n": self.n, "why": "the browser stopped sending it before it began"}}),
+                self.at,
+            );
+        });
     }
 }
 
@@ -367,12 +467,18 @@ impl Engine {
     /// top of the target, folders to be made, the bytes and the free space) and the button.
     pub(super) fn upload_plan(
         &self,
+        cx: &places::Ctx,
         plan: &mut Plan,
         files: &[UploadWire],
         to: Option<&crate::places::Open>,
         fs: FsKind,
     ) -> Result<()> {
         let up = work_list(files, fs)?;
+        // Said before anything about names that are taken, which would tell of a hidden folder.
+        let into = plan.to.as_ref().map(|t| t.path_bytes()).unwrap_or_default();
+        for w in &up.work {
+            super::guard::name_allowed(cx.seen, &join(&into, &hex::decode(&w.from)?))?;
+        }
         plan.files = up.files();
         plan.bytes = up.bytes();
         let target = plan.to.as_ref().map(super::plan::said).unwrap_or_default();
@@ -398,7 +504,7 @@ impl Engine {
                     names.iter().map(|(n, _)| crate::db::name_key(n)).collect();
                 for w in up.work.iter().filter(|w| w.up.is_none()) {
                     let name = hex::decode(&w.name)?;
-                    let free = super::instant::first_free_in(&keys, &name, w.folder)?;
+                    let free = free_and_allowed(cx.seen, &into, &keys, &name, w.folder)?;
                     if free != name {
                         plan.lines.push(format!(
                             "{} is taken there: it arrives as {}.",
@@ -529,8 +635,10 @@ impl Engine {
                     up: Arc::new(up.clone()),
                     files,
                     settled: HashSet::new(),
+                    left: HashSet::new(),
                     flight: HashSet::new(),
                     naming: 0,
+                    writing: HashSet::new(),
                     last: now,
                     ending: false,
                     folders: HashMap::new(),
@@ -554,6 +662,7 @@ impl Engine {
         id: i64,
         entry: usize,
         size: i64,
+        mtime_ms: Option<i64>,
     ) -> Result<Receiving> {
         enum Ask {
             Go(Arc<UploadPlan>, usize, Vec<u8>, Option<(String, i64)>),
@@ -571,15 +680,18 @@ impl Engine {
                 .entries
                 .get(entry)
                 .ok_or_else(|| NotThere("That file is not in this upload's Plan.".into()))?;
+            if live.left.contains(&n) {
+                return Err(refused(NOT_KEPT));
+            }
             if live.settled.contains(&n) || live.flight.contains(&n) {
                 return Err(refused(SENT_ALREADY));
             }
+            live.flight.insert(n);
+            live.writing.insert(n);
             let want = live.up.work[n].size;
             if size != want {
-                live.settled.insert(n);
                 return Ok(Ask::Wrong(n, want));
             }
-            live.flight.insert(n);
             live.last = now;
             Ok(Ask::Go(
                 live.up.clone(),
@@ -596,8 +708,7 @@ impl Engine {
                     size_words(size),
                     size_words(want)
                 );
-                let _ = self.copy_note(id, json!({"left": {"n": n, "why": words}}));
-                let _ = conn.execute("UPDATE file_jobs SET skipped=skipped+1 WHERE id=?1", [id]);
+                self.upload_leave(conn, id, n, &words);
                 let _ = self.upload_maybe_end(conn, id);
                 return Err(BadRequest(format!(
                     "The file was not kept: {words}. Make a new Plan to upload it."
@@ -606,7 +717,8 @@ impl Engine {
             }
         };
         let work = up.work[n].clone();
-        match self.upload_place(conn, id, &to, &up, n, &work, &drive) {
+        let mtime = mtime_ms.map(|ms| ms.saturating_mul(1_000_000));
+        match self.upload_place(conn, id, &to, &up, n, &work, &drive, mtime) {
             Ok(rec) => Ok(rec),
             Err(e) => {
                 // Refused before a byte: the file is left out, in words, and the job may end.
@@ -614,9 +726,8 @@ impl Engine {
                     Some(r) => r.text.clone(),
                     None => format!("{e:#}"),
                 };
-                let _ = self.copy_note(id, json!({"left": {"n": n, "why": why}}));
-                self.uploads.settle(id, n);
-                if !self.upload_drive_gone(conn, id) {
+                self.upload_leave(conn, id, n, &why);
+                if !self.upload_drive_gone(conn, id) && !self.upload_rights_gone(conn, id) {
                     let _ = self.upload_maybe_end(conn, id);
                 }
                 Err(e)
@@ -635,7 +746,17 @@ impl Engine {
         n: usize,
         work: &Work,
         drive: &Option<(String, i64)>,
+        mtime: Option<i64>,
     ) -> Result<Receiving> {
+        // Ended meanwhile (its person's right gone, for one): no folder is made for it. Else the
+        // end waits until the folders are made and written down, so History and Undo have them.
+        let hold = self
+            .uploads
+            .hold(id)
+            .ok_or_else(|| NotThere(NOT_WAITING.into()))?;
+        // Test builds: the end may be asked for here.
+        crate::safe::failpoint::slow("upload_folders");
+        self.upload_rights(conn, id, Some(&join(to_path, &hex::decode(&work.from)?)))?;
         // The Archive's top, or the drive's under its lock with its identity checked (T8); the
         // lock is let go once the part-file is written down (the bytes go into its open handle).
         let (_lock, top, keep) = self.upload_top(drive)?;
@@ -701,6 +822,7 @@ impl Engine {
                     .ok_or_else(|| anyhow!("the folder of the file was not made"))?,
             }
         };
+        drop(hold);
         let dir = dirs.at(&into)?.open_self().map_err(|e| anyhow!("{e}"))?;
         if drive.is_some() {
             // The folder written into loses its scan word (brief 18 m).
@@ -734,6 +856,11 @@ impl Engine {
         // The planned size: a part-file left on a drive is removed only up to it (BT.1 3).
         line["making"]["size"] = json!(work.size);
         line["making"]["as"] = json!(work.name);
+        // With the size, how the file will be when it has come: by it a stop right after its
+        // naming can tell the file as it came from one changed since (`settle_named_copies`).
+        if let Some(t) = mtime {
+            line["making"]["mtime"] = json!(t);
+        }
         if let Err(e) = self.copy_note(id, line) {
             let _ = part.remove(&dir);
             return Err(e);
@@ -747,6 +874,7 @@ impl Engine {
             file: Some(file),
             part,
             written: 0,
+            mtime,
             uploads: self.uploads.clone(),
             data_dir: self.config.data_dir.clone(),
             at: self.now(),
@@ -770,12 +898,7 @@ impl Engine {
     /// (2)" where taken in any capitals) and written down. The last look at the job, the naming
     /// and the `made` line are one step against `upload_end`, which waits for files being named
     /// (round 1, MUST 1). Gives the name it got. Then the job may end.
-    pub fn upload_finish_file(
-        &self,
-        conn: &Connection,
-        mut rec: Receiving,
-        mtime_ms: Option<i64>,
-    ) -> Result<Vec<u8>> {
+    pub fn upload_finish_file(&self, conn: &Connection, mut rec: Receiving) -> Result<Vec<u8>> {
         let id = rec.job;
         if rec.written != rec.work.size {
             let words = format!(
@@ -787,7 +910,7 @@ impl Engine {
             return Err(refused(format!("The file was {words}.")));
         }
         let file = rec.file.take().expect("filled until now");
-        let mtime = mtime_ms.map(|ms| ms.saturating_mul(1_000_000));
+        let mtime = rec.mtime;
         let hash = match file.finish(rec.work.mode, mtime) {
             Ok(h) => h,
             Err(e) => {
@@ -803,10 +926,13 @@ impl Engine {
         // Read back: what is on the disk is what came.
         let back = rec.part.open(&rec.dir).and_then(|fd| disk::hash_open(&fd));
         match back {
+            // The `making` line says already how it is now.
+            Ok((got, st))
+                if rec.part.read_back_as(&got, Some(st.ino), &hash)
+                    && (st.size, Some(st.mtime_ns)) == (rec.work.size, mtime) => {}
             Ok((got, st)) if rec.part.read_back_as(&got, Some(st.ino), &hash) => {
-                // Its work has no modified time (the browser gives it last), so what came is
-                // written down before it gets its name: a stop in that instant can then tell
-                // the file as it came from one changed since (`settle_named_copies`).
+                // The browser sent no time, or the disk keeps it less exactly: what came is
+                // written down before it gets its name.
                 let came = json!({"came": {"n": rec.n, "size": st.size, "mtime": st.mtime_ns}});
                 if let Err(e) = self.copy_note(id, came) {
                     let words = format!("it could not be written down: {e:#}");
@@ -823,7 +949,8 @@ impl Engine {
         crate::safe::failpoint::slow("upload_named");
         // The last look: the job still receiving, this file is being named now.
         let go = self.uploads.with(|m| match m.get_mut(&id) {
-            Some(l) if !l.ending => {
+            // Not one that an end which then failed has written down as not kept.
+            Some(l) if !l.ending && l.flight.contains(&rec.n) => {
                 l.naming += 1;
                 true
             }
@@ -839,6 +966,7 @@ impl Engine {
                 l.naming -= 1;
                 if named.is_ok() {
                     l.flight.remove(&rec.n);
+                    l.writing.remove(&rec.n);
                     l.settled.insert(rec.n);
                     l.last = self.now();
                 }
@@ -885,10 +1013,11 @@ impl Engine {
         let id = rec.job;
         let name = hex::decode(&rec.work.name).map_err(|e| e.to_string())?;
         let mut to_name = name.clone();
+        let mut written = name.clone();
         let mut named = None;
         crate::safe::failpoint::slow("upload_naming");
         // On a drive: its lock, and the same drive, open for changes, on the Plan's device.
-        let _lock = match &rec.drive {
+        let held = match &rec.drive {
             Some((key, dev)) => Some(
                 crate::drives::change::begin(
                     &self.config,
@@ -899,21 +1028,42 @@ impl Engine {
                 .map_err(|e| match e.downcast_ref::<Refusal>() {
                     Some(r) => r.text.trim_end_matches('.').to_lowercase(),
                     None => format!("{e:#}"),
-                })?
-                .0,
+                })?,
             ),
             None => None,
         };
+        let words = |e: anyhow::Error| match e.downcast_ref::<Refusal>() {
+            Some(r) => r.text.trim_end_matches('.').to_string(),
+            None => format!("{e:#}"),
+        };
         for _ in 0..5 {
             let names = rec.dir.names().map_err(|e| e.to_string())?;
-            to_name = super::instant::first_free_name(&names, &name, false)
-                .map_err(|e| format!("{e:#}"))?;
-            if to_name != name {
+            let keys = names.iter().map(|n| crate::db::name_key(n)).collect();
+            // As the person is now: the last look before the file is in the Archive.
+            let seen = self.seen_of_job(conn, id).map_err(words)?;
+            to_name = free_and_allowed(&seen, &rec.into, &keys, &name, false).map_err(words)?;
+            self.upload_rights(conn, id, Some(&join(&rec.into, &to_name)))
+                .map_err(words)?;
+            // The journal names the one it may get now: its own again too, when a name chosen
+            // before was taken and its own came free.
+            if to_name != written {
                 self.copy_note(
                     id,
                     json!({"renaming": {"n": rec.n, "as": hex::encode(&to_name)}}),
                 )
                 .map_err(|e| format!("{e:#}"))?;
+                written.clone_from(&to_name);
+            }
+            // Test builds: the name is chosen, and may be taken by another in this instant.
+            crate::safe::failpoint::slow("upload_name_chosen");
+            // The open folder may have been moved by hand, also into a hidden one: what its path
+            // leads to now must be that very folder.
+            let still = match &held {
+                Some((_, top)) => still_at(&top.top, &rec.into, &rec.dir),
+                None => still_at(&self.root().map_err(words)?, &rec.into, &rec.dir),
+            };
+            if !still.map_err(|e| super::instant::plain(e).to_string())? {
+                return Err(FOLDER_MOVED.into());
             }
             match rec
                 .part
@@ -949,15 +1099,15 @@ impl Engine {
         });
         // Named: from here the file is in the Archive, so it is written down whatever happens.
         rec.over = true;
-        if !saved {
-            let place = match &rec.drive {
-                Some((key, _)) => crate::places::Place::Drive(key.clone()),
-                None => crate::places::Place::Archive,
-            };
-            let path = join(&rec.into, &to_name);
-            if let Err(e) = crate::safe::unsaved::note(conn, &place, &rec.dir, &path, &st) {
-                tracing::warn!(problem = %format!("{e:#}"), job = id, "a file that may not be saved could not be written down");
-            }
+        let place = match &rec.drive {
+            Some((key, _)) => crate::places::Place::Drive(key.clone()),
+            None => crate::places::Place::Archive,
+        };
+        let path = join(&rec.into, &to_name);
+        if saved {
+            crate::safe::unsaved::named(conn, &place, &rec.dir, &path, &st, true);
+        } else if let Err(e) = crate::safe::unsaved::note(conn, &place, &rec.dir, &path, &st) {
+            tracing::warn!(problem = %format!("{e:#}"), job = id, "a file that may not be saved could not be written down");
         }
         let line = super::copy_list::named_line(
             saved,
@@ -970,7 +1120,13 @@ impl Engine {
                 "hash": hex::encode(hash),
             }),
         );
-        if let Err(e) = self.copy_note(id, line) {
+        // Test builds: the disk of the data folder refuses this one line.
+        let written = if crate::safe::failpoint::fails("upload_made_line") {
+            Err(anyhow!("a test made the line fail"))
+        } else {
+            self.copy_note(id, line)
+        };
+        if let Err(e) = written {
             tracing::warn!(problem = %format!("{e:#}"), job = id, "an uploaded file was named but not written down");
         }
         let _ = if saved {
@@ -1003,13 +1159,14 @@ impl Engine {
             id,
             json!({"dropped": {"part": hex::encode(&rec.part.name), "removed": removed}}),
         );
-        let _ = self.copy_note(id, json!({"left": {"n": rec.n, "why": why}}));
-        let _ = conn.execute("UPDATE file_jobs SET skipped=skipped+1 WHERE id=?1", [id]);
-        self.uploads.settle(id, rec.n);
+        self.upload_leave(conn, id, rec.n, why);
         if self.upload_drive_gone(conn, id) {
             return;
         }
         if io && self.upload_io_stop(conn, id) {
+            return;
+        }
+        if self.upload_rights_gone(conn, id) {
             return;
         }
         if let Err(e) = self.upload_maybe_end(conn, id) {
@@ -1017,12 +1174,78 @@ impl Engine {
         }
     }
 
+    /// Writes down a file that did not arrive, unless the end of the upload did.
+    fn upload_leave(&self, conn: &Connection, id: i64, n: usize, why: &str) {
+        self.uploads.leave(id, n, || {
+            let _ = self.copy_note(id, json!({"left": {"n": n, "why": why}}));
+            let _ = conn.execute("UPDATE file_jobs SET skipped=skipped+1 WHERE id=?1", [id]);
+        });
+    }
+
+    /// THE question before anything of an upload is written: may the person the job belongs to
+    /// write there, as they are now (T10)? `path`: where a file of it goes. Nothing to ask for
+    /// the owner. A job that is over writes nothing.
+    fn upload_rights(&self, conn: &Connection, id: i64, path: Option<&[u8]>) -> Result<()> {
+        let Some((key, to, drive)) = self.uploads.with(|m| {
+            m.get(&id)
+                .map(|l| (l.who.clone(), l.to.clone(), l.drive.is_some()))
+        }) else {
+            return Err(NotThere(NOT_WAITING.into()).into());
+        };
+        self.upload_rights_of(conn, &key, &to, drive, path)
+    }
+
+    fn upload_rights_of(
+        &self,
+        conn: &Connection,
+        key: &str,
+        to: &[u8],
+        drive: bool,
+        path: Option<&[u8]>,
+    ) -> Result<()> {
+        if key == Who::Owner.key() {
+            return Ok(());
+        }
+        let who =
+            Who::from_key(conn, key)?.ok_or_else(|| Refusal::not_allowed(super::job::GONE))?;
+        let (seen, _) = self.seen_for(conn, &who)?;
+        if drive || !seen.may_write_into(to) {
+            return Err(Refusal::not_allowed(places::ONLY_YOURS).into());
+        }
+        path.map_or(Ok(()), |p| super::guard::name_allowed(&seen, p))
+    }
+
+    /// What the person a job belongs to is shown, as they are now.
+    pub(super) fn seen_of_job(&self, conn: &Connection, id: i64) -> Result<crate::access::Seen> {
+        let key: String = conn.query_row(
+            "SELECT json_extract(who,'$.key') FROM file_jobs WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        let who =
+            Who::from_key(conn, &key)?.ok_or_else(|| Refusal::not_allowed(super::job::GONE))?;
+        Ok(self.seen_for(conn, &who)?.0)
+    }
+
+    /// Ends the upload when its person may not write there any more; gives whether that is so.
+    fn upload_rights_gone(&self, conn: &Connection, id: i64) -> bool {
+        // An index that cannot be read now says nothing of the person.
+        if !(self.upload_rights(conn, id, None)).is_err_and(|e| e.is::<Refusal>()) {
+            return false;
+        }
+        if let Err(e) = self.upload_end(conn, id, State::Stopped, RIGHTS_GONE) {
+            tracing::warn!(problem = %format!("{e:#}"), job = id, "the upload could not be ended");
+        }
+        true
+    }
+
     /// The one rule of the end (BL.2 f): when every file of the Plan is made or left out, and
-    /// none is in flight, the server ends the job.
+    /// none is in flight, the server ends the job. When the timer is at it already, this waits
+    /// for that end, so the last file's answer says that it was the last.
     fn upload_maybe_end(&self, conn: &Connection, id: i64) -> Result<()> {
         let all = self.uploads.with(|m| {
             m.get(&id)
-                .is_some_and(|l| !l.ending && l.flight.is_empty() && l.settled.len() >= l.files)
+                .is_some_and(|l| l.flight.is_empty() && l.settled.len() >= l.files)
         });
         if all {
             self.upload_end(conn, id, State::Done, "")?;
@@ -1032,15 +1255,15 @@ impl Engine {
 
     /// Ends a receiving upload, once: the index learns of what arrived, its one History line
     /// (with Undo when something arrived), the row's end. A file still in flight stops and its
-    /// part-file goes; a file being named is waited for, so it is in History and Undo (round 1,
-    /// MUST 1).
+    /// part-file goes; it is written down here as not kept, so History counts it. A file being
+    /// named is waited for, so it is in History and Undo (round 1, MUST 1).
     pub fn upload_end(&self, conn: &Connection, id: i64, state: State, why: &str) -> Result<()> {
         let _once = self
             .uploads
             .ending
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        {
+        let coming: Vec<usize> = {
             let mut m = self.uploads.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(l) = m.get_mut(&id) {
                 l.ending = true;
@@ -1051,6 +1274,20 @@ impl Engine {
                     .named
                     .wait(m)
                     .unwrap_or_else(|e| e.into_inner());
+            }
+            // From here none of these gets a name any more.
+            m.get_mut(&id)
+                .map(|l| {
+                    let coming: Vec<usize> = l.flight.drain().collect();
+                    l.settled.extend(&coming);
+                    coming
+                })
+                .unwrap_or_default()
+        };
+        for n in coming {
+            let line = json!({"left": {"n": n, "why": ENDED_MEANWHILE}});
+            if let Err(e) = self.copy_note(id, line) {
+                tracing::warn!(problem = %format!("{e:#}"), job = id, "a file that was not kept could not be written down");
             }
         }
         let out = self.upload_end_now(conn, id, state, why);
@@ -1086,6 +1323,20 @@ impl Engine {
         if let Err(e) = self.settle_named_copies(conn, &job) {
             tracing::warn!(problem = %format!("{e:#}"), job = id, "the files named before the end could not be settled");
         }
+        // A file whose part-file was taken away at this start was still coming at the stop.
+        let lines = self.files_journal().lines(id);
+        let r = Replay::of(&lines);
+        let gone: HashSet<&str> = lines
+            .iter()
+            .filter_map(|l| l.get("dropped"))
+            .filter(|d| d["removed"] == true)
+            .filter_map(|d| d["part"].as_str())
+            .collect();
+        for (n, open) in &r.making {
+            if gone.contains(hex::encode(&open.part).as_str()) {
+                self.copy_note(id, json!({"left": {"n": n, "why": ENDED_MEANWHILE}}))?;
+            }
+        }
         // Its folders again: a whole scan that began while the bytes came took them off the
         // list, and may have passed them before the files had their names.
         let r = Replay::of(&self.files_journal().lines(id));
@@ -1101,8 +1352,14 @@ impl Engine {
         if let Err(e) = self.copy_index(conn, &job) {
             tracing::warn!(problem = %format!("{e:#}"), job = id, "the index did not learn of the upload");
         }
+        // A line written before a stop of the program says how it ended.
+        let state = self
+            .ended_in_history(conn, &job)?
+            .map_or(state, |e| e.state);
         let (seq, text) = self.upload_history(conn, &job, state, why)?;
-        let r = Replay::of(&self.files_journal().lines(id));
+        crate::safe::failpoint::hit("upload_end_between");
+        let lines = self.files_journal().lines(id);
+        let r = Replay::of(&lines);
         let (_, _, skipped) = r.done_counts();
         let made = r.made.len() as i64;
         let made_bytes: i64 = r.made.iter().map(|m| m.size).sum();
@@ -1112,6 +1369,11 @@ impl Engine {
             params![id, seq, made, made_bytes, skipped],
         )?;
         self.say_unsaved(conn, id, r.unsaved.len())?;
+        // No request goes on and no part-file is open: no start has to read this journal again.
+        let writing = (self.uploads).with(|m| m.get(&id).is_some_and(|l| !l.writing.is_empty()));
+        if !writing && super::recover::nothing_open(&lines) {
+            super::recover::upload_settled(conn, id)?;
+        }
         conn.execute(
             "UPDATE file_jobs SET state=?2, step='end', finished=?3, message=?4
               WHERE id=?1 AND state='receiving'",
@@ -1143,8 +1405,10 @@ impl Engine {
         Ok(1)
     }
 
-    /// The worker's look, between its jobs. An upload with a file in flight is not idle (a big
-    /// file's fsync and read-back bring no bytes, round 1 MUST 2; a body that stands still is
+    /// The timer's look (`worker::end_uploads`), also while the worker is at a long job. An
+    /// upload whose person may not write there any more ends (T10).
+    ///
+    /// An upload with a file in flight is not idle (a big file's fsync and read-back bring no bytes, round 1 MUST 2; a body that stands still is
     /// cut by the route after 60 s); one that got no byte for `IDLE_SECS` with nothing in
     /// flight ends as stopped, saying what arrived (BL.2 b). One whose every file is settled
     /// ends by its rule (a request that ended before its writer settles its file without the
@@ -1164,6 +1428,15 @@ impl Engine {
                     .collect(),
             )
         });
+        let family: Vec<i64> = self.uploads.with(|m| {
+            m.iter()
+                .filter(|(_, l)| !l.ending && l.who != Who::Owner.key())
+                .map(|(id, _)| *id)
+                .collect()
+        });
+        for id in family {
+            self.upload_rights_gone(conn, id);
+        }
         for id in all {
             self.upload_end(conn, id, State::Done, "")?;
         }
@@ -1173,7 +1446,7 @@ impl Engine {
         Ok(())
     }
 
-    /// Whether any upload is receiving in this program (the worker looks for idle ones then).
+    /// Whether any upload is receiving in this program (the timer looks for idle ones then).
     pub fn uploads_receiving(&self) -> bool {
         self.uploads.with(|m| !m.is_empty())
     }
@@ -1186,7 +1459,7 @@ impl Engine {
             .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
         let mut notes = Vec::new();
-        for id in ids {
+        for id in ids.into_iter().filter(|id| !self.runs_now(*id)) {
             let done = self.upload_end(
                 conn,
                 id,
@@ -1216,8 +1489,8 @@ impl Engine {
         if let Some(row) = conn
             .query_row(
                 "SELECT seq,text FROM history WHERE kind=?1 AND json_extract(detail,'$.job')=?2
-                  AND json_extract(detail,'$.action')='upload' ORDER BY seq LIMIT 1",
-                params![super::kinds::UPLOADED, job.id],
+                  AND json_extract(detail,'$.action')='upload' AND at>=?3 ORDER BY seq LIMIT 1",
+                params![super::kinds::UPLOADED, job.id, job.created],
                 |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
             )
             .optional()?
@@ -1226,7 +1499,7 @@ impl Engine {
         }
         let plan: Plan = serde_json::from_value(job.body.clone())?;
         let r = Replay::of(&self.files_journal().lines(job.id));
-        let who = &job.who.name;
+        let who = &job.who.name_now(conn);
         let to = plan.to.as_ref().map(|t| t.path_bytes()).unwrap_or_default();
         let made = r.made.len() as i64;
         let bytes: i64 = r.made.iter().map(|m| m.size).sum();
@@ -1261,10 +1534,16 @@ impl Engine {
             _ => text.push_str(&format!(
                 " {}, after {made} of {total} files{}.",
                 why.trim_end_matches('.'),
-                if made > 0 {
-                    "; what arrived stays and can be undone"
-                } else {
-                    ""
+                match made {
+                    0 => "",
+                    // Undo is the person's only while they may change what is there.
+                    _ if self
+                        .upload_rights_of(conn, &job.who.key, &to, false, None)
+                        .is_err() =>
+                    {
+                        "; what arrived stays"
+                    }
+                    _ => "; what arrived stays and can be undone",
                 }
             )),
         }
@@ -1296,6 +1575,7 @@ impl Engine {
         if ended != State::Done {
             detail["partly"] = json!(true);
         }
+        super::ended::say(&mut detail, ended);
         let line = self.history.add(
             Some(conn),
             self.now(),

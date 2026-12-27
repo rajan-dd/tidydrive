@@ -1245,6 +1245,89 @@ fn a_folder_that_cannot_be_read_stays_known_as_such() {
     );
 }
 
+/// A folder that could be read at the scan and cannot be read now: the pass does not take its
+/// files for gone, nor for copies.
+#[test]
+fn files_of_a_folder_the_pass_cannot_read_are_not_gone() {
+    use std::os::unix::fs::PermissionsExt;
+    let place = Place::new();
+    place.put("P/Trip/x.jpg", &noise(1, 3000));
+    place.put("P/Trip/in/y.jpg", &noise(2, 3000));
+    place.put("Keep/x.jpg", &noise(1, 3000));
+    let config = place.config(&safety_extra(""));
+    let conn = place.scan(&config);
+    let mode = |m: u32| {
+        let at = place.root().join("P/Trip");
+        std::fs::set_permissions(at, std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    let pass = || {
+        owed::changed(&conn, &[(b"P", true)]).unwrap();
+        let upto = owed::newest(&conn).unwrap();
+        let gate = place.gate(&config);
+        let how = pass::run(&conn, &config, &gate, upto, Arc::new(|| false)).unwrap();
+        assert_eq!(how, Ended::Done);
+    };
+    let n = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+    mode(0);
+    pass();
+    let gone = n("SELECT count(*) FROM files WHERE status='gone'");
+    let not_read = n("SELECT count(*) FROM files WHERE status='no_permission'");
+    let found = groups(&conn, "file", "1").len();
+    mode(0o755);
+    pass();
+    assert_eq!((gone, not_read), (0, 2));
+    assert_eq!(found, 0, "a file that cannot be read is no copy");
+    assert_eq!(groups(&conn, "file", "1"), expected_files(&place.root()));
+    assert_eq!(n("SELECT count(*) FROM files WHERE status='ok'"), 3);
+}
+
+/// A folder that could not be read, at a pass or at a scan, can be read again. The app notes only
+/// the folder it changed, not all below: the files deeper down are known again too.
+#[test]
+fn all_below_a_folder_that_can_be_read_again_is_looked_at_again() {
+    use std::os::unix::fs::PermissionsExt;
+    for by_scan in [false, true] {
+        let place = Place::new();
+        place.put("Photos/Trip 2019/a.jpg", &noise(1, 3000));
+        place.put("Photos/Trip 2019/in/b.jpg", &noise(2, 3000));
+        place.put("Photos/Trip 2019/in/deep/c.jpg", &noise(3, 3000));
+        place.put("Keep/b.jpg", &noise(2, 3000));
+        let config = place.config(&safety_extra(""));
+        let mut conn = place.scan(&config);
+        let mode = |m: u32| {
+            let at = place.root().join("Photos/Trip 2019");
+            std::fs::set_permissions(at, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        let pass = |conn: &Connection, path: &[u8]| {
+            owed::changed(conn, &[(path, false)]).unwrap();
+            let upto = owed::newest(conn).unwrap();
+            let gate = place.gate(&config);
+            let how = pass::run(conn, &config, &gate, upto, Arc::new(|| false)).unwrap();
+            assert_eq!(how, Ended::Done);
+        };
+        let n = |conn: &Connection, status: &str| -> i64 {
+            conn.query_row(
+                "SELECT count(*) FROM files WHERE status=?1",
+                [status],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        mode(0);
+        if by_scan {
+            conn = place.scan(&config);
+        } else {
+            pass(&conn, b"Photos/Trip 2019");
+        }
+        let not_read = n(&conn, "no_permission");
+        mode(0o755);
+        pass(&conn, b"Photos");
+        assert_eq!(not_read, 3, "by a scan: {by_scan}");
+        assert_eq!(n(&conn, "ok"), 4, "by a scan: {by_scan}");
+        assert_eq!(groups(&conn, "file", "1"), expected_files(&place.root()));
+    }
+}
+
 /// A folder that was deleted and made again is known once a pass has listed it.
 #[test]
 fn a_folder_made_again_after_a_delete_is_known_after_the_pass() {

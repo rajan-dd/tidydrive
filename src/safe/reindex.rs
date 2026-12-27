@@ -971,6 +971,30 @@ pub fn removed(conn: &Connection, config: &Config, path: &[u8]) -> Result<bool> 
     })
 }
 
+/// Whether the folder that is at `to` now (it was at `from`) is known not to be the one copy
+/// `copy` made at its top: its record there has another device or inode.
+fn another_there(
+    conn: &Connection,
+    config: &Config,
+    copy: i64,
+    from: &[u8],
+    to: &[u8],
+) -> Result<bool> {
+    let made: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT dev,ino FROM drive_copy_folders WHERE copy=?1 AND path=?2
+                AND dev IS NOT NULL AND ino IS NOT NULL",
+            params![copy, from],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some(made) = made else { return Ok(false) };
+    let now = Folder::open_path(&config.root.path)
+        .and_then(|root| root.open_names(&crate::drives::split_all(to)))
+        .and_then(|f| f.stat_self());
+    Ok(now.is_ok_and(|st| (st.dev, st.ino) != made))
+}
+
 /// After a rename or a move of `from` to `to`: everything kept by path follows the new name:
 /// the kept copies of things in the Safe Bin as the pages show them, Main folder labels, Protect
 /// and leave-alone marks, people's folders and the shared folders, the three files beside the
@@ -1019,9 +1043,11 @@ pub fn follow_path(
         ))?
         .query_map(args, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<Result<_, _>>()?;
+    let other = other_places(config, from, &waiting);
     for (batch, n, p) in waiting {
         if p.as_slice() != from
-            && let Some(now) = rename_path(&p, from, to)
+            && let Some(now) =
+                (other.get(&(batch.clone(), n)).cloned()).or_else(|| rename_path(&p, from, to))
         {
             conn.execute(
                 "UPDATE bin_items SET path=?3 WHERE batch=?1 AND n=?2",
@@ -1060,9 +1086,27 @@ pub fn follow_path(
     }
     // The records of Copy to Archive kept by path (safety NIT 8 of 3a; T1b-2): its part-file
     // folder, the folders it made, the second names and the files it made, so a later "Go on",
-    // Undo or "Take the second names out again" finds them under the new name. Its target is
-    // the folder as picked: a waiting copy finds that folder again by its id at its start (3a
-    // must-fix b), and a target is never rewritten to a place its maker may not see.
+    // Undo or "Take the second names out again" finds them under the new name. The target of a
+    // finished copy follows too, below; a waiting copy finds its folder again by its id at its
+    // start (3a must-fix b).
+    let copies: Vec<(i64, Vec<u8>)> = conn
+        .prepare_cached(&format!(
+            "SELECT id,target FROM drive_copies WHERE state IN ('done','stopped','failed') AND {}",
+            at_or_below("target")
+        ))?
+        .query_map(args, |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    // Another folder can have taken the place's name since (a merge that gave the folder it kept
+    // the name of this copy's): the copy was never in that one, so neither its place nor the
+    // folders it wrote down there follow.
+    let mut strangers: Vec<(i64, Vec<u8>)> = Vec::new();
+    for c in &copies {
+        if let Some(n) = rename_path(&c.1, from, to)
+            && another_there(conn, config, c.0, &c.1, &n)?
+        {
+            strangers.push(c.clone());
+        }
+    }
     // Tables keyed by (copy, a number or the path): the key reads the row, the path follows.
     for (table, col, key) in [
         ("drive_copies", "part_dir", "id"),
@@ -1081,6 +1125,13 @@ pub fn follow_path(
             .query_map(args, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<_, _>>()?;
         for (copy, k, p) in rows {
+            if key == "copy"
+                && strangers
+                    .iter()
+                    .any(|s| s.0 == copy && crate::paths::at_or_below(&p, &s.1))
+            {
+                continue;
+            }
             if let Some(n) = rename_path(&p, from, to) {
                 if one {
                     conn.execute(
@@ -1099,6 +1150,16 @@ pub fn follow_path(
                     )?;
                 }
             }
+        }
+    }
+    // Where each finished copy is (backlog 19 item 4). A place its maker may not see is not
+    // named to them (`drive_copy::shown_copy`).
+    for (copy, p) in copies {
+        if strangers.iter().any(|s| s.0 == copy) {
+            continue;
+        }
+        if let Some(n) = rename_path(&p, from, to) {
+            crate::drive_copy::target_is_now(conn, copy, &p, &n)?;
         }
     }
     for table in ["folder_labels", "protect_marks", "leave_marks"] {
@@ -1226,6 +1287,48 @@ pub fn follow_path(
     crate::leave::save_leave(conn, config)?;
     crate::marks::raise_version(conn)?;
     Ok(())
+}
+
+/// The places of those things of the Safe Bin (`waiting`: batch, number, place) that do not go
+/// with the folder at `from`, as another folder had taken that name before: as their manifests
+/// say (`Batch::follow_renames`). The manifests are asked only when a rename ever put something
+/// at or above `from`; one that cannot be read leaves its things to the plain rule, and the next
+/// write of the batch sets them right.
+fn other_places(
+    config: &Config,
+    from: &[u8],
+    waiting: &[(String, i64, Vec<u8>)],
+) -> std::collections::HashMap<(String, i64), Vec<u8>> {
+    use crate::safe::{back::BatchDir, disk, manifest};
+    let mut out = std::collections::HashMap::new();
+    if waiting.iter().all(|w| w.2 == from) {
+        return out;
+    }
+    let Ok(bin) = disk::Folder::open_path(&config.root.path).and_then(|r| r.open(crate::safe::BIN))
+    else {
+        return out;
+    };
+    let renames = disk::read_small(&bin, manifest::RENAMES).unwrap_or_default();
+    let taken = (manifest::read_renames(&renames).iter())
+        .any(|r| hex::decode(&r.to).is_ok_and(|t| crate::paths::at_or_below(from, &t)));
+    if !taken {
+        return out;
+    }
+    let batches: std::collections::BTreeSet<&String> = waiting.iter().map(|w| &w.0).collect();
+    for id in batches {
+        let Ok(Some(bd)) = BatchDir::open(&bin, id) else {
+            continue;
+        };
+        for (n, s) in bd
+            .batch
+            .items
+            .iter()
+            .filter(|(_, s)| s.path_before.is_some())
+        {
+            out.insert((id.clone(), i64::from(*n)), s.item.path_bytes());
+        }
+    }
+    out
 }
 
 /// Where the hidden folder `h` is after `from` became `to`, when it is that folder or below it.

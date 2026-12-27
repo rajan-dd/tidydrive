@@ -56,6 +56,13 @@
     else if (field.value !== progress?.nightlyKept) void act("/api/scan/nightly", { at: field.value });
   }
 
+  /** The box shows what is kept, not what was asked: a refusal leaves it as it is. */
+  function nightly(box: HTMLInputElement) {
+    const on = box.checked;
+    box.checked = progress?.nightly != null;
+    void act("/api/scan/nightly", { at: on ? (progress?.nightlyKept ?? "03:00") : null });
+  }
+
   async function act(path: string, body?: unknown) {
     let failed = "";
     try {
@@ -180,7 +187,7 @@
         <input
           type="checkbox"
           checked={progress.nightly != null}
-          onchange={(e) => act("/api/scan/nightly", { at: e.currentTarget.checked ? (progress?.nightlyKept ?? "03:00") : null })}
+          onchange={(e) => nightly(e.currentTarget)}
         />
         Scan every night at
       </label>

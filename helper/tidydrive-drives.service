@@ -16,7 +16,9 @@ ExecStartPre=/bin/sh -c 'mountpoint -q /mnt/tidydrive-shares || mount --bind /mn
 ExecStartPre=/bin/mount --make-rshared /mnt/tidydrive-shares
 ExecStart=/usr/bin/python3 -I /usr/local/sbin/tidydrive-drives
 Restart=on-failure
-# Keep FUSE (Mac APFS) mount processes alive when the helper restarts.
+# Keep the programs that show a drive (Mac APFS, bindfs) alive when the helper restarts. No
+# RuntimeDirectory= for /run/tidydrive-drives: systemd would empty it at each stop, with drives
+# open below it. The helper makes it, for root alone.
 KillMode=process
 RestartSec=3
 # NOTE: no PrivateTmp/ProtectSystem/ProtectHome etc. They give the service its own

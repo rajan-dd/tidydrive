@@ -287,7 +287,9 @@ fn stop_ends_a_waiting_job_at_once_and_a_running_one_before_its_next_step() {
         folders: vec![b"Photos".to_vec()],
     };
     let no = refusal(engine.stop_files_job(&conn, &ravi, waiting).unwrap_err());
-    assert!(no.not_allowed, "{no:?}");
+    // To him it is a job that is not there (T10).
+    let missing = refusal(engine.stop_files_job(&conn, &ravi, 999).unwrap_err());
+    assert_eq!(no, missing);
     engine.stop_files_job(&conn, &asha, waiting).unwrap();
     assert_eq!(state(&conn, waiting).0, "stopped");
     engine.run_files_job(&conn, &gate, waiting).unwrap();

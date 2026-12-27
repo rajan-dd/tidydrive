@@ -2,7 +2,7 @@
 //! drive may give no serial, or the serial of the dock it stands in; its clone, plugged in after
 //! it, then has the same key. So each kept thing (a scan, a copy, a job, a History line) also
 //! keeps a mark: which plug-in it was made on, the disk's model and sizes, and how full the
-//! drive was. A drive that gives no serial is known for one plug-in only.
+//! drive was. A drive that gives no serial is known for one plug-in only, and so is a disc.
 
 use super::*;
 use rustix::fs::{AtFlags, StatxFlags};
@@ -15,6 +15,7 @@ pub const NOT_SURE: &str = "TidyDrive cannot be sure that the drive plugged in n
 pub const OTHER_PLUG: &str = "This drive was plugged in or opened again since the page was loaded, or another drive is in its place. Load the page again. Nothing was changed.";
 /// Said where a check was made, but not of the drive as it is now.
 const NO_SERIAL: &str = "This drive gives no serial number, so TidyDrive cannot be sure that an earlier check was of this very drive. Scan it again.";
+const NO_SERIAL_DISC: &str = "A disc has no serial number, so TidyDrive cannot be sure that an earlier check was of this very disc. Scan it again.";
 const NOT_AS_IT_WAS: &str =
     "This drive is not as it was at its last check, or it is a copy of that drive. Scan it again.";
 
@@ -45,8 +46,13 @@ fn plug(path: &str, id: &str) -> Option<String> {
     if !top {
         return None;
     }
-    // Some formats give a device number of their own: then by the name in the helper's id.
-    let name = id.rsplit('/').next().unwrap_or(id);
+    // Some formats give a device number of their own: then by the name in the helper's id. Of a
+    // volume inside a partition ("sdi-SERIAL/sdi1/home") by its disk's: its own is any text.
+    let name = match id.split('/').collect::<Vec<_>>()[..] {
+        [disk, _, _, ..] => disk.split('-').next().unwrap_or(disk),
+        [.., name] => name,
+        [] => id,
+    };
     let of_disk = |at: String| -> Option<String> {
         let at = std::fs::canonicalize(at).ok()?;
         [Some(at.as_path()), at.parent()]
@@ -70,9 +76,41 @@ fn plug(path: &str, id: &str) -> Option<String> {
         .then(|| format!("mount {}", x.stx_mnt_id))
 }
 
+/// The kernel's count of a disk as it was when a job began on it, to be looked at again while the job
+/// reads: one small file of the kernel's, the drive is not asked. None where there is no such file.
+#[derive(Clone)]
+pub(crate) struct Plug {
+    file: std::path::PathBuf,
+    was: String,
+}
+
+impl Plug {
+    pub(crate) fn of(part: &Value) -> Option<Plug> {
+        #[cfg(feature = "testing")]
+        if let Some(file) = std::env::var_os("TIDYDRIVE_FAKE_DISKSEQ") {
+            return Plug::at(file.into());
+        }
+        let id = part["id"].as_str()?;
+        let disk = id.split('/').next()?.split('-').next()?;
+        let plain = !disk.is_empty() && disk.bytes().all(|b| b.is_ascii_alphanumeric());
+        // By the disk's name in the helper's id: a new disk of that name has a new count, and
+        // without a disk of that name there is no file.
+        plain.then(|| Plug::at(format!("/sys/block/{disk}/diskseq").into()))?
+    }
+
+    fn at(file: std::path::PathBuf) -> Option<Plug> {
+        let was = std::fs::read_to_string(&file).ok()?;
+        Some(Plug { file, was })
+    }
+
+    pub(crate) fn is_same(&self) -> bool {
+        std::fs::read_to_string(&self.file).is_ok_and(|now| now == self.was)
+    }
+}
+
 /// When the server started, by the clock of the day: the counts above begin again then. The two
 /// clocks run alike, so this stays the same but for a clock that is put right.
-fn started() -> Option<i64> {
+pub(crate) fn started() -> Option<i64> {
     use rustix::time::{ClockId, DynamicClockId, clock_gettime, clock_gettime_dynamic};
     let up = clock_gettime_dynamic(DynamicClockId::Boottime).ok()?.tv_sec;
     Some(clock_gettime(ClockId::Realtime).tv_sec - up)
@@ -80,8 +118,18 @@ fn started() -> Option<i64> {
 /// A server cannot stop and be up again in less (seconds).
 const SAME_START: i64 = 20;
 
-/// Puts each part's mark into the helper's list, as soon as it comes.
+/// Whether two `started()` are of one run of the server.
+pub(crate) fn same_start(a: Option<i64>, b: Option<i64>) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if (a - b).abs() < SAME_START)
+}
+
+/// Puts each part's mark into the helper's list, as soon as it comes, and its labels as they
+/// are shown.
 pub(super) fn put_marks(answer: &mut Value) {
+    ident::tidy_labels(answer);
+    ident::note_sets(answer);
+    super::helper::note_drives(answer);
+    let all = answer.clone();
     let started = started();
     let drives = answer.get_mut("drives").and_then(Value::as_array_mut);
     for drive in drives.into_iter().flatten() {
@@ -94,10 +142,19 @@ pub(super) fn put_marks(answer: &mut Value) {
                 .then(|| plug(path, &id))
                 .flatten()
                 .map(|p| format!("{p}|{id}"));
-            let mark = json!({
+            let mut mark = json!({
                 "plug": plug, "start": started, "serial": ident::has_serial(&id),
                 "disk": format!("{disk}|{}", part["size"]), "used": part["used"],
+                "partuuid": part["partuuid"].as_str().unwrap_or(""),
             });
+            // A volume of a set may be listed under another drive of the set the next time: it
+            // is known by all of them.
+            if part[ident::SET_OF].is_string() {
+                let members = ident::set_members(&all, part);
+                mark["serial"] = json!(!members.is_empty());
+                mark["disk"] = json!(format!("set|{}", part["size"]));
+                mark["members"] = json!(members);
+            }
             let key = part_key(part);
             if let Some(o) = part.as_object_mut() {
                 o.insert(FIELD.into(), mark.clone());
@@ -124,22 +181,55 @@ pub(crate) fn seen(key: &str) -> Option<Value> {
 }
 
 fn same_plug(kept: &Value, now: &Value) -> bool {
-    let same_start = match (kept["start"].as_i64(), now["start"].as_i64()) {
-        (Some(a), Some(b)) => (a - b).abs() < SAME_START,
-        _ => false,
-    };
+    let same_start = same_start(kept["start"].as_i64(), now["start"].as_i64());
     // The disk too: a dock that hides a change of its disk from the kernel keeps the number.
     kept["plug"].is_string()
         && kept["plug"] == now["plug"]
         && kept["disk"] == now["disk"]
+        && !other_members(kept, now)
         && same_start
+}
+
+/// Whether two marks of a volume of a set name drives, and not one is in both.
+fn other_members(kept: &Value, now: &Value) -> bool {
+    match (kept["members"].as_array(), now["members"].as_array()) {
+        (Some(then), Some(here)) => {
+            !then.is_empty() && !here.is_empty() && !then.iter().any(|m| here.contains(m))
+        }
+        _ => false,
+    }
 }
 
 /// Whether a drive is the one a mark was kept of, as far as that can be known: the same plug-in,
 /// or a disk with a serial and the same model and sizes. A row of an earlier version (None) has
 /// the serial in its key alone.
+/// The partition table's own number of the partition tells two disks of one serial apart, where
+/// both are known.
 fn same_drive(kept: Option<&Value>, now: &Value) -> bool {
     let serial = now["serial"] == true;
+    let table = |m: &Value| m["partuuid"].as_str().unwrap_or("").to_ascii_lowercase();
+    if let Some(kept) = kept {
+        let (then, now) = (table(kept), table(now));
+        if !then.is_empty() && !now.is_empty() && then != now {
+            return false;
+        }
+    }
+    let members = |m: &Value| -> Option<Vec<String>> {
+        let all = m["members"].as_array()?;
+        Some(
+            all.iter()
+                .filter_map(|s| s.as_str().map(str::to_string))
+                .collect(),
+        )
+    };
+    // A volume of a set: one drive of it that was there then is there now. A copy of the set has
+    // the set's word too, and other serials.
+    if let Some(here) = members(now) {
+        return kept.is_some_and(|k| {
+            let then = members(k).unwrap_or_default();
+            same_plug(k, now) || (k["disk"] == now["disk"] && then.iter().any(|m| here.contains(m)))
+        });
+    }
     match kept.filter(|k| k.is_object()) {
         None => serial,
         Some(kept) => same_plug(kept, now) || (serial && kept["disk"] == now["disk"]),
@@ -175,9 +265,13 @@ pub(crate) fn key_is_of(kept: Option<&Value>, key: &str) -> bool {
 pub(crate) fn misfit(kept: Option<&str>, part: &Value) -> &'static str {
     let now = &part[FIELD];
     let kept = read(kept);
-    if !same_drive(kept.as_ref(), now) {
+    // Kept before there were marks, of a file system without a number: it could be of any.
+    let nameless = kept.is_none() && ident::number_of(part).is_empty();
+    if nameless || !same_drive(kept.as_ref(), now) {
         return if now["serial"] == true {
             NOT_AS_IT_WAS
+        } else if ident::disc_drive(part["id"].as_str().unwrap_or("")) {
+            NO_SERIAL_DISC
         } else {
             NO_SERIAL
         };
@@ -226,6 +320,47 @@ mod tests {
             assert_eq!(misfit(Some(&kept), &p).is_empty(), fits, "{p}");
             assert_eq!(is_of(Some(&kept), &p), drive, "{p}");
         }
+        // One serial for all: the partition table's number tells, where both have one.
+        let table = |n: &str| {
+            let mut m = m("b:2|sdi/sdi1", true, "M|64|63", 5);
+            m["partuuid"] = json!(n);
+            m
+        };
+        for (then, now, same) in [
+            ("A-1", "a-1", true),
+            ("a-1", "b-1", false),
+            ("", "b-1", true),
+            ("a-1", "", true),
+        ] {
+            let kept = table(then).to_string();
+            assert_eq!(is_of(Some(&kept), &part(table(now))), same, "{then} {now}");
+        }
+        // A volume of a set: by the serials of the set's drives, whichever lists it.
+        let set = |plug: &str, members: &[&str]| {
+            let mut m = m(plug, !members.is_empty(), "set|63", 5);
+            m["members"] = json!(members);
+            m
+        };
+        for (then, now, same) in [
+            (vec!["a", "b"], vec!["b"], true),
+            (vec!["a", "b"], vec!["c", "d"], false),
+            (vec![], vec![], false),
+        ] {
+            let kept = set("b:1|x", &then).to_string();
+            assert_eq!(is_of(Some(&kept), &part(set("b:2|y", &now))), same);
+            // Never unplugged: only a set of none of the same drives is another (a dock).
+            assert_eq!(
+                is_of(Some(&kept), &part(set("b:1|x", &now))),
+                same || then.is_empty(),
+                "never unplugged"
+            );
+        }
+        assert!(!is_of(None, &part(set("b:1|x", &["a"]))));
+        // Kept before marks were, of a file system without a number: any disk could be it.
+        let mut p = part(m("b:1|sdi/sdi1", true, "M|64|63", 5));
+        assert!(misfit(None, &json!({"mark": p["mark"], "uuid": "7e57"})).is_empty());
+        p["uuid"] = json!("");
+        assert!(!misfit(None, &p).is_empty());
         // The same numbers after another start of the server; a clock put right by a second is not one.
         let mut later = m("b:1|sdi/sdi1", false, "M|64|63", 5);
         later["start"] = json!(1000);

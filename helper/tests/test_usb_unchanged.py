@@ -6,6 +6,7 @@
    the same fake commands, gives the same answers and the same commands.
 (The 44 original tests in test_drives.py are the third proof.)"""
 import ast
+import io
 import json
 import os
 import unittest
@@ -38,24 +39,52 @@ class TestSource(unittest.TestCase):
     CHANGED = {"handle": "renamed handle_drives; a new handle() sends share requests elsewhere",
                "main": "lines added only (--check shows shares, --ask share verbs, start_shares)",
                "CONF": "keys added only",
-               "mount_options": "Linux formats lose the option that skips the journal (LOST)",
+               "mount_options": "from the table FORMATS; the same words (test_the_same_options). FAT and exFAT get "
+                                "the server's zone too, as they keep local times (DRIVES-8); none on UTC",
                "windows_hibernated": "follows no link, reads no pipe, and gives up after 10 s",
-               "do_mount": "tries that option second, and notes a drive not closed properly (LOST)",
-               "reconcile": "lines added only (the note after a restart of the helper)",
-               "view": "one field added (LOST)",
+               "view": "fields added (LOST)",
+               # The drive formats update (the owner's ask of 25 Dec 2026: every Linux and Windows
+               # format). What these do for NTFS, exFAT and FAT is held by TestSideBySide: the
+               # same answers and the same commands. The rest is in test_formats*.py.
+               "do_mount": "the table of formats, layers, private folders shown as TidyDrive's. An NTFS drive that "
+                           "does not say it was closed properly is opened, for reading, through a map that fails "
+                           "writes (test_ntfs_not_closed_properly); a clean one as before (test_same_answers_and_commands)",
+               "reconcile": "each partition by look_at, volumes inside one too",
+               "usb_disks": "each partition judged alone",
+               "RO_TYPES": "in the table FORMATS",
+               "SERVER_TYPES": "only what is always the server's; the rest in CONTAINERS and NO_FILES",
+               "LOCKED_TYPES": "in CONTAINERS",
+               "eject": "knows and closes what the helper itself opened behind a mount",
+               # Locked drives (LUKS, BitLocker): held line by line in LOST.
+               "allow_changes": "a Windows format inside a lock is not opened for changes either",
+               "client": "reads the request into a buffer it wipes, as it may hold a password, and "
+                         "never says a piece of a line it cannot read",
+               "run": "bytes that are not UTF-8 (a name in an old code page) do not raise (LOST)",
+               "check": "says it of one partition, not of the whole drive",
+               # ReiserFS, APFS with several volumes, and drives without a name (test_formats_5.py)
+               "LSBLK": "one column more, the last: the type in the list of partitions (test_lsblk_only_gains_a_column)",
+               "dev_users": "one more reader of its own that does not hold back Eject",
+               "cleanup_stale": "knows the mounts of those readers too, by the drive in their name",
+               "run": "a byte that is no letter in a program's words cannot stop the round (test_a_program_that_prints_other_bytes)",
+               "space": "one probe at a time for each path; notes a reader that stopped (class Shared)",
                "<imports>": "imports added only"}
 
     # Every line of the reviewed helper that the drive safety update takes out, name by name.
     LOST = {
-        "mount_options": ['    if fstype in ("ext4", "ext3", "ext2"):',
-                          '        return fstype, f"ro,noatime,{safe},noload"',
-                          '    if fstype == "btrfs":',
-                          '        return "btrfs", f"ro,noatime,{safe},rescue=nologreplay"',
-                          '    if fstype in ("xfs", "f2fs"):',
-                          '        return fstype, f"ro,noatime,{safe},norecovery"'],
-        "do_mount": [],
-        "reconcile": [],
-        "view": ['                          "can_allow_changes": r["fstype"] in RW_TYPES and r["state"] == "mounted-ro"})'],
+        "run": ["        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)"],
+        "allow_changes": ['    if rec["fstype"] not in RW_TYPES:'],
+        "client": ['                buf = b""',
+                   '                while not buf.endswith(b"\\n") and len(buf) < 4096:',
+                   '                    chunk = conn.recv(4096)',
+                   '                    if not chunk:',
+                   '                        break',
+                   '                    buf += chunk',
+                   '                req = json.loads(buf.decode() or "{}")'],
+        # free room is asked of the kernel's own mount (`behind`: the same path for NTFS, exFAT and
+        # FAT), as a program that shows a Linux drive may wait for the drive
+        "view": ['            free, used = space(r["path"]) if r["state"] in MOUNTED and r.get("path") else (None, None)',
+                 '                          "can_allow_changes": r["fstype"] in RW_TYPES and r["state"] == "mounted-ro"})',
+                 '                    "health": d["health"], "can_eject": not d["server"], "parts": parts})'],
     }
 
     def setUp(self):
@@ -68,12 +97,38 @@ class TestSource(unittest.TestCase):
                 d = difflib.ndiff(self.base[name].splitlines(), self.new[name].splitlines())
                 self.assertEqual([l[2:] for l in d if l.startswith("- ")], lost)
 
+    def test_the_same_options(self):
+        """As the reviewed helper; the journal option of Linux formats is tried second, Btrfs opens at its top."""
+        old, new = Env(BASE), Env(NEW)
+        new.mod.zone_minutes = lambda: 330
+        try:
+            for t in sorted(old.mod.RW_TYPES | old.mod.RO_TYPES):
+                for rw in {False, t in old.mod.RW_TYPES}:
+                    was, now = old.mod.mount_options(t, rw), new.mod.mount_options(t, rw)
+                    drop = {"noload", "norecovery", "rescue=nologreplay", "subvolid=5"}
+                    # XFS: a copy of an open drive opens too. Discs: Rock Ridge owners and modes do not
+                    # keep files from TidyDrive's user.
+                    drop |= {"xfs": {"nouuid"}, "iso9660": {"mode=0400", "dmode=0500", "overriderockperm", "iocharset=utf8"},
+                             "udf": {"mode=0400", "dmode=0500", "iocharset=utf8"}}.get(t, set())
+                    # FAT and exFAT: only the zone is added, for changes too.
+                    zone = {"time_offset=330"} if t in ("vfat", "exfat") else set()
+                    self.assertEqual({w for w in now[1].split(",") if w.startswith("time_offset")}, zone, t)
+                    drop |= zone
+                    self.assertEqual((now[0], sorted(set(now[1].split(",")) - drop)),
+                                     (was[0], sorted(set(was[1].split(",")) - drop)), t)
+        finally:
+            new.close()
+            old.close()
+
     def test_everything_else_is_byte_identical(self):
         for name, src in self.base.items():
             if name in self.CHANGED:
                 continue
             with self.subTest(name=name):
                 self.assertEqual(self.new.get(name), src)
+
+    def test_lsblk_only_gains_a_column(self):
+        self.assertEqual(self.new["LSBLK"], self.base["LSBLK"].replace('VENDOR"', 'VENDOR,PARTTYPE"'))
 
     def test_handle_body_kept_as_handle_drives(self):
         self.assertEqual(self.new["handle_drives"],
@@ -142,10 +197,31 @@ class TestSideBySide(unittest.TestCase):
              {"op": "eject", "disk": "sdy-TESTSERIAL01"},
              {"op": "list"}]
 
-    def run_one(self, path):
+    def run_one(self, path, unclean=False):
         env = Env(path)
         try:
             m = env.mod
+            m.on_disk_unclean = lambda dev, fstype: unclean     # (the drives are made up: nothing to read)
+            maps, real = set(), m.run
+            if path == NEW:
+                def run(cmd, timeout=60, **kw):
+                    if cmd[0] == "dmsetup":
+                        name = next(a for a in cmd[2:] if a.startswith("tidydrive-"))
+                        maps.add(name) if cmd[1] == "create" else maps.discard(name)
+                    return real(cmd, timeout, **kw)
+                m.run, m.map_there = run, lambda name: name in maps
+                opened = m.open
+                m.open = lambda p, *a, **k: io.StringIO("2048\n") if p == "/sys/class/block/sdy1/size" else opened(p, *a, **k)
+                # The answers are compared, not how fast this machine is: a part without a name is read on a
+                # thread, and one not read within a second is "new" until the next look.
+                m.LOOK_WAIT = m.LOOK_LIMIT = 600
+
+                class Whole(m.Job):                    # (whether it is a Windows dynamic disk: `ask`)
+                    def __init__(self, *a):
+                        super().__init__(*a)
+                        self.done.wait(600)
+                m.Job = Whole
+            m.zone_minutes = lambda: 0                 # (what a zone adds: test_the_same_options)
             m.space = lambda path: (1000, 2000)        # the temp folder's real free space varies
             env.control(lsblk=DEVS)
             m.reconcile([dict(d) for d in DEVS])
@@ -160,6 +236,7 @@ class TestSideBySide(unittest.TestCase):
                     continue
                 ans = m.handle(dict(step))
                 ans.pop("shares", None)
+                self.assertEqual(ans.pop("ejected", []), [])     # "Connect again": new, and none here
                 out.append(ans)
             calls = [[c["cmd"]] + c["argv"] for c in env.calls()]
             text = json.dumps([out, calls, sorted(m.STATE["events"][i][20:] for i in range(len(m.STATE["events"])))])
@@ -176,8 +253,26 @@ class TestSideBySide(unittest.TestCase):
         for ans in got[0]:
             for p in [p for d in ans.get("drives", []) for p in d["parts"]]:
                 self.assertIn(p.pop("incomplete"), (True, False))
+                self.assertEqual((p.pop("inside"), p.pop("unlock"), p.pop("partuuid")), (None, [], ""))
+                p.pop("format")
+                self.assertIn(p.pop("read_errors"), (0, None))
+                self.assertIsNone(p.pop("set"))
+                self.assertEqual((p.pop("unused"), p.pop("hides")), ("", ""))       # only for sets and what is in them
         got[2] = [e for e in got[2] if not e.startswith("not closed properly, ")]
-        self.assertEqual(json.loads(old.replace(",noload", "")), got)
+        # A BitLocker partition is looked at now (this made-up one has nothing to read): other
+        # words, and its device is made read-only first. No other command, and still "locked".
+        was = json.loads(old.replace(",noload", "").replace(',VENDOR"', ',VENDOR,PARTTYPE"'))
+        spare = "sdy-TESTSERIAL01/sdy3"
+        said = "This drive is locked, and the part that says how to open it is damaged or cannot be read."
+        for ans in was[0]:
+            for p in [p for d in ans.get("drives", []) for p in d["parts"] if p["id"] == spare]:
+                if p["state"] == "locked":
+                    p["message"] = said
+        ro = ["blockdev", "--setro", "/dev/sdy3"]
+        self.assertEqual(got[1].count(ro), 1)
+        got[1].remove(ro)
+        got[2] = [e for e in got[2] if not e.startswith(f"BitLocker {spare}: locked, 0 volumes ")]
+        self.assertEqual(was, got)
         out = json.loads(new)[0]
         parts = {p["id"]: p for p in out[0]["drives"][0]["parts"]}
         self.assertEqual(parts["sdy-TESTSERIAL01/sdy1"]["state"], "mounted-ro")
@@ -193,12 +288,32 @@ class TestSideBySide(unittest.TestCase):
         self.assertIn("Closed, but not powered off", out[11]["message"])
         self.assertEqual(json.loads(new)[1][-1][0], "umount")
 
-    def test_list_answer_only_gains_shares(self):
+    def test_ntfs_not_closed_properly(self):
+        """Clean or not: the same answers, and the same commands but for the guard itself. Opened twice
+        for reading (plugged in, then read-only again) and closed twice (allow changes, Eject)."""
+        clean, unclean = json.loads(self.run_one(NEW)), json.loads(self.run_one(NEW, unclean=True))
+        for ans in clean[0] + unclean[0]:
+            for p in [p for d in ans.get("drives", []) for p in d["parts"]]:
+                p.pop("incomplete")
+        self.assertEqual(clean[0], unclean[0])
+        self.assertFalse([c for c in clean[1] if c[0] == "dmsetup"])
+        guard = [c for c in unclean[1] if c[0] == "dmsetup"]
+        # --verifyudev: without it dmsetup makes no place in /dev/mapper (seen with the server's kernel and
+        # dmsetup 1.02), so the mount failed and the drive was opened with no guard
+        make = ["dmsetup", "create", "tidydrive-ro-sdy1", "--readonly", "--verifyudev", "--noudevrules", "--noudevsync", "--table",
+                "0 2048 flakey /dev/sdy1 0 0 1 1 error_writes"]
+        drop = ["dmsetup", "remove", "--verifyudev", "--noudevrules", "--noudevsync", "--retry", "tidydrive-ro-sdy1"]
+        self.assertEqual(guard, [make, drop, make, drop])
+        rest = [["/dev/sdy1" if a == "/dev/mapper/tidydrive-ro-sdy1" else a for a in c] for c in unclean[1] if c[0] != "dmsetup"]
+        self.assertEqual(rest, clean[1])
+        self.assertEqual(sum("/dev/mapper/tidydrive-ro-sdy1" in c for c in unclean[1]), 2)
+
+    def test_list_answer_only_gains_shares_and_the_ejected(self):
         env = Env(NEW)
         try:
             env.mod.reconcile([dict(d) for d in DEVS])
             ans = env.mod.handle({"op": "list"})
-            self.assertEqual(set(ans), {"ok", "drives", "shares"})
+            self.assertEqual(set(ans), {"ok", "drives", "ejected", "shares"})
             self.assertEqual(ans["shares"], [])
             ans = env.mod.handle({"op": "allow_changes", "part": "nope"})
             self.assertNotIn("shares", ans)

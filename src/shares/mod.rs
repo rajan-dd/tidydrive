@@ -17,6 +17,7 @@ pub mod io;
 
 use crate::config::Config;
 use crate::fsread::{self, Kind, ReadError};
+use crate::online;
 use crate::safe::Refusal;
 use anyhow::Result;
 use rusqlite::Connection;
@@ -325,6 +326,9 @@ pub fn read_refusal(name: &str, e: ReadError) -> anyhow::Error {
         ReadError::Moved => Refusal::new(crate::places::NOT_HERE).into(),
         ReadError::Busy => Refusal::new(BUSY).into(),
         ReadError::Stopped => anyhow::Error::new(e),
+        ReadError::Other(c) if online::share_words_of(c).is_some() => {
+            Refusal::new(online::share_words_of(c).unwrap_or_default().1).into()
+        }
         ReadError::Stuck | ReadError::Other(_) => Refusal::new(stopped_words(name)).into(),
     }
 }
@@ -578,6 +582,8 @@ pub fn read_or_end(name: &str, top: &fsread::Folder, e: ReadError) -> Result<()>
         ReadError::Stuck => Err(ShareStopped(stopped_words(name)).into()),
         ReadError::Busy => Err(busy()),
         ReadError::Denied | ReadError::Moved => Ok(()),
+        // Refused here, not by the share (`online`).
+        ReadError::Other(c) if online::share_words_of(c).is_some() => Ok(()),
         // The top is asked of the server itself, past the kernel's cache (code round 2, R2-2).
         ReadError::Other(errno) => {
             let asked = std::time::Instant::now();

@@ -93,7 +93,7 @@
 
 {#snippet tickBox(place: string, key: string, ref: { id?: number; rel?: string; name: string })}
   {#if ticks}
-    <input class="tick" type="checkbox" {@attach tri(() => selection.state(place, key, true))} aria-label={`Tick ${ref.name}`} onclick={() => selection.toggle(place, key, { kind: "folder", ...ref })} />
+    <label class="ttap"><input class="tick" type="checkbox" {@attach tri(() => selection.state(place, key, true))} aria-label={`Tick ${ref.name}`} onclick={() => selection.toggle(place, key, { kind: "folder", ...ref })} /></label>
   {/if}
 {/snippet}
 

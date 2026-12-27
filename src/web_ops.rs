@@ -1,11 +1,11 @@
 //! The routes of the file actions (04 E "Requests"): a Plan, its run, Undo of a History line,
 //! and the file jobs (list, one job, Stop). They do new folder, new file, rename and Rename
 //! many, a move inside the Archive (at once, or as a move job when it is big or keeps the
-//! layout), a copy inside the Archive and a delete to the Safe Bin as jobs, and they are the
-//! owner's: family write access comes in its own stage (03 section 10), so
-//! these routes are in neither `family_may_use` nor `viewer_may_use`, and each handler
-//! checks the person itself as well. Every thing named is checked again by the engine for the
-//! person (`places::resolve`, `Seen::may_change`).
+//! layout), a copy inside the Archive and a delete to the Safe Bin as jobs. They are the
+//! owner's and, since T10, family's in their own folders (03 section 10); never a viewer's:
+//! each handler checks the person itself, beside `family_may_use` and `viewer_may_use`. Every
+//! thing named is checked again by the engine for the person (`places::resolve`,
+//! `Seen::may_change`), and a family member sees and stops their own jobs only.
 
 use crate::access::seen;
 use crate::places::Ctx;
@@ -58,15 +58,16 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/files/jobs/{id}", get(one_job))
 }
 
-/// The owner only, in this version (the first wall is the middleware's lists).
-fn owner_only(access: Access, owner: &str) -> Result<(), Problem> {
-    if access == Access::Owner {
-        Ok(())
-    } else {
-        Err(problem(
+/// The owner, and family in their own folders (T10); a viewer changes nothing (the first wall
+/// is the middleware's lists). Which things and which folders is asked of each thing by the
+/// engine for the person (`Seen::may_change`, `Seen::may_write_into`).
+pub(crate) fn may_act(access: Access, owner: &str) -> Result<(), Problem> {
+    match access {
+        Access::Owner | Access::Family => Ok(()),
+        Access::Viewer { .. } => Err(problem(
             StatusCode::FORBIDDEN,
-            &format!("Changing files is for {owner} only in this version. Ask {owner}."),
-        ))
+            &format!("A viewer looks and changes nothing. Ask {owner}."),
+        )),
     }
 }
 
@@ -88,7 +89,7 @@ async fn plan(
     Extension(access): Extension<Access>,
     got: Result<Json<Request>, JsonRejection>,
 ) -> Answer {
-    owner_only(access, app.engine.owner())?;
+    may_act(access, app.engine.owner())?;
     let req = body(
         got,
         "Too much for one Plan: tick whole folders instead, or upload fewer files at once.",
@@ -137,7 +138,7 @@ async fn run(
     Extension(access): Extension<Access>,
     got: Result<Json<RunForm>, JsonRejection>,
 ) -> Answer {
-    owner_only(access, app.engine.owner())?;
+    may_act(access, app.engine.owner())?;
     let form = body(got, "This request is too big.")?;
     with_db(&app, move |conn, app| {
         let seen = seen(conn, caller, access)?;
@@ -152,7 +153,7 @@ async fn run(
                 // The dialog's answer is the hidden-folder line it shows (S, ruling S addition 1).
                 let flag =
                     |k: &str| j.body.get(k).and_then(serde_json::Value::as_bool) == Some(true);
-                flag("leaves_hidden") || flag("enters_hidden")
+                j.who.key == seen.who.key() && (flag("leaves_hidden") || flag("enters_hidden"))
             })
         {
             return Err(problem(StatusCode::CONFLICT, SHOW_FIRST));
@@ -193,7 +194,7 @@ async fn undo(
     Extension(access): Extension<Access>,
     got: Result<Json<UndoForm>, JsonRejection>,
 ) -> Answer {
-    owner_only(access, app.engine.owner())?;
+    may_act(access, app.engine.owner())?;
     let form = body(got, "This request is too big.")?;
     with_db(&app, move |conn, app| {
         let who = who(conn, caller)?;
@@ -235,7 +236,7 @@ async fn jobs(
     Extension(access): Extension<Access>,
     Query(q): Query<JobsQuery>,
 ) -> Answer {
-    owner_only(access, app.engine.owner())?;
+    may_act(access, app.engine.owner())?;
     let before = number(&q.before)?;
     with_db(&app, move |conn, app| {
         let who = who(conn, caller)?;
@@ -264,7 +265,7 @@ async fn one_job(
     Path(id): Path<i64>,
     Query(q): Query<JobQuery>,
 ) -> Answer {
-    owner_only(access, app.engine.owner())?;
+    may_act(access, app.engine.owner())?;
     let page = (q.lists == "1").then_some(());
     let offset = number(&q.offset)?.unwrap_or(0).max(0) as usize;
     let limit = number(&q.limit)?.map_or(crate::safe::ops::view::LIST_LINES, |l| l.max(1) as usize);
@@ -292,7 +293,7 @@ async fn stop(
     Extension(access): Extension<Access>,
     got: Result<Json<StopForm>, JsonRejection>,
 ) -> Answer {
-    owner_only(access, app.engine.owner())?;
+    may_act(access, app.engine.owner())?;
     let form = body(got, "This request is too big.")?;
     with_db(&app, move |conn, app| {
         let who = who(conn, caller)?;

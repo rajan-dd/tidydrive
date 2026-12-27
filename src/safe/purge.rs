@@ -4,19 +4,91 @@
 
 use super::back::{BatchDir, all_batches, holds_nothing};
 use super::disk::{self, Folder, Kind};
-use super::manifest::{CANNOT_GO, ItemState, Line, REST_STAYS, State};
+use super::manifest::{CANNOT_GO, ItemState, Line, REST_STAYS, State, Told};
 use super::recover::{CHANGED, NOT_CHECKED, PART_GONE};
 use super::spot::{Place, Spot};
 use super::unsaved::NotKept;
-use super::verify::{self, DAY, Look};
+use super::verify::{self, Content, DAY, Look};
 use super::{Engine, Lock, Refusal, Who, count, date_words, lossy, mirror, refuse, size_words};
+use crate::db;
 use anyhow::{Result, anyhow};
+use rusqlite::Connection;
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
+
+/// The clock went this much forward between two rounds, which come every hour: it was wrong
+/// before, is wrong now, or the program was off that long. What looks due then may not be.
+const JUMP: i64 = 2 * DAY;
+/// So long nothing goes for good after that, for a person to see it.
+const WAIT: i64 = 7 * DAY;
+/// Settings: when the last round was, and the seconds left of the wait after a jump.
+const ROUND_AT: &str = "purge_round_at";
+const WAIT_LEFT: &str = "purge_wait_left";
+
+/// Until when nothing goes for good because the clock jumped, and whether that wait begins just
+/// now. It counts down by the time that passed since the round before, and never begins again
+/// while it runs: a server that is off for days each week comes to its end too. Another jump in
+/// it counts for one day, as nobody knows how long it really was; a clock that goes back for none.
+fn clock_wait(conn: &Connection, now: i64) -> Result<(i64, bool)> {
+    let read = |key| -> Result<Option<i64>> {
+        Ok(db::setting(conn, key)?.and_then(|v| v.parse::<i64>().ok()))
+    };
+    let passed = now - read(ROUND_AT)?.unwrap_or(now);
+    let jumped = passed > JUMP;
+    let was = read(WAIT_LEFT)?.unwrap_or(0).clamp(0, WAIT);
+    let begins = jumped && was == 0;
+    let left = if begins {
+        WAIT
+    } else {
+        let passed = if jumped { DAY } else { passed.max(0) };
+        (was - passed).max(0)
+    };
+    // Both or none: a jump is seen again, and no time counts twice.
+    let both = db::begin_write(conn)?;
+    if left != was {
+        db::set_setting(conn, WAIT_LEFT, &left.to_string())?;
+    }
+    db::set_setting(conn, ROUND_AT, &now.to_string())?;
+    both.commit()?;
+    Ok((now + left, begins))
+}
+
+/// The day before which nothing goes for good after a jump of the clock, for the pages; None when
+/// no such wait runs.
+pub fn waits_until(conn: &Connection, now: i64) -> Option<i64> {
+    let read = |key| db::setting(conn, key).ok()??.parse::<i64>().ok();
+    let until = read(ROUND_AT)?.min(now) + read(WAIT_LEFT)?;
+    (until > now).then_some(until)
+}
+
+/// What one round of removals goes by.
+struct Round {
+    /// The index can be asked: without it nothing goes.
+    can_ask: bool,
+    /// Until when nothing goes after a jump of the clock, and whether that wait begins now.
+    wait: i64,
+    wait_begins: bool,
+}
+
+/// Whether nothing goes for good now because the clock jumped: that wait runs, or begins with the
+/// next round, as the last one is too long ago (a start comes before its first round). True also
+/// when the index cannot say it. Without an index nothing goes anyway (`unsaved::can_ask`).
+pub(super) fn clock_waits(conn: Option<&Connection>, now: i64) -> bool {
+    let Some(conn) = conn else { return false };
+    let read = |key| -> Result<i64> {
+        let word = db::setting(conn, key)?;
+        Ok(word.and_then(|v| v.parse().ok()).unwrap_or(0))
+    };
+    let (Ok(last), Ok(left)) = (read(ROUND_AT), read(WAIT_LEFT)) else {
+        return true;
+    };
+    last != 0 && (now - last > JUMP || last.min(now) + left > now)
+}
 
 impl Engine {
     /// Removes for good what is due, after the kept copy is read again. Items due within a day
-    /// are announced first in History; nothing goes before it was announced half a day earlier.
+    /// are announced first in History; nothing goes before it was announced half a day earlier,
+    /// nor in the wait after the clock jumped forward (`clock_wait`).
     pub fn purge_due(&self) -> Result<PurgeOutcome> {
         let lock = self.lock()?;
         let out = self.purge_due_locked(&lock);
@@ -31,7 +103,11 @@ impl Engine {
     /// taken once per action, and nothing under it ever takes it again.
     pub fn purge_due_locked(&self, _lock: &Lock) -> Result<PurgeOutcome> {
         let conn = self.healthy_db();
+        let now = self.now();
         let Spot { root, .. } = self.spot(&Place::Archive)?;
+        // In each round, also one that finds nothing to do: the next one counts from it. Not in
+        // one without the Archive: a wait that begins is announced in the same round.
+        let clock = conn.as_ref().map(|c| clock_wait(c, now)).transpose();
         let mut out = PurgeOutcome::default();
         if root.is_read_only().unwrap_or(true) {
             return Ok(out);
@@ -39,14 +115,25 @@ impl Engine {
         let Some(bin) = self.bin(&root, false)? else {
             return Ok(out);
         };
-        let now = self.now();
         let mut announced: Vec<(String, i64, i64)> = Vec::new();
+        // What went, for its History line.
+        let mut gone: Vec<Value> = Vec::new();
         // All of them are settled before anything is removed: what one batch was putting back can
         // be the kept copy of an item in another.
         self.settle_put_backs(&root, &bin, conn.as_ref())?;
         // Nothing goes for good without the index being asked. That says nothing about an item, so
         // none is held for it: the next round asks again.
-        let can_ask = super::unsaved::can_ask(conn.as_ref());
+        let mut can_ask = super::unsaved::can_ask(conn.as_ref());
+        let (wait, wait_begins) = clock.map(Option::unwrap_or_default).unwrap_or_else(|e| {
+            tracing::warn!(problem = %e, "the time of this round could not be written down");
+            can_ask = false;
+            (0, false)
+        });
+        let round = Round {
+            can_ask,
+            wait,
+            wait_begins,
+        };
         let all = all_batches(&bin)?;
         out.looked = true;
         for mut bd in all {
@@ -55,9 +142,9 @@ impl Engine {
                 conn.as_ref(),
                 &root,
                 &mut bd,
-                can_ask,
+                &round,
                 &mut out,
-                &mut announced,
+                (&mut announced, &mut gone),
             );
             if let Some(conn) = &conn
                 && bd.batch != before
@@ -87,19 +174,20 @@ impl Engine {
             out.announced = announced.len() as i64;
         }
         if out.purged > 0 {
+            super::failpoint::hit("purge_line");
             self.log(
                 conn.as_ref(),
                 "TidyDrive",
                 "purged",
                 "",
                 &format!("Removed {} for good ({}): their time in the Safe Bin was over and their kept copies were checked.", count(out.purged, "item", "items"), size_words(out.bytes)),
-                json!({}),
+                json!({"gone": gone}),
             )?;
         }
         if out.later > 0 {
             tracing::warn!(
                 items = out.later,
-                "the index cannot be asked: what is due in the Safe Bin waits for the next round"
+                "the index cannot be asked, or a kept copy changed while it was read: what is due in the Safe Bin waits for the next round"
             );
         }
         Ok(out)
@@ -111,9 +199,9 @@ impl Engine {
         conn: Option<&rusqlite::Connection>,
         root: &Folder,
         bd: &mut BatchDir,
-        can_ask: bool,
+        round: &Round,
         out: &mut PurgeOutcome,
-        announced: &mut Vec<(String, i64, i64)>,
+        (announced, gone): (&mut Vec<(String, i64, i64)>, &mut Vec<Value>),
     ) -> Result<()> {
         let now = self.now();
         self.finish_batch(root, bd, conn)?;
@@ -131,25 +219,33 @@ impl Engine {
             if s.item.only_copy || (s.held.is_some() && !again) {
                 continue;
             }
+            // Nothing goes in the wait after the clock jumped, also what was begun before it.
+            if again && s.removal_begun && now < round.wait {
+                continue;
+            }
             // One whose removal was begun was due already, or the owner asked for it.
             if !(again && s.removal_begun) {
                 let Some(when) = s.purge_after else { continue };
-                if now >= when - DAY && s.announced_at.is_none() {
+                // Told in the future: the clock was ahead then, and the day it said is wrong.
+                let tell = round.wait_begins || s.announced_at.is_none_or(|told| told > now);
+                if now >= when - DAY && tell {
                     bd.add(Line::Announced { n, at: now })?;
-                    announced.push((lossy(&s.item.path_bytes()), s.item.bytes, when));
+                    let on = when.max(round.wait);
+                    announced.push((lossy(&s.item.path_bytes()), s.item.bytes, on));
                     continue;
                 }
                 let Some(told) = s.announced_at else { continue };
-                if now < when || told > now || now - told < DAY / 2 {
+                if now < when.max(round.wait) || told > now || now - told < DAY / 2 {
                     continue;
                 }
             }
-            if !can_ask {
+            if !round.can_ask {
                 out.later += 1;
                 continue;
             }
             match self.remove_one(conn, root, bd, n, &Who::System, false)? {
                 Ok(freed) => {
+                    gone.push(json!({"batch": bd.batch.id, "n": n}));
                     out.purged += 1;
                     out.bytes += freed;
                 }
@@ -219,17 +315,23 @@ impl Engine {
                 return Ok(Err(self.hold_stuck(bd, &s, false, why)?.into()));
             }
         }
-        if !last_copy_ok && let Err(mut why) = self.check_keeper(conn, root, &s, &items, &key) {
-            if !why.later {
-                if part {
-                    why.why = format!("{PART_GONE}{why}");
+        let mut kept = None;
+        if !last_copy_ok {
+            kept = match self.check_keeper(conn, root, &s, &items, &key) {
+                Ok(kept) => kept,
+                Err(mut why) => {
+                    if !why.later {
+                        if part {
+                            why.why = format!("{PART_GONE}{why}");
+                        }
+                        self.hold(bd, n, &why.why)?;
+                    }
+                    return Ok(Err(why));
                 }
-                self.hold(bd, n, &why.why)?;
-            }
-            return Ok(Err(why));
+            };
         }
         if part && !last_copy_ok {
-            match self.is_part(root, &s, &items, &key) {
+            match self.is_part(root, &items, &key, kept.as_ref()) {
                 Ok(true) => {}
                 Ok(false) => {
                     self.hold(bd, n, CHANGED)?;
@@ -241,22 +343,34 @@ impl Engine {
         // Read just before the removal: a file with another name outside the item frees no
         // space now (file 15 F7, ruling K Q2).
         let freed = bytes_freed(&items, &key).unwrap_or(s.item.bytes);
-        Ok(match self.take_out(bd, &items, n, who, part)? {
-            Ok(()) => Ok(freed),
-            Err(why) => Err(why.into()),
-        })
+        // The last look before the removal: reading the kept copy can have taken hours.
+        if let Err(why) = keeper_as_read(root, kept.as_ref()) {
+            return Ok(Err(why));
+        }
+        let told = Told {
+            bytes: freed,
+            last: last_copy_ok,
+            ..Default::default()
+        };
+        Ok(
+            match self.take_out(bd, &items, n, (who, Some(told)), part)? {
+                Ok(()) => Ok(freed),
+                Err(why) => Err(why.into()),
+            },
+        )
     }
 
     /// The last step of a removal, once the kept copy was proved: looks whether all of the item
     /// can go before the first thing of it goes, and removes it. When it cannot go, or not all
     /// of it went, it is in the Safe Bin's books again, held with the reason (Err), and tried
-    /// again a day later. `part`: a part of it is gone already.
+    /// again a day later. `part`: a part of it is gone already. With `who`: what its line of
+    /// History says besides, None when the caller writes that line by itself.
     pub(super) fn take_out(
         &self,
         bd: &mut BatchDir,
         items: &Folder,
         n: u32,
-        who: &Who,
+        (who, told): (&Who, Option<Told>),
         mut part: bool,
     ) -> Result<Result<(), String>> {
         let s = bd.batch.items[&n].clone();
@@ -288,6 +402,8 @@ impl Engine {
                             n,
                             at: self.now(),
                             by: who.key(),
+                            not_found: false,
+                            told,
                         })?;
                         return Ok(Ok(()));
                     }
@@ -310,21 +426,21 @@ impl Engine {
     /// Whether what is left of a folder whose removal was begun is only a part of its kept copy:
     /// each thing in it is there too, at the same path, with the same kind, size and content.
     /// Anything else was added or changed since, and may be nowhere else. Asked once the kept
-    /// copy was proved whole (`check_keeper`). Err: it cannot be read now.
+    /// copy was proved whole: `kept`, where `check_keeper` read it. Err: it cannot be read now.
     pub(super) fn is_part(
         &self,
         root: &Folder,
-        s: &ItemState,
         items: &Folder,
         key: &[u8],
+        kept: Option<&KeptRead>,
     ) -> Result<bool, String> {
         let error = |e| format!("it cannot be compared with its kept copy ({e})");
         let left = items.open(key).map_err(error)?;
-        let Some(keeper) = s.item.keeper_bytes() else {
+        let Some((keeper, _)) = kept else {
             // What a merge left held nothing, and `check_keeper` looked at each empty file.
             return holds_nothing_now(&left).map_err(error);
         };
-        let kept = verify::find(root, &keeper).map_err(error)?;
+        let kept = verify::find(root, keeper).map_err(error)?;
         let kept = kept.parent.open(&kept.name).map_err(error)?;
         verify::part_of(&left, &kept)
     }
@@ -357,7 +473,7 @@ impl Engine {
     /// Reads the kept copy of an item again and compares it with the item's own hash. For an
     /// item with no kept copy that holds nothing (what a merge left), checks instead that each
     /// empty file in it still has its empty twin (`twins_at`). `items` and `key` are where the
-    /// item is in the Safe Bin.
+    /// item is in the Safe Bin. Gives where the kept copy was read and what, for `keeper_as_read`.
     pub fn check_keeper(
         &self,
         conn: Option<&rusqlite::Connection>,
@@ -365,8 +481,8 @@ impl Engine {
         s: &ItemState,
         items: &Folder,
         key: &[u8],
-    ) -> Result<(), NotKept> {
-        let Some(keeper) = s.item.keeper_bytes() else {
+    ) -> Result<Option<KeptRead>, NotKept> {
+        if s.item.keeper_bytes().is_none() {
             // An empty folder a merge left holds nothing, so no copy of it is needed. (Its own
             // content was read again and found unchanged before this is asked.) Only an item
             // with no kept copy written at all: a kept copy that cannot be read is held.
@@ -377,19 +493,51 @@ impl Engine {
                 && s.item.twins_at.is_some()
                 && holds_nothing(s)
             {
-                empty_twins_there(root, s, items, key)?;
-                let at = s.item.twins_at.as_ref().and_then(|t| hex::decode(t).ok());
-                let at = at.unwrap_or_default();
-                let inside = verify::Content::default();
-                return super::unsaved::may_keep(conn, root, &at, true, &inside).map_err(|e| {
-                    NotKept {
-                        why: format!("the folder with its empty files, {}, {e}", lossy(&at)),
-                        later: e.later,
+                return one_of(root, s.twin_places(), |at| {
+                    empty_twins_there(root, s, items, key, at)?;
+                    let inside = twins_of(root, items, key, at)?;
+                    // No empty file is in it, and no folder stands where the twins would be: it
+                    // hangs on nothing there. The index is asked all the same, as for all that goes.
+                    if inside.files == 0 && no_folder_at(root, at) {
+                        return match super::unsaved::can_ask(conn) {
+                            true => Ok(()),
+                            false => Err(NotKept {
+                                why: "cannot be checked now".into(),
+                                later: true,
+                            }),
+                        };
                     }
-                });
+                    super::unsaved::may_keep(conn, root, at, true, &inside).map_err(|e| NotKept {
+                        why: format!("the folder with its empty files, {}, {e}", lossy(at)),
+                        later: e.later,
+                    })
+                })
+                .unwrap_or_else(|| {
+                    let why =
+                        "the place of its empty files' twins is written wrongly in the Safe Bin";
+                    Err(why.to_string().into())
+                })
+                .map(|()| None);
             }
             return Err("it is the only copy".to_string().into());
-        };
+        }
+        // Each place it can be at is read as if it were the only one: the item goes only when
+        // what stands there reads equal.
+        one_of(root, s.kept_places(), |at| {
+            let content = self.read_keeper(conn, root, s, at)?;
+            Ok(Some((at.to_vec(), content)))
+        })
+        .unwrap_or_else(|| Err("it is the only copy".to_string().into()))
+    }
+
+    /// The kept copy of an item, read at `keeper` and compared with the item's own hash.
+    fn read_keeper(
+        &self,
+        conn: Option<&rusqlite::Connection>,
+        root: &Folder,
+        s: &ItemState,
+        keeper: &[u8],
+    ) -> Result<verify::Content, NotKept> {
         let look = Look {
             now: self.now(),
             not_recent: false,
@@ -397,30 +545,30 @@ impl Engine {
             shield: None,
             dev: None,
         };
-        let found = verify::find(root, &keeper)
-            .map_err(|_| format!("its kept copy, {}, is gone", lossy(&keeper)))?;
+        let found = verify::find(root, keeper)
+            .map_err(|_| format!("its kept copy, {}, is gone", lossy(keeper)))?;
         let want = if s.item.is_folder() {
             Kind::Folder
         } else {
             Kind::File
         };
         if found.stat.kind != want {
-            return Err(format!("its kept copy, {}, was replaced", lossy(&keeper)).into());
+            return Err(format!("its kept copy, {}, was replaced", lossy(keeper)).into());
         }
         match verify::content(&found.parent, &found.name, &found.stat, &look) {
             Ok(c) if hex::encode(&c.hash) == s.item.hash => {
                 let folder = want == Kind::Folder;
-                super::unsaved::may_keep(conn, root, &keeper, folder, &c).map_err(|e| NotKept {
-                    why: format!("its kept copy, {}, {e}", lossy(&keeper)),
-                    later: e.later,
-                })
+                super::unsaved::may_keep(conn, root, keeper, folder, &c)
+                    .map(|()| c)
+                    .map_err(|e| NotKept {
+                        why: format!("its kept copy, {}, {e}", lossy(keeper)),
+                        later: e.later,
+                    })
             }
-            Ok(_) => Err(format!("its kept copy, {}, has changed", lossy(&keeper)).into()),
-            Err(why) => Err(format!(
-                "its kept copy, {}, cannot be checked: {why}",
-                lossy(&keeper)
-            )
-            .into()),
+            Ok(_) => Err(format!("its kept copy, {}, has changed", lossy(keeper)).into()),
+            Err(why) => {
+                Err(format!("its kept copy, {}, cannot be checked: {why}", lossy(keeper)).into())
+            }
         }
     }
 
@@ -436,6 +584,11 @@ impl Engine {
         let Some(s) = bd.batch.items.get(&n) else {
             return refuse("That item is not in the Safe Bin.");
         };
+        if s.state == State::Purging {
+            return refuse(
+                "Its removal for good was begun before, and is finished later by itself.",
+            );
+        }
         if s.state != State::Moved {
             return refuse("That item is not in the Safe Bin.");
         }
@@ -468,8 +621,12 @@ impl Engine {
         };
         let keeper = if item_ok {
             self.check_keeper(self.healthy_db().as_ref(), &root, s, &items, &key)
-                .and_then(|()| {
-                    if part && !self.is_part(&root, s, &items, &key).unwrap_or(false) {
+                .and_then(|kept| {
+                    if part
+                        && !self
+                            .is_part(&root, &items, &key, kept.as_ref())
+                            .unwrap_or(false)
+                    {
                         return changed();
                     }
                     Ok(())
@@ -478,19 +635,19 @@ impl Engine {
             changed()
         };
         Ok(match keeper {
-            Ok(()) if holds_nothing(s) && s.item.keeper.is_none() => (
+            Ok(_) if holds_nothing(s) && s.item.keeper.is_none() => (
                 "delete for good".into(),
                 format!(
                     "{path} will be removed for good. This cannot be undone. It holds nothing: only empty folders and empty files."
                 ),
             ),
-            Ok(()) if named => (
+            Ok(_) if named => (
                 "delete for good".into(),
                 format!(
                     "{path} will be removed for good. This cannot be undone. It is a second name: the same file stays under another name, so no space is freed."
                 ),
             ),
-            Ok(()) => (
+            Ok(_) => (
                 "delete for good".into(),
                 format!(
                     "{path} will be removed for good. This cannot be undone. Its kept copy was checked and is fine."
@@ -587,8 +744,12 @@ impl Engine {
         let last = words == "delete the last copy";
         let freed = match self.remove_one(conn.as_ref(), &root, &mut bd, n, who, last)? {
             Ok(freed) => freed,
-            Err(why) => return refuse(format!("{path} stays in the Safe Bin: {why}.")),
+            Err(why) => {
+                let again = if why.later { " Try again later." } else { "" };
+                return refuse(format!("{path} stays in the Safe Bin: {why}.{again}"));
+            }
         };
+        super::failpoint::hit("delete_now_line");
         let text = format!(
             "{} deleted {path} for good{}.",
             self.owner(),
@@ -614,7 +775,8 @@ pub struct PurgeOutcome {
     pub announced: i64,
     pub purged: i64,
     pub held: i64,
-    /// Due, but the index could not be asked: they wait for the next round.
+    /// Due, but the index could not be asked, or the kept copy changed while it was read: they
+    /// wait for the next round.
     pub later: i64,
     pub bytes: i64,
     /// The round came to the batches: not when the disk is read-only or there is no Safe Bin.
@@ -638,6 +800,51 @@ fn holds_nothing_now(dir: &Folder) -> Result<bool, rustix::io::Errno> {
     Ok(true)
 }
 
+/// Where a kept copy was read, and what was read there.
+pub(super) type KeptRead = (Vec<u8>, verify::Content);
+
+/// The first of `places` that `check` finds good. When none is, its first reason, of a place where
+/// something stands before one where nothing does; but "ask again later" when that is the answer
+/// for any of them, as nobody can say then that the kept copy is gone. None for no places.
+fn one_of<T>(
+    root: &Folder,
+    mut places: Vec<Vec<u8>>,
+    check: impl Fn(&[u8]) -> Result<T, NotKept>,
+) -> Option<Result<T, NotKept>> {
+    if places.len() > 1 {
+        places.sort_by_key(|at| verify::find(root, at).is_err());
+    }
+    let mut said: Option<NotKept> = None;
+    for at in &places {
+        match check(at) {
+            Ok(good) => return Some(Ok(good)),
+            Err(why) if said.as_ref().is_none_or(|s| why.later && !s.later) => said = Some(why),
+            Err(_) => {}
+        }
+    }
+    said.map(Err)
+}
+
+/// Whether the kept copy still stands as `check_keeper` read it, at the place where it did: a file
+/// of a big folder can go or change while the rest of it is read, and nothing else would show
+/// that. Asked just before a removal. A difference says only that it must be read again, so
+/// nothing is held for it.
+pub(super) fn keeper_as_read(root: &Folder, read: Option<&KeptRead>) -> Result<(), NotKept> {
+    let Some((keeper, read)) = read else {
+        return Ok(());
+    };
+    match verify::find(root, keeper) {
+        Ok(f) if verify::as_read(&f.parent, &f.name, read) => Ok(()),
+        _ => Err(NotKept {
+            why: format!(
+                "its kept copy, {}, changed while it was read",
+                lossy(keeper)
+            ),
+            later: true,
+        }),
+    }
+}
+
 /// The bytes removing `name` (a file or a whole folder) frees: each file once, and only a file
 /// whose every name is inside what goes. Names are counted by device and inode.
 fn bytes_freed(dir: &Folder, name: &[u8]) -> Result<i64, rustix::io::Errno> {
@@ -649,8 +856,10 @@ fn bytes_freed(dir: &Folder, name: &[u8]) -> Result<i64, rustix::io::Errno> {
     }
     // (names inside, link count, size) by (device, inode).
     let mut files: std::collections::HashMap<(i64, i64), (i64, i64, i64)> = Default::default();
-    let mut todo = vec![dir.open(name)?];
-    while let Some(at) = todo.pop() {
+    let mut todo = crate::below::Below::default();
+    let mut next = Some(dir.open(name)?);
+    while let Some(at) = next {
+        let mut below = Vec::new();
         for n in at.names()? {
             let st = at.stat(&n)?;
             match st.kind {
@@ -660,10 +869,15 @@ fn bytes_freed(dir: &Folder, name: &[u8]) -> Result<i64, rustix::io::Errno> {
                         .or_insert((0, st.nlink, st.size))
                         .0 += 1;
                 }
-                Kind::Folder => todo.push(at.open(&n)?),
+                Kind::Folder => below.push(n),
                 _ => {}
             }
         }
+        todo.add(at, below);
+        next = match todo.pop() {
+            Some((up, n)) => Some(up.open(&n)?),
+            None => None,
+        };
     }
     Ok(files
         .values()
@@ -672,7 +886,7 @@ fn bytes_freed(dir: &Folder, name: &[u8]) -> Result<i64, rustix::io::Errno> {
         .sum())
 }
 
-/// For a folder a merge left with empty files in it: each still has its empty twin in the
+/// For a folder a merge left with empty files in it: each still has its empty twin at `at` in the
 /// folder that stays (followed through renames), by the rule that chose the folder. Otherwise
 /// that empty file is the last of its name, and the folder is held.
 fn empty_twins_there(
@@ -680,23 +894,54 @@ fn empty_twins_there(
     s: &ItemState,
     items: &Folder,
     key: &[u8],
+    at: &[u8],
 ) -> Result<(), String> {
-    let Some(at) = &s.item.twins_at else {
-        return Err("it is the only copy".into());
-    };
-    let Ok(at) = hex::decode(at) else {
-        return Err(
-            "the place of its empty files' twins is written wrongly in the Safe Bin".into(),
-        );
-    };
     let mut below = Vec::new();
-    match super::leftovers::leftovers(root, items, key, &s.item.path_bytes(), &at, &[], &mut below)
-    {
+    match super::leftovers::leftovers(root, items, key, &s.item.path_bytes(), at, &[], &mut below) {
         Ok(0) => Ok(()),
         Ok(_) => Err(format!(
             "an empty file in it has no empty twin in {} any more, so it is the last of its name",
-            lossy(&at)
+            lossy(at)
         )),
         Err(e) => Err(format!("its empty files cannot be checked ({e})")),
+    }
+}
+
+/// The empty twins in the folder `at` of all empty files below `key` of `items` (which
+/// `empty_twins_there` found there), by device and inode: whether one of them may not be saved is
+/// asked of each.
+fn twins_of(root: &Folder, items: &Folder, key: &[u8], at: &[u8]) -> Result<Content, String> {
+    let cannot = |e: rustix::io::Errno| format!("its empty files cannot be checked ({e})");
+    let mut out = Content::default();
+    let mut todo = crate::below::Below::default();
+    let mut next = Some((items.open(key).map_err(cannot)?, at.to_vec()));
+    while let Some((dir, at)) = next {
+        let mut below = Vec::new();
+        for name in dir.names().map_err(cannot)? {
+            let there = crate::paths::join(&at, &name);
+            match dir.stat(&name).map_err(cannot)?.kind {
+                Kind::Folder => below.push((name, there)),
+                _ => {
+                    let twin = verify::find(root, &there).map_err(cannot)?.stat;
+                    out.files += 1;
+                    out.inodes.insert((twin.dev, twin.ino));
+                }
+            }
+        }
+        todo.add(dir, below);
+        next = match todo.pop() {
+            Some((up, (name, at))) => Some((up.open(&name).map_err(cannot)?, at)),
+            None => None,
+        };
+    }
+    Ok(out)
+}
+
+/// Whether surely no folder stands at `path`: nothing, a file or a link, there or on the way.
+fn no_folder_at(root: &Folder, path: &[u8]) -> bool {
+    use rustix::io::Errno;
+    match verify::find(root, path) {
+        Ok(f) => f.stat.kind != Kind::Folder,
+        Err(e) => matches!(e, Errno::NOENT | Errno::NOTDIR | Errno::LOOP),
     }
 }

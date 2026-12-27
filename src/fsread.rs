@@ -319,6 +319,16 @@ impl Folder {
         &self,
         names: Vec<Vec<u8>>,
     ) -> Result<Vec<(Vec<u8>, Result<Facts, ReadError>)>, ReadError> {
+        Ok(self
+            .stat_many_with(names, false)?
+            .into_iter()
+            .map(|(name, got)| (name, got.map(|(facts, _)| facts)))
+            .collect())
+    }
+
+    /// `stat_many`; with `marks` (a share) each file and folder is asked for its mark too, else
+    /// it counts as there.
+    fn stat_many_with(&self, names: Vec<Vec<u8>>, marks: bool) -> Result<Vec<Looked>, ReadError> {
         // A test build may make one name of a share fail to be looked at
         // (TIDYDRIVE_SHARE_STAT_FAIL=<name>:<errno>).
         #[cfg(feature = "testing")]
@@ -344,11 +354,13 @@ impl Folder {
                         return (name, Err(ReadError::Other(*code)));
                     }
                     let got = c_name(&name).and_then(|c| {
-                        Ok(facts_of(&rustix::fs::statat(
-                            fd,
-                            &*c,
-                            AtFlags::SYMLINK_NOFOLLOW,
-                        )?))
+                        let f = facts_of(&rustix::fs::statat(fd, &*c, AtFlags::SYMLINK_NOFOLLOW)?);
+                        let here = if marks && matches!(f.kind, Kind::File | Kind::Folder) {
+                            crate::online::in_share(fd.as_fd(), &name)
+                        } else {
+                            crate::online::Here::Yes
+                        };
+                        Ok((f, here))
                     });
                     (name, got)
                 })
@@ -356,26 +368,55 @@ impl Folder {
         })
     }
 
-    /// Whether files here can be online only: on an NTFS drive read here, never on a share.
+    /// `stat_many`, with whether the content of each is there (`online`): each name looked at
+    /// and asked for its mark in one step, so on a share the mark comes from what the kernel
+    /// just learned of the file, and asks nothing more of the other computer.
+    pub fn look_many(&self, names: Vec<Vec<u8>>) -> Result<Vec<Looked>, ReadError> {
+        let looked = self.stat_many_with(names, self.guard.is_some())?;
+        if self.guard.is_some() {
+            return Ok(looked);
+        }
+        let look = crate::online::In::folder(self.fd.as_fd());
+        Ok(looked
+            .into_iter()
+            .map(|(name, got)| {
+                let got = got.map(|(f, _)| (f, look.name(&name)));
+                (name, got)
+            })
+            .collect())
+    }
+
+    /// Whether files here can be online only: on an NTFS drive read here, or on a share.
     pub fn may_hold_online(&self) -> bool {
-        self.guard.is_none() && crate::online::In::folder(self.fd.as_fd()).possible()
+        self.guard.is_some() || crate::online::In::folder(self.fd.as_fd()).possible()
     }
 
     /// Whether what is in this folder is on the drive, by the folder's own mark.
     pub fn here(&self) -> crate::online::Here {
         match self.guard {
             None => crate::online::of_open(&*self.fd),
-            Some(_) => crate::online::Here::Yes,
+            Some(_) => self
+                .read(Limit::Op, |fd| Ok(crate::online::of_share(fd.as_fd())))
+                .unwrap_or_else(not_asked),
         }
     }
 
     /// Whether the content of each of these files and folders is on the drive (`online`).
     pub fn here_many(&self, names: Vec<Vec<u8>>) -> Vec<(Vec<u8>, crate::online::Here)> {
         if self.guard.is_some() {
-            return names
-                .into_iter()
-                .map(|n| (n, crate::online::Here::Yes))
-                .collect();
+            let all = names.clone();
+            let marks = move |fd: &OwnedFd| {
+                Ok(names
+                    .into_iter()
+                    .map(|n| {
+                        let here = crate::online::in_share(fd.as_fd(), &n);
+                        (n, here)
+                    })
+                    .collect())
+            };
+            return self
+                .read(Limit::List, marks)
+                .unwrap_or_else(|e| all.into_iter().map(|n| (n, not_asked(e))).collect());
         }
         let look = crate::online::In::folder(self.fd.as_fd());
         names
@@ -507,7 +548,36 @@ impl Folder {
     /// pipe; only when that handle is a regular file is it opened to read, through the handle
     /// itself, so a name swapped for a device node in between is never opened (safety review
     /// #3). The handle read from must be the very file the path handle saw.
+    ///
+    /// A file whose content is not there is refused (`online`): by its mark before it is opened,
+    /// so a Windows computer never downloads it for us, and on a share also one that reads as
+    /// nothing but zeros.
     pub fn open_for_view(&self, name: &[u8]) -> Result<View, ReadError> {
+        let view = self.open_marked(name)?;
+        view.zeros_refused(LOOK_WHOLE)?;
+        Ok(view)
+    }
+
+    /// `open_for_view` for a zip: a file is opened once for it, so more of one is read to be
+    /// sure than for a preview, which opens it again for each part the browser asks for.
+    pub fn open_for_zip(&self, name: &[u8]) -> Result<View, ReadError> {
+        let view = self.open_marked(name)?;
+        view.zeros_refused(ZIP_WHOLE)?;
+        Ok(view)
+    }
+
+    /// `open_for_view` for a reader that reads the whole file and itself refuses one of nothing
+    /// but zeros (`drive_copy::source`): here only a file is refused that takes no room on the
+    /// other computer and shows nothing where it was looked at, so its zeros are not all read.
+    pub fn open_for_copy(&self, name: &[u8]) -> Result<View, ReadError> {
+        let view = self.open_marked(name)?;
+        if view.takes_no_room() {
+            view.zeros_refused(0)?;
+        }
+        Ok(view)
+    }
+
+    fn open_marked(&self, name: &[u8]) -> Result<View, ReadError> {
         // A test build may make one file of a share fail (TIDYDRIVE_SHARE_FAIL=<name>:<errno>).
         #[cfg(feature = "testing")]
         if self.guard.is_some()
@@ -520,20 +590,23 @@ impl Folder {
         {
             return Err(ReadError::Other(code));
         }
+        let own = name.to_vec();
         let name = c_name(name)?;
-        // A share's files are read by the computer that shares them; here the drive is ours, and
-        // a file that is online only is refused, never read as zeros (`online`).
         let ours = self.guard.is_none();
-        let (fd, facts) = self.read(Limit::Op, move |fd| {
-            let (fd, facts) = open_for_view(fd, &name)?;
+        let (fd, facts, blocks, kept_apart) = self.read(Limit::Op, move |fd| {
+            let (fd, st) = open_for_view(fd, &name, !ours)?;
             if ours {
-                crate::online::of_open(&fd).or_refused()?;
+                crate::online::open_or_refused(&fd, ZIP_WHOLE)?;
             }
-            Ok((fd, facts))
+            let kept_apart = !ours && crate::online::keeps_its_own_way(fd.as_fd());
+            Ok((fd, facts_of(&st), st.st_blocks, kept_apart))
         })?;
         Ok(View {
             fd: Arc::new(fd),
             facts,
+            blocks,
+            kept_apart,
+            name: own,
             guard: self.guard.clone(),
         })
     }
@@ -545,15 +618,32 @@ impl Folder {
         self.read(Limit::Op, move |fd| {
             let fd = open_quietly(fd, &name, OFlags::RDONLY | OFlags::NONBLOCK)?;
             if ours {
-                crate::online::of_open(&fd).or_refused()?;
+                crate::online::open_or_refused(&fd, u64::MAX)?;
+            } else {
+                crate::online::of_share(fd.as_fd()).or_refused()?;
             }
             Ok(fd)
         })
     }
 }
 
-/// `Folder::open_for_view` on an open folder: the file's handle and its facts.
-fn open_for_view(dir: &OwnedFd, name: &CStr) -> Result<(OwnedFd, Facts), ReadError> {
+/// Marks that were not read at all: too many looks at shares at once (`Errno::AGAIN`, which says
+/// nothing of the files), or the share.
+fn not_asked(e: ReadError) -> crate::online::Here {
+    crate::online::Here::Fails(match e {
+        ReadError::Busy => Errno::AGAIN,
+        ReadError::Denied => Errno::ACCESS,
+        ReadError::Moved => Errno::NOENT,
+        _ => Errno::IO,
+    })
+}
+
+/// A name looked at, with whether its content is there.
+pub type Looked = (Vec<u8>, Result<(Facts, crate::online::Here), ReadError>);
+
+/// `Folder::open_for_view` on an open folder: the file's handle and what it is. On a share the
+/// file's mark is asked before it is opened to read.
+fn open_for_view(dir: &OwnedFd, name: &CStr, share: bool) -> Result<(OwnedFd, Stat), ReadError> {
     let only_path = rustix::fs::openat(
         dir,
         name,
@@ -563,6 +653,9 @@ fn open_for_view(dir: &OwnedFd, name: &CStr) -> Result<(OwnedFd, Facts), ReadErr
     let seen = facts_of(&rustix::fs::fstat(&only_path)?);
     if seen.kind != Kind::File {
         return Err(ReadError::Moved);
+    }
+    if share {
+        crate::online::of_share(only_path.as_fd()).or_refused()?;
     }
     let through = format!(
         "/proc/self/fd/{}",
@@ -578,11 +671,12 @@ fn open_for_view(dir: &OwnedFd, name: &CStr) -> Result<(OwnedFd, Facts), ReadErr
         Err(Errno::PERM) => rustix::fs::openat(CWD, through.as_str(), flags, Mode::empty())?,
         other => other?,
     };
-    let facts = facts_of(&rustix::fs::fstat(&fd)?);
+    let st = rustix::fs::fstat(&fd)?;
+    let facts = facts_of(&st);
     if facts.kind != Kind::File || (facts.dev, facts.ino) != (seen.dev, seen.ino) {
         return Err(ReadError::Moved);
     }
-    Ok((fd, facts))
+    Ok((fd, st))
 }
 
 /// `Folder::names_up_to` on an open folder.
@@ -619,11 +713,136 @@ pub struct View {
     fd: Arc<OwnedFd>,
     /// The file as it was when it was opened.
     pub facts: Facts,
+    /// The blocks of 512 bytes it takes on the disk, as the file system says.
+    blocks: i64,
+    /// `online::keeps_its_own_way`.
+    kept_apart: bool,
+    name: Vec<u8>,
     /// The share it is on, if it is on one: every block is read within the share's limit.
     guard: Option<Guard>,
 }
 
+/// Device, inode, size, both times and blocks.
+type RefusedKey = (i64, i64, i64, i64, i64, i64);
+static REFUSED: std::sync::Mutex<std::collections::VecDeque<RefusedKey>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+const MOST_REFUSED: usize = 1000;
+
+/// A file that shows nothing but zeros where it was looked at is read whole up to this size to
+/// find its content; a bigger one is not shown.
+const LOOK_WHOLE: u64 = 4 * 1024 * 1024;
+/// The same for a zip.
+const ZIP_WHOLE: u64 = 64 * 1024 * 1024;
+/// How many places of a file are looked at, its start and its end among them, and how much there.
+const LOOKS: u64 = 16;
+const LOOK: usize = 64 * 1024;
+
 impl View {
+    /// Whether the file system says that the file has a size but takes no room on the disk.
+    /// Samba says one block of 512 bytes for a file with none. A small file can have its content
+    /// elsewhere (NTFS, btrfs, ZFS), and so can a compressed one: by itself this says nothing.
+    fn takes_no_room(&self) -> bool {
+        self.facts.size > 512 && self.blocks <= 1
+    }
+
+    /// What watches the content of this file while it is read whole (a file of a share).
+    pub fn zeros(&self) -> crate::online::Zeros {
+        crate::online::Zeros::new(&self.name, self.facts.size, self.room(), self.kept_apart)
+    }
+
+    fn room(&self) -> u64 {
+        self.blocks.max(0) as u64 * 512
+    }
+
+    /// What to say beside a preview of a file of a share of which a part may be missing.
+    pub fn preview_note(&self) -> Option<&'static str> {
+        if !self.on_share() || self.kept_apart {
+            None
+        } else if self.refused_before() {
+            Some(crate::online::PART_SHARE_WORDS)
+        } else {
+            crate::online::part_note(&self.name, self.facts.size, self.room())
+        }
+    }
+
+    /// This very file, as it is now: one whose content arrives there later takes other room.
+    fn as_it_is(&self) -> RefusedKey {
+        let f = &self.facts;
+        (f.dev, f.ino, f.size, f.mtime_ns, f.ctime_ns, self.blocks)
+    }
+
+    /// Kept in memory, while the program runs: a download of this file ended without its last
+    /// block, as a part of it is missing (`view::pump`). A browser cannot say why, and asks again
+    /// by itself; the next one is refused at once, in words.
+    pub fn remember_refused(&self) {
+        let mut kept = REFUSED.lock().unwrap_or_else(|p| p.into_inner());
+        let key = self.as_it_is();
+        if !kept.contains(&key) {
+            if kept.len() == MOST_REFUSED {
+                kept.pop_front();
+            }
+            kept.push_back(key);
+        }
+    }
+
+    pub fn refused_before(&self) -> bool {
+        let kept = REFUSED.lock().unwrap_or_else(|p| p.into_inner());
+        kept.contains(&self.as_it_is())
+    }
+
+    /// Whether it is on a share.
+    pub fn on_share(&self) -> bool {
+        self.guard.is_some()
+    }
+
+    /// Refuses a file of a share that shows nothing but zeros (`online::E_UNSURE`): such a file
+    /// may be online only on a computer that does not say so. A file with content shows it at
+    /// its first block, most of the time, which whoever opened it reads next anyway. Else 16
+    /// places are looked at, then the whole of a file of up to `whole` bytes; a bigger one is
+    /// refused with words of its own (`online::E_LOOKED`), as not all of it was read.
+    fn zeros_refused(&self, whole: u64) -> Result<(), ReadError> {
+        let size = self.facts.size.max(0) as u64;
+        if self.guard.is_none() || size == 0 {
+            return Ok(());
+        }
+        let mut small = vec![0u8; LOOK];
+        let last = size.saturating_sub(LOOK as u64);
+        let mut at = None;
+        for i in 0..LOOKS {
+            let next = last / (LOOKS - 1) * i + last % (LOOKS - 1) * i / (LOOKS - 1);
+            if at == Some(next) {
+                continue;
+            }
+            at = Some(next);
+            let got = self.read_at(next, &mut small)?;
+            if !crate::online::only_zeros(&small[..got]) {
+                return Ok(());
+            }
+        }
+        if size > LOOK as u64 && size <= whole {
+            let mut block = vec![0u8; 1024 * 1024];
+            let mut at = 0;
+            while at < size {
+                let got = self.read_at(at, &mut block)?;
+                if got == 0 {
+                    break;
+                }
+                if !crate::online::only_zeros(&block[..got]) {
+                    return Ok(());
+                }
+                at += got as u64;
+            }
+        } else if size > LOOK as u64 * LOOKS {
+            // The places did not cover it, so no more is said than what was seen.
+            return Err(if self.takes_no_room() {
+                crate::online::E_NO_ROOM.into()
+            } else {
+                crate::online::E_LOOKED.into()
+            });
+        }
+        Err(crate::online::E_UNSURE.into())
+    }
+
     /// Reads up to `buf.len()` bytes at `offset`; 0 at the end of the file. On a share the
     /// block is read on a thread of its own within its time limit (`Limit::Block`).
     pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError> {
@@ -639,6 +858,20 @@ impl View {
         })?;
         buf[..block.len()].copy_from_slice(&block);
         Ok(block.len())
+    }
+
+    /// Closes the file; its facts stay. For a long list of chosen files, of which only the facts
+    /// are asked: one open file each would soon be more than a program may have. A read of it
+    /// from now on is an error.
+    pub fn close(&mut self) {
+        match &self.guard {
+            Some(_) => let_go(&mut self.fd, &self.guard),
+            None => {
+                if let Some(none) = no_fd() {
+                    self.fd = none;
+                }
+            }
+        }
     }
 
     /// The facts of the open file now (a share: within its time limit).
@@ -803,6 +1036,19 @@ pub fn stat_path(
     tree.folder(folder_names)?.stat(name)
 }
 
+/// What the disk says of the folder `path` below `root` ("" is `root`) in one call for the whole
+/// path; None: nothing there. Only to compare with what it said before, since a link on the way
+/// is followed: a name that comes into a folder, or goes, changes the folder's change time.
+pub fn folder_seen(root: &Path, path: &[u8]) -> Result<Option<Facts>, Errno> {
+    use std::os::unix::ffi::OsStrExt;
+    let at = root.join(std::ffi::OsStr::from_bytes(path));
+    match rustix::fs::statat(rustix::fs::CWD, &at, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => Ok(Some(facts_of(&st))),
+        Err(Errno::NOENT | Errno::NOTDIR) if !path.is_empty() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// The names in one folder.
 pub fn list_folder(
     tree: &Tree,
@@ -829,6 +1075,9 @@ mod tests {
         View {
             fd: Arc::new(fd),
             facts,
+            blocks: 8,
+            kept_apart: false,
+            name: b"a".to_vec(),
             guard: Some(g),
         }
     }

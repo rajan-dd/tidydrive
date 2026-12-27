@@ -413,6 +413,36 @@ pub fn lost_off(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// `lost_off` for this connection alone, when the index itself cannot be written (it is locked,
+/// or the disk is full): lists of its own stand in for `groups_off` and for what the pages read
+/// through it. They are kept in memory and go with the connection.
+pub fn off_here(conn: &Connection) -> Result<()> {
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    let views: Vec<String> = conn
+        .prepare(
+            "SELECT sql FROM main.sqlite_master WHERE type='view' AND name IN ('shown_groups','shown_files')",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    conn.execute_batch(
+        "CREATE TEMP TABLE groups_off(id INTEGER PRIMARY KEY);
+         INSERT INTO temp.groups_off SELECT id FROM main.groups_off;",
+    )?;
+    for view in views {
+        conn.execute_batch(&view.replacen("CREATE VIEW", "CREATE TEMP VIEW", 1))?;
+    }
+    lost_off(conn)
+}
+
+/// Before an action writes the findings: the lists of the index count again, not `off_here`.
+pub fn off_here_ends(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "DROP VIEW IF EXISTS temp.shown_groups; DROP VIEW IF EXISTS temp.shown_files;
+         DROP TABLE IF EXISTS temp.groups_off;",
+    )?;
+    Ok(())
+}
+
 /// These findings, which are off the pages, are none any more. All at once, and without a note of
 /// each copy for the roll-up: the next one counts everything.
 pub fn groups_gone(conn: &Connection, ids: &[i64]) -> Result<()> {
@@ -528,6 +558,29 @@ pub fn look_later(conn: &Connection, dir: i64, path: &[u8], when: i64) -> Result
     )?
     .execute(params![dir, path, db::now(), when])?;
     Ok(())
+}
+
+/// A scan did not find a folder where the index has it: the pass after the scan looks there
+/// again (`deep`: with everything below).
+pub fn look_again(conn: &Connection, dir: i64, path: &[u8], deep: bool) -> Result<()> {
+    in_one(conn, || {
+        conn.prepare_cached(
+            "INSERT INTO changed_dirs(run,dir,path,deep,at)
+             VALUES((SELECT coalesce(max(id),0) FROM runs),?1,?2,?3,?4)",
+        )?
+        .execute(params![dir, path, deep, db::now()])?;
+        set_wanted(conn)
+    })
+}
+
+/// Whether the scan `run_id` did not find a folder at its place (`look_again`). An action during
+/// it that noted a folder with everything below counts too.
+pub fn looks_again(conn: &Connection, run_id: i64) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM changed_dirs WHERE run=?1 AND deep=1 AND not_before=0)",
+        [run_id],
+        |r| r.get(0),
+    )?)
 }
 
 /// All folders written down before `at` are listed: the index is as the disk was then.

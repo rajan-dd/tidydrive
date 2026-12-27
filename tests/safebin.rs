@@ -585,6 +585,13 @@ fn kc15_recent_or_open_for_writing_is_skipped() {
         "{:?}",
         out.skipped
     );
+    // The words do not read as a clean-up that worked.
+    assert!(
+        out.text.starts_with("Nothing was moved to the Safe Bin.")
+            && out.text.contains("The first reason: "),
+        "{}",
+        out.text
+    );
     tree_check(&place, &before, &[]);
 }
 
@@ -613,7 +620,7 @@ fn kc16_only_a_plan_id_the_engine_made_moves_anything() {
             .run(&conn, &family(&["b"]), &plan.id, &plan.body.button)
             .unwrap_err(),
     );
-    assert!(r.text.contains("someone else"), "{}", r.text);
+    assert_eq!(r.text, tidydrive::safe::run::NO_PLAN);
     let out = engine
         .run(&conn, &Who::Owner, &plan.id, &plan.body.button)
         .unwrap();
@@ -1074,15 +1081,16 @@ fn rt07_clock_backwards_and_a_year_forward() {
     engine.purge_due().unwrap();
     engine.purge_due().unwrap();
     assert_eq!(in_bin(&engine), 2, "clock backwards: nothing early");
-    clock.set(T0 + 364 * DAY);
+    clock.set(T0 + 357 * DAY);
     engine.purge_due().unwrap();
-    clock.set(T0 + 364 * DAY + 13 * 3600);
+    clock.set(T0 + 357 * DAY + 13 * 3600);
     engine.purge_due().unwrap();
-    assert_eq!(
-        in_bin(&engine),
-        1,
-        "a year less a day forward: only the due one"
-    );
+    assert_eq!(in_bin(&engine), 2, "a year forward: a week to see it");
+    for day in 358..=364 {
+        clock.set(T0 + day * DAY);
+        engine.purge_due().unwrap();
+    }
+    assert_eq!(in_bin(&engine), 1, "then only the due one");
 }
 
 #[test]

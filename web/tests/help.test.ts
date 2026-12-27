@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { OWNER_PARTS, partOf, why } from "../src/help.ts";
+import { FAMILY_MORE, OWNER_PARTS, partOf, why } from "../src/help.ts";
 import { KEYS, PARTS, aria, key, keyWords, match, nth, tip, type KeyId, type KeyRow } from "../src/keytable.ts";
 import { MOUSE } from "../src/mouse.ts";
 
@@ -181,6 +181,32 @@ test("role greying for owner, family and viewer", () => {
   assert.equal(why(viewer, "folders", KEYS["folders-stop"].who), "owner and family only");
   assert.equal(why(family, "dialogs", KEYS["name-use"].who), "");
   assert.equal(why(viewer, "dialogs", KEYS["name-use"].who), "owner and family only");
+  // The file actions in Folders: family's, in their own folders (T10); never a viewer's.
+  for (const id of ["file-move", "file-rename", "file-rename-many", "new-folder", "new-file", "file-delete", "edit-cut", "edit-paste"] as const) {
+    assert.equal(why(family, "folders", KEYS[id].who), "your own folders only", id);
+    assert.equal(why(viewer, "folders", KEYS[id].who), "owner and family only", id);
+    assert.equal(why(family, "panels", KEYS[id].who), "owner only", `${id}: Two panels is the owner's`);
+  }
+  // Copy takes what they see, and Undo is for their own last action: no folder to name.
+  for (const id of ["edit-copy", "edit-undo"] as const) {
+    assert.equal(why(family, "folders", KEYS[id].who), "", id);
+    assert.equal(why(viewer, "folders", KEYS[id].who), "owner and family only", id);
+  }
+  const mouse = (start: string) => MOUSE.find((r) => r.mouse?.startsWith(start))!;
+  for (const m of ["Click New folder or New file", "Click Rename… in", "Click Copy… in", "Click Move… in", "Click Delete… in", "Drag a row onto"]) assert.equal(why(family, "folders", mouse(m).who), "your own folders only", m);
+  assert.equal(why(family, "history", mouse("Click Undo on a line").who), "");
+  assert.equal(why(viewer, "history", mouse("Click Undo on a line").who), "owner and family only");
+  // Changing a drive stays the owner's.
+  assert.equal(why(family, "folders", mouse("Point at a greyed button on a drive").who), "owner only");
+  // Jobs is the one page of More that family opens; a viewer opens none.
+  assert.deepEqual([...FAMILY_MORE], ["Jobs"]);
+  const jobs = MOUSE.filter((r) => r.page === "Jobs");
+  assert.ok(jobs.length > 3);
+  for (const r of jobs) {
+    assert.equal(why(family, "more", r.who, r.page), "", r.what);
+    assert.equal(why(viewer, "more", r.who, r.page), "owner only", r.what);
+  }
+  for (const r of MOUSE) if (r.parts.includes("more") && r.page !== "Jobs") assert.equal(why(family, "more", r.who, r.page), "owner only", r.what);
   // Deleting for good from the Safe Bin is the owner's.
   const del = MOUSE.find((r) => r.mouse?.startsWith("Click Delete now"))!;
   assert.equal(why(family, "safebin", del.who), "owner only");

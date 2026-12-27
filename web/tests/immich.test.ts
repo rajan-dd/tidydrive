@@ -20,7 +20,7 @@ const list: ImmichList = {
 
 test("the key field is a password field that is never filled from an answer", () => {
   const field = page.match(/<input type="password"[^>]*>/)?.[0] ?? "";
-  assert.ok(field.includes('autocomplete="off"') && field.includes('spellcheck="false"'), field);
+  assert.ok(field.includes('autocomplete="new-password"') && field.includes('spellcheck="false"'), field);
   assert.ok(field.includes("bind:value={newKey}"), field);
   // newKey is only ever set to "" by the page; nothing from the server goes into it.
   for (const m of page.matchAll(/newKey = ([^;]+);/g)) assert.ok(['""', '$state("")'].includes(m[1]!), m[0]);
@@ -45,7 +45,7 @@ test("the words of the key, copies and the motion video", () => {
   assert.equal(keyLine({ address: "", archiveFolder: "/mnt/archive", keySet: false, keyEnd: "" }), "Key: not set");
   assert.equal(keyLine({ address: "", archiveFolder: "/mnt/archive", keySet: true, keyEnd: "-key" }), "Key: set (ends …-key)");
   assert.equal(copiesLine(list.ready[0]!), "The last scan found another copy outside this list; the Delete Plan says which copy stays.");
-  assert.ok(copiesLine(list.ready[1]!).endsWith("Its motion video is a separate file and stays."));
+  assert.ok(copiesLine(list.ready[1]!).endsWith("Its motion video is a separate file and stays in the Archive."));
   assert.ok(page.includes("{UNENCRYPTED}"), "the page says the key travels unencrypted (ruling 2)");
 });
 
@@ -90,4 +90,29 @@ test("the Forget dialog is named, Keep comes first and has the focus (UI S5)", (
   assert.ok(keep > 0 && forget > keep, "Keep comes before Forget");
   const keepTag = d.slice(d.lastIndexOf("<button", keep), keep);
   assert.ok(keepTag.includes("autofocus") && keepTag.includes('value="keep"') && !keepTag.includes('type="button"'), keepTag);
+});
+
+import { albumWords, shownLabel, MAKE_A_KEY } from "../src/immich.ts";
+const more = readFileSync(new URL("../src/pages/More.svelte", import.meta.url), "utf8");
+
+test("the album line and the label of a refused item (T15 NIT 8)", () => {
+  assert.equal(albumWords(list), "3 in the album: 2 ready to delete · 1 TidyDrive leaves alone (why below)");
+  assert.equal(albumWords({ ...list, album: { items: 0, given: 0, readAt: 0 }, ready: [], refused: [] }), "The 'To delete' album is empty.");
+  assert.equal(shownLabel("/mnt/archive/a.jpg"), "Immich path");
+  assert.equal(shownLabel("a.jpg"), "Immich file name");
+  assert.ok(MAKE_A_KEY.includes("album.read") && page.includes("{MAKE_A_KEY}"));
+});
+
+test("Test and Read show that they are asking (SHOULD 4)", () => {
+  assert.ok(page.includes('aria-busy={asking === "test"}') && page.includes('aria-busy={asking === "read"}'));
+});
+
+test("the lists scroll in their own box, with tick all and none, and no solid red (SHOULD 6, 7)", () => {
+  assert.equal(page.match(/class="plain long"/g)?.length, 2);
+  assert.ok(page.includes("Tick all</button>") && page.includes("Tick none</button>"));
+  assert.ok(page.includes('class="quiet danger" disabled={busy || ticked.size === 0}'));
+});
+
+test("the Immich tile has not the Safe Bin's icon (NIT 9)", () => {
+  assert.ok(!more.includes('at: "immich", icon: "bin"'));
 });

@@ -35,14 +35,19 @@ pub fn free_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering};
     static NEXT: AtomicU16 = AtomicU16::new(0);
     // Test programs that run side by side can still meet (a process id differs by 50): whoever
-    // runs them so gives each running one a slot of its own, 0 to 4.
-    let base = match std::env::var("TIDYDRIVE_TEST_SLOT") {
-        Ok(slot) => 20_000 + slot.parse::<u16>().unwrap() % 5 * 2_000,
-        Err(_) => 20_000 + (std::process::id() % 50) as u16 * 200,
+    // runs them so gives each running one a slot of its own, 0 to 11. No two slots share a port:
+    // two that did asked each other's servers, which let them in with the same password.
+    let (base, ports) = match std::env::var("TIDYDRIVE_TEST_SLOT") {
+        Ok(slot) => {
+            let slot: u16 = slot.parse().unwrap();
+            assert!(slot < 12, "TIDYDRIVE_TEST_SLOT is 0 to 11, not {slot}");
+            (20_000 + slot * 1_000, 1_000)
+        }
+        Err(_) => (20_000 + (std::process::id() % 50) as u16 * 200, 2_900),
     };
     loop {
         let n = NEXT.fetch_add(1, Ordering::SeqCst);
-        let port = base + n % 2_900;
+        let port = base + n % ports;
         if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
             return port;
         }
@@ -269,7 +274,9 @@ impl Server {
         let added = self.post(
             "/api/people/save",
             owner,
-            &serde_json::json!({"name": name, "role": role, "folders": folders}).to_string(),
+            &serde_json::json!({"name": name, "role": role, "folders": folders,
+                "everything": role == "viewer" && folders.is_empty()})
+            .to_string(),
         );
         assert_eq!(added.code, 200, "{}", String::from_utf8_lossy(&added.body));
         let id = added.json()["id"].as_i64().unwrap();

@@ -342,8 +342,8 @@ impl Engine {
         if let Some(row) = conn
             .query_row(
                 "SELECT seq,text FROM history WHERE kind=?1 AND json_extract(detail,'$.job')=?2
-                  AND json_extract(detail,'$.action')='copy' ORDER BY seq LIMIT 1",
-                params![super::kinds::COPIED_TO, job.id],
+                  AND json_extract(detail,'$.action')='copy' AND at>=?3 ORDER BY seq LIMIT 1",
+                params![super::kinds::COPIED_TO, job.id, job.created],
                 |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
             )
             .optional()?
@@ -352,7 +352,7 @@ impl Engine {
         }
         let plan: Plan = serde_json::from_value(job.body.clone())?;
         let r = Replay::of(&self.files_journal().lines(job.id));
-        let who = &job.who.name;
+        let who = &job.who.name_now(conn);
         let to = plan.to.as_ref().map(|t| t.path_bytes()).unwrap_or_default();
         let made = r.made.len() as i64;
         let bytes: i64 = r.made.iter().map(|m| m.size).sum();
@@ -475,6 +475,7 @@ impl Engine {
         if ended != super::State::Done {
             detail["partly"] = json!(true);
         }
+        super::ended::say(&mut detail, ended);
         let line = self.history.add(
             Some(conn),
             self.now(),

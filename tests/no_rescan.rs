@@ -345,8 +345,8 @@ fn a3_a_thing_purged_from_the_safe_bin_stays_off_the_pages() {
         w.shown("Old/a.jpg").is_none(),
         "hidden while in the Safe Bin"
     );
-    for _ in 0..4 {
-        w.clock.advance_days(31);
+    for _ in 0..32 {
+        w.clock.advance_days(1);
         w.engine.purge_due().unwrap();
     }
     let state: String = w

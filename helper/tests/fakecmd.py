@@ -175,7 +175,7 @@ if cmd == "smartctl":
 if cmd == "dmesg":
     finish(0, C.get("dmesg", ""))
 
-if cmd in ("sync",):
+if cmd in ("sync", "dmsetup"):
     finish(0)
 
 finish(127, "", f"fakecmd: unknown command {cmd}\n")

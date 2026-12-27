@@ -179,9 +179,9 @@ fn plain() -> (Files, Files) {
 fn d_e10_files_the_archive_has_become_second_names_and_the_next_scan_reads_none() {
     let (archive, drive) = plain();
     let mut b = bench("", &archive, &drive, &[]);
-    // Without the choice the Plan says what it would be by default, and changes nothing.
+    // Without the choice the Plan comes with second names (backlog 17 item 2).
     let plan = b.plan(&b.owner, json!({}));
-    assert_eq!(plan["names"], false, "{plan}");
+    assert_eq!(plan["names"], true, "{plan}");
     assert_eq!(
         plan["namesDefault"], true,
         "a folder the copy makes: {plan}"
@@ -451,7 +451,7 @@ fn g_an_old_copy_shows_its_left_out_files_as_second_names_later() {
     let (archive, drive) = plain();
     let b = bench("", &archive, &drive, &[]);
     // An old copy, made with the files left out.
-    let plan = b.plan(&b.owner, json!({}));
+    let plan = b.plan(&b.owner, json!({"names": false}));
     let id = b.press(&b.owner, &plan);
     let job = wait_copy(&b.server, &b.owner, id);
     b.settled();
@@ -1543,4 +1543,76 @@ fn b19_the_page_says_when_the_list_of_an_old_copy_is_gone() {
     assert_eq!(copy(&conn).unwrap().unwrap()["listGone"], false);
     conn.execute("DELETE FROM drive_files", []).unwrap();
     assert_eq!(copy(&conn).unwrap().unwrap()["listGone"], true);
+}
+
+/// Backlog 17 item 2: every copy from outside shows the files the Archive has as second names,
+/// also into a folder that is there already, unless the person chose otherwise last time. The
+/// choice is each person's own.
+#[test]
+fn b17_second_names_are_on_for_every_outside_copy_until_the_person_says_no() {
+    let b = bench(
+        "",
+        &[
+            ("Photos/a.jpg", noise(1, 4000)),
+            ("Trips/Trip 2019/x.jpg", noise(9, 4100)),
+            ("Kids/Asha/Album/y.jpg", noise(8, 4200)),
+        ],
+        &[
+            ("DCIM/a.jpg", noise(1, 4000)),
+            ("DCIM/new.jpg", noise(3, 5000)),
+        ],
+        &[],
+    );
+    // An older version kept "off" for a copy into a folder that was there, also when nobody
+    // chose it: that is no choice of this person.
+    b.index()
+        .execute(
+            "INSERT OR REPLACE INTO settings(key,value) VALUES('drive_names:owner','0')",
+            [],
+        )
+        .unwrap();
+    let there = json!({"into": {"dir": b.dir("Trips/Trip 2019")}});
+    // A folder that is there, a new one below it, and the dated one: the same.
+    let below = json!({"into": {"dir": b.dir("Trips"), "new": [hex_of(b"Trip 2020")]}});
+    for ask in [there.clone(), below, json!({})] {
+        let plan = b.plan(&b.owner, ask);
+        assert_eq!(plan["namesDefault"], true, "{plan}");
+        assert_eq!(plan["names"], true, "{plan}");
+        assert_eq!(plan["namesLast"], Value::Null, "{plan}");
+    }
+    // Pressed as it stands, into the folder that is there. No other file of the Archive has the
+    // size of Photos/a.jpg, so the index holds no fingerprint of it: it is named all the same.
+    let unread: bool = b
+        .index()
+        .query_row(
+            "SELECT full_hash IS NULL FROM files WHERE name=CAST('a.jpg' AS BLOB)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(unread);
+    let plan = b.plan(&b.owner, there.clone());
+    let id = b.press(&b.owner, &plan);
+    let job = wait_copy(&b.server, &b.owner, id);
+    b.settled();
+    assert_eq!(job["linked"], 1, "{job}");
+    let (photos, trip) = (
+        b.place.root().join("Photos/a.jpg"),
+        b.place.root().join("Trips/Trip 2019/DCIM/a.jpg"),
+    );
+    assert_eq!(meta(&trip).ino(), meta(&photos).ino());
+    // Never a second name on the drive.
+    assert_eq!(meta(&b.drive.join("DCIM/a.jpg")).nlink(), 1);
+    // Chosen "off" once: it stays off, whatever the folder, until chosen again.
+    let _ = old_copy(&b, &b.owner, json!({}));
+    for ask in [there.clone(), json!({})] {
+        let plan = b.plan(&b.owner, ask);
+        assert_eq!(plan["names"], false, "{plan}");
+        assert_eq!(plan["namesLast"], false, "{plan}");
+    }
+    // Another person's choice is their own.
+    let asha = b.server.person(&b.owner, "Asha", "family", &["Kids/Asha"]);
+    let plan = b.plan(&asha, json!({"into": {"dir": b.dir("Kids/Asha/Album")}}));
+    assert_eq!(plan["names"], true, "{plan}");
+    assert_eq!(plan["namesLast"], Value::Null, "{plan}");
 }

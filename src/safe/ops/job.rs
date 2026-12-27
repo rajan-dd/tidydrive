@@ -3,6 +3,7 @@
 //! the step it was on; nothing in a step may rely on a file handle kept from an earlier one.
 
 use super::{Action, FileJob, State, Step, load};
+use crate::access::Seen;
 use crate::gate::{Gate, Stopped};
 use crate::safe::journal::Journal;
 use crate::safe::{Engine, Refusal, Who, failpoint};
@@ -53,6 +54,17 @@ impl Engine {
         let Some(job) = load(conn, id)? else {
             return Ok(());
         };
+        // An instant action is never the worker's: its end is written by `finish_ends`.
+        if job.body["instant"] == true {
+            return Ok(());
+        }
+        // Its last line was written, and the program stopped before the row said so: the job
+        // ended then, as its line says. Nothing more is done.
+        if matches!(job.state, State::Running | State::Stopping)
+            && let Some(e) = self.ended_in_history(conn, &job)?
+        {
+            return self.finish_files_job(conn, &job, e.state, &e.message);
+        }
         // A job waiting for its drive runs only once `away_due` saw the drive back.
         if job.state == State::Waiting && job.result.get("away").is_some_and(|a| !a.is_null()) {
             return Ok(());
@@ -89,6 +101,24 @@ impl Engine {
         // Each drive's name, kept in the journal at the job's start, for the words of a job
         // that waits for it (code review round 1 MUST 3).
         self.name_drives(&job)?;
+        // The Archive may have another device number since a restart of the server.
+        let job = if job.action == Action::Copy || super::move_across::is_across(&job) {
+            match self.with_new_number(conn, gate, job.clone()) {
+                Ok(job) => job,
+                Err(e) if e.is::<Refusal>() => {
+                    let words = e.downcast_ref::<Refusal>().map_or("", |r| &r.text);
+                    self.files_note(id, json!({"failed": words}))?;
+                    return self.finish_files_job(conn, &job, State::Failed, words);
+                }
+                Err(e) if e.is::<StopAsked>() => {
+                    self.files_note(id, json!({"stopped": job.step}))?;
+                    return self.finish_files_job(conn, &job, State::Stopped, STOPPED);
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            job
+        };
         let from = Step::parse(&job.step).unwrap_or(Step::Count);
         for step in Step::ALL.into_iter().skip_while(|s| *s != from) {
             if !applies(&job, step) {
@@ -213,6 +243,14 @@ impl Engine {
             self.end_files_job(conn, job, state, &text)?;
             return Ok(());
         }
+        // A move inside one drive: its History line is written only when something moved.
+        if super::drive_move::is_on_one_drive(job)
+            && serde_json::from_value::<super::plan::Plan>(job.body.clone()).is_ok()
+        {
+            let text = self.drive_move_end(conn, job, state, message)?;
+            self.changed_now();
+            return self.end_files_job(conn, job, state, &text);
+        }
         // A move job refused at its start (nothing begun to move) writes no "moved 0 files"
         // line: its row says why (code review of group 2, NIT 12; planning AY).
         if job.action == Action::Move
@@ -242,6 +280,31 @@ impl Engine {
             return Ok(());
         }
         self.end_files_job(conn, job, state, message)
+    }
+
+    /// Asked by a job again and again while it runs (T10): may the person it is for still do this,
+    /// as they are now? `from`: what is taken or read (`moves`: taken away from there); `into`:
+    /// the folder of the Archive it goes to. Gives their view of this moment, None for the owner,
+    /// for whom there is nothing to ask.
+    pub(super) fn still_may(
+        &self,
+        conn: &Connection,
+        who: &Who,
+        from: &[u8],
+        into: &[u8],
+        moves: bool,
+    ) -> Result<Option<Seen>> {
+        if !matches!(who, Who::Family { .. }) {
+            return Ok(None);
+        }
+        let (seen, _) = self.seen_for(conn, who)?;
+        if !seen.sees(from) {
+            return Err(Refusal::not_allowed(LOST).into());
+        }
+        if moves && !seen.may_change(from) || !seen.may_write_into(into) {
+            return Err(Refusal::not_allowed(crate::places::ONLY_YOURS).into());
+        }
+        Ok(Some(seen))
     }
 
     /// The work of one step. Each stage of the file actions brings its own; until then a step
@@ -340,5 +403,8 @@ impl std::error::Error for StopAsked {}
 
 /// Said when a job stopped because the person asked.
 pub const STOPPED: &str = "Stopped. What was done stays; nothing more was done.";
+/// Said when a job comes to something its person may not look at any more.
+pub const LOST: &str = "What is left is outside your folders now.";
 /// Said when the person who asked for a job is no longer known.
-pub const GONE: &str = "The person who asked for this is no longer known to TidyDrive.";
+pub const GONE: &str =
+    "The person who asked for this is no longer known to TidyDrive, or may only look now.";

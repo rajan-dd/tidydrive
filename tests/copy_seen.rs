@@ -14,7 +14,7 @@ use running::*;
 use serde_json::{Value, json};
 
 const NOT_LISTED: &str = "This folder is not in the list any more.";
-const KEPT: &str = "That name is kept for the owner.";
+const KEPT: &str = "cannot be used as a name here. Choose another name.";
 
 struct World {
     place: Place,
@@ -335,7 +335,8 @@ fn family_cannot_give_a_merged_folder_a_hidden_name() {
         assert_eq!(r.code, 409, "{name}: {body}");
         assert!(body.contains(KEPT), "{body}");
         assert!(
-            !body.contains("there already") && !body.contains("Private"),
+            !body.contains("there already")
+                && !body.replace(&format!("'{name}'"), "").contains("Private"),
             "{body}"
         );
         let r = w.server.post(
@@ -518,11 +519,14 @@ fn the_rename_step_asks_the_rename_rule_again() {
     assert_eq!(j["renameSkippedTo"], "c", "{j}");
     let msg = j["message"].as_str().unwrap_or_default();
     assert!(
-        msg.contains("could not be renamed to c") && msg.contains("kept for the owner"),
+        msg.contains("could not be renamed to c") && msg.contains("cannot be used as a name here"),
         "{j}"
     );
     let history = String::from_utf8_lossy(&server.get("/api/history", &owner).body).into_owned();
-    assert!(history.contains("kept for the owner"), "{history}");
+    assert!(
+        history.contains("cannot be used as a name here"),
+        "{history}"
+    );
     // Said once, at the end of the merged line (UI review of 848f94d, NIT; group 3 T7).
     assert_eq!(
         history.matches("could not be renamed to c").count(),

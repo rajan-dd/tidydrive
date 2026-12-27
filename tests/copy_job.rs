@@ -209,7 +209,9 @@ impl World {
 #[test]
 fn a_folder_is_copied_through_part_files_and_the_index_has_it_at_once() {
     let w = world();
-    // The fingerprint of a source is kept only when it changed more than 2 s before its read.
+    // A file that changed in the last 2 seconds gets no fingerprint from its copy
+    // (`proved::settled`), and its copy then reads "not checked yet": on a quick machine the files
+    // made just now are that young.
     std::thread::sleep(std::time::Duration::from_millis(2100));
     let before = tree(&w.place);
     let id =

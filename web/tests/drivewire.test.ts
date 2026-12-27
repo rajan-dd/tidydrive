@@ -70,26 +70,26 @@ test("the hand-off reaches the Drives page once, with the drive, the choice and 
 test("the wiring: Two panels' Copy button and F5, its Move, and every drop go through the route", () => {
   const panels = src("pages/TwoPanels.svelte");
   assert.match(panels, /function copyIt\(\) \{\s*if \(!chosen \|\| routed\("copy"\)\) return;/);
-  assert.match(panels, /function moveIt\(\) \{\s*if \(!chosen \|\| routed\("move"\)\) return;/);
-  assert.match(panels, /routeOf\(action, side\.place, \{ things: chosen\.things \}, thereRef\)/);
+  assert.match(panels, /function moveIt\(\) \{\s*if \(!chosen\) return;[\s\S]{0,140}?return;\s*\}\s*if \(routed\("move"\)\) return;/);
+  assert.match(panels, /chosenRoute\(action, chosen, thereRef\)/);
   assert.match(panels, /location\.hash = handToArchive\(sessionOrNull\(\), r, words\)/);
   assert.match(panels, /key: keyWords\("file-copy"\), run: copyIt/, "F5 runs copyIt");
   assert.match(panels, /copy=\{copyIt\}/, "the Copy button runs copyIt");
   assert.match(panels, /\{locked\}/, "the tools get the greyed words");
   const acts = src("fileacts.ts");
   const drop = acts.slice(acts.indexOf("export function dropped"));
-  assert.match(drop, /routeOf\(action, from, \{ things: d\.things \}, to\)/, "a drop is routed");
+  assert.match(drop, /chosenRoute\(action, d, to\)/, "a drop is routed");
   assert.match(drop, /location\.hash = handToArchive\(sessionOrNull\(\), r\)/);
   assert.ok(drop.indexOf("handToArchive") < drop.indexOf("ops.ask("), "Copy to Archive before the file actions' dialog");
 });
 
 test("the wiring: Folders' Copy button, a drive row's drag and the tree's drop on an Archive folder", () => {
   const folders = src("pages/Folders.svelte");
-  assert.match(folders, /function copyIt\(\) \{\s*if \(!chosen \|\| \(!current && !placeId\) \|\| routed\("copy"\)\) return;/);
-  assert.match(folders, /routeOf\(action, placeId, \{ things: chosen\.things \}, null\)/);
+  assert.match(folders, /function copyIt\(\) \{\s*if \(!chosen \|\| gate\.copy \|\| \(!current && !placeId\) \|\| routed\("copy"\)\) return;/);
+  assert.match(folders, /chosenRoute\(action, chosen, null\)/);
   assert.match(folders, /dragFrom\(\(\) => driveDrag\(r\)\)/, "drive rows can be dragged");
-  assert.match(folders, /const dropRef = \(id: number\) => \(me\.owner \? archiveRef\("folder", id\) : null\)/, "Archive folders take a drop from a drive");
-  assert.match(folders, /if \(me\.owner\) dropped\(ctx, d, action, to\)/);
+  assert.match(folders, /const dropRef = \(n: TreeNode \| null \| undefined\) =>\s*n && !whyMay\(me, "into", folderFacts\(n\)\) \? archiveRef\("folder", n\.id\) : null/, "Archive folders take a drop from a drive");
+  assert.match(folders, /if \(mayAct\(me\)\) dropped\(ctx, d, action, to\)/);
   assert.match(folders, /\{locked\}/, "the tools get the greyed words");
 });
 
@@ -108,7 +108,9 @@ test("FileTools greys every change with the words, and keeps Copy (from a drive)
   for (const label of ["Move…", "Rename…", "New folder", "New file", "Upload…"]) {
     const at = tools.indexOf(`aria-label="${label}"`);
     const button = tools.slice(tools.lastIndexOf("<button", at), at);
-    assert.ok(/disabled=\{!!(why\.(move|rename)|locked)\}/.test(button), `${label} is greyed when locked: ${button}`);
+    assert.ok(/disabled=\{!!(why\.(move|rename)|intoWhy)\}/.test(button), `${label} is greyed when locked: ${button}`);
   }
-  assert.match(tools, /const why = \$derived\(locked \? \{ move: locked, rename: locked \} : asked\)/);
+  // The place's words first, then the person's (may.ts); a locked drive greys all of them.
+  assert.match(tools, /const why = \$derived\(\{ move: locked \|\| noChange \|\| asked\.move, rename: locked \|\| noRename \|\| asked\.rename \}\)/);
+  assert.match(tools, /const intoWhy = \$derived\(locked \|\| noInto\)/);
 });

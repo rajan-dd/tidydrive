@@ -64,6 +64,32 @@ pub fn for_person(conn: &Connection, engine: &Engine, seen: &Seen, list: &mut Va
             }
             .unwrap_or(Value::Null);
             shown_copy(seen, &mut part["copy"]);
+            // What the helper says of a closed drive, what it is made or locked with, and what
+            // unlocks it, is for the owner; the page has plain words for each state. A note of an
+            // open drive is of its files: for those who may look inside.
+            let viewer = matches!(seen.access, crate::web_safe::Access::Viewer { .. });
+            if !seen.is_owner()
+                && let Some(o) = part.as_object_mut()
+            {
+                let closed = o.get("path").is_none_or(Value::is_null);
+                if closed || viewer {
+                    o.insert("message".into(), json!(""));
+                }
+                if closed {
+                    o.insert("format".into(), json!(""));
+                    o.insert("fstype".into(), json!(""));
+                }
+                o.insert("unlock".into(), json!([]));
+                if o.get("hiddenFiles")
+                    .and_then(Value::as_str)
+                    .is_some_and(|w| !w.is_empty())
+                {
+                    o.insert("hiddenFiles".into(), json!(crate::drives::HIDDEN_FILES));
+                }
+                for own in ["uuid", "partuuid", "set", "setOf", "hides", "mark"] {
+                    o.remove(own);
+                }
+            }
             let dated = format!("{}/{}/{}", dated_root, folder_name(&label), day);
             part["copyTo"] = match plan::default_target(seen, &dated, &label, &day) {
                 Ok(path) => json!({"path": lossy(&path), "pick": false}),

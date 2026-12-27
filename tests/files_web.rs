@@ -1,5 +1,5 @@
-//! The routes of the file actions of Stage 3a (04 E, 06 tests 7 to 10): owner only in this
-//! version, against every role, table-driven; the page's two calls (Plan, then run) and Undo
+//! The routes of the file actions of Stage 3a (04 E, 06 tests 7 to 10) against the owner and
+//! viewers (family: `family_files.rs`), table-driven; the page's two calls (Plan, then run) and Undo
 //! from History with `undo: {seq, can, why}`; and the pass 10 seconds after the last
 //! instant change of the Archive. Made-up names only (file 13).
 
@@ -31,7 +31,7 @@ fn runs(config: &tidydrive::config::Config) -> (i64, i64) {
 }
 
 #[test]
-fn the_file_actions_are_the_owners_and_undo_is_offered_in_history() {
+fn viewers_change_nothing_and_undo_is_offered_in_history() {
     let place = Place::new();
     place.put("Kids/Asha/a.jpg", &noise(1, 100));
     place.put("Keep/notes.txt", &noise(2, 100));
@@ -47,14 +47,14 @@ fn the_file_actions_are_the_owners_and_undo_is_offered_in_history() {
     );
     let owner = server.login();
     server.scan(&owner);
-    let family = server.person(&owner, "Asha", "family", &["Kids/Asha"]);
+    server.person(&owner, "Asha", "family", &["Kids/Asha"]);
     let viewer_all = server.person(&owner, "Tara", "viewer", &[]);
     let viewer_some = server.person(&owner, "Neha", "viewer", &["Kids"]);
 
-    // The lists: none of the routes is family's or a viewer's (owner only until family write
-    // access comes, 03 section 10).
+    // The lists: every route is family's too since T10, for their own folders (their tests:
+    // `family_files.rs`), and none a viewer's (03 section 10).
     for route in tidydrive::web_ops::ROUTES {
-        assert!(!family_may_use(route), "{route}");
+        assert!(family_may_use(&route.replace("{id}", "1")), "{route}");
         for everything in [true, false] {
             assert!(!viewer_may_use(route, false, everything), "{route}");
             assert!(!viewer_may_use(route, true, everything), "{route}");
@@ -64,7 +64,6 @@ fn the_file_actions_are_the_owners_and_undo_is_offered_in_history() {
         json!({"action": "new_folder", "to": rel("Kids/Asha"), "name": hex_of(b"Album")})
             .to_string();
     for (who, cookie) in [
-        ("family", &family),
         ("viewer of everything", &viewer_all),
         ("viewer of some", &viewer_some),
     ] {
@@ -214,7 +213,8 @@ fn the_file_actions_are_the_owners_and_undo_is_offered_in_history() {
 /// owner, a viewer of everything included: not a ticked file there by its id, not a ticked
 /// folder there, and a copy kept there does not make a ticked file "still has a copy kept"
 /// (that would tell what the hidden folder holds). Family and viewers of some folders may not
-/// use the route at all; the owner's counts are as before.
+/// use the route, but get a count and a size only (tests/selection_counts.rs); the owner's
+/// counts are as before.
 #[test]
 fn the_selection_counts_nothing_below_a_hidden_prefix_for_a_non_owner() {
     let place = Place::new();
@@ -276,9 +276,12 @@ fn the_selection_counts_nothing_below_a_hidden_prefix_for_a_non_owner() {
     // The owner: the same answers as before this fix.
     let got = server.post("/api/selection", &owner, &kept).json();
     assert_eq!(got["without"], 0, "{got}");
-    // Family and a viewer of some folders: not theirs to ask.
+    // Family and a viewer of some folders: no word of copies, protected files or what would
+    // be freed.
     for cookie in [&family, &viewer_some] {
-        assert_eq!(server.post("/api/selection", cookie, &kept).code, 403);
+        let got = server.post("/api/selection", cookie, &kept);
+        assert_eq!(got.code, 200);
+        assert!(got.json().get("without").is_none() && got.json().get("frees").is_none());
     }
 }
 

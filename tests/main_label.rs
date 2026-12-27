@@ -380,9 +380,75 @@ fn family_may_not_label_a_shared_folder_on_any_route() {
     assert!(run.labels().is_empty(), "{:?}", run.labels());
 }
 
+/// What family sees and may not change, and what they do not see, in every form of the three
+/// routes that label a folder: what is in sight is refused in the words that say who decides,
+/// what is not answers as a folder that is not there, and nothing is changed.
+#[test]
+fn family_labels_only_in_their_own_folders_in_every_form() {
+    let run = start();
+    let family = run
+        .server
+        .person(&run.owner, "Asha", "family", &["Kids/Asha"]);
+    let shared = run.server.post(
+        "/api/people/shared",
+        &run.owner,
+        r#"{"folders":["Backup"]}"#,
+    );
+    assert_eq!(shared.code, 200, "{}", words(&shared));
+    let decides = "Only Sam decides about this folder. You can suggest a change to them.";
+    let gone = "This folder is not in the list any more.";
+    let ask = |dir: i64| -> Vec<(String, Reply)> {
+        let mut out = Vec::new();
+        for (route, form) in [
+            ("/api/main/preview", json!({"dir": dir, "main": true})),
+            ("/api/main/preview", json!({"dir": dir, "main": false})),
+            ("/api/main/set", json!({"dir": dir, "main": true})),
+            ("/api/main/set", json!({"dir": dir, "main": false})),
+            (
+                "/api/main/set",
+                json!({"dir": dir, "main": true, "back_to": "none"}),
+            ),
+            ("/api/homes/set", json!({"dir": dir, "label": "home"})),
+            ("/api/homes/set", json!({"dir": dir, "label": "old"})),
+            ("/api/homes/set", json!({"dir": dir, "label": "undecided"})),
+            (
+                "/api/homes/set",
+                json!({"dir": dir, "label": "home", "preview": true}),
+            ),
+            (
+                "/api/homes/set",
+                json!({"dir": dir, "label": "home", "instead": true}),
+            ),
+        ] {
+            out.push((
+                format!("{route} {form}"),
+                run.server.post(route, &family, &form.to_string()),
+            ));
+        }
+        out
+    };
+    for (dir, code, text) in [
+        (run.dir("Backup"), 403, decides),
+        // Only on the way to theirs.
+        (run.dir("Kids"), 403, decides),
+        // Below a hidden prefix in their own folder, and outside all of theirs.
+        (run.dir("Kids/Asha/Private/Deep"), 404, gone),
+        (run.dir("Partly"), 404, gone),
+        (9_999_999, 404, gone),
+    ] {
+        for (what, r) in ask(dir) {
+            assert_eq!((r.code, words(&r).as_str()), (code, text), "{what}");
+        }
+    }
+    assert!(run.labels().is_empty(), "{:?}", run.labels());
+    // In their own folder they do decide, by the same routes.
+    let own = run.homes_set(&family, "Kids/Asha/One", "home");
+    assert_eq!(own.code, 200, "{}", words(&own));
+}
+
 /// Round 8 (UI review round 3, R3-2, as planning worded it): a reader who may not see the other
-/// Main folder is told only what she can act on, "Another Main folder is in the way. Ask <the
-/// owner>.", naming no folder; the owner keeps the words that name it.
+/// Main folder is told only what she can act on, "This folder cannot be made a Main folder. Ask
+/// <the owner>.", and not why; the owner keeps the words that name it.
 #[test]
 fn the_nesting_words_are_true_for_each_reader() {
     let run = start();
@@ -396,7 +462,10 @@ fn the_nesting_words_are_true_for_each_reader() {
         run.homes_set(&family, "Kids/Asha/One", "home"),
     ] {
         assert_eq!(r.code, 409, "{}", words(&r));
-        assert_eq!(words(&r), "Another Main folder is in the way. Ask Sam.");
+        assert_eq!(
+            words(&r),
+            "This folder cannot be made a Main folder. Ask Sam."
+        );
     }
     // The owner is told which, and what to do.
     let r = run.main_set(&run.owner, "Kids/Asha/One", true);
@@ -413,7 +482,10 @@ fn the_nesting_words_are_true_for_each_reader() {
     );
     let r = run.main_set(&family, "Kids/Asha", true);
     assert_eq!(r.code, 409, "{}", words(&r));
-    assert_eq!(words(&r), "Another Main folder is in the way. Ask Sam.");
+    assert_eq!(
+        words(&r),
+        "This folder cannot be made a Main folder. Ask Sam."
+    );
 }
 
 /// The owner's name in those words is the app's own (config), never a fixed one.
@@ -440,5 +512,8 @@ fn the_nesting_words_name_the_owner_of_this_app() {
     assert_eq!(run.main_set(&run.owner, "Kids", true).code, 200);
     let r = run.main_set(&family, "Kids/Asha/One", true);
     assert_eq!(r.code, 409, "{}", words(&r));
-    assert_eq!(words(&r), "Another Main folder is in the way. Ask Joel.");
+    assert_eq!(
+        words(&r),
+        "This folder cannot be made a Main folder. Ask Joel."
+    );
 }

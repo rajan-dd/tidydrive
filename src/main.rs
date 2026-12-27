@@ -1,4 +1,4 @@
-//! tidydrive serve | set-password | doctor | safebin | clean-up | add-family, each with --config FILE.
+//! tidydrive serve | set-password | doctor | safebin | clean-up | add-family | this-is-the-archive, each with --config FILE.
 
 use anyhow::{Context, Result, bail};
 use std::io::IsTerminal;
@@ -13,6 +13,7 @@ use tidydrive::{auth, db, doctor, marks, safe, scan, web};
 
 const USAGE: &str = "Usage: tidydrive serve|set-password|doctor [--config FILE]
        tidydrive safebin|clean-up|add-family|add-viewer ... [--config FILE]   (tidydrive safebin help)
+       tidydrive this-is-the-archive [yes] [--config FILE]   (after you put another disk in place)
 The config file is /etc/tidydrive/config.toml unless you name another.";
 
 fn main() -> ExitCode {
@@ -42,7 +43,7 @@ fn start() -> Result<ExitCode> {
     }
     let takes_more = matches!(
         command.as_str(),
-        "safebin" | "clean-up" | "add-family" | "add-viewer"
+        "safebin" | "clean-up" | "add-family" | "add-viewer" | "this-is-the-archive"
     );
     if !matches!(command.as_str(), "serve" | "set-password" | "doctor") && !takes_more {
         bail!("{USAGE}");
@@ -67,6 +68,7 @@ fn start() -> Result<ExitCode> {
         "safebin" => safe::console::safebin(&config, &rest),
         "clean-up" => safe::console::clean_up(&config, &rest),
         "add-family" => safe::console::add_family(&config, &rest),
+        "this-is-the-archive" => tidydrive::mounted::this_is_the_archive(&config, &rest),
         "add-viewer" => safe::console::add_viewer(&config, &rest),
         _ => {
             tracing_subscriber::fmt()
@@ -127,16 +129,21 @@ fn serve(config: Config) -> Result<()> {
     drop(conn);
     // Finish what a stop left half done in the Safe Bin before anything else.
     let engine = Arc::new(safe::Engine::new(&config, safe::clock::from_env()));
-    match engine.recover() {
-        Ok(lines) => {
-            for line in lines {
-                tracing::warn!(note = %line, "safe bin at start");
+    // Not in the empty folder of an Archive that is not mounted: the worker does it when it is.
+    if engine.begins()? {
+        match engine.recover() {
+            Ok(lines) => {
+                for line in lines {
+                    tracing::warn!(note = %line, "safe bin at start");
+                }
+            }
+            // The program starts all the same: each action on the Safe Bin first finishes its batch.
+            Err(e) => {
+                tracing::error!(problem = %format!("{e:#}"), "the Safe Bin could not be looked at at the start")
             }
         }
-        // The program starts all the same: each action on the Safe Bin first finishes its batch.
-        Err(e) => {
-            tracing::error!(problem = %format!("{e:#}"), "the Safe Bin could not be looked at at the start")
-        }
+    } else {
+        eprintln!("{}", tidydrive::mounted::NOT_MOUNTED_SCAN);
     }
     safe::start_daily(engine.clone());
     let config = Arc::new(config);
@@ -201,6 +208,7 @@ fn serve(config: Config) -> Result<()> {
         })
         .await;
         let _ = tokio::task::spawn_blocking(move || thread.join()).await;
+        safe::unsaved::write_waiting(|| db::open(&config.db_path()));
         if let Err(e) =
             db::open(&config.db_path()).and_then(|conn| scan::owed::at_stop(&conn, &config))
         {

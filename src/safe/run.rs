@@ -24,6 +24,9 @@ pub use super::leftovers::{Leftover, LeftoversOutcome};
 pub struct RunOutcome {
     pub batch: Option<String>,
     pub moved_items: i64,
+    /// Their paths (hex), also of one whose line the manifest did not take.
+    #[serde(skip)]
+    pub moved_paths: Vec<String>,
     /// Files, not names: the names of one file count once (file 15 F2).
     pub moved_files: i64,
     pub bytes: i64,
@@ -116,6 +119,10 @@ pub(super) fn parents_of(root: &Folder, above: &[Vec<u8>]) -> Result<Vec<Parent>
     Ok(out)
 }
 
+/// One answer for a Plan that is not there and for one another person made.
+pub const NO_PLAN: &str =
+    "That is not a Plan TidyDrive made. Make a Plan first; only a Plan can move files.";
+
 impl Engine {
     /// Runs a Plan the engine made. `confirm` is the text of the Plan's button, which a Plan
     /// that needs the dialog must be confirmed with.
@@ -126,7 +133,7 @@ impl Engine {
         plan_id: &str,
         confirm: &str,
     ) -> Result<RunOutcome> {
-        self.refusal_logged(conn, who, plan_id, || {
+        self.refusal_logged(conn, who, plan_id, None, || {
             let lock = self.lock()?;
             self.released_on_error(&lock, conn, plan_id, || {
                 self.run_inner(&lock, conn, who, plan_id, confirm, None, None)
@@ -145,7 +152,7 @@ impl Engine {
         confirm: &str,
         job: i64,
     ) -> Result<RunOutcome> {
-        self.refusal_logged(conn, who, plan_id, || {
+        self.refusal_logged(conn, who, plan_id, Some(job), || {
             let lock = self.lock()?;
             self.released_on_error(&lock, conn, plan_id, || {
                 self.run_inner(&lock, conn, who, plan_id, confirm, None, Some(job))
@@ -163,7 +170,7 @@ impl Engine {
         plan_id: &str,
         confirm: &str,
     ) -> Result<RunOutcome> {
-        self.refusal_logged(conn, who, plan_id, || {
+        self.refusal_logged(conn, who, plan_id, None, || {
             self.released_on_error(lock, conn, plan_id, || {
                 self.run_inner(lock, conn, who, plan_id, confirm, None, None)
             })
@@ -183,7 +190,7 @@ impl Engine {
         confirm: &str,
         of: &UndoOf,
     ) -> Result<RunOutcome> {
-        self.refusal_logged(conn, who, plan_id, || {
+        self.refusal_logged(conn, who, plan_id, None, || {
             self.released_on_error(lock, conn, plan_id, || {
                 self.run_inner(lock, conn, who, plan_id, confirm, Some(of), None)
             })
@@ -217,12 +224,14 @@ impl Engine {
         out
     }
 
-    /// A refused clean-up gets its History line, after the lock is let go.
+    /// A refused clean-up gets its History line, after the lock is let go. The line of one that
+    /// ran as a job names the job and holds the reason (`delete_job_step` reads it back).
     pub(crate) fn refusal_logged(
         &self,
         conn: &Connection,
         who: &Who,
         plan_id: &str,
+        job: Option<i64>,
         run: impl FnOnce() -> Result<RunOutcome>,
     ) -> Result<RunOutcome> {
         let who_name = who.name(self.owner());
@@ -230,14 +239,20 @@ impl Engine {
         if let Err(e) = &out
             && let Some(r) = e.downcast_ref::<Refusal>()
         {
+            let mut detail = json!({"plan": plan_id});
+            if let Some(job) = job {
+                detail["job"] = json!(job);
+                detail["why"] = json!(r.text);
+            }
             self.log(
                 Some(conn),
                 &who_name,
                 "refused",
                 "",
                 &format!("A clean-up by {who_name} was refused: {}", r.text),
-                json!({"plan": plan_id}),
+                detail,
             )?;
+            super::failpoint::hit("refused_line");
         }
         out
     }
@@ -256,6 +271,10 @@ impl Engine {
         body: &plan::PlanBody,
         confirm: &str,
     ) -> Result<()> {
+        // Whose it is before anything of how it is; another person's answers as a missing one (T10).
+        if body.by != who.key() {
+            return refuse(NO_PLAN);
+        }
         if state != want {
             return refuse("That Plan was used already. Make a new one.");
         }
@@ -263,9 +282,6 @@ impl Engine {
             return refuse(
                 "That Plan is more than an hour old. Make a new one, as things may have changed.",
             );
-        }
-        if body.by != who.key() {
-            return Err(Refusal::not_allowed("That Plan was made by someone else.").into());
         }
         // A Main folder set or taken back since the Plan was made changes what it keeps and
         // what it calls a copy: never run on old facts (handover 12 section Y rule 7).
@@ -293,9 +309,7 @@ impl Engine {
         job: Option<i64>,
     ) -> Result<RunOutcome> {
         let Some((state, expires, body)) = plan::load(conn, plan_id)? else {
-            return refuse(
-                "That is not a Plan TidyDrive made. Make a Plan first; only a Plan can move files.",
-            );
+            return refuse(NO_PLAN);
         };
         // A delete that runs as a job (T1b, planning AO) was pressed in its hour and confirmed
         // then; its Plan waits as `pressed` for the job, and nothing else may run it.
@@ -493,7 +507,9 @@ impl Engine {
             }
         }
         // Not for only-copy Plans, nor for the Undo of something made (3b: `undo`).
-        let whole_rule = !body.only_copy && undo.is_none();
+        // A delete of chosen things looked at every name already, under this lock
+        // (`still_as_planned`), with the words for them.
+        let whole_rule = !body.only_copy && undo.is_none() && body.ask != plan::THINGS;
         // Everything this run takes: a second name's keeper must lie outside all of it.
         let taken: std::collections::HashSet<Vec<u8>> = body
             .groups
@@ -522,7 +538,7 @@ impl Engine {
         let root_id = crate::scan::root_id(conn, &self.config)?;
         let mut whole: HashMap<(i64, i64), Option<String>> = HashMap::new();
         let mut moved_inodes: std::collections::HashSet<(i64, i64)> = Default::default();
-        'groups: for (gi, g) in body.groups.iter().enumerate() {
+        for (gi, g) in body.groups.iter().enumerate() {
             let ns: Vec<(usize, u32)> = numbered
                 .iter()
                 .filter(|x| x.0 == gi)
@@ -545,6 +561,24 @@ impl Engine {
             // inode (ruling K Q1).
             let names_group =
                 !g.extras.is_empty() && g.extras.iter().all(|t| t.role == plan::SECOND_NAME);
+            // Before any word of the copy that stays: it may be out of their sight since the Plan.
+            if matches!(who, Who::Family { .. }) && !g.keepers.is_empty() {
+                let seen = crate::access::Seen::of_key(conn, &who.key())?;
+                if !seen.is_some_and(|s| g.keepers.iter().any(|k| s.sees(&k.path_bytes()))) {
+                    let first = lossy(&g.extras[0].path_bytes());
+                    let why = "it is not in your folders";
+                    out.skipped.push(format!("{first} stays: {why}."));
+                    for (_, n) in &ns {
+                        bd.add(Line::NotMoved {
+                            n: *n,
+                            at: self.now(),
+                            why: why.into(),
+                        })
+                        .ok();
+                    }
+                    continue;
+                }
+            }
             let keeper = if body.only_copy || (g.group == 0 && !names_group) {
                 None
             } else if names_group {
@@ -615,8 +649,24 @@ impl Engine {
                     .ok();
                     Ok(())
                 };
-                if !who.may_touch(&path) {
+                // As they are now, also in what they see, by whatever road it was asked: a folder
+                // hidden or shared since, or the copy or the other name that stays out of their
+                // sight.
+                let mut may = who.may_touch(&path) && who.may_touch_now(conn, &path)?;
+                if may && matches!(who, Who::Family { .. }) {
+                    may = crate::access::Seen::of_key(conn, &who.key())?.is_some_and(|seen| {
+                        seen.may_change(&path)
+                            && keeper.as_ref().is_none_or(|k| seen.sees(&k.path))
+                            && super::ops::names::kept_in_sight(&body.names, &path, &seen)
+                    });
+                }
+                if !may {
                     skip(&mut bd, &mut out, "it is not in your folders".into())?;
+                    continue;
+                }
+                // Nor a folder that is, or holds, one a setting names: hidden, a person's or shared.
+                if t.kind == "folder" && super::ops::guard::holds_a_setting(conn, who, &path)? {
+                    skip(&mut bd, &mut out, super::ops::guard::settings_hold_why())?;
                     continue;
                 }
                 if in_bin.contains(&path) {
@@ -868,7 +918,10 @@ impl Engine {
                         .push(format!("{shown} stays: it is open in another program."));
                     continue;
                 }
-                match self.move_in(&mut bd, &items, &found, &item, body.retention_days)? {
+                let moved = self.move_in(&mut bd, &items, &found, &item, body.retention_days)?;
+                match moved {
+                    // It is in the Safe Bin, so it counts as the others do; nothing comes after it.
+                    MoveIn::MovedLast(why) => out.stopped = Some(why),
                     MoveIn::Moved => {
                         if t.kind == "file"
                             && found.stat.nlink > 1
@@ -882,11 +935,14 @@ impl Engine {
                         continue;
                     }
                     MoveIn::Stopped(why) => {
+                        // It stayed, and so does all that is left.
+                        out.not_moved += 1;
                         out.stopped = Some(why);
-                        continue 'groups;
+                        continue;
                     }
                 }
                 out.moved_items += 1;
+                out.moved_paths.push(item.path.clone());
                 // A test build can play an error part-way (TIDYDRIVE_FAILSTEP=delete_run_error:n).
                 if super::failpoint::fails("delete_run_error") {
                     return Err(anyhow!("a test made the run fail part-way"));
@@ -938,24 +994,39 @@ impl Engine {
             "UPDATE cleanup_plans SET state='ran' WHERE id=?1",
             [plan_id],
         )?;
-        let who_name = who.name(self.owner());
-        let mut text = format!(
-            "{who_name} moved {} ({}) to the Safe Bin, kept {}.",
-            count(out.moved_files, "file", "files"),
-            size_words(out.bytes),
-            manifest::retention_word(body.retention_days)
-        );
+        // As they are called now: they can get another name while a long run goes on.
+        let who_name = Who::from_key(conn, &who.key())?
+            .unwrap_or_else(|| who.clone())
+            .name(self.owner());
+        // A run that moved nothing never reads as one that worked.
+        let nothing = out.moved_items == 0;
+        let mut text = if nothing {
+            format!(
+                "Nothing was moved to the Safe Bin. All that {who_name} asked for stayed where it was."
+            )
+        } else {
+            format!(
+                "{who_name} moved {} ({}) to the Safe Bin, kept {}.",
+                count(out.moved_files, "file", "files"),
+                size_words(out.bytes),
+                manifest::retention_word(body.retention_days)
+            )
+        };
         if out.second_names > 0 {
             text.push_str(&format!(
                 " {} of files that stay went too: they freed no space.",
                 count(out.second_names, "second name", "second names")
             ));
         }
-        if !out.skipped.is_empty() {
-            text.push_str(&format!(
-                " {} stayed where they were.",
-                count(out.skipped.len() as i64, "thing", "things")
-            ));
+        if nothing
+            && changed_since_listed.is_empty()
+            && changed_since_plan.is_empty()
+            && let Some(why) = out.skipped.first()
+        {
+            text.push_str(&format!(" The first reason: {why}"));
+        } else if !nothing && !out.skipped.is_empty() {
+            text.push(' ');
+            text.push_str(&stayed_words(out.skipped.len() as i64));
         }
         // Each listed file that changed is named, in the end words and so in History.
         for shown in changed_since_listed.iter().take(MOST_NAMED) {
@@ -982,7 +1053,9 @@ impl Engine {
             )),
         }
         if let Some(why) = &out.stopped {
-            if out.not_moved > 0 {
+            if nothing {
+                text.push_str(&format!(" The clean-up stopped early: {why}."));
+            } else if out.not_moved > 0 {
                 text.push_str(&format!(
                     " The clean-up stopped early: {why}. {} stayed where {}. Everything moved so far can be put back.",
                     count(out.not_moved, "thing", "things"),
@@ -1019,7 +1092,10 @@ impl Engine {
         // Planning AX 5: an Undo that moved only a part says so in the run's own words (what
         // went and what stayed), and its line names only what went, so the rest can be undone
         // again from the line it undoes.
-        let whole_undo = out.skipped.is_empty() && out.stopped.is_none();
+        // (A run can stop at its very last thing, after that one moved.)
+        let whole_undo = out.skipped.is_empty()
+            && (out.stopped.is_none() || out.moved_items == numbered.len() as i64)
+            && !undo.is_some_and(|u| u.part);
         if let Some(u) = undo.filter(|_| out.moved_items > 0 && !whole_undo) {
             text.push_str(&format!(
                 " This was the Undo of {}, in part: what stayed can be undone again from that line.",
@@ -1047,6 +1123,9 @@ impl Engine {
                 }
                 t
             };
+            if let Some(why) = &out.stopped {
+                text.push_str(&format!(" But {why}."));
+            }
         }
         out.text = text.clone();
         let mut detail = json!({
@@ -1159,17 +1238,25 @@ impl Engine {
                 }
                 other => format!("the rename failed ({other})"),
             };
-            // Was it moved after all (the error came after the rename)?
+            // Was it moved after all (the error came after the rename)? Then it is never said to
+            // have stayed.
             if items.stat(&key).is_ok_and(|st| st.ino == found.stat.ino) {
-                self.record_moved(bd, n, found.stat.ino, None, retention_days)?;
-            } else {
-                bd.add(Line::NotMoved {
-                    n,
-                    at: self.now(),
-                    why: why.clone(),
-                })
-                .ok();
+                let path = item.path_bytes();
+                let up = crate::shield::parent(&path);
+                super::unsaved::note_near_later(&Place::Archive, &found.parent, up);
+                if let Err(e) = self.record_moved(bd, n, found.stat.ino, None, retention_days) {
+                    return Ok(MoveIn::MovedLast(NOT_WRITTEN.replace("{}", &e.to_string())));
+                }
+                return Ok(MoveIn::MovedLast(format!(
+                    "the last one moved may not be saved on the disk ({e})"
+                )));
             }
+            bd.add(Line::NotMoved {
+                n,
+                at: self.now(),
+                why: why.clone(),
+            })
+            .ok();
             return Ok(MoveIn::Stopped(why));
         }
         super::failpoint::hit("after_rename");
@@ -1204,9 +1291,7 @@ impl Engine {
         }
         if let Err(e) = self.record_moved(bd, n, found.stat.ino, ctime, retention_days) {
             // On the disk it is in the bin; the next start records it from the disk.
-            return Ok(MoveIn::Stopped(format!(
-                "the manifest could not be written ({e})"
-            )));
+            return Ok(MoveIn::MovedLast(NOT_WRITTEN.replace("{}", &e.to_string())));
         }
         super::failpoint::hit("manifest");
         Ok(MoveIn::Moved)
@@ -1220,12 +1305,21 @@ impl Engine {
         ctime: Option<i64>,
         retention_days: i64,
     ) -> Result<()> {
+        // A test build can play a manifest that takes no more lines after the rename
+        // (TIDYDRIVE_FAILSTEP=bin_moved_line:n).
+        if super::failpoint::fails("bin_moved_line") {
+            return Err(anyhow!("a test made it fail"));
+        }
         let at = self.now();
         let days = if bd.batch.items.get(&n).is_some_and(|s| s.item.only_copy) {
             manifest::NEVER
         } else {
             retention_days
         };
+        // Test builds only: a full disk just after the rename.
+        if super::failpoint::fails("moved_line") {
+            return Err(anyhow!("no space left"));
+        }
         bd.add(Line::Moved {
             n,
             at,
@@ -1265,6 +1359,8 @@ pub(crate) struct UndoOf {
     pub seq: i64,
     /// What was undone, after "undid": "making the folder 'X'", "the copy of the file 'Y'".
     pub what: String,
+    /// It takes only some of what that line made: the rest can still be undone.
+    pub part: bool,
 }
 
 /// The keeper of a second name: another name of the very same file, found now on the disk one
@@ -1341,7 +1437,12 @@ pub(super) enum MoveIn {
     Stays(String),
     /// Nothing more can be moved now, for this plain reason.
     Stopped(String),
+    /// It is in the Safe Bin, and nothing more can be moved now, for this plain reason.
+    MovedLast(String),
 }
+
+/// Said when a thing is in the Safe Bin and the manifest does not say so yet.
+const NOT_WRITTEN: &str = "the manifest could not be written ({})";
 
 fn planned_item(n: u32, g: &PlanGroup, t: &Thing, retention_days: i64) -> Item {
     Item {
@@ -1404,5 +1505,25 @@ pub(crate) fn only_copies_words(body: &plan::PlanBody) -> Option<&'static str> {
         Some("The empty folder stays in the Safe Bin until it is deleted by hand.")
     } else {
         Some("The empty folders stay in the Safe Bin until they are deleted by hand.")
+    }
+}
+
+/// "1 thing stayed where it was.", "3 things stayed where they were."
+fn stayed_words(n: i64) -> String {
+    format!(
+        "{} stayed where {}.",
+        count(n, "thing", "things"),
+        if n == 1 { "it was" } else { "they were" }
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stayed_words;
+
+    #[test]
+    fn one_thing_stayed_where_it_was() {
+        assert_eq!(stayed_words(1), "1 thing stayed where it was.");
+        assert_eq!(stayed_words(3), "3 things stayed where they were.");
     }
 }

@@ -238,10 +238,10 @@ fn the_run_checks_everything_again() {
     let asha = w.seen(w.asha, Access::Family);
     let copy = json!({"action": "copy", "things": [rel("Owner/a.jpg")], "to": rel("Keep")});
 
-    // Someone else's Plan.
+    // Someone else's Plan answers as one that is not there (T10).
     let (id, plan) = w.plan(&owner, copy.clone()).unwrap();
     let no = w.run(&asha, id, &plan.button).err().unwrap();
-    assert!(no.not_allowed, "{no:?}");
+    assert_eq!(no, w.run(&asha, 999, &plan.button).err().unwrap());
     // The button's words.
     assert!(
         w.run(&owner, id, "Copy")

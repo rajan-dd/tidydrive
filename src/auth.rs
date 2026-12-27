@@ -314,6 +314,17 @@ pub fn session_who(
     Ok(Some(who))
 }
 
+/// When a login was last seen and when it was made; None when it has ended.
+pub fn session_times(conn: &Connection, token: &str) -> Result<Option<(i64, i64)>> {
+    Ok(conn
+        .query_row(
+            "SELECT last_seen,created FROM sessions WHERE token_hash=?1",
+            [token_hash(token)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
 pub fn end_session(conn: &Connection, token: &str) -> Result<()> {
     conn.execute(
         "DELETE FROM sessions WHERE token_hash=?1",

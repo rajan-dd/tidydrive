@@ -210,6 +210,20 @@ impl Folder {
         Ok(names)
     }
 
+    /// The names of the folder with the inode number the folder itself has for each, in no order:
+    /// nothing in it is looked at.
+    pub fn names_and_numbers(&self) -> Result<Vec<(Vec<u8>, u64)>, Errno> {
+        let mut names = Vec::new();
+        for entry in Dir::read_from(&self.fd)? {
+            let entry = entry?;
+            let name = entry.file_name().to_bytes();
+            if name != b"." && name != b".." {
+                names.push((name.to_vec(), entry.ino()));
+            }
+        }
+        Ok(names)
+    }
+
     /// Whether the folder is on a file system whose change times and inode numbers do not show
     /// that a file changed: FAT and exFAT (and anything through FUSE, which may be either), and
     /// every Windows share (CIFS, SMB 2 and 3: inode numbers mean something only inside one
@@ -236,7 +250,7 @@ impl Folder {
             Err(Errno::PERM) => rustix::fs::openat(&self.fd, &*c_name(name)?, flags, Mode::empty()),
             other => other,
         }?;
-        crate::online::of_open(&fd).or_refused()?;
+        crate::online::open_or_refused(&fd, u64::MAX)?;
         Ok(fd)
     }
 
@@ -327,19 +341,6 @@ pub enum Renamed {
     /// The name is seen, but its folder could not be saved: it may be gone after a power cut or
     /// an unplug. Never a reason to let an original go (ruling CY 2, `unsaved`).
     Unsaved,
-}
-
-/// `rename_new` for a thing known by its device and inode (`want`), for a caller who does not
-/// ask whether the name was saved: the thing itself was renamed, so nothing else rests on it.
-pub fn rename_new_known(
-    from_dir: &Folder,
-    from: &[u8],
-    to_dir: &Folder,
-    to: &[u8],
-    step: &str,
-    want: (i64, i64),
-) -> Result<(), Errno> {
-    rename_new_told(from_dir, from, to_dir, to, step, want).map(|_| ())
 }
 
 /// `rename_new` for a thing known by its device and inode (`want`), and whether it was saved. When the rename answers an
@@ -441,14 +442,25 @@ pub fn take_back_wrong_name(
 }
 
 /// Appends one line to a file in `dir` (made 0600 if new) and waits until it is on the disk.
+/// When the file ends in half a line (a power cut, a full disk), that one is ended first: the
+/// new line glued to it could not be read either.
 pub fn append_line(dir: &Folder, name: &[u8], line: &[u8]) -> Result<(), Errno> {
     let fd = rustix::fs::openat(
         &dir.fd,
         &*c_name(name)?,
-        OFlags::WRONLY | OFlags::APPEND | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDWR | OFlags::APPEND | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::from_raw_mode(0o600),
     )?;
-    let mut buf = line.to_vec();
+    let len = rustix::fs::fstat(&fd)?.st_size as u64;
+    let mut last = [b'\n'];
+    if len > 0 {
+        pread_from(&fd, &mut last, len - 1)?;
+    }
+    let mut buf = Vec::with_capacity(line.len() + 2);
+    if last != [b'\n'] {
+        buf.push(b'\n');
+    }
+    buf.extend_from_slice(line);
     buf.push(b'\n');
     let mut done = 0;
     while done < buf.len() {
@@ -978,21 +990,43 @@ impl Unwritten {
     }
 }
 
+/// What the kernel says about a file being open for writing (`open_for_writing`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Writer {
+    /// Nobody has it open for writing.
+    Nobody,
+    /// Another program has it open for writing.
+    Somebody,
+    /// Only the file's owner (or root) may ask, and another user owns it.
+    NotOwner,
+    /// The kernel cannot say: a file system without leases, for one.
+    Unknown,
+}
+
 /// Whether anybody has the file open for writing, asked of the kernel with a read lease,
-/// which is refused while a writer has it open. None when the kernel will not say.
-pub fn open_for_writing(fd: &OwnedFd) -> Option<bool> {
+/// which is refused while a writer has it open.
+///
+/// Before an original leaves its place because its content is kept elsewhere (a clean-up, the
+/// Safe Bin step of a merge and of a move between a drive and the Archive: `verify::content`),
+/// only `Nobody` lets it go. A copy or a plain rename is refused for `Somebody` only.
+pub fn open_for_writing(fd: &OwnedFd) -> Writer {
     use std::os::fd::AsRawFd;
+    // A test build can answer as for a file that another user owns.
+    if failpoint::fails("lease_not_owner") {
+        return Writer::NotOwner;
+    }
     ignore_lease_breaks();
     // SAFETY: plain fcntl calls on a descriptor we own; no memory is passed.
     let got = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) };
     if got == 0 {
         // SAFETY: as above.
         unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETLEASE, libc::F_UNLCK) };
-        return Some(false);
+        return Writer::Nobody;
     }
     match Errno::from_raw_os_error(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)) {
-        Errno::AGAIN | Errno::BUSY => Some(true),
-        _ => None,
+        Errno::AGAIN | Errno::BUSY => Writer::Somebody,
+        Errno::ACCESS => Writer::NotOwner,
+        _ => Writer::Unknown,
     }
 }
 
@@ -1055,13 +1089,14 @@ pub fn free_part_name(dir: &Folder, base: &[u8], sep: &str) -> Result<Vec<u8>, E
 /// Fills a file made by `make_part_file` with the content of `src`. It first asks the file
 /// system to share the source's blocks (FICLONE, a ZFS block clone or a reflink), and writes the
 /// bytes out when it will not. The file gets the source's mode, modified time and, where
-/// allowed, owner. On an error the caller takes the part-file away with `remove_own_part`.
+/// allowed, owner and `user.*` attributes. On an error the caller takes the part-file away with
+/// `remove_own_part`. Gives how it was made, and whether all those attributes went along.
 pub fn fill_part_file(
     out: &OwnedFd,
     src: &OwnedFd,
     dir: &Folder,
     from: &Stat,
-) -> Result<Made, Errno> {
+) -> Result<(Made, bool), Errno> {
     failpoint::hit("copy_half_made");
     let made = if from.size > 0 && clone_into(out, src) {
         Made::Cloned
@@ -1080,6 +1115,7 @@ pub fn fill_part_file(
             Made::Written
         }
     };
+    let whole = copy_user_details(out, src);
     match rustix::fs::fchown(
         out,
         Some(rustix::fs::Uid::from_raw(from.uid)),
@@ -1103,7 +1139,58 @@ pub fn fill_part_file(
     )?;
     rustix::fs::fsync(out)?;
     dir.sync()?;
-    Ok(made)
+    Ok((made, whole))
+}
+
+/// The names under `user.*` known to hold an access list, in small letters: Samba's (its
+/// `security_acl_name` and its inheritance flags), the NFS ones, and those rsync writes for files
+/// it may not own. Only these: another name can have "acl" in it by chance.
+const ACCESS_LISTS: [&[u8]; 10] = [
+    b"user.ntacl",
+    b"user.samba_pai",
+    b"user.nfs4_acl",
+    b"user.nfs4acl",
+    b"user.nfs4acl_ndr",
+    b"user.nfs4acl_xdr",
+    b"user.posix_acl_access",
+    b"user.posix_acl_default",
+    b"user.rsync.%aacl",
+    b"user.rsync.%dacl",
+];
+
+/// Copies what programs keep beside a file under `user.*` (Samba: the Hidden flag, the date it was
+/// made, streams) onto a part-file, as well as it can: what cannot be read or set is left out,
+/// never fails a copy, and is told: false when something did not go along. Never who may read it: no `security.*`, `trusted.*` or `system.*`
+/// (ACLs), and not the access lists some programs keep under `user.*` (`ACCESS_LISTS`, MERGE-8).
+fn copy_user_details(out: &OwnedFd, src: &OwnedFd) -> bool {
+    // The most Linux gives for a list of names, and for one value.
+    let mut names = vec![0u8; 65_536];
+    let mut value = vec![0u8; 65_536];
+    let n = match rustix::fs::flistxattr(src, &mut names[..]) {
+        Ok(n) => n,
+        // A file system that keeps none has none to leave behind.
+        Err(e) => return e == Errno::OPNOTSUPP,
+    };
+    let mut whole = true;
+    for name in names[..n].split(|b| *b == 0) {
+        let small = name.to_ascii_lowercase();
+        if !small.starts_with(b"user.") || ACCESS_LISTS.contains(&small.as_slice()) {
+            continue;
+        }
+        let went = match rustix::fs::fgetxattr(src, name, &mut value[..]) {
+            // Taken away since the list was read.
+            Err(Errno::NODATA) => true,
+            Err(_) => false,
+            // Test builds only: one that the copy has no room for.
+            Ok(_) if failpoint::fails("copy_detail") => false,
+            Ok(len) => {
+                let none = rustix::fs::XattrFlags::empty();
+                rustix::fs::fsetxattr(out, name, &value[..len], none).is_ok()
+            }
+        };
+        whole &= went;
+    }
+    whole
 }
 
 /// Makes a new empty folder under a part-name only TidyDrive uses (`.tidydrive-part-…`), never

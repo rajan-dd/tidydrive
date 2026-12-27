@@ -2,6 +2,23 @@
 //! checking the copies, the scan, and the end.
 
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// In the end words of a copy that left attributes behind (`left_details`), around the name of a
+/// file.
+const IT_IS: &str = " It is: ";
+const FIRST_IS: &str = " The first: ";
+const STILL_THERE: &str = ". The originals still have them";
+
+/// The end words of a copy for a person who sees only what `sees` says: without the name of the
+/// file that lost attributes, when its folder is out of their sight now.
+pub fn words_seen(words: &str, sees: impl Fn(&[u8]) -> bool) -> Option<String> {
+    let (at, until) = ([IT_IS, FIRST_IS].iter())
+        .filter_map(|m| words.find(m).map(|at| (at, at + m.len())))
+        .min()?;
+    let end = until + words[until..].rfind(STILL_THERE)?;
+    (!sees(&words.as_bytes()[until..end])).then(|| format!("{}{}", &words[..at], &words[end + 1..]))
+}
 
 impl Engine {
     /// The person pressed the Plan's button: the job waits for the worker.
@@ -15,11 +32,12 @@ impl Engine {
             )
             .optional()?;
         let Some((by, state, plan, expires)) = row else {
-            return refuse("That is not a Plan TidyDrive made. Make a Plan first.");
+            return refuse(super::NO_PLAN);
         };
         let by: WhoSaved = serde_json::from_str(&by)?;
         if by.key != who.key() {
-            return Err(Refusal::not_allowed("That Plan was made by someone else.").into());
+            // The same answer as for a number that is no Plan: trying numbers tells nothing.
+            return refuse(super::NO_PLAN);
         }
         if state != "planned" {
             return refuse(used_words(&state));
@@ -146,14 +164,7 @@ impl Engine {
         }
         // Its end line was written before a stop of the program (planning P5-2): the job ended
         // then; the row follows its line, and nothing runs or is written again.
-        if let Some((ended, text)) = self.end_line(conn, id)? {
-            conn.execute(
-                "UPDATE copy_jobs SET state=?3, finished=coalesce(finished,?2), message=?4 WHERE id=?1",
-                params![id, self.now(), ended, text],
-            )?;
-            if ended == "done" {
-                self.journal(id, json!({"done": true}))?;
-            }
+        if self.follow_end_line(conn, id)? {
             return Ok(Flow::Ended);
         }
         let saved: WhoSaved = serde_json::from_str(&by)?;
@@ -162,11 +173,13 @@ impl Engine {
             conn.query_row("SELECT step FROM copy_jobs WHERE id=?1", [id], |r| r.get(0))?;
         let begun_bin = self.result_of(conn, id)?.get("binPlan").is_some();
         // Only from one of these states: a Stop of a waiting job in between wins.
+        let turn = super::queue::turn();
         let n = conn.execute(
             "UPDATE copy_jobs SET state='running', started=coalesce(started,?2)
               WHERE id=?1 AND state IN ('waiting','running','parked')",
             params![id, self.now()],
         )?;
+        drop(turn);
         if n == 0 {
             return Ok(Flow::Ended);
         }
@@ -200,7 +213,7 @@ impl Engine {
                 Err(e) => match e.downcast_ref::<Refusal>() {
                     Some(r) => {
                         let why = r.text.clone();
-                        self.end_refused(conn, id, &saved.name, &plan, &why)?;
+                        self.end_refused(conn, id, &saved.name_now(conn), &plan, &why)?;
                         return Ok(Flow::Ended);
                     }
                     None => Err(e),
@@ -220,18 +233,31 @@ impl Engine {
                 self.journal(id, json!({"stopped": true})).ok();
                 Err(e)
             }
+            // It is over and only its row could not say so: it stays as it is for the next turn,
+            // the next look or the next start, which end it as it ended.
+            Err(e) if e.is::<EndWaits>() => Err(e),
+            // What failed came after its line: the job ended as the line says.
+            Err(_) if self.follow_end_line(conn, id)? => Ok(Flow::Ended),
             Err(e) => {
                 let why = match e.downcast_ref::<Refusal>() {
                     Some(r) => r.text.clone(),
                     None => format!("{e:#}"),
                 };
 
-                let binned = self
-                    .result_of(conn, id)
-                    .ok()
-                    .and_then(|r| r.get("batch").and_then(|b| b.as_str().map(str::to_string)));
+                let result = self.result_of(conn, id).unwrap_or_default();
+                let binned = result.get("batch").and_then(|b| b.as_str());
                 let text = if plan.kind == "merge" {
                     match binned {
+                        // Part of the folder went before the move ended (MERGE-5).
+                        Some(_) if result.get("binCut").is_some() => format!(
+                            "The merge of {} into {} stopped part-way: {}. {} of {} went there before that, and the rest is where it was. Nothing is lost; {}",
+                            shown(&plan.source_bytes()),
+                            shown(&plan.target_bytes()),
+                            why.trim_end_matches('.'),
+                            count(result["moved"].as_i64().unwrap_or(0), "file", "files"),
+                            plan.source_name,
+                            self.undo_words(conn, id, &saved, &plan)
+                        ),
                         Some(_) => format!(
                             "The merge of {} into {} stopped after the move to the Safe Bin: {why} Nothing is lost; {}",
                             shown(&plan.source_bytes()),
@@ -250,16 +276,17 @@ impl Engine {
                         shown(&plan.source_bytes())
                     )
                 };
+                let (details, detail) = self.left_details(conn, id, &plan);
                 self.journal(id, json!({"failed": why})).ok();
                 self.end_job(
                     conn,
                     id,
                     "failed",
-                    &saved.name,
+                    &saved.name_now(conn),
                     "copy",
                     "",
-                    &text,
-                    json!({"job": id}),
+                    &format!("{text}{details}"),
+                    detail,
                 )?;
                 Ok(Flow::Ended)
             }
@@ -290,8 +317,9 @@ impl Engine {
         saved: &WhoSaved,
         plan: &CopyPlan,
     ) -> Result<Flow> {
-        let name = saved.name.as_str();
         loop {
+            let name = saved.name_now(conn);
+            let name = name.as_str();
             if gate.stopping() {
                 return Err(Stopped.into());
             }
@@ -517,6 +545,9 @@ impl Engine {
                     unsaved::folder_made(conn, &Place::Archive, &at, &path)?;
                     return may_be_gone();
                 }
+                if let Ok(st) = at.stat(name) {
+                    unsaved::named(conn, &Place::Archive, &at, &path, &st, true);
+                }
             }
             at = at
                 .open(name)
@@ -540,11 +571,7 @@ impl Engine {
             .into_iter()
             .map(|(n, name, dev, ino)| (n, (dev, ino, name)))
             .collect();
-        let clones: std::collections::HashSet<usize> = Journal::copies(&self.config.data_dir)
-            .lines(id)
-            .into_iter()
-            .filter_map(|v| v.get("cloned")?.as_u64().map(|n| n as usize))
-            .collect();
+        let clones = clones_of(&Journal::copies(&self.config.data_dir).lines(id));
         let (mut done, mut bytes, mut cloned): (i64, i64, i64) = conn.query_row(
             "SELECT done_files,done_bytes,cloned_bytes FROM copy_jobs WHERE id=?1",
             [id],
@@ -636,6 +663,8 @@ impl Engine {
                 shown(&plan.dest_bytes())
             )
         };
+        let (details, mut detail) = self.left_details(conn, id, plan);
+        detail["files"] = json!(files);
         self.journal(id, json!({"stopped": true, "refused": why}))
             .ok();
         self.end_job(
@@ -645,8 +674,8 @@ impl Engine {
             name,
             "copy",
             "",
-            &text,
-            json!({"job": id, "files": files}),
+            &format!("{text}{details}"),
+            detail,
         )?;
         Ok(())
     }
@@ -713,7 +742,7 @@ impl Engine {
             .parent
             .open_file(&found.name)
             .map_err(|e| anyhow!("cannot open {fshown}: {e}"))?;
-        if disk::open_for_writing(&src) == Some(true) {
+        if disk::open_for_writing(&src) == disk::Writer::Somebody {
             return refuse(format!(
                 "{fshown} is open in another program. Close it and go on."
             ));
@@ -794,7 +823,7 @@ impl Engine {
             gone();
             return Err(e);
         }
-        let made = match disk::fill_part_file(&out, &src, &parent, &found.stat) {
+        let (made, whole) = match disk::fill_part_file(&out, &src, &parent, &found.stat) {
             Ok(m) => m,
             Err(e) => {
                 gone();
@@ -808,6 +837,11 @@ impl Engine {
         if made == Made::Cloned
             && let Err(e) = self.journal(id, json!({"cloned": n}))
         {
+            gone();
+            return Err(e);
+        }
+        // So is an attribute that could not go along: said at the job's end (`left_details`).
+        if !whole && let Err(e) = self.journal(id, json!({"detailsLeft": n})) {
             gone();
             return Err(e);
         }
@@ -835,6 +869,9 @@ impl Engine {
                 ))
             }
             Ok(disk::Renamed::Saved) => {
+                if let Ok(st) = parent.stat(&name) {
+                    unsaved::named(conn, &Place::Archive, &parent, &to, &st, true);
+                }
                 // Test builds only: a stop right after the copy is named, before it is counted.
                 crate::safe::failpoint::hit("copy_named");
                 Ok(Some(made))
@@ -848,6 +885,44 @@ impl Engine {
                 Err(anyhow!("cannot name the copy {}: {e}", lossy(&to)))
             }
         }
+    }
+
+    /// The files this job copied without some of the attributes that programs keep beside them,
+    /// from its journal: words for its end, and the detail of its History line, which names them.
+    /// Never an error: their content is whole.
+    fn left_details(&self, conn: &Connection, id: i64, plan: &CopyPlan) -> (String, Value) {
+        let done: i64 = conn
+            .query_row("SELECT done_files FROM copy_jobs WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap_or(i64::MAX);
+        let mut left = std::collections::BTreeSet::new();
+        for line in Journal::copies(&self.config.data_dir).lines(id) {
+            // A copy begun again starts anew.
+            if let Some(n) = line.get("part").and_then(Value::as_i64) {
+                left.remove(&n);
+            }
+            left.extend(line.get("detailsLeft").and_then(Value::as_i64));
+        }
+        let files: Vec<String> = (left.into_iter().filter(|n| *n < done))
+            .filter_map(|n| plan.items.get(n as usize))
+            .map(|item| lossy(&item.source_path()))
+            .collect();
+        let Some(first) = files.first() else {
+            return (String::new(), json!({"job": id}));
+        };
+        let words = format!(
+            " {} copied without some of the extra attributes that programs keep beside a file (for example the Hidden mark of Windows); what is in the files is whole.{}{first}{STILL_THERE}{}.",
+            count(files.len() as i64, "file was", "files were"),
+            if files.len() == 1 { IT_IS } else { FIRST_IS },
+            if plan.kind == "merge" {
+                ", until they leave the Safe Bin for good"
+            } else {
+                ""
+            }
+        );
+        let some: Vec<&String> = files.iter().take(1000).collect();
+        (words, json!({"job": id, "without_attributes": some}))
     }
 
     pub(super) fn check_items(&self, plan: &CopyPlan) -> Result<()> {
@@ -948,7 +1023,20 @@ impl Engine {
                 .unwrap_or_else(|| shown(&plan.target_bytes()));
             let moved = result.get("moved").and_then(|v| v.as_i64()).unwrap_or(0);
             let stayed = result.get("stayed").and_then(|v| v.as_i64()).unwrap_or(0);
-            let left = if stayed > 0 {
+            // What is there still, as the tidy step found it on the disk: more than the run
+            // itself left when the Safe Bin's own rules left something out (MERGE-6).
+            let still = result.get("left").and_then(|v| v.as_i64()).unwrap_or(0);
+            let left = if still > stayed {
+                let text = |key: &str| result.get(key).and_then(|v| v.as_str());
+                format!(
+                    " {} stayed in {}, which is still there. The first reason: {}",
+                    count(still, "thing", "things"),
+                    plan.source_name,
+                    text("stayedWhy").or(text("leftWhy")).unwrap_or(
+                        "it is new there since the scan, is no plain file, or holds only empty folders."
+                    )
+                )
+            } else if stayed > 0 {
                 format!(
                     " {} stayed in {}; it is a whole copy of {final_name} now, so its own Plan can move it later. The first reason: {}",
                     count(stayed, "thing", "things"),
@@ -977,11 +1065,15 @@ impl Engine {
                 .and_then(|v| v.as_str())
                 .map(|w| format!(" {w}"))
                 .unwrap_or_default();
+            let went = if moved == 0 && stayed > 0 {
+                "but no file".to_string()
+            } else {
+                format!("then {}", count(moved, "file", "files"))
+            };
             format!(
-                "{name} merged {} into {final_name}: {} copied, then {} of {} went to the Safe Bin. None missing.{empties}{left}{skipped}{space}",
+                "{name} merged {} into {final_name}: {} copied, {went} of {} went to the Safe Bin. None missing.{empties}{left}{skipped}{space}",
                 shown(&source),
                 count(files, "file", "files"),
-                count(moved, "file", "files"),
                 plan.source_name
             )
         } else {
@@ -1016,6 +1108,7 @@ impl Engine {
             .and_then(|b| b.as_str())
             .unwrap_or("")
             .to_string();
+        let (details, detail) = self.left_details(conn, id, plan);
         self.end_job(
             conn,
             id,
@@ -1023,20 +1116,73 @@ impl Engine {
             name,
             kind,
             &batch,
-            &text,
-            json!({"job": id}),
+            &format!("{text}{details}"),
+            detail,
         )?;
-        self.journal(id, json!({"done": true}))?;
+        // The row and History say it already.
+        self.journal(id, json!({"done": true})).ok();
         Ok(())
     }
 
-    /// The end line this job wrote before a stop of the program, if any: (how it ended, words).
+    /// When this job's end line is written already, its row follows it: nothing runs and nothing
+    /// is written in History again. False when there is no such line.
+    fn follow_end_line(&self, conn: &Connection, id: i64) -> Result<bool> {
+        let Some((ended, text)) = self.end_line(conn, id)? else {
+            return Ok(false);
+        };
+        let row = conn.execute(
+            "UPDATE copy_jobs SET state=?3, finished=coalesce(finished,?2), message=?4 WHERE id=?1",
+            params![id, self.now(), ended, text],
+        );
+        row.map_err(|e| end_waits(e.into()))?;
+        if ended == "done" {
+            self.journal(id, json!({"done": true})).ok();
+        }
+        Ok(true)
+    }
+
+    /// The end line this job wrote already, if any: (how it ended, words). An index made anew
+    /// counts its jobs from 1 again, so a line from before the job was made is another job's.
+    /// The index copy of a line can have failed, so the file is asked too when it is ahead.
     pub(super) fn end_line(&self, conn: &Connection, id: i64) -> Result<Option<(String, String)>> {
+        let in_index = self.end_line_in_index(conn, id)?;
+        if in_index.is_some() {
+            return Ok(in_index);
+        }
+        let newest: i64 =
+            conn.query_row("SELECT coalesce(max(seq),0) FROM history", [], |r| r.get(0))?;
+        // A file that cannot be read takes no line either: what is written next is owed.
+        if self.history.last_seq().unwrap_or(0) <= newest {
+            return Ok(None);
+        }
+        let created: Option<i64> = conn
+            .query_row("SELECT created FROM copy_jobs WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let Some(created) = created else {
+            return Ok(None);
+        };
+        let (lines, _) = self.history.read_all()?;
+        if let Err(e) = self.history.check_and_restore(Some(conn)) {
+            tracing::warn!(problem = %format!("{e:#}"), "the index does not have all of History");
+        }
+        Ok(lines.into_iter().find_map(|l| {
+            let of_it = matches!(l.kind.as_str(), "copied" | "merged" | "copy")
+                && l.detail["job"].as_i64() == Some(id)
+                && l.at >= created;
+            let ended = l.detail["end"].as_str().filter(|_| of_it)?;
+            Some((ended.to_string(), l.text.clone()))
+        }))
+    }
+
+    fn end_line_in_index(&self, conn: &Connection, id: i64) -> Result<Option<(String, String)>> {
         Ok(conn
             .query_row(
                 "SELECT json_extract(detail,'$.end'),text FROM history
                   WHERE kind IN ('copied','merged','copy') AND json_extract(detail,'$.job')=?1
                     AND json_extract(detail,'$.end') IS NOT NULL
+                    AND at>=(SELECT created FROM copy_jobs WHERE id=?1)
                   ORDER BY seq LIMIT 1",
                 [id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -1048,7 +1194,9 @@ impl Engine {
     /// part 6). The line is keyed by the job's id and how it ended (`detail.end`): a line
     /// already written for the job before a stop of the program is used again, never written
     /// twice, and a stop between the two steps leaves a job that `run_copy_job` ends as its
-    /// line says. Gives the words the row and the line both hold.
+    /// line says. A line that the disk refused does not hold the job back: it is kept with the
+    /// row's end, in one step, and written at the next idle look or start (`pay_owed`). Gives the words the
+    /// row and the line both hold.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn end_job(
         &self,
@@ -1061,22 +1209,127 @@ impl Engine {
         text: &str,
         mut detail: Value,
     ) -> Result<String> {
-        let text = match self.end_line(conn, id)? {
-            Some((_, written)) => written,
+        let mut owed = None;
+        let (state, text) = match self.end_line(conn, id)? {
+            Some(written) => written,
             None => {
                 crate::safe::failpoint::hit("copy_end_first");
                 detail["end"] = json!(state);
-                self.log(Some(conn), who, kind, batch, text, detail)?;
-                text.to_string()
+                let written = if crate::safe::failpoint::fails("job_end_line") {
+                    Err(anyhow!("the History line was not written"))
+                } else {
+                    self.log(Some(conn), who, kind, batch, text, detail.clone())
+                };
+                if let Err(e) = written {
+                    tracing::error!(job = id, problem = %format!("{e:#}"), "the History line of a job's end");
+                    crate::safe::untold::later();
+                    owed = Some(
+                        json!({"at": self.now(), "who": who, "kind": kind, "batch": batch, "text": text,
+                                       "detail": detail}),
+                    );
+                }
+                (state.to_string(), text.to_string())
             }
         };
         crate::safe::failpoint::hit("copy_end_between");
-        conn.execute(
+        self.end_row(conn, id, &state, &text, owed)
+            .map_err(end_waits)?;
+        Ok(text)
+    }
+
+    /// The second step of a job's end: its row, with the line that is owed for it.
+    fn end_row(
+        &self,
+        conn: &Connection,
+        id: i64,
+        state: &str,
+        text: &str,
+        owed: Option<Value>,
+    ) -> Result<()> {
+        if crate::safe::failpoint::fails("copy_end_row") {
+            return Err(anyhow!("a test made it fail"));
+        }
+        let tx = db::begin_write(conn)?;
+        if let Some(line) = owed {
+            let mut all = owed_lines(&tx)?;
+            all.push(line);
+            db::set_setting(&tx, OWED, &Value::Array(all).to_string())?;
+        }
+        tx.execute(
             "UPDATE copy_jobs SET state=?3, finished=?2, message=?4 WHERE id=?1",
             params![id, self.now(), state, text],
         )?;
-        Ok(text)
+        Ok(tx.commit()?)
     }
+
+    /// At a start and at the worker's idle look: writes the end lines that the disk refused, with
+    /// the time of the end. One it refuses again stays owed. True when none is left.
+    pub(crate) fn pay_owed(&self, conn: &Connection) -> Result<bool> {
+        let mut none_left = true;
+        for l in owed_lines(conn)? {
+            let text = |k: &str| l[k].as_str().unwrap_or("");
+            // Written by a program that stopped before it could say so.
+            let written = match l["detail"]["job"].as_i64() {
+                Some(job) => self.end_line(conn, job)?.is_some(),
+                None => false,
+            };
+            if !written
+                && let Err(e) = self.log_at(
+                    l["at"].as_i64().unwrap_or_else(|| self.now()),
+                    Some(conn),
+                    text("who"),
+                    text("kind"),
+                    text("batch"),
+                    text("text"),
+                    l["detail"].clone(),
+                )
+            {
+                tracing::error!("a History line still owed: {e:#}");
+                none_left = false;
+                continue;
+            }
+            // Read again: another job can have ended meanwhile.
+            let tx = db::begin_write(conn)?;
+            let mut left = owed_lines(&tx)?;
+            left.retain(|o| *o != l);
+            db::set_setting(&tx, OWED, &Value::Array(left).to_string())?;
+            tx.commit()?;
+        }
+        Ok(none_left)
+    }
+}
+
+/// A job is over, and its row could not say so. Never a reason to end it another way.
+#[derive(Debug)]
+struct EndWaits;
+
+impl std::fmt::Display for EndWaits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the end of a copy or merge could not be written down")
+    }
+}
+
+/// Whether some job is over and its row does not say so (`take_end_waits`).
+static END_WAITS: AtomicBool = AtomicBool::new(false);
+
+fn end_waits(e: anyhow::Error) -> anyhow::Error {
+    END_WAITS.store(true, Ordering::Relaxed);
+    e.context(EndWaits)
+}
+
+/// Whether the queue of copies and merges is to be looked at once more, for a job that is over and
+/// whose row could not be written (the worker asks when it has nothing else to do).
+pub fn take_end_waits() -> bool {
+    END_WAITS.swap(false, Ordering::Relaxed)
+}
+
+/// End lines of copies and merges that could not be written (a full disk), for the next look or start.
+const OWED: &str = "job_history_owed";
+
+fn owed_lines(conn: &Connection) -> Result<Vec<Value>> {
+    Ok(db::setting(conn, OWED)?
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default())
 }
 
 /// The words for a press of a Plan that is no longer `planned` (UI review of round 2, NIT 8;
@@ -1088,5 +1341,44 @@ fn used_words(state: &str) -> &'static str {
             "That Plan was used already: it was just started, and it is going on. There is no need to press again."
         }
         _ => "That Plan was used already. Make a new one.",
+    }
+}
+
+/// The items whose copy shares the disk blocks of its original, by the journal's lines: the
+/// latest part-file of an item decides, as a clone that failed its check may have been made again
+/// as a written copy (planning BL.1 4).
+fn clones_of(lines: &[Value]) -> std::collections::HashSet<usize> {
+    let n_of = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64).map(|n| n as usize);
+    let mut clones = std::collections::HashSet::new();
+    for line in lines {
+        if let Some(n) = n_of(line, "part") {
+            clones.remove(&n);
+        }
+        if let Some(n) = n_of(line, "cloned") {
+            clones.insert(n);
+        }
+    }
+    clones
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// BL.1 4: a clone taken away again after a failed check, and made again as a written copy,
+    /// is not counted as a clone at a restart; the latest part-file of the item decides.
+    #[test]
+    fn a_copy_made_again_as_a_written_one_is_not_a_clone() {
+        let lines = [
+            json!({"part": 0, "name": "70", "dev": 1, "ino": 10}),
+            json!({"cloned": 0}),
+            json!({"part": 1, "name": "71", "dev": 1, "ino": 11}),
+            json!({"cloned": 1}),
+            json!({"part": 1, "name": "72", "dev": 1, "ino": 12}),
+            json!({"part": 2, "name": "73", "dev": 1, "ino": 13}),
+            json!({"part": 2, "name": "74", "dev": 1, "ino": 14}),
+            json!({"cloned": 2}),
+        ];
+        assert_eq!(clones_of(&lines), [0, 2].into_iter().collect());
     }
 }

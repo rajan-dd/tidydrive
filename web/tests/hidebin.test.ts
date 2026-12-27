@@ -1,7 +1,9 @@
 // Unselect all and Hide Safe Bin folders (the pure parts). Run: npm run -s test
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CLEARED, clearsTicks, hiddenWords, hideKey, hidesNode, hideWhy, noteKey, panelsHideWhy, readHide, splitRows, tickAllWay, unselectButton, writeHide, type BinRow, type Store } from "../src/hidebin.ts";
+import { useRunes } from "./runes.ts";
+import { readFileSync } from "node:fs";
+import { CLEARED, LOOKING, UNREAD, clearsTicks, dropHiddenTicks, hiddenTickKeys, hiddenWords, serverListing, hideKey, hidesNode, hideWhy, noteKey, panelsHideWhy, readHide, splitRows, tickAllWay, unselectButton, writeHide, type BinRow, type Store } from "../src/hidebin.ts";
 import { Rules } from "../src/ticks.ts";
 
 const folder = (id: number, mark: string, name = `F${id}`): BinRow & { name: string } => ({ kind: "folder", id, roll: { mark }, name });
@@ -104,7 +106,7 @@ test("turning the switch on clears ticks in the Archive, and says so", () => {
   assert.equal(clearsTicks(false, "archive", 2), false, "turning it off never clears");
   assert.equal(clearsTicks(true, "drive:7E57D71E", 2), false, "ticks on a drive stay");
   assert.equal(clearsTicks(true, "bin", 1), false, "ticks in the Safe Bin stay");
-  assert.equal(CLEARED, "Ticks were cleared, so nothing hidden stays ticked.");
+  assert.equal(CLEARED, "Ticks on hidden rows were cleared, so nothing hidden stays ticked.");
 });
 
 test("the switch says why where it cannot hide anything", () => {
@@ -140,4 +142,148 @@ test("the 'ticks were cleared' line goes at the next tick, folder change or mode
   assert.notEqual(noteKey(5, "folders/12|list"), at, "a new tick");
   assert.notEqual(noteKey(4, "folders/13|list"), at, "another folder");
   assert.notEqual(noteKey(4, "folders/12|tree"), at, "another mode");
+});
+
+// A made-up tree: 1 (the top) > 2 "Photos" > 3 "Old" (everything in it waits in the Safe Bin).
+// File 10 in Photos waits there too; file 11 does not; file 30 is inside Old.
+const chains: Record<number, number[]> = { 1: [1], 2: [1, 2], 3: [1, 2, 3] };
+const listing = {
+  above: async (dir: number) => chains[dir]!,
+  // What the list of `dir` shows with the switch on; inside a binned folder nothing is left out.
+  shows: async (dir: number) => new Set({ 1: ["d2"], 2: ["f11"], 3: ["f30"] }[dir]),
+};
+const tick = (key: string, kind: "file" | "folder", id: number, dir?: number, on = true) => ({ on, key, ref: { kind, id, dir, name: key } });
+
+test("turning the switch on lets go of the ticks on hidden rows only", async () => {
+  const ticks = [tick("Photos/a.jpg", "file", 10, 2), tick("Photos/b.jpg", "file", 11, 2), tick("Photos/Old", "folder", 3), tick("Photos", "folder", 2)];
+  assert.deepEqual(await hiddenTickKeys(ticks, [2], listing), ["Photos/a.jpg", "Photos/Old"]);
+});
+
+test("a tick inside a binned folder goes, unless that folder is on show", async () => {
+  const ticks = [tick("Photos/Old/c.jpg", "file", 30, 3)];
+  assert.deepEqual(await hiddenTickKeys(ticks, [2], listing), ["Photos/Old/c.jpg"]);
+  assert.deepEqual(await hiddenTickKeys(ticks, [3], listing), [], "its row is still there");
+});
+
+test("unticks are left alone, and a file tick with no known folder goes (the safe side)", async () => {
+  const ticks = [tick("Photos/a.jpg", "file", 10, 2, false), tick("x.jpg", "file", 99)];
+  assert.deepEqual(await hiddenTickKeys(ticks, [1], listing), ["x.jpg"]);
+});
+
+test("the lists come from the Folders screen's answers, which everyone who sees the folder may read", async () => {
+  const asked: string[] = [];
+  const row = (kind: "file" | "folder", id: number, binned = false) => (kind === "file" ? { kind, id, state: binned ? "binned" : "only" } : { kind, id, roll: { mark: binned ? "binned" : "only" } });
+  const get = async <T>(url: string): Promise<T> => {
+    asked.push(url);
+    const page = Number(new URL(url, "http://x").searchParams.get("page"));
+    if (url.includes("/rows")) return { pages: 2, rows: page ? [row("file", 8), row("file", 9, true)] : [row("folder", 7)] } as T;
+    const binned = url.endsWith("/3");
+    return { folder: row("folder", 2, binned), crumbs: [{ id: 1 }, { id: 2 }], children: [row("folder", 7), row("folder", 6, true)] } as T;
+  };
+  const listing = serverListing(get);
+  assert.deepEqual(await listing.above(2), [1, 2]);
+  assert.deepEqual([...(await listing.shows(2))], ["d7"]);
+  assert.deepEqual(asked, ["/api/tree/2"], "no rows are read for a folder tick");
+  assert.deepEqual([...(await listing.shows(2, true))], ["d7", "f8"]);
+  assert.deepEqual(asked.slice(1), ["/api/tree/2/rows?page=0", "/api/tree/2/rows?page=1"]);
+  assert.deepEqual([...(await listing.shows(3, true))], ["d7", "d6", "f8", "f9"], "inside a binned folder everything shows");
+});
+
+useRunes();
+const { selection } = await import("../src/selection.svelte.ts");
+
+/** The page's own selection with these ticks. */
+function sel(ticks: ReturnType<typeof tick>[]) {
+  selection.clear();
+  for (const t of ticks) selection.set("archive", t.key, t.ref, t.on);
+  return selection;
+}
+const keys = () => selection.list().filter((t) => t.on).map((t) => t.key);
+
+const never = () => new Promise<never>(() => {});
+
+test("the hidden ticks are dropped, and only those; a switch turned back drops none", async () => {
+  const two = [tick("Photos/a.jpg", "file", 10, 2), tick("Photos/b.jpg", "file", 11, 2)];
+  assert.equal(await dropHiddenTicks(sel(two), () => [2], listing, () => true), CLEARED);
+  assert.deepEqual(keys(), ["Photos/b.jpg"]);
+  assert.equal(await dropHiddenTicks(sel(two), () => [2], listing, () => false), "");
+  assert.deepEqual(keys(), ["Photos/a.jpg", "Photos/b.jpg"]);
+  assert.equal(await dropHiddenTicks(sel([two[1]!]), () => [2], listing, () => true), "", "nothing hidden: nothing said");
+  assert.equal(selection.waiting, "");
+});
+
+test("a list that cannot be read keeps every tick and the actions waiting, and is tried again", async () => {
+  const two = [tick("Photos/a.jpg", "file", 10, 2), tick("Photos/b.jpg", "file", 11, 2)];
+  let fails = 2;
+  const off = { above: listing.above, shows: (d: number) => (fails > 0 ? Promise.reject(new Error("off")) : listing.shows(d)) };
+  const seen: string[] = [];
+  const asked = dropHiddenTicks(sel(two), () => [2], off, () => true, () => true, async () => {
+    seen.push(selection.waiting);
+    assert.deepEqual(keys(), ["Photos/a.jpg", "Photos/b.jpg"]);
+    fails = 0;
+  });
+  assert.equal(await asked, CLEARED);
+  assert.ok(seen.length && seen.every((w) => w === UNREAD));
+  assert.deepEqual(keys(), ["Photos/b.jpg"]);
+  assert.equal(selection.waiting, "");
+});
+
+test("while the lists are read the ticks stay and the actions wait; a tick set meanwhile is kept", async () => {
+  const two = [tick("Photos/a.jpg", "file", 10, 2), tick("Photos/b.jpg", "file", 11, 2)];
+  const asked = dropHiddenTicks(sel(two), () => [2], listing, () => true);
+  assert.deepEqual(keys(), ["Photos/a.jpg", "Photos/b.jpg"]);
+  assert.equal(selection.waiting, LOOKING);
+  selection.set("archive", "Photos/c.jpg", { kind: "file", id: 12, dir: 2, name: "c" }, true);
+  const shown = { ...listing, shows: listing.shows };
+  void shown;
+  await asked;
+  assert.equal(selection.waiting, "");
+  assert.ok(!keys().includes("Photos/a.jpg"), "the hidden one went");
+  assert.ok(keys().includes("Photos/b.jpg"));
+});
+
+test("Unselect all ends the waiting, and the answer that comes late changes nothing", async () => {
+  let answer = () => {};
+  const gate = new Promise<void>((r) => (answer = r));
+  const slow = { above: listing.above, shows: async (d: number) => (await gate, listing.shows(d)) };
+  const asked = dropHiddenTicks(sel([tick("Photos/a.jpg", "file", 10, 2)]), () => [2], slow, () => true);
+  selection.clear();
+  assert.equal(selection.waiting, "");
+  selection.set("archive", "Photos/b.jpg", { kind: "file", id: 11, dir: 2, name: "b" }, true);
+  assert.equal(selection.waiting, "", "a new tick after Unselect all waits for nothing");
+  answer();
+  assert.equal(await asked, "");
+  assert.deepEqual(keys(), ["Photos/b.jpg"]);
+});
+
+test("a page that is left stops looking, and the actions wait for the next page's look", async () => {
+  let stays = true;
+  const asked = dropHiddenTicks(sel([tick("Photos/a.jpg", "file", 10, 2)]), () => [2], { above: listing.above, shows: never as never }, () => true, () => stays);
+  void asked;
+  stays = false;
+  assert.equal(selection.waiting, LOOKING);
+  assert.equal(await dropHiddenTicks(selection, () => [2], listing, () => true), CLEARED);
+  assert.equal(selection.waiting, "");
+});
+
+test("another folder shown while the lists are read: judged by the folder now shown", async () => {
+  let shown = [3];
+  const asked = dropHiddenTicks(sel([tick("Photos/Old/c.jpg", "file", 30, 3)]), () => shown, listing, () => true);
+  shown = [2];
+  assert.equal(await asked, CLEARED);
+  assert.deepEqual(keys(), []);
+});
+
+test("what was unticked inside a ticked folder stays unticked when the ticks come back", async () => {
+  const ticks = [tick("Photos", "folder", 2), tick("Photos/b.jpg", "file", 11, 2, false)];
+  await dropHiddenTicks(sel(ticks), () => [1], listing, () => true);
+  assert.equal(selection.state("archive", "Photos", true), "some");
+  assert.equal(selection.state("archive", "Photos/b.jpg", false), "none");
+});
+
+test("Folders and Two panels look at the ticks again when a folder in the Safe Bin is left", () => {
+  for (const name of ["Folders", "TwoPanels"]) {
+    const page = readFileSync(new URL(`../src/pages/${name}.svelte`, import.meta.url), "utf8");
+    assert.match(page, /if \(clearsTicks\(hideBin, selection\.place, selection\.count\) && \(left \|\| selection\.looking\)\) void dropHidden\(\);/, name);
+  }
 });

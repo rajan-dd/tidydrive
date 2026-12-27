@@ -86,14 +86,19 @@ impl Engine {
             rec.doing(step_of(&thing.path, &to, &tc.stat))?;
             let hidden = self.hide_first(conn, &thing.place, &thing.path, &to)?;
             let before = just_before(tc);
-            if let Err(e) = disk::rename_new_known(
+            let how = disk::rename_new_told(
                 &tc.parent,
                 &tc.name,
                 &tc.parent,
                 new,
                 "files_rename_many",
                 (tc.stat.dev, tc.stat.ino),
-            ) {
+            );
+            if let Ok(how) = how {
+                let (dir, was) = (&tc.parent, &thing.path);
+                crate::safe::unsaved::renamed(conn, &thing.place, how, (dir, was), (dir, &to));
+            }
+            if let Err(e) = how {
                 let still = tc.parent.holds(&tc.name, (tc.stat.dev, tc.stat.ino));
                 reindex::hide_undone(conn, hidden, still);
                 stopped = Some(format!(
@@ -110,8 +115,17 @@ impl Engine {
                 from: Some(thing.path.clone()),
                 to: to.clone(),
                 stat: st,
+                mount: None,
             });
-            self.follows_in(conn, &thing.place, &thing.path, &to, before.as_ref(), ctime)?;
+            self.follows_in(
+                conn,
+                &thing.place,
+                &thing.path,
+                &to,
+                before.as_ref(),
+                ctime,
+                rec.step(),
+            )?;
             written?;
         }
         if let Some(why) = stopped {

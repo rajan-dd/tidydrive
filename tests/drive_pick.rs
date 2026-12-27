@@ -73,7 +73,7 @@ impl Bench {
             .unwrap()
     }
     fn plan(&self, cookie: &str, extra: Value) -> Reply {
-        let mut body = json!({"part": "7e57d71e_fde44e5888ba"});
+        let mut body = json!({"part": "7e57d71e_fde44e5888ba", "names": false});
         for (k, v) in extra.as_object().unwrap() {
             body[k] = v.clone();
         }
@@ -227,15 +227,24 @@ fn a_target_a_person_may_not_use_is_refused_on_the_server() {
         .code,
         200
     );
-    for dir in [b.dir("Kids/Ravi"), b.dir("Kids"), b.dir("Photos")] {
+    // The number of a folder she may not see answers as one that is not there.
+    let missing = b.plan(&family, json!({"into": {"dir": 999_999}}));
+    assert_eq!(missing.code, 409);
+    for (dir, code) in [
+        (b.dir("Kids/Ravi"), 409),
+        (b.dir("Kids"), 403),
+        (b.dir("Photos"), 409),
+    ] {
         let got = b.plan(&family, json!({"into": {"dir": dir}}));
-        assert_eq!(got.code, 403, "{}", String::from_utf8_lossy(&got.body));
+        assert_eq!(got.code, code, "{}", String::from_utf8_lossy(&got.body));
+        assert_eq!(got.body == missing.body, code == 409);
     }
     let top = b.plan(&family, json!({"into": {"dir": 0}}));
     assert_eq!(top.code, 403);
     // A hidden prefix stays the owner's, even when it is the person's own folder.
     let hidden = b.dir("Private-configs");
-    assert_eq!(b.plan(&family, json!({"into": {"dir": hidden}})).code, 403);
+    let got = b.plan(&family, json!({"into": {"dir": hidden}}));
+    assert_eq!((got.code, got.body), (409, missing.body));
     assert_eq!(b.plan(&b.owner, json!({"into": {"dir": hidden}})).code, 200);
     // Ruling N1 (changed in the 2b fix round, from "the fixed dated folder stays allowed for
     // family, as today (12 E)"): with two folders of her own she must pick one.
@@ -607,9 +616,9 @@ fn nothing_lands_below_a_hidden_folder_inside_the_picked_folder_and_the_lists_na
         put_on(drive, "Trip 2019/c.jpg", &noise(6, 1000));
     });
     let asha = b.server.person(&b.owner, "Asha", "family", &["Kids/Asha"]);
-    // The hidden folder itself stays refused.
+    // The hidden folder itself stays refused, as one that is not there.
     let direct = b.plan(&asha, json!({"into": {"dir": b.dir("Kids/Asha/Private")}}));
-    assert_eq!(direct.code, 403);
+    assert_eq!(direct.code, 409);
     let job = b.copy(&asha, json!({"into": {"dir": b.dir("Kids/Asha")}}));
     assert_eq!(job["state"], "done", "{job}");
     assert!(b.root("Kids/Asha/Trip 2019/c.jpg").exists());
@@ -627,7 +636,7 @@ fn nothing_lands_below_a_hidden_folder_inside_the_picked_folder_and_the_lists_na
     assert!(skipped.contains("Other/x.jpg"), "{skipped}");
     assert!(skipped.contains("in the Archive"), "{skipped}");
     assert!(
-        not.contains("private/new.jpg,it would go into a folder kept for the owner"),
+        not.contains("private/new.jpg,its name cannot be used there"),
         "{not}"
     );
     assert!(not.contains("Private/secret name.jpg"), "{not}");

@@ -19,8 +19,10 @@
 use super::change::{self, DriveTop, README};
 use super::*;
 use crate::places::{FsKind, Place};
-use crate::safe::manifest::{self, Batch, Item, ItemState, Line, State};
+use crate::safe::history::History;
+use crate::safe::manifest::{self, Batch, Item, ItemState, Line, Part, State, Told};
 use crate::safe::unsaved::{self, Out};
+use crate::safe::untold;
 use crate::safe::verify::{self, Look};
 use rustix::io::Errno;
 
@@ -33,6 +35,8 @@ pub const NOT_IN_BIN: &str = "That is not in this drive's Safe Bin any more. Not
 /// Before the reason why an item stays whose removal was begun, when nobody can say whether a
 /// part of it went.
 const MAY_BE_GONE: &str = "a part of it may be gone, and what is there cannot be removed now: ";
+/// Said of an item whose removal was cut off and that was not found then, but is there.
+const SEEN_AGAIN: &str = "it was not found on the drive for a time after its removal was begun, and a part of it may be gone";
 /// Said of an item whose removal was cut off, until it is settled.
 const NOT_ENDED: &str = "it could not be removed to its end, and a part of it may be gone. TidyDrive tries again at the next Put back, Delete now or Empty here";
 
@@ -54,6 +58,24 @@ impl DriveBatch {
 
     pub fn items(&self) -> Result<Folder, Errno> {
         self.dir.open(manifest::ITEMS)
+    }
+
+    /// The things that are in the batch, by its manifest; one whose move was cut short counts
+    /// when it is there by its number.
+    pub fn went(&self) -> Vec<&Item> {
+        let items = self.items().ok();
+        self.batch
+            .items
+            .values()
+            .filter(|s| match s.state {
+                State::Moved => true,
+                State::Moving => items
+                    .as_ref()
+                    .is_some_and(|d| d.stat(s.item.n.to_string().as_bytes()).is_ok()),
+                _ => false,
+            })
+            .map(|s| &s.item)
+            .collect()
     }
 }
 
@@ -79,11 +101,30 @@ pub fn open_batch(bin: &Folder, id: &[u8]) -> Option<DriveBatch> {
     if batch.id.as_bytes() != id {
         return None;
     }
-    Some(DriveBatch {
+    let mut b = DriveBatch {
         id: String::from_utf8_lossy(id).into_owned(),
         dir,
         batch,
-    })
+    };
+    // One that was taken off the list as it was not found, and is there: a failing drive did not
+    // show it then. It waits again.
+    // (One that cannot be looked at is listed too: only "not there" says that it is not.)
+    if b.batch.items.values().any(|s| s.not_found) {
+        let items = b.items();
+        for s in b.batch.items.values_mut() {
+            let gone = match &items {
+                Ok(items) => {
+                    let st = items.stat(s.item.n.to_string().as_bytes());
+                    matches!(st, Err(Errno::NOENT))
+                }
+                Err(e) => *e == Errno::NOENT,
+            };
+            if s.state == State::Purged && s.not_found && !gone {
+                s.state = State::Moved;
+            }
+        }
+    }
+    Some(b)
 }
 
 /// Every batch of the bin, oldest first, and how many things in the bin are not TidyDrive's
@@ -122,10 +163,32 @@ pub struct Row {
     pub by: String,
     /// Why it could not be removed for good at the last try.
     pub held: Option<String>,
+    /// Which time that was (`held_mark`).
+    pub held_mark: Option<String>,
     /// Its removal is not finished, so it cannot be put back now.
     pub purging: bool,
     /// Its removal was begun once.
     pub begun: bool,
+}
+
+/// Why an item is held, in the words of its row.
+fn held_words(s: &ItemState) -> Option<String> {
+    let cut = s.state == State::Purging;
+    s.held.clone().or_else(|| {
+        if cut {
+            Some(NOT_ENDED.into())
+        } else {
+            (s.not_found && s.removal_begun).then(|| SEEN_AGAIN.into())
+        }
+    })
+}
+
+/// Tells one time an item was held from the next: the page sends back the one it showed, so
+/// that nothing goes whose reason to stay nobody has read. None when it is not held.
+fn held_mark(s: &ItemState) -> Option<String> {
+    let why = held_words(s)?;
+    let of = format!("{}\0{why}", s.held_at.unwrap_or(0));
+    Some(blake3::hash(of.as_bytes()).to_hex()[..16].to_string())
 }
 
 /// What waits in the bin, newest first.
@@ -149,7 +212,8 @@ pub fn rows(bin: &Folder) -> Result<(Vec<Row>, usize)> {
                 bytes: s.item.bytes,
                 moved_at: s.moved_at,
                 by: b.batch.by.clone(),
-                held: s.held.clone().or_else(|| purging.then(|| NOT_ENDED.into())),
+                held: held_words(s),
+                held_mark: held_mark(s),
                 purging,
                 begun: s.removal_begun,
             });
@@ -170,9 +234,61 @@ pub fn same_time(fs: FsKind, a: i64, b: i64) -> bool {
     }
 }
 
+/// How the times of one drive compare.
+#[derive(Debug, Clone, Copy)]
+pub struct Times {
+    pub fs: FsKind,
+    /// The minutes east of UTC the helper opened a FAT or exFAT drive with (`time_offset_min`);
+    /// 0 for none.
+    pub offset_min: i64,
+}
+
+impl Times {
+    /// Whether a time written down before (`was`) and one read `now` are the same time.
+    ///
+    /// FAT keeps a file's time as the clock on the wall showed it. Before the helper gave the
+    /// server's zone at the mount, that was read as UTC; now it is read `offset_min` earlier. So
+    /// a time that is earlier by just that much is the same one, written down before (DRIVES-8).
+    /// Never the other way round, and no other difference.
+    pub fn same(self, was: i64, now: i64) -> bool {
+        use crate::places::WinFs;
+        if same_time(self.fs, was, now) {
+            return true;
+        }
+        let fat = matches!(self.fs, FsKind::Windows(WinFs::Vfat | WinFs::Exfat));
+        fat && self.offset_min != 0
+            && was
+                .checked_sub(self.offset_min * 60_000_000_000)
+                .is_some_and(|was| same_time(self.fs, was, now))
+    }
+
+    /// Whether a file with the time `t_ns`, read now in an item that was moved in at `moved` and
+    /// whose removal began at `at` (both seconds), was written after that.
+    ///
+    /// On FAT the time can be the one of another clock: with an offset, one written as UTC before
+    /// the helper gave the zone; without one, the wall clock of a Windows computer, taken for the
+    /// owner's (`clock_min`). It is taken for that only when it cannot be a true time, as it is
+    /// later than `now`, and is from before the move by the other clock. In every other case it
+    /// is newer: an item held for nothing costs one more press, a file somebody wrote is lost.
+    /// Two seconds are the grain of FAT.
+    pub fn newer(self, t_ns: i64, at: i64, moved: i64, now: i64, clock_min: i64) -> bool {
+        use crate::places::WinFs;
+        let t = t_ns / 1_000_000_000;
+        if t <= at.saturating_add(2) {
+            return false;
+        }
+        let fat = matches!(self.fs, FsKind::Windows(WinFs::Vfat | WinFs::Exfat));
+        let other = match self.offset_min {
+            0 => t.saturating_sub(clock_min.saturating_mul(60)),
+            m => t.saturating_add(m.saturating_mul(60)),
+        };
+        !(fat && t > now.saturating_add(2) && other <= moved.saturating_add(2))
+    }
+}
+
 /// Whether the item in the bin is still the very thing the manifest wrote at the move: kind,
 /// size, modified time and fingerprint (brief 18 d). Err holds why it cannot be read.
-fn still_same(items: &Folder, n: u32, item: &Item, fs: FsKind) -> Result<bool, String> {
+fn still_same(items: &Folder, n: u32, item: &Item, times: Times) -> Result<bool, String> {
     let key = n.to_string().into_bytes();
     let st = items
         .stat(&key)
@@ -185,7 +301,7 @@ fn still_same(items: &Folder, n: u32, item: &Item, fs: FsKind) -> Result<bool, S
     if st.kind != kind {
         return Ok(false);
     }
-    if kind == Kind::File && (st.size != item.size || !same_time(fs, st.mtime_ns, item.mtime_ns)) {
+    if kind == Kind::File && (st.size != item.size || !times.same(item.mtime_ns, st.mtime_ns)) {
         return Ok(false);
     }
     let look = Look {
@@ -230,6 +346,9 @@ pub struct NewBatch {
     pub b: DriveBatch,
     items: Folder,
     next: u32,
+    /// The "moved" line of a thing that is in the bin, when the drive refused that line: it is
+    /// written before anything else is.
+    owed: Option<Line>,
 }
 
 /// Makes a new batch folder in the bin with its manifest's first line, never over anything.
@@ -277,7 +396,12 @@ pub fn new_batch(top: &DriveTop, bin: &Folder, now: i64, by: &str, plan: &str) -
         fs_kind: Some(top.part.fstype.clone()),
         place: Some(format!("drive:{}", top.part.key)),
     })?;
-    Ok(NewBatch { b, items, next: 0 })
+    Ok(NewBatch {
+        b,
+        items,
+        next: 0,
+        owed: None,
+    })
 }
 
 /// What happened to one thing of a delete on a drive.
@@ -286,14 +410,129 @@ pub enum MovedIn {
     Stays(String),
 }
 
+/// The batch of a job that goes on after a stop, or that ends after one.
+pub enum JobBatch {
+    There(Box<NewBatch>),
+    /// Its folder is not on the drive.
+    Gone,
+    /// It is there and cannot be read: nothing is known.
+    Unread,
+}
+
+/// Whether a line of History is about something of the batch `id`. The line of "Empty this
+/// drive's Safe Bin" is about several, named in its detail.
+fn names_batch(line: &crate::safe::history::Line, id: &str) -> bool {
+    let of = |k: &str| line.detail[k].as_array().into_iter().flatten();
+    line.batch == id || (of("gone").chain(of("off_list"))).any(|g| g["batch"].as_str() == Some(id))
+}
+
+impl JobBatch {
+    pub fn open(top: &DriveTop, id: &str) -> Result<JobBatch> {
+        let Some(bin) = top.bin(false)? else {
+            return Ok(JobBatch::Gone);
+        };
+        Ok(match open_batch(&bin, id.as_bytes()) {
+            Some(b) => JobBatch::There(Box::new(NewBatch::resume(b)?)),
+            None => match bin.stat_maybe(id.as_bytes()).map_err(away_or)? {
+                Some(_) => JobBatch::Unread,
+                None => JobBatch::Gone,
+            },
+        })
+    }
+
+    /// Those of `paths` that the job's journal says went into this batch, and that never came
+    /// there: the drive was pulled in that instant, and the rename never reached it. (A batch left
+    /// with nothing in it is taken away as the drive comes back. If anything of it was put back or
+    /// deleted for good, `history` names it, and then nothing is said here.)
+    pub fn never_came<T>(
+        &self,
+        history: &History,
+        id: &str,
+        paths: Vec<(T, Vec<u8>)>,
+    ) -> Result<Vec<T>> {
+        let all = matches!(self, JobBatch::Gone)
+            && !paths.is_empty()
+            && !history.read_all()?.0.iter().any(|l| names_batch(l, id));
+        let never = |path: &[u8]| match self {
+            JobBatch::There(b) => b.never_came(path),
+            _ => all,
+        };
+        let out = paths.into_iter().filter(|(_, path)| never(path));
+        Ok(out.map(|(i, _)| i).collect())
+    }
+
+    pub fn there(self) -> Option<NewBatch> {
+        match self {
+            JobBatch::There(b) => Some(*b),
+            _ => None,
+        }
+    }
+}
+
 impl NewBatch {
-    /// A batch a stopped delete began, to go on with.
-    pub fn resume(b: DriveBatch) -> Result<NewBatch> {
+    /// A batch a stopped delete began, to go on with. What went into the bin and has no "moved"
+    /// line yet gets it first.
+    fn resume(mut b: DriveBatch) -> Result<NewBatch> {
         let items = b
             .items()
             .map_err(|e| anyhow!("cannot open the batch's items folder: {e}"))?;
         let next = b.batch.items.keys().max().map_or(0, |n| n + 1);
-        Ok(NewBatch { b, items, next })
+        let begun: Vec<(u32, i64)> = (b.batch.items.values())
+            .filter(|s| s.state == State::Moving)
+            .map(|s| (s.item.n, s.moving_at.unwrap_or(b.batch.created)))
+            .collect();
+        for (n, at) in begun {
+            match items.stat(n.to_string().as_bytes()) {
+                Ok(st) => b.add(moved_line(n, at, st.ino))?,
+                Err(Errno::NOENT) => {}
+                Err(e) => return Err(away_or(e)),
+            }
+        }
+        Ok(NewBatch {
+            b,
+            items,
+            next,
+            owed: None,
+        })
+    }
+
+    /// The thing at `path` when this batch has it in the bin already (the step was cut before
+    /// its job wrote so down), or had it: its files and bytes.
+    pub fn has(&self, path: &[u8]) -> Option<MovedIn> {
+        let path = hex::encode(path);
+        let mut items = self.b.batch.items.values();
+        items
+            .find(|s| s.moved_at.is_some() && s.item.path == path)
+            .map(|s| MovedIn::Moved {
+                files: s.item.files,
+                bytes: s.item.bytes,
+            })
+    }
+
+    /// The files and bytes of what went to the bin.
+    pub fn held(&self) -> (i64, i64) {
+        let items = self.b.batch.items.values();
+        (items.filter(|s| s.moved_at.is_some()))
+            .fold((0, 0), |a, s| (a.0 + s.item.files, a.1 + s.item.bytes))
+    }
+
+    /// Whether the thing at `path`, said to be in this batch, never came there.
+    fn never_came(&self, path: &[u8]) -> bool {
+        let path = hex::encode(path);
+        let mut items = self.b.batch.items.values();
+        // `NotMoved` where the look at the drive as it came back settled it. One that was put back
+        // meanwhile is another thing.
+        items
+            .rfind(|s| s.item.path == path)
+            .is_some_and(|s| matches!(s.state, State::Moving | State::NotMoved))
+    }
+
+    fn write_owed(&mut self) -> Result<()> {
+        if let Some(line) = &self.owed {
+            self.b.add(line.clone())?;
+            self.owed = None;
+        }
+        Ok(())
     }
 
     /// Moves the thing at `path` (below the drive's top) into the batch, as an only copy kept
@@ -301,7 +540,7 @@ impl NewBatch {
     /// no-replace rename on the drive. Never across devices.
     ///
     /// `expect`: for a move from the drive, the fingerprint (hex) its copy was checked against;
-    /// a file that reads otherwise now changed after it was copied and stays where it is (M7;
+    /// a thing that reads otherwise now changed after it was copied and stays where it is (M7;
     /// safety review round 1 MUST 1). A read or write error of the drive keeps its errno, so
     /// ruling B handles it (code review round 1 MUST 2).
     ///
@@ -364,11 +603,11 @@ impl NewBatch {
             Err(why) => return Ok(MovedIn::Stays(why)),
         };
         if let Some(want) = expect
-            && st.kind == Kind::File
             && hex::encode(&content.hash) != want
         {
             return Ok(MovedIn::Stays("it changed after it was copied".into()));
         }
+        self.write_owed()?;
         let n = self.next;
         self.next += 1;
         let windows = top.part.fs_kind.windows();
@@ -409,7 +648,7 @@ impl NewBatch {
             return Ok(MovedIn::Stays(why));
         }
         let key = n.to_string().into_bytes();
-        match disk::rename_new_known(
+        match disk::rename_new_told(
             &parent,
             name,
             &self.items,
@@ -417,7 +656,11 @@ impl NewBatch {
             "drive_bin_move",
             (st.dev, st.ino),
         ) {
-            Ok(()) => {}
+            Ok(disk::Renamed::Saved) => {}
+            Ok(disk::Renamed::Unsaved) => {
+                let place = Place::Drive(top.part.key.clone());
+                unsaved::note_near_later(&place, &parent, crate::shield::parent(path));
+            }
             Err(e) if is_away(e) => return Err(away_or(e)),
             Err(e) => {
                 let why = crate::safe::ops::instant::plain(e);
@@ -430,13 +673,18 @@ impl NewBatch {
             }
         }
         let ino = self.items.stat(&key).map(|s| s.ino).unwrap_or(st.ino);
-        self.b.add(Line::Moved {
-            n,
-            at: now,
-            ino,
-            purge_after: None,
-            ctime: None,
-        })?;
+        // It is in the bin whatever becomes of its line: it is never said to have stayed.
+        let line = moved_line(n, now, ino);
+        let wrote = if crate::safe::failpoint::fails("drive_bin_moved_line") {
+            Err(anyhow!("a test made it fail"))
+        } else {
+            self.b.add(line.clone())
+        };
+        if let Err(e) = wrote {
+            tracing::warn!(problem = %format!("{e:#}"), "a line of a drive's manifest waits");
+            self.b.batch.apply(&line);
+            self.owed = Some(line);
+        }
         Ok(MovedIn::Moved {
             files: content.files,
             bytes: content.bytes,
@@ -444,8 +692,20 @@ impl NewBatch {
     }
 
     pub fn close(mut self, now: i64) -> Result<DriveBatch> {
+        self.write_owed()?;
         self.b.add(Line::Closed { at: now })?;
         Ok(self.b)
+    }
+}
+
+/// The manifest's line of a thing that is in the bin.
+fn moved_line(n: u32, at: i64, ino: i64) -> Line {
+    Line::Moved {
+        n,
+        at,
+        ino,
+        purge_after: None,
+        ctime: None,
     }
 }
 
@@ -493,10 +753,17 @@ fn find<'a>(all: &'a mut [DriveBatch], batch: &str, n: u32) -> Option<&'a mut Dr
     })
 }
 
+/// What a put back did: its words, whether what is back may not be saved on the drive, and
+/// whether it changed in the Safe Bin.
+pub struct CameBack {
+    pub words: String,
+    pub unsaved: bool,
+    pub changed: bool,
+}
+
 /// Puts one item back where it was, never over anything: missing folders on the way are made
 /// again; a name taken there leaves it in the bin, in words. Says "changed in the Safe Bin"
-/// when it is not what was moved (BT.1 7). Gives the words,
-/// and whether what is back may not be saved on the drive.
+/// when it is not what was moved (BT.1 7).
 pub fn put_back(
     conn: &Connection,
     top: &DriveTop,
@@ -505,7 +772,7 @@ pub fn put_back(
     n: u32,
     by: &str,
     now: i64,
-) -> Result<(String, bool)> {
+) -> Result<CameBack> {
     let place = Place::Drive(key.to_string());
     let bin = top
         .bin(false)?
@@ -542,7 +809,7 @@ pub fn put_back(
         }
         Err(_) => return refuse(NOT_IN_BIN),
     }
-    let changed = match still_same(&items, n, &item, top.part.fs_kind) {
+    let changed = match still_same(&items, n, &item, top.part.times()) {
         Ok(same) => !same,
         Err(why) => {
             return refuse(format!(
@@ -552,9 +819,13 @@ pub fn put_back(
     };
     // Whether a part of it went at a removal that was begun before.
     let part = if changed {
-        stays_as(&items, &state, top.part.fs_kind, false)
+        match stays_as(&items, &state, top.part.times(), false) {
+            manifest::REST_STAYS => Some(Part::Gone),
+            MAY_BE_GONE => Some(Part::Maybe),
+            _ => None,
+        }
     } else {
-        manifest::CANNOT_GO
+        None
     };
     let (name, above) = names.split_last().expect("one name at least");
     // The folders on the way, made again where they are missing (never through a link).
@@ -581,7 +852,12 @@ pub fn put_back(
                     0o755
                 };
                 match disk::make_new_folder(&at, folder, mode) {
-                    Ok(()) | Err(Errno::EXIST) => {}
+                    Ok(()) => {
+                        if let Ok(st) = at.stat(folder) {
+                            unsaved::named(conn, &place, &at, &way, &st, true);
+                        }
+                    }
+                    Err(Errno::EXIST) => {}
                     Err(_) if matches!(at.stat_maybe(folder), Ok(Some(_))) => {
                         unsaved::folder_made(conn, &place, &at, &way)?;
                         return may_be_gone();
@@ -651,6 +927,8 @@ pub fn put_back(
         // First, before the books say "put back": without it, the next look at a cut put back
         // names it again (`finish_cut`).
         unsaved::note(conn, &place, &at, &path, &at.stat(name).unwrap_or(st))?;
+    } else if let Ok(st) = at.stat(name) {
+        unsaved::named(conn, &place, &at, &path, &st, false);
     }
     b.add(Line::PutBack {
         n,
@@ -658,12 +936,27 @@ pub fn put_back(
         to: item.path.clone(),
         by: by.to_string(),
         changed,
+        told: Some(Told {
+            unsaved,
+            part,
+            ..Default::default()
+        }),
     })?;
-    let mut words = if part == manifest::REST_STAYS {
+    crate::safe::failpoint::hit("drive_bin_line");
+    Ok(CameBack {
+        words: back_words(&shown, changed, part, unsaved),
+        unsaved,
+        changed,
+    })
+}
+
+/// What a put back says. `part`: whether a part of it went at a removal begun before.
+pub(crate) fn back_words(shown: &str, changed: bool, part: Option<Part>, unsaved: bool) -> String {
+    let mut words = if part == Some(Part::Gone) {
         format!(
             "Only a part of {shown} is back: its removal was stopped before, and what was removed then is gone for good."
         )
-    } else if part == MAY_BE_GONE {
+    } else if part == Some(Part::Maybe) {
         format!(
             "{shown} is back, but it is not quite what was deleted: its removal was begun before, and a part of it may be gone for good."
         )
@@ -675,7 +968,14 @@ pub fn put_back(
     if unsaved {
         words.push_str(" But it may not be saved on the drive. Check the drive, and keep any other copy of it.");
     }
-    Ok((words, unsaved))
+    words
+}
+
+/// Said of a thing that was asked to go and is not on the drive.
+pub(crate) fn off_list_words(path: &str, name: &str, by: &str) -> String {
+    format!(
+        "{path} was not found on the drive; taken off the list of the Safe Bin of {name} by {by}. Nothing was removed."
+    )
 }
 
 /// What Delete now did.
@@ -688,9 +988,25 @@ pub struct Deleted {
     pub not_found: bool,
 }
 
+/// Said when this very press found that an item is not what the page showed.
+pub fn held_just_now(path: &str, why: Option<&str>) -> String {
+    format!(
+        "{path} stays in this drive's Safe Bin: {}. Nothing of it was removed now. Load the page again and look at it first.",
+        why.unwrap_or("its removal was begun before and did not end")
+    )
+}
+
 /// Removes one item for good: only the item TidyDrive moved there (its number in its batch),
 /// never anything else in the bin. Refuses when nothing of it went.
-pub fn delete_now(top: &DriveTop, batch: &str, n: u32, by: &str, now: i64) -> Result<Deleted> {
+/// `held`: the `held_mark` of the row the page showed.
+pub fn delete_now(
+    top: &DriveTop,
+    batch: &str,
+    n: u32,
+    held: Option<&str>,
+    by: &str,
+    now: i64,
+) -> Result<Deleted> {
     let bin = top
         .bin(false)?
         .ok_or_else(|| anyhow::Error::new(Refusal::new(NOT_IN_BIN)))?;
@@ -698,8 +1014,13 @@ pub fn delete_now(top: &DriveTop, batch: &str, n: u32, by: &str, now: i64) -> Re
     let Some(b) = find(&mut all, batch, n) else {
         return refuse(NOT_IN_BIN);
     };
-    let item = b.batch.items[&n].item.clone();
+    let state = &b.batch.items[&n];
+    let item = state.item.clone();
     let path = lossy(&item.path_bytes());
+    let told = held_mark(state).is_none_or(|m| Some(&*m) == held);
+    if !told || top.just_held.iter().any(|(b, i)| b == batch && *i == n) {
+        return refuse(held_just_now(&path, held_words(state).as_deref()));
+    }
     let there = (b.items()).and_then(|i| i.stat(n.to_string().as_bytes()).map(|_| i));
     let items = match there {
         Ok(items) => items,
@@ -710,6 +1031,8 @@ pub fn delete_now(top: &DriveTop, batch: &str, n: u32, by: &str, now: i64) -> Re
                 n,
                 at: now,
                 by: by.to_string(),
+                not_found: true,
+                told: Some(Told::default()),
             })?;
             return Ok(Deleted {
                 path,
@@ -720,7 +1043,7 @@ pub fn delete_now(top: &DriveTop, batch: &str, n: u32, by: &str, now: i64) -> Re
         }
         Err(e) => return Err(away_or(e)),
     };
-    let rest = match remove_item(b, &items, n, by, now, top.part.fs_kind)? {
+    let rest = match remove_item(b, &items, n, by, now, top.part.times())? {
         Ok(()) => None,
         Err(s) if s.part => Some(s.reason),
         Err(s) => {
@@ -750,13 +1073,19 @@ struct Stuck {
 struct Left {
     files: i64,
     bytes: i64,
-    /// The newest time of any file in it.
-    newest_ns: i64,
+    /// A file in it has a time that the caller calls newer.
+    newer: bool,
     /// A link or an odd thing: no item had one when it was moved.
     odd: bool,
 }
 
-fn left_of(dir: &Folder, name: &[u8], dev: i64, out: &mut Left) -> Result<(), Errno> {
+fn left_of(
+    dir: &Folder,
+    name: &[u8],
+    dev: i64,
+    newer: &dyn Fn(i64) -> bool,
+    out: &mut Left,
+) -> Result<(), Errno> {
     let st = dir.stat(name)?;
     if st.dev != dev {
         return Err(Errno::XDEV);
@@ -765,32 +1094,42 @@ fn left_of(dir: &Folder, name: &[u8], dev: i64, out: &mut Left) -> Result<(), Er
         Kind::Folder => {
             let sub = dir.open(name)?;
             for child in sub.names()? {
-                left_of(&sub, &child, dev, out)?;
+                left_of(&sub, &child, dev, newer, out)?;
             }
         }
         Kind::File => {
             out.files += 1;
             out.bytes = out.bytes.saturating_add(st.size);
-            out.newest_ns = out.newest_ns.max(st.mtime_ns).max(st.ctime_ns);
+            out.newer |= newer(st.mtime_ns) || newer(st.ctime_ns);
         }
         _ => out.odd = true,
     }
     Ok(())
 }
 
-fn left(items: &Folder, key: &[u8]) -> Result<Left, Errno> {
+fn left(items: &Folder, key: &[u8], newer: &dyn Fn(i64) -> bool) -> Result<Left, Errno> {
     let mut out = Left::default();
-    left_of(items, key, items.stat_self()?.dev, &mut out)?;
+    left_of(items, key, items.stat_self()?.dev, newer, &mut out)?;
     Ok(out)
 }
 
 /// Why what is there of an item whose removal was cut off is more than the rest of it: somebody
 /// added to it or changed it since, and nobody asked for that to go. None when nothing says so.
 /// (The manifest knows of a folder only the count, the size and one digest of all of it.)
-fn changed_since(items: &Folder, s: &ItemState, fs: FsKind) -> Option<String> {
+fn changed_since(
+    items: &Folder,
+    s: &ItemState,
+    times: Times,
+    now: i64,
+    clock_min: i64,
+) -> Option<String> {
     let key = s.item.n.to_string().into_bytes();
     let item = &s.item;
-    let changed = match (items.stat(&key), left(items, &key)) {
+    let newer = |t: i64| {
+        s.purging_at
+            .is_some_and(|at| times.newer(t, at, s.moved_at.unwrap_or(at), now, clock_min))
+    };
+    let changed = match (items.stat(&key), left(items, &key, &newer)) {
         // It is all gone: only its last line is missing.
         (Err(Errno::NOENT), _) => false,
         (Err(e), _) | (_, Err(e)) => {
@@ -803,18 +1142,14 @@ fn changed_since(items: &Folder, s: &ItemState, fs: FsKind) -> Option<String> {
             ));
         }
         (Ok(st), Ok(left)) => {
-            // 2 s: the grain of times on FAT.
-            let newer = s
-                .purging_at
-                .is_some_and(|at| left.newest_ns / 1_000_000_000 > at.saturating_add(2));
             let other = if item.is_folder() {
                 st.kind != Kind::Folder
             } else {
                 st.kind != Kind::File
                     || st.size != item.size
-                    || !same_time(fs, st.mtime_ns, item.mtime_ns)
+                    || !times.same(item.mtime_ns, st.mtime_ns)
             };
-            other || newer || left.odd || left.files > item.files || left.bytes > item.bytes
+            other || left.newer || left.odd || left.files > item.files || left.bytes > item.bytes
         }
     };
     changed.then(|| "something in it was added or changed since its removal began".into())
@@ -822,7 +1157,7 @@ fn changed_since(items: &Folder, s: &ItemState, fs: FsKind) -> Option<String> {
 
 /// The words before the reason why an item stays: whether a part of it went, now (`gone`) or at a
 /// try before (`s`: as it was before this one).
-fn stays_as(items: &Folder, s: &ItemState, fs: FsKind, gone: bool) -> &'static str {
+fn stays_as(items: &Folder, s: &ItemState, times: Times, gone: bool) -> &'static str {
     let known = (s.held.as_deref()).is_some_and(|h| h.starts_with(manifest::REST_STAYS));
     if gone || known {
         return manifest::REST_STAYS;
@@ -831,9 +1166,9 @@ fn stays_as(items: &Folder, s: &ItemState, fs: FsKind, gone: bool) -> &'static s
         return manifest::CANNOT_GO;
     }
     let key = s.item.n.to_string().into_bytes();
-    match left(items, &key) {
+    match left(items, &key, &|_| false) {
         Ok(left) if left.files < s.item.files => manifest::REST_STAYS,
-        Ok(_) if still_same(items, s.item.n, &s.item, fs) == Ok(true) => manifest::CANNOT_GO,
+        Ok(_) if still_same(items, s.item.n, &s.item, times) == Ok(true) => manifest::CANNOT_GO,
         _ => MAY_BE_GONE,
     }
 }
@@ -857,6 +1192,24 @@ fn hold(b: &mut DriveBatch, s: &ItemState, now: i64, why: &str) -> Result<()> {
     })
 }
 
+/// Every item of the batch is gone from the bin (put back, deleted for good, never moved in).
+/// Never one with an item that was not found: a failing drive can show a folder as empty, and the
+/// manifest is all that knows the item when it is seen again.
+fn is_settled(b: &DriveBatch) -> bool {
+    let gone = |s: State| matches!(s, State::PutBack | State::Purged | State::NotMoved);
+    (b.batch.items.values()).all(|s| gone(s.state) && !s.not_found)
+        && match b.items() {
+            Ok(items) => items.names().is_ok_and(|n| n.is_empty()),
+            Err(e) => e == Errno::NOENT,
+        }
+}
+
+/// A settled batch whose folder holds something TidyDrive did not put there: it stays.
+fn holds_other(b: &DriveBatch) -> bool {
+    let ours = |n: &Vec<u8>| n == manifest::NAME || n == manifest::ITEMS;
+    is_settled(b) && b.dir.names().is_ok_and(|names| !names.iter().all(ours))
+}
+
 /// Removes one item for good, once all of it was looked at. When it cannot go, or not all of it
 /// went, it is in the bin again, held with the reason (Err).
 fn remove_item(
@@ -865,7 +1218,7 @@ fn remove_item(
     n: u32,
     by: &str,
     now: i64,
-    fs: FsKind,
+    times: Times,
 ) -> Result<Result<(), Stuck>> {
     let s = b.batch.items[&n].clone();
     let key = n.to_string().into_bytes();
@@ -890,8 +1243,11 @@ fn remove_item(
                 return Err(away_or(Errno::IO));
             }
             // Test builds: something in it is not there any more, the rest is.
+            // Or it cannot be removed.
             let tried = if crate::safe::failpoint::fails("drive_bin_noent") {
                 Err(Errno::NOENT)
+            } else if crate::safe::failpoint::fails("drive_bin_remove") {
+                Err(Errno::ACCESS)
             } else {
                 disk::remove_all(items, &key, &mut gone)
             };
@@ -912,7 +1268,13 @@ fn remove_item(
                         n,
                         at: now,
                         by: by.to_string(),
+                        not_found: false,
+                        told: Some(Told {
+                            bytes: s.item.bytes,
+                            ..Default::default()
+                        }),
                     })?;
+                    crate::safe::failpoint::hit("drive_bin_line");
                     return Ok(Ok(()));
                 }
                 Err(e) => {
@@ -925,7 +1287,7 @@ fn remove_item(
             }
         }
     };
-    let why = format!("{}{reason}", stays_as(items, &s, fs, gone));
+    let why = format!("{}{reason}", stays_as(items, &s, times, gone));
     match (hold(b, &s, now, &why), error) {
         (Ok(()), _) => Ok(Err(Stuck {
             why,
@@ -940,30 +1302,38 @@ fn remove_item(
 
 /// A batch whose every item is gone (put back or deleted for good) is taken away whole: its
 /// manifest and empty items folder. Only a batch TidyDrive reads as its own.
-/// Gives true when the batch was settled but its folder stayed, holding something TidyDrive did
-/// not put there (counted with the things that are not TidyDrive's). Never the batch of a delete
-/// that has not ended.
-fn drop_if_empty(conn: Option<&Connection>, bin: &Folder, b: &DriveBatch) -> bool {
-    if b.batch
-        .items
-        .values()
-        .any(|s| !matches!(s.state, State::PutBack | State::Purged | State::NotMoved))
-        || being_filled(conn, b)
+/// Never the batch of a delete that has not ended. Only once History has its lines
+/// (`tell_then_drop`): the manifest is what they are written from.
+fn drop_if_empty(conn: Option<&Connection>, bin: &Folder, b: &DriveBatch) {
+    if is_settled(b)
+        && !being_filled(conn, b)
+        && let Ok(st) = bin.stat_self()
     {
-        return false;
-    }
-    let nothing = match b.items() {
-        Ok(items) => items.names().is_ok_and(|n| n.is_empty()),
-        Err(e) => e == Errno::NOENT,
-    };
-    if nothing && let Ok(st) = bin.stat_self() {
         // Exactly what TidyDrive made: anything else in the batch folder stays, with it.
-        return matches!(
-            disk::remove_settled_batch(bin, b.id.as_bytes(), st.dev),
-            Ok(false)
-        );
+        let _ = disk::remove_settled_batch(bin, b.id.as_bytes(), st.dev);
     }
-    false
+}
+
+/// Writes the lines of History that the batches of a drive still owe, and takes away each batch
+/// left with nothing in it: the manifest is the only thing that knows of those lines. One whose
+/// lines cannot be written stays, for the next look. After Put back, Delete now and Empty only
+/// the batches left with nothing are looked at; at the first change of a mount `all`.
+pub fn tidy(config: &Config, conn: Option<&Connection>, top: &DriveTop, now: i64, all: bool) {
+    let Ok(Some(bin)) = top.bin(false) else {
+        return;
+    };
+    let Ok((batches, _)) = batches(&bin) else {
+        return;
+    };
+    let mut said = None;
+    for b in batches.iter().filter(|b| all || is_settled(b)) {
+        match untold::tell_drive(config, conn, &top.part, &b.batch, &mut said, now) {
+            Ok(()) => drop_if_empty(conn, &bin, b),
+            Err(e) => {
+                tracing::error!(batch = b.id, problem = %format!("{e:#}"), "a line of a drive's Safe Bin was not written")
+            }
+        }
+    }
 }
 
 /// The things of one batch that the Safe Bin page counted, for its Empty button: first and last
@@ -973,6 +1343,9 @@ fn drop_if_empty(conn: Option<&Connection>, bin: &Folder, b: &DriveBatch) -> boo
 pub struct Shown {
     pub batch: String,
     pub items: Vec<(u32, u32)>,
+    /// The held ones of them, by number, with the mark of the reason the page showed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<(u32, String)>,
 }
 
 /// All that wait of `rows` (each batch's together, by number, as `rows()` gives them), not only
@@ -988,7 +1361,11 @@ pub fn shown_of(rows: &[Row]) -> Vec<Shown> {
             _ => out.push(Shown {
                 batch: r.batch.clone(),
                 items: vec![(r.n, r.n)],
+                held: Vec::new(),
             }),
+        }
+        if let (Some(mark), Some(s)) = (&r.held_mark, out.last_mut()) {
+            s.held.push((r.n, mark.clone()));
         }
     }
     out
@@ -998,6 +1375,8 @@ pub fn shown_of(rows: &[Row]) -> Vec<Shown> {
 #[derive(Debug, Default)]
 pub struct Emptied {
     pub items: usize,
+    /// The items that went: batch and number.
+    pub gone: Vec<(String, u32)>,
     pub bytes: i64,
     /// Items left because the run reached its most, or stopped.
     pub left: usize,
@@ -1010,6 +1389,8 @@ pub struct Emptied {
     /// Items that stay as their removal was begun before: not in the page's count, or held only
     /// just now.
     pub before: usize,
+    /// Items that stay as the page did not show why they are held.
+    pub untold: usize,
     /// What a removal that was cut off before had left, settled first.
     pub cut: Settled,
     /// Items that lost a part in this run, their rest held with its reason; and the first one's
@@ -1077,14 +1458,16 @@ fn being_filled(conn: Option<&Connection>, b: &DriveBatch) -> bool {
 /// at most `most` items per press, each under the drive's lock (taken per item) and on the
 /// plug-in the page showed. What came later stays, and nothing else in the folder is touched.
 /// `begun` is told how many items and bytes will go, before the first one does. An error after
-/// that does not lose the count: it is in `stopped`.
+/// that does not lose the count: it is in `stopped`. `line` writes the History line of what was
+/// done and says whether it is written: only then the batches left with nothing go.
 pub fn empty(
     config: &Config,
     conn: &Connection,
     key: &str,
     press: &Press,
     begun: &mut dyn FnMut(usize, i64) -> Result<()>,
-) -> Result<Emptied> {
+    line: &mut dyn FnMut(&Emptied) -> bool,
+) -> Result<()> {
     let (by, now, most) = (press.by, press.now, press.most);
     let mut out = Emptied::default();
     let mut runs: std::collections::HashMap<&str, Vec<(u32, u32)>> = Default::default();
@@ -1106,7 +1489,10 @@ pub fn empty(
     let lock = locked()?;
     let bin = match held.top.bin(false)? {
         Some(b) => b,
-        None => return Ok(out),
+        None => {
+            line(&out);
+            return Ok(());
+        }
     };
     out.cut = change::settle_removals(config, key, &held.top);
     // What was held just now, here or as the drive was opened, is not what the page showed: it
@@ -1116,6 +1502,23 @@ pub fn empty(
     let held_now = |batch: &str, n: u32| just_held.iter().any(|(b, i)| b == batch && *i == n);
     let (mut all, foreign) = batches(&bin)?;
     out.foreign = foreign;
+    let mut untold = std::collections::HashSet::new();
+    let told: std::collections::HashSet<(&str, u32, &str)> = (press.shown.iter())
+        .flat_map(|s| s.held.iter().map(|(n, m)| (&*s.batch, *n, &**m)))
+        .collect();
+    for b in &all {
+        for s in b.batch.items.values() {
+            let n = s.item.n;
+            if s.state == State::Moved
+                && was_shown(&b.id, n)
+                && !held_now(&b.id, n)
+                && held_mark(s).is_some_and(|m| !told.contains(&(&*b.id, n, &*m)))
+            {
+                untold.insert((b.id.clone(), n));
+            }
+        }
+    }
+    out.untold = untold.len();
     // What was shown and is in no batch that can be read. A batch that is gone was emptied.
     for (id, runs) in &runs {
         let total: usize = (runs.iter())
@@ -1143,6 +1546,7 @@ pub fn empty(
         items
             .filter(|s| s.state == State::Moved && was_shown(&b.id, s.item.n))
             .filter(|s| !held_now(&b.id, s.item.n))
+            .filter(|s| untold.is_empty() || !untold.contains(&(b.id.clone(), s.item.n)))
             .map(|s| (s.item.n, s.item.bytes))
             .collect()
     };
@@ -1181,7 +1585,7 @@ pub fn empty(
                     continue;
                 }
             };
-            let gone = match remove_item(b, &items, n, by, now, held.top.part.fs_kind) {
+            let gone = match remove_item(b, &items, n, by, now, held.top.part.times()) {
                 Ok(gone) => gone,
                 Err(e) => {
                     out.stopped = Some(e);
@@ -1205,6 +1609,7 @@ pub fn empty(
                 }
                 continue;
             }
+            out.gone.push((b.id.clone(), n));
             out.items += 1;
             out.bytes += bytes;
         }
@@ -1213,7 +1618,8 @@ pub fn empty(
             && b.batch.items.values().all(|s| s.state != State::Moved)
             && let Ok(_lock) = locked()
             && let Some(b) = open_batch(&bin, b.id.as_bytes())
-            && drop_if_empty(Some(conn), &bin, &b)
+            && !being_filled(Some(conn), &b)
+            && holds_other(&b)
         {
             out.foreign += 1;
         }
@@ -1226,18 +1632,13 @@ pub fn empty(
         out.before = before.len();
         out.later = later.len();
     }
-    Ok(out)
-}
-
-/// After Put back and Delete now: a batch left with nothing in it goes.
-pub fn tidy(conn: Option<&Connection>, top: &DriveTop) {
-    if let Ok(Some(bin)) = top.bin(false)
-        && let Ok((all, _)) = batches(&bin)
+    // It is done and said: a batch that cannot go now goes at the next look.
+    if line(&out)
+        && let Ok(_lock) = locked()
     {
-        for b in &all {
-            let _ = drop_if_empty(conn, &bin, b);
-        }
+        tidy(config, Some(conn), &held.top, now, false);
     }
+    Ok(())
 }
 
 /// Finishes what a cut Put back, Delete now, Empty or delete left half done (BT.1 9): at the
@@ -1247,12 +1648,15 @@ pub fn tidy(conn: Option<&Connection>, top: &DriveTop) {
 /// again or back at its place, by where it is; one being moved in is in the bin or where it
 /// was. One that cannot be settled never stops the others. `conn`: the index, where a thing put
 /// back that may not be saved is written down. `removals`: only the items being removed.
+/// `clock_min`: minutes east of UTC of the owner's clock (`Times::newer`). The caller writes its
+/// line of History, and then `tidy` takes away the batches left with nothing.
 pub fn finish_cut(
     top: &DriveTop,
     place: &Place,
     conn: Option<&Connection>,
     now: i64,
     removals: bool,
+    clock_min: i64,
 ) -> Settled {
     let mut out = Settled::default();
     let Ok(Some(bin)) = top.bin(false) else {
@@ -1266,7 +1670,32 @@ pub fn finish_cut(
         if removals && !states.any(|s| s == State::Purging) {
             continue;
         }
-        let Ok(items) = b.items() else { continue };
+        let items = match b.items() {
+            Ok(items) => items,
+            // The whole folder is gone: nobody can say who removed what was in it.
+            Err(Errno::NOENT) => {
+                let all = b.batch.items.values();
+                let cut: Vec<u32> = all
+                    .filter(|s| s.state == State::Purging)
+                    .map(|s| s.item.n)
+                    .collect();
+                for n in cut {
+                    let line = Line::Purged {
+                        n,
+                        at: now,
+                        by: "TidyDrive".into(),
+                        not_found: true,
+                        told: Some(Told::default()),
+                    };
+                    if b.add(line).is_ok() {
+                        out.items += 1;
+                        out.not_found.push((b.id.clone(), n));
+                    }
+                }
+                continue;
+            }
+            Err(_) => continue,
+        };
         let cut: Vec<(u32, State, Item, Option<i64>)> = b
             .batch
             .items
@@ -1279,6 +1708,8 @@ pub fn finish_cut(
             .map(|s| (s.item.n, s.state, s.item.clone(), s.bin_ino))
             .collect();
         for (n, state, item, ino) in cut {
+            // Whether a part of it went, for the words of one that is back.
+            let part = b.batch.items[&n].lost_part();
             let key = n.to_string().into_bytes();
             // Only "not there" says that it is not in the bin.
             let in_bin = match items.stat(&key) {
@@ -1286,22 +1717,39 @@ pub fn finish_cut(
                 Err(Errno::NOENT) => None,
                 Err(_) => continue,
             };
+            // It may have gone just before the cut, or a failing drive does not show it: nobody saw
+            // it go, so it is not said to be removed, and it is listed again when it is seen.
+            if state == State::Purging && in_bin.is_none() {
+                if b.add(Line::Purged {
+                    n,
+                    at: now,
+                    by: "TidyDrive".into(),
+                    not_found: true,
+                    told: Some(Told::default()),
+                })
+                .is_ok()
+                {
+                    out.items += 1;
+                    out.not_found.push((b.id.clone(), n));
+                }
+                continue;
+            }
             let done = match state {
                 State::Purging => {
-                    let fs = top.part.fs_kind;
+                    let times = top.part.times();
                     let s = b.batch.items[&n].clone();
                     // What somebody added or changed since is not "the rest" that was to go.
-                    let done = match changed_since(&items, &s, fs) {
+                    let done = match changed_since(&items, &s, times, now, clock_min) {
                         Some(why) => {
-                            let why = format!("{}{why}", stays_as(&items, &s, fs, false));
+                            let why = format!("{}{why}", stays_as(&items, &s, times, false));
                             hold(b, &s, now, &why).map(|()| Err(why))
                         }
-                        None => remove_item(b, &items, n, "TidyDrive", now, fs)
+                        None => remove_item(b, &items, n, "TidyDrive", now, times)
                             .map(|r| r.map_err(|s| s.why)),
                     };
                     match done {
                         Ok(Ok(())) => {
-                            out.removed += 1;
+                            out.removed.push((b.id.clone(), n));
                             out.bytes += item.bytes;
                             true
                         }
@@ -1338,12 +1786,17 @@ pub fn finish_cut(
                             }),
                             // Asked again at the next mount or start.
                             Out::Unknown => Err(anyhow!("nobody knows where it is")),
-                            _ => b.add(Line::PutBack {
+                            out => b.add(Line::PutBack {
                                 n,
                                 at: now,
                                 to: item.path.clone(),
                                 by: "TidyDrive".into(),
                                 changed: false,
+                                told: Some(Told {
+                                    unsaved: out == Out::Unsaved,
+                                    part,
+                                    ..Default::default()
+                                }),
                             }),
                         }
                         .is_ok()
@@ -1366,7 +1819,6 @@ pub fn finish_cut(
         if !b.batch.closed && out.items > 0 && !being_filled(conn, b) {
             let _ = b.add(Line::Closed { at: now });
         }
-        let _ = drop_if_empty(conn, &bin, b);
     }
     out
 }
@@ -1375,9 +1827,11 @@ pub fn finish_cut(
 #[derive(Debug, Default)]
 pub struct Settled {
     pub items: usize,
-    /// Of these, the ones whose removal was finished, and their bytes.
-    pub removed: usize,
+    /// Of these, the ones whose removal was finished (batch and number), and their bytes.
+    pub removed: Vec<(String, u32)>,
     pub bytes: i64,
+    /// Of these, the ones being removed that were not found: taken off the list.
+    pub not_found: Vec<(String, u32)>,
     /// Of these, the ones that cannot be removed now, in words.
     pub stuck: Vec<String>,
     /// The same ones: batch and number.
@@ -1408,21 +1862,26 @@ fn back_again(
     let same = (st.kind == Kind::Folder) == item.is_folder()
         && (Some(st.ino) == ino || fs.windows())
         && (item.is_folder()
-            || (st.size == item.size && unsaved::as_given(fs, st.mtime_ns, item.mtime_ns)));
+            || (st.size == item.size
+                && (unsaved::as_given(fs, st.mtime_ns, item.mtime_ns)
+                    || top.part.times().same(item.mtime_ns, st.mtime_ns))));
     let key = n.to_string().into_bytes();
-    let out = if same {
+    let (out, failed) = if same {
         unsaved::out_again(items, &key, &found.parent, &found.name, (st.dev, st.ino))
     } else {
-        Out::Unsaved
+        (Out::Unsaved, false)
     };
+    if failed && out != Out::Unsaved {
+        unsaved::note_near_later(place, &found.parent, crate::shield::parent(&path));
+    }
     if out == Out::Saved || out == Out::InBin {
         return out;
     }
     match conn.filter(|_| out == Out::Unsaved) {
-        Some(c) if unsaved::note(c, place, &found.parent, &path, st).is_ok() => out,
+        Some(c) if unsaved::note_as(c, place, &found.parent, &path, st, failed).is_ok() => out,
         Some(_) => Out::Unknown,
         None => {
-            unsaved::note_later(place, &found.parent, &path, st);
+            unsaved::note_found_later(place, &found.parent, &path, st, failed);
             Out::Unknown
         }
     }
@@ -1511,6 +1970,7 @@ pub fn sections(conn: &Connection, config: &Config, owner: bool) -> Vec<Value> {
                         "bytes": r.bytes, "movedAt": r.moved_at, "onlyCopy": true,
                         "retentionDays": manifest::NEVER,
                         "state": if r.purging { "purging" } else { "in_bin" }, "held": r.held,
+                        "heldMark": r.held_mark,
                         "canAct": can_act,
                         "lockedWhy": locked_why,
                     })
@@ -1529,4 +1989,64 @@ pub fn sections(conn: &Connection, config: &Config, owner: bool) -> Vec<Value> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Times;
+    use crate::places::FsKind;
+
+    const MIN: i64 = 60_000_000_000;
+    const T: i64 = 1_700_000_000_000_000_000;
+
+    fn same(fstype: &str, offset_min: i64, was: i64, now: i64) -> bool {
+        let fs = FsKind::of_fstype(fstype);
+        Times { fs, offset_min }.same(was, now)
+    }
+
+    #[test]
+    fn a_time_of_another_clock_is_not_newer_on_fat_only() {
+        let newer = |fstype: &str, offset_min, t: i64, clock_min| {
+            let fs = FsKind::of_fstype(fstype);
+            // Moved in at 1000 minutes, its removal begun at 1010, looked at at 1030.
+            let at = |min: i64| min * 60;
+            Times { fs, offset_min }.newer(t * MIN, at(1010), at(1000), at(1030), clock_min)
+        };
+        for fs in ["vfat", "exfat", "ntfs", "ext4"] {
+            assert!(
+                !newer(fs, 0, 1009, 330) && !newer(fs, 330, 1009, 330),
+                "{fs}"
+            );
+            assert!(newer(fs, 0, 1011, 0) && newer(fs, 330, 1011, 330), "{fs}");
+        }
+        for fs in ["vfat", "exfat"] {
+            // No zone given: Windows wrote it at 990 on a clock 330 minutes ahead.
+            assert!(!newer(fs, 0, 990 + 330, 330));
+            // The same after the removal began, or after the move.
+            assert!(newer(fs, 0, 1011 + 330, 330) && newer(fs, 0, 1005 + 330, 330));
+            // Somebody wrote it at 1020: that can be a true time, so it is newer.
+            assert!(newer(fs, 0, 1020, 330) && newer(fs, -300, 1020, 0));
+            // West of UTC, written as UTC before the zone was given.
+            assert!(!newer(fs, -300, 990 + 300, 0) && newer(fs, -300, 1011 + 300, 0));
+        }
+        for fs in ["ntfs", "ext4"] {
+            assert!(newer(fs, 0, 990 + 330, 330) && newer(fs, -300, 990 + 300, 0));
+        }
+    }
+
+    #[test]
+    fn a_time_from_before_the_zone_counts_as_the_same_on_fat_only() {
+        for fs in ["vfat", "exfat"] {
+            assert!(same(fs, 330, T, T) && same(fs, 330, T, T - 330 * MIN));
+            assert!(same(fs, 330, T + 1_999_999_999, T - 330 * MIN));
+            assert!(same(fs, -300, T, T + 300 * MIN), "west of UTC");
+            // The other way round, another difference, or no zone given: changed.
+            assert!(!same(fs, 330, T, T + 330 * MIN));
+            assert!(!same(fs, 330, T, T - 331 * MIN) && !same(fs, 330, T, T - 329 * MIN));
+            assert!(!same(fs, 0, T, T - 330 * MIN));
+        }
+        for fs in ["ntfs", "ext4"] {
+            assert!(same(fs, 330, T, T) && !same(fs, 330, T, T - 330 * MIN));
+        }
+    }
 }

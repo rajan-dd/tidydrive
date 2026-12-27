@@ -59,18 +59,19 @@
 </script>
 
 <script lang="ts">
-  import { copyingFiles, copyingInto } from "../copywords";
+  import { copyingFiles, copyingInto, otherFolderWords } from "../copywords";
   import { key, tip } from "../keytable";
   import { get, problemText, send, type Me } from "../api";
   import { afterRefusedPlan, copyEndLook, countingWords } from "../sharecopy";
-  import { tick } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import { plural, size, when } from "../words";
   import { onlineLine, proofLine } from "../scanwords";
   import ChooseTicks from "./ChooseTicks.svelte";
   import FolderPick from "./FolderPick.svelte";
+  import { whyCopyIn } from "../may";
   import Icon from "./Icon.svelte";
   import { ops } from "../ops.svelte";
-  import { targetWords } from "../drivewire";
+  import { placeOf, targetWords } from "../drivewire";
 
   // Copy to Archive's Plan for one drive (04 F, 10 B): where it goes (To:) and what it takes
   // (What:), the figures for what is chosen, the press, and when a copy into a picked folder
@@ -88,13 +89,13 @@
     mustPick = false,
   }: {
     me: Me;
-    part: { key: string };
+    part: { key: string; message?: string };
     /** The drive's name, as the page shows it. */
     label: string;
     /** The drive's last copy, while it is the one shown. */
     copy: CopyEnd | null;
     plan?: CopyPlanAnswer | null;
-    pending?: "" | "scan" | "plan" | "copy";
+    pending?: "" | "scan" | "plan" | "copy" | "ask";
     say: (text: string, bad?: boolean) => void;
     reload: () => Promise<void>;
     /** A copy was started here: the page says its end. */
@@ -110,26 +111,37 @@
   let picking = $state(false);
   let choosing = $state(false);
   let planFor = $state("");
-  /** Files the Archive has already: second names (true) or left out; null follows the default. */
+  /** Files the Archive has already: second names (true) or left out. Null, until this person
+   *  presses one: the server's Plan comes with their last choice, else second names. */
   let names = $state<boolean | null>(null);
   let box = $state<HTMLDivElement>();
   /** While a Plan counts what is chosen on a share: how far it got (planning, question 1). */
   let counted = $state<{ folders: number; files: number } | null>(null);
   /** Stop counting was pressed for the Plan being made (UI review round 3, R3-2). */
   let stopped = false;
+  let stopButton = $state<HTMLButtonElement>();
+  // The box appears under a pressed button that went grey: the focus goes to Stop counting.
+  $effect(() => {
+    if (stopButton && document.activeElement === document.body) stopButton?.focus();
+  });
 
   /** Polls how far the count of a Plan on a share got, every second, until it ends. */
   function watchCount(): () => void {
-    if (!part.key.startsWith("share:")) return () => {};
+    const place = part.key;
+    if (!place.startsWith("share:")) return () => {};
+    let watching = true;
     const timer = setInterval(async () => {
       try {
         const l = await get<{ counting?: { part: string; folders: number; files: number }[] }>("/api/drives", true);
-        counted = l.counting?.find((c) => c.part === part.key) ?? counted;
+        // A poll that was on its way when the count ended brings no old numbers back.
+        if (watching) counted = l.counting?.find((c) => c.part === place) ?? counted;
       } catch {
         // The next poll tries again; the Plan's own answer ends this.
       }
     }, 1000);
     return () => {
+      if (!watching) return;
+      watching = false;
       clearInterval(timer);
       counted = null;
     };
@@ -138,10 +150,12 @@
   /** Stop pressed while the Plan counts on a share: the count ends within a few seconds. */
   async function stopCount() {
     stopped = true;
+    const of = label;
+    const mine = turn;
     try {
       await send("/api/drives/stop", { part: part.key });
     } catch (e) {
-      say(problemText(e), true);
+      say(mine === turn ? problemText(e) : `${of}: ${problemText(e)}`, true);
     }
   }
 
@@ -149,12 +163,28 @@
   // because a Plan was refused (UI review 2b round 2, R2-1: a family member who must pick a
   // folder picks it after the first refusal, and that folder is used).
   let forDrive = "";
+  /** Goes up when another drive is shown, or none: an answer asked for before that is not of what
+   *  the page shows, also when the same drive is back (its choice is gone). */
+  let turn = 0;
+  /** Ends the wait for the Plan being made. */
+  let endPlan: (() => void) | null = null;
+  function otherDrive() {
+    turn += 1;
+    endPlan?.();
+    into = null;
+    pick = null;
+    picking = false;
+    choosing = false;
+  }
   $effect.pre(() => {
     if (part.key !== forDrive) {
       forDrive = part.key;
-      into = null;
-      pick = null;
+      untrack(otherDrive);
     }
+  });
+  onDestroy(() => {
+    otherDrive();
+    plan = null;
   });
 
   /** Makes the Plan. `handed`: a choice from ticks in Two panels or Folders, for this drive or
@@ -165,31 +195,36 @@
     // A Copy or a drag into an Archive folder brings that folder as the target (BT.1 4); from a
     // share also with the whole share chosen (ruling BT.2.1).
     if (handed || handedInto) into = handedInto ? { dir: handedInto.dir, shown: handedInto.shown, new: [], newHex: [] } : null;
+    const back = document.activeElement as HTMLElement | null;
+    let held = false;
     pending = "plan";
     stopped = false;
+    const mine = turn;
+    const key = part.key;
     const unwatch = pick ? watchCount() : () => {};
+    const end = () => {
+      if (endPlan !== end) return;
+      endPlan = null;
+      unwatch();
+      pending = "";
+    };
+    endPlan = end;
     try {
-      const ask: Record<string, unknown> = { part: part.key };
+      const ask: Record<string, unknown> = { part: key };
       if (into) ask.into = { dir: into.dir, new: into.newHex };
       if (pick) ask.pick = pick;
       if (names !== null) ask.names = names;
-      plan = await send<CopyPlanAnswer>("/api/drives/plan", ask, true);
-      // The first Plan says what the choice is by default, or what this person chose last.
-      if (names === null && plan.namesAllowed) {
-        const want = plan.namesLast ?? plan.namesDefault ?? false;
-        if (want !== plan.names) {
-          names = want;
-          ask.names = want;
-          plan = await send<CopyPlanAnswer>("/api/drives/plan", ask, true);
-        }
-      }
-      planFor = part.key;
+      const made = await send<CopyPlanAnswer>("/api/drives/plan", ask, true);
+      if (mine !== turn) return;
+      plan = made;
+      planFor = key;
       // UI 9: the Plan asked for is brought into view, on a phone it is below the fold.
       if (handed || window.matchMedia("(max-width: 940px)").matches) {
         await tick();
         box?.scrollIntoView({ block: "start", behavior: "smooth" });
       }
     } catch (e) {
+      if (mine !== turn) return;
       // A refused Plan leaves no earlier Plan up beside it (safety review 2b round 4 NIT).
       plan = null;
       // A count the person stopped is not bad, and opens no folder picker (R3-2); ruling N1:
@@ -198,23 +233,38 @@
       say(problemText(e), then.bad);
       if (then.pick) picking = true;
     } finally {
-      unwatch();
-      pending = "";
+      held = mine === turn && !!stopButton && document.activeElement === stopButton;
+      end();
+      // The box goes from under the focus: back to the button that started the count.
+      if (held) {
+        await tick();
+        back?.focus();
+      }
     }
   }
 
   async function copyNow() {
     if (!plan || pending) return;
     pending = "copy";
+    // The Plan that was pressed, and its drive's name: another drive can be on show at the answer.
+    const p = plan;
+    const of = label;
+    const mine = turn;
     try {
-      await send("/api/drives/copy", { id: plan.id });
-      pressed(plan.id);
-      say(plan.scanned && plan.files ? copyingFiles(plan.files, label, plan.target) : `${copyingInto(label, plan.target)}. Each file is read once.`);
+      const started = await send<{ target?: string; otherFolder?: boolean }>("/api/drives/copy", { id: p.id });
+      const target = started.target ?? p.target;
+      say(
+        (p.scanned && p.files ? copyingFiles(p.files, of, target) : `${copyingInto(of, target)}. Each file is read once.`) +
+          otherFolderWords(started.otherFolder),
+      );
+      if (mine !== turn) return;
+      pressed(p.id);
       // New folders exist once the copy starts: they are not offered as new again.
       if (into?.new.length) into = null;
       plan = null;
       await reload();
     } catch (e) {
+      if (mine !== turn) return say(`${of}: ${problemText(e)}`, true);
       say(problemText(e), true);
       plan = null;
     } finally {
@@ -228,14 +278,18 @@
     ops.del({ takeOut: id, why: "", words: "The second names this copy made", after: () => void reload() });
   }
 
+  /** What is copied from, in the Plan's words. */
+  const thing = $derived(part.key.startsWith("share:") ? "share" : "drive");
   const ended = $derived(!plan && !!(copy?.picked || copy?.listsKept) && ["done", "stopped", "failed"].includes(copy.state) ? copy : null);
   const look = $derived(ended ? copyEndLook(ended) : null);
 </script>
 
+<!-- Said once: the numbers change every second and are not read out each time. -->
+<p class="offscreen" role="status">{pending === "plan" && counted ? "Counting what you chose on the share…" : ""}</p>
 {#if pending === "plan" && counted}
-  <div class="box counting" role="status">
+  <div class="box counting">
     <p class="small">{countingWords(counted)}</p>
-    <div class="btns"><button class="ib" onclick={stopCount}><Icon name="close" />Stop counting</button></div>
+    <div class="btns"><button class="ib" bind:this={stopButton} onclick={stopCount}><Icon name="close" />Stop counting</button></div>
   </div>
 {/if}
 {#if plan && planFor === part.key}
@@ -252,18 +306,18 @@
         {/if}
       </div>
       <div class="cl">
-        <span class="cw"><b>What:</b> {pick && plan.chosen ? `Chosen: ${plural(plan.chosen.files, "file", "files")} · ${size(plan.chosen.bytes)}` : "Everything on the drive"}</span>
+        <span class="cw"><b>What:</b> {pick && plan.chosen ? `Chosen: ${plural(plan.chosen.files, "file", "files")} · ${size(plan.chosen.bytes)}` : `Everything on the ${thing}`}</span>
         <button class="ib sm" title="Tick the folders and files to copy" onclick={() => (choosing = true)} disabled={!!pending}><Icon name="checks" />Choose…</button>
-        {#if pick}<button class="ib sm" title="Copy everything on the drive" onclick={() => { pick = null; void makePlan(); }} disabled={!!pending}><Icon name="drive" />Everything</button>{/if}
+        {#if pick}<button class="ib sm" title={`Copy everything on the ${thing}`} onclick={() => { pick = null; void makePlan(); }} disabled={!!pending}><Icon name="drive" />Everything</button>{/if}
       </div>
       <p class="small muted">Copy to Archive brings only what the Archive does not have yet.</p>
       {#if plan.namesAllowed}
         <fieldset class="names">
           <legend>Files the Archive already has</legend>
-          <p class="small">{plan.names ? "Files the Archive already holds are not copied again. They show here as second names, so this folder is whole as on the drive." : "Files the Archive already holds are not copied again, and are left out of this folder."}</p>
+          <p class="small">{plan.names ? `Files the Archive already holds are not copied again. They show here as second names, so this folder is whole as on the ${thing}.` : "Files the Archive already holds are not copied again, and are left out of this folder."}</p>
           <label><input type="radio" name="names" checked={plan.names} onchange={() => { names = true; void makePlan(); }} disabled={!!pending} />Show them in this folder too, as second names (no extra space)</label>
           <label><input type="radio" name="names" checked={!plan.names} onchange={() => { names = false; void makePlan(); }} disabled={!!pending} />Leave them out (they are listed)</label>
-          <p class="small muted">A second name is not a second copy: a file changed in place under one name is changed under the other too. Deleting one name keeps the file under the other; space is freed only when the last name goes.</p>
+          <p class="small muted">A second name is the same file, not a second copy; deleting one name keeps the file.</p>
         </fieldset>
       {/if}
     </div>
@@ -278,7 +332,7 @@
         {#if plan.chosen}
           <div><strong class="acc" data-figure="chosen">{size(plan.chosen.bytes)}</strong><span>chosen · each file read once</span></div>
         {:else}
-          <div><strong class="acc" data-figure="drive">{plan.used != null ? size(plan.used) : "Not known"}</strong><span>on the drive · each file read once</span></div>
+          <div><strong class="acc" data-figure="drive">{plan.used != null ? size(plan.used) : "Not known"}</strong><span>on the {thing} · each file read once</span></div>
         {/if}
         <div><strong>{size(plan.free)}</strong><span>free in the Archive</span></div>
         <div><strong class="path">{targetWords(plan.target).head}</strong><span>{targetWords(plan.target).rest}</span></div>
@@ -287,14 +341,15 @@
     {#if plan.empty || plan.unread}
       <p class="small muted">
         {#if plan.empty}{plural(plan.empty, "empty file is", "empty files are")} left out, as they hold nothing.{/if}
-        {#if plan.unread}{plural(plan.unread, "file or folder", "files or folders")} could not be read on the drive.{/if}
+        {#if plan.unread}{plural(plan.unread, "file or folder", "files or folders")} could not be read on the {thing}.{/if}
       </p>
     {/if}
     <p class="small muted">
       {#if plan.scanned}Matched by content, never by name: figures of the check of {when(plan.checked ?? null)}. Files are read again as they are copied.{:else}Each file is fingerprinted as it is copied; one the Archive has already is taken away again, so only new files stay.{/if}
-      Each new copy is read back and compared before it gets its name. Nothing on the drive changes.
+      Each new copy is read back and compared before it gets its name. Nothing on the {thing} changes.
       {#if plan.picked}TidyDrive keeps the lists of copied and skipped files, with where every skipped file's copy is, and offers them here when the copy ends; nothing else is added to your folder.{:else}You get copied.csv and skipped.csv in the new folder, with where every skipped file's copy is.{/if}
     </p>
+    {#if part.message}<p class="small">{part.message}</p>{/if}
     {#if plan.mayMiss}<p class="warnline"><Icon name="warn" />{plan.mayMiss}</p>{/if}
     {#if plan.online}<p class="warnline"><Icon name="warn" />{onlineLine(plan.online)}</p>{/if}
     {#if plan.partial}<p class="warnline"><Icon name="warn" />{plan.partial}</p>{/if}
@@ -309,7 +364,7 @@
 {:else if ended}
   <!-- UI 8: a copy into a picked folder ends in a result of its own, with its lists. -->
   <!-- UI review round 3, R3-1: a copy that is not whole is never the plain finished look. -->
-  <div class={["box", "ended", ended.state === "failed" && "failed", look?.tone === "warn" && "warn"]} role="status">
+  <div class={["box", "ended", ended.state === "failed" && "failed", look?.tone === "warn" && "warn", ended.state === "stopped" && "warn"]} role="status">
     <h3><Icon name={look?.icon ?? "warn"} />{look?.heading}</h3>
     <p class="small">{ended.message}</p>
     {#if proofLine(ended.proofBytes)}<p class="small muted">{proofLine(ended.proofBytes)}</p>{/if}
@@ -324,10 +379,10 @@
 {/if}
 
 {#if picking}
-  <FolderPick {me} start={into?.dir ?? 0} done={(x) => { into = x; void makePlan(); }} close={() => (picking = false)} />
+  <FolderPick {me} rule={(n) => whyCopyIn(me, n)} start={into?.dir ?? 0} done={(x) => { into = x; void makePlan(); }} close={() => (picking = false)} />
 {/if}
 {#if choosing}
-  <ChooseTicks place={`drive:${part.key}`} name={label} start={pick} done={(x) => { pick = x; void makePlan(); }} close={() => (choosing = false)} />
+  <ChooseTicks place={placeOf(part.key)} name={label} start={pick} done={(x) => { pick = x; void makePlan(); }} close={() => (choosing = false)} />
 {/if}
 
 <style>

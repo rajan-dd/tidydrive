@@ -325,6 +325,8 @@ export interface PanelSlice {
   found?: number | null;
   /** Asked with hideBin=1 (Hide Safe Bin folders): how many rows of this folder were left out. */
   binHidden?: { folders: number; files: number };
+  /** With hideBin=1: this folder is itself in the Safe Bin, so nothing in it is left out. */
+  binnedHere?: boolean;
   // With the first slice only.
   path?: string;
   top?: boolean;
@@ -512,7 +514,7 @@ export interface DriveBinSection {
   bytes: number;
   /** Items beside `items` whose removal was begun and did not end: Empty finishes them first. */
   unfinished?: number;
-  rows: { batch: string; n: number; kind: "file" | "folder"; path: string; size: number; files: number; bytes: number; movedAt: number | null; state?: string; held?: string | null; canAct: boolean; lockedWhy?: string }[];
+  rows: { batch: string; n: number; kind: "file" | "folder"; path: string; size: number; files: number; bytes: number; movedAt: number | null; state?: string; held?: string | null; heldMark?: string | null; canAct: boolean; lockedWhy?: string }[];
   canAct: boolean;
   /** Why the owner cannot act on it now ("" when they can): the words of 03 section 5 when the
    *  drive is not writable. Its buttons then show greyed with these words. */
@@ -521,7 +523,7 @@ export interface DriveBinSection {
    *  drive put in its place is left alone. */
   mark?: string | null;
   /** Everything `items` and `bytes` count (runs of item numbers): Empty sends it back as it is. */
-  shown: { batch: string; items: [number, number][] }[];
+  shown: { batch: string; items: [number, number][]; held?: [number, string][] }[];
 }
 
 /** What to ask the engine to plan. */
@@ -555,6 +557,8 @@ export interface MovePlan {
   leftOut: string[];
   leftOutCount: number;
   items: { group: number; kind: "file" | "folder"; path: string; files: number; bytes: number; confidence: string; keep: string | null; role?: string }[];
+  /** A whole folder: how many second names of files that stay go with it (they free no space). */
+  secondNames?: number;
   /** A delete: lines the dialog shows as they are. */
   notes?: string[];
   /** A delete: what of it goes as an only copy. */
@@ -720,6 +724,8 @@ export interface FileJob {
   state: FileJobState;
   step: "count" | "snapshot" | "copy" | "check" | "bin" | "index" | "end" | "";
   from: string[];
+  /** How many of the chosen things are folders. */
+  folders?: number;
   to: string;
   files: number;
   bytes: number;
@@ -800,7 +806,12 @@ export async function send<T = { ok: boolean }>(path: string, body: unknown = {}
         body: JSON.stringify(body),
       }),
     );
-  return asks ? work() : acted(work);
+  if (asks) return work();
+  return acted(work).catch((e) => {
+    if (!unanswered(e)) throw e;
+    readAgainLater();
+    throw Object.assign(new Error(NOT_KNOWN), { lost: true });
+  });
 }
 
 /** The request itself. When the server cannot be reached at all, the whole page is told. */
@@ -811,8 +822,42 @@ async function reach(path: string, how?: RequestInit): Promise<Response> {
     return response;
   } catch {
     window.dispatchEvent(new CustomEvent("td:reached", { detail: false }));
-    throw new Error("The server did not answer. Nothing was changed.");
+    throw Object.assign(new Error("The server did not answer."), { lost: true });
   }
+}
+
+/** A locked part of a drive, as the Unlock dialog needs it: what opens it is in `unlock`. */
+export interface LockedPart {
+  id: string;
+  fstype: string;
+  unlock: ("password" | "recovery-key")[];
+}
+
+/** Opens a locked drive, read-only. A wrong password is an answer (`ok` false), not an error, so
+ *  the dialog can ask again. The secret is sent once and kept nowhere. */
+export function unlockDrive(part: string, kind: "password" | "recovery-key", secret: string): Promise<{ ok: boolean; text: string; error?: "wrong-password" | "too-many-tries" | "busy" }> {
+  return send("/api/drives/unlock", { part, kind, secret }, true);
+}
+
+/** A change was asked for and no answer came: the server may have done it. */
+export const NOT_KNOWN = "The server did not answer, so it is not known whether this was done. Look at History before you try again.";
+
+export function unanswered(e: unknown): boolean {
+  return e instanceof Error && (e as Error & { lost?: boolean }).lost === true;
+}
+
+/** After a lost answer the pages read what is there now, as soon as the server answers again. */
+function readAgainLater(tries = 0) {
+  setTimeout(() => {
+    void fetch("/api/me").then(
+      () => {
+        for (const name of ["td:changed", "td:marks"]) window.dispatchEvent(new CustomEvent(name));
+      },
+      () => {
+        if (tries < 20) readAgainLater(tries + 1);
+      },
+    );
+  }, tries === 0 ? 1000 : 3000);
 }
 
 /** The server answered, and what was asked for is not there (any more). */
@@ -826,7 +871,7 @@ export function problemText(e: unknown): string {
 
 // ---- The Folders screen ----
 
-export type MarkWord = "main" | "in_main" | "holds_main" | "whole" | "partly" | "only" | "copies" | "unchecked" | "binned" | "empty";
+export type MarkWord = "main" | "in_main" | "holds_main" | "whole" | "whole_named" | "partly" | "only" | "copies" | "unchecked" | "binned" | "empty";
 
 export interface Roll {
   mark: MarkWord;
@@ -853,7 +898,16 @@ export interface Roll {
   /** Files with no copy elsewhere but another name of themselves elsewhere (second names). */
   names?: number;
   namesBytes?: number;
+  /** Files with no copy in a Main folder but another name of themselves in one. */
   namedMain?: number;
+  namedMainBytes?: number;
+  /** Files with a copy or a second name, but none outside this folder. */
+  inside?: number;
+  /** Of these, the ones with a real copy; they count in `copies` too. */
+  twins?: number;
+  twinBytes?: number;
+  /** Every file is kept elsewhere too (copies or second names), not every one in a Main folder. */
+  undecided?: boolean;
   /** Nothing is lost if this folder goes: every file has a copy, a second name, or both elsewhere. */
   noLoss?: "copies" | "names" | "both" | null;
 }
@@ -873,13 +927,17 @@ export interface TreeNode {
   inside: boolean;
   /** The person may decide about it: the owner anywhere, family in their own folders. */
   mine: boolean;
+  /** The person may rename, move or delete this folder itself. */
+  mayChange?: boolean;
+  /** The person may make, upload or put things in it, and change the things in it. */
+  mayInto?: boolean;
   roll: Roll;
 }
 
 export interface TreeAnswer {
   folder: TreeNode;
   top: boolean;
-  crumbs: { id: number; name: string; mark: MarkWord }[];
+  crumbs: { id: number; name: string; mark: MarkWord; undecided?: boolean }[];
   children: TreeNode[];
   topOfCopy: { id: number; path: string; name: string } | null;
   summary: { total: number; toDecide: number; done: number; next: { id: number; name: string; bytes: number } | null } | null;
@@ -929,10 +987,12 @@ export interface Proof {
   twin: string | null;
   why?: string | null;
   counterpart?: { id: number; path: string; said: string; files: number; bytes: number; identical: number; onlyThere: number };
-  topOfCopy?: { id: number; said: string; files: number; bytes: number };
+  topOfCopy?: { id: number; said: string; files: number; bytes: number; /** Of its files: only a second name in a Main folder; and the bytes of the others. */ names?: number; copyBytes?: number };
   bin?: { batch: string; files: number; bytes: number; purgeAfter: number | null }[];
   canMove: boolean;
   words: string;
+  /** A whole copy by second names: the space that removing it frees. */
+  frees?: number;
 }
 
 export interface MainChange {
@@ -943,6 +1003,8 @@ export interface MainChange {
   after: MarkWord;
   inMainBefore: number;
   inMainAfter: number;
+  namedBefore: number;
+  namedAfter: number;
   files: number;
   bytes: number;
 }
@@ -1117,6 +1179,8 @@ export interface PlaceInfo {
   free?: number;
   size?: number;
   fstype?: string;
+  /** What people call the format. */
+  format?: string;
   canAllowChanges?: boolean;
   /** Why files on this drive may not show, in words; "" when none are held back. */
   mayMiss?: string;
@@ -1184,6 +1248,8 @@ export interface ViewWhat {
   name: string;
   size: number;
   modified: number;
+  /** A word of caution beside the preview (a file of a share that may be there only in part). */
+  note?: string | null;
 }
 
 /** The query that names a thing in a place. */

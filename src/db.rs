@@ -1,7 +1,7 @@
 //! The SQLite index: schema, opening it, and turning row ids back into paths.
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS plan_dirs(dir_id INTEGER PRIMARY KEY, state INTEGER N
 CREATE TABLE IF NOT EXISTS held_names(dir_id INTEGER PRIMARY KEY, label TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS groups_key ON groups(key_hash);
 CREATE INDEX IF NOT EXISTS files_linked ON files(dir_id) WHERE nlink>1;
+CREATE INDEX IF NOT EXISTS groups_folders ON groups(nested) WHERE kind='folder';
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS bin_batches(
   id TEXT PRIMARY KEY, created INTEGER NOT NULL, by_who TEXT NOT NULL, plan TEXT NOT NULL);
@@ -243,19 +244,40 @@ CREATE TRIGGER IF NOT EXISTS files_removed AFTER DELETE ON files BEGIN
   INSERT INTO index_changes(id,n,made) VALUES(1,1,randomblob(8)) ON CONFLICT(id) DO UPDATE SET n=n+1; END;
 ";
 
+/// The same count for the rows of the Safe Bin (`bin_items`), in a table of its own: a scan changes
+/// `dirs` and `files` all the time.
+const BIN_COUNTED: &str = "
+CREATE TABLE IF NOT EXISTS bin_changes(
+  id INTEGER PRIMARY KEY CHECK(id = 1), n INTEGER NOT NULL, made BLOB NOT NULL);
+CREATE TRIGGER IF NOT EXISTS bin_items_added AFTER INSERT ON bin_items BEGIN
+  INSERT INTO bin_changes(id,n,made) VALUES(1,1,randomblob(8)) ON CONFLICT(id) DO UPDATE SET n=n+1; END;
+CREATE TRIGGER IF NOT EXISTS bin_items_changed AFTER UPDATE ON bin_items BEGIN
+  INSERT INTO bin_changes(id,n,made) VALUES(1,1,randomblob(8)) ON CONFLICT(id) DO UPDATE SET n=n+1; END;
+CREATE TRIGGER IF NOT EXISTS bin_items_removed AFTER DELETE ON bin_items BEGIN
+  INSERT INTO bin_changes(id,n,made) VALUES(1,1,randomblob(8)) ON CONFLICT(id) DO UPDATE SET n=n+1; END;
+";
+
+/// The change count of the Safe Bin's rows (`BIN_COUNTED`).
+pub fn bin_changes(conn: &Connection) -> Result<(i64, Vec<u8>)> {
+    changes_of(conn, "SELECT n, made FROM bin_changes WHERE id=1")
+}
+
 /// The change count of `dirs` and `files` (`COUNTED`) with the index file's stamp, as seen by
 /// this connection's current read.
 pub fn index_changes(conn: &Connection) -> Result<(i64, Vec<u8>)> {
+    changes_of(conn, "SELECT n, made FROM index_changes WHERE id=1")
+}
+
+fn changes_of(conn: &Connection, sql: &str) -> Result<(i64, Vec<u8>)> {
     Ok(conn
-        .query_row("SELECT n, made FROM index_changes WHERE id=1", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
+        .prepare_cached(sql)?
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?
         .unwrap_or_default())
 }
 
 /// Columns that indexes made by an earlier version do not have yet.
-const ADDED: [(&str, &str, &str); 54] = [
+const ADDED: [(&str, &str, &str); 56] = [
     // Drive safety update: why files of the drive may not have shown (NULL: not asked), and how
     // many files were online only.
     ("drive_scans", "incomplete", "TEXT"),
@@ -296,6 +318,8 @@ const ADDED: [(&str, &str, &str); 54] = [
     ("drive_copies", "target_dir", "INTEGER"),
     ("drive_copies", "target_new", "TEXT"),
     ("drive_copies", "part_dir", "BLOB"),
+    // The time since the machine started when the part-file was made (`drive_copy::cut`).
+    ("drive_copies", "part_up", "INTEGER"),
     ("drive_copies", "lists_kept", "INTEGER NOT NULL DEFAULT 0"),
     ("drive_copies", "names", "INTEGER NOT NULL DEFAULT 0"),
     ("drive_copies", "names_of", "INTEGER"),
@@ -307,6 +331,9 @@ const ADDED: [(&str, &str, &str); 54] = [
     // How many folders or files of a share could not be read by the copy: such a copy is not
     // whole, and its card never looks like one (planning, 20 Dec 12:32, ruling 1).
     ("drive_copies", "unread", "INTEGER NOT NULL DEFAULT 0"),
+    // Files of a share with long parts of zeros, copied or in the Archive already, as JSON (how
+    // many, and names of them): a copy that is cut or stopped still says them (`ended::Gaps`).
+    ("drive_copies", "gaps", "TEXT"),
     // TidyDrive wrote a list of files not copied for the copy: the page offers it (UI review
     // round 3, R3-1).
     ("drive_copies", "not_copied", "INTEGER NOT NULL DEFAULT 0"),
@@ -361,6 +388,8 @@ pub fn create(path: &Path) -> Result<Connection> {
     }
     conn.execute_batch(COUNTED)
         .context("cannot set up the index")?;
+    conn.execute_batch(BIN_COUNTED)
+        .context("cannot set up the index")?;
     conn.execute_batch(crate::drives::TABLES)
         .context("cannot set up the index")?;
     conn.execute_batch(crate::safe::unsaved::TABLE)
@@ -378,12 +407,23 @@ pub fn create(path: &Path) -> Result<Connection> {
                 .context("cannot bring the index up to date")?;
         }
     }
+    conn.execute_batch(crate::drive_copy::PART_UP)
+        .context("cannot set up the index")?;
     crate::drives::rekey(&conn).context("cannot bring the index up to date")?;
     Ok(conn)
 }
 
 pub fn now() -> i64 {
     chrono::Local::now().timestamp()
+}
+
+/// Begins a transaction that writes. The write lock is taken first (BEGIN IMMEDIATE), so it is
+/// waited for (busy_timeout) and what is read is current. A transaction that begins without it
+/// (rusqlite's own way), reads, and writes after another connection wrote is refused at once
+/// (SQLITE_BUSY_SNAPSHOT). Only for a connection with no transaction open. No slow work, such
+/// as a read of a disk, belongs between this and the commit.
+pub fn begin_write(conn: &Connection) -> rusqlite::Result<Transaction<'_>> {
+    Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
 }
 
 pub fn setting(conn: &Connection, key: &str) -> Result<Option<String>> {

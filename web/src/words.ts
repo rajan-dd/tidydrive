@@ -68,6 +68,18 @@ export function place(path: string): string {
   return path.split("/").join(" > ");
 }
 
+/** A path of the Archive in words; its top is said by the Archive's own name, as the dialogs and
+ *  the panels say it. */
+export function archivePlace(path: string, archive: string): string {
+  return path ? place(path) : archive;
+}
+
+/** A folder of the Archive as dialogs and lines name it, from its crumbs; the first is the top,
+ *  said by the Archive's own name. */
+export function folderWords(crumbs: readonly { name: string }[], archive: string): string {
+  return [archive, ...crumbs.slice(1).map((c) => c.name)].join(" > ");
+}
+
 /** The folder a path is in. */
 export function folderOf(path: string): string {
   const cut = path.lastIndexOf("/");
@@ -233,14 +245,30 @@ export interface Said {
   decide: boolean;
 }
 
+/** Files that exist only in this folder: also the ones that are copies of each other inside it. */
+export function onlyHere(r: { only: number; twins?: number }): number {
+  return r.only + (r.twins ?? 0);
+}
+
+/** Files with a copy that are kept outside this folder too. */
+export function keptToo(r: { copies: number; twins?: number }): number {
+  return r.copies - (r.twins ?? 0);
+}
+
 /** The mark and words for a folder; `would` is the mark it would have after a change being looked at. */
 export function folderSaid(n: TreeNode, parentWhole = false, would?: MarkWord): Said {
   const r = n.roll;
   const mark = would ?? r.mark;
   const q = would !== undefined && would !== r.mark;
   const guard = n.leave ? " · left alone" : n.protected ? " · protected" : "";
-  const some = r.only > 0 && mark !== "only" && mark !== "main" && mark !== "in_main";
+  // The files of a whole copy by second names are in the Main folder too: the link says it.
+  const some = onlyHere(r) > 0 && mark !== "whole_named" && mark !== "only" && mark !== "main" && mark !== "in_main";
   const out = (m: MarkName, bold: string, text: string, decide = false): Said => ({ mark: m, bold, text: text + guard, some, decide });
+  // Joined to another folder by second names: to decide, as one joined by copies.
+  const joined = (): Said => {
+    const names = plural(r.names ?? 0, "second name", "second names");
+    return { ...out("plain", "", n.twin ? `not decided · matches ${n.twin}` : `not decided · ${r.copies ? `${plural(r.copies, "copy", "copies")}, ` : ""}${names}`, true), some: false };
+  };
   if (n.suggested && !q && mark !== "main") return out("main-q", "", "could be the main folder", true);
   switch (mark) {
     case "main":
@@ -253,10 +281,16 @@ export function folderSaid(n: TreeNode, parentWhole = false, would?: MarkWord): 
       if (parentWhole && !q) return out("inside", "", "part of the copy above");
       if (q) return { ...out("whole-q", "", "would be a whole copy"), bold: "" };
       return r.wholeOf ? out("whole", "", `whole copy of ${said(r.wholeOf)}`) : out("whole", "", `whole copy · in ${r.mainsCount} Main folders`);
+    case "whole_named":
+      if (parentWhole && !q) return out("inside", "", "part of the copy above");
+      if (q) return out("whole-named-q", "", "would be a whole copy, by second names");
+      return out("whole-named", "", r.wholeOf ? `whole copy of ${said(r.wholeOf)}, by second names` : `whole copy, by second names · in ${r.mainsCount} Main folders`);
     case "partly":
-      return out(q ? "part-q" : "part", `${count(r.only)} only here`, ` · ${plural(r.copies, "copy", "copies")}`);
+      if (!q && r.undecided) return joined();
+      return out(q ? "part-q" : "part", `${count(onlyHere(r))} only here`, ` · ${plural(keptToo(r), "copy", "copies")}`);
     case "only":
-      return out("only", "", "only here");
+      if (!q && r.undecided) return joined();
+      return out("only", "", !q && r.twins ? `only here · ${plural(r.twins, "file has a copy", "files have copies")} inside` : "only here");
     case "copies":
       return out("plain", "", n.twin ? `not decided · matches ${n.twin}` : `not decided · ${plural(r.copies, "copy", "copies")}`, true);
     case "unchecked":
@@ -268,6 +302,20 @@ export function folderSaid(n: TreeNode, parentWhole = false, would?: MarkWord): 
   }
 }
 
+/** Everything in the folder is in a Main folder too, as copies or as second names. */
+export function isCopy(m: MarkWord): boolean {
+  return m === "whole" || m === "whole_named";
+}
+
+/** What goes when a whole copy moves: the copies with their size, and the second names, which have
+ *  none of their own. */
+export function copyWords(t: { files: number; bytes: number; names?: number; copyBytes?: number }): string {
+  if (!t.names) return `${plural(t.files, "file", "files")} · ${size(t.bytes)}`;
+  const names = plural(t.names, "second name", "second names");
+  const files = t.files - t.names;
+  return files > 0 ? `${plural(files, "file", "files")} (${size(t.copyBytes ?? 0)}) and ${names}` : names;
+}
+
 /** The mark of a crumb or a small place, without words. */
 export function markName(m: MarkWord): MarkName {
   switch (m) {
@@ -275,6 +323,8 @@ export function markName(m: MarkWord): MarkName {
       return "main";
     case "whole":
       return "whole";
+    case "whole_named":
+      return "whole-named";
     case "partly":
       return "part";
     case "only":

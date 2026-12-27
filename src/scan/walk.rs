@@ -6,6 +6,7 @@ use crate::db::{self, Paths};
 use crate::fsread::{Facts, Kind, ReadError};
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashSet;
 
 /// Never entered, wherever they are.
 pub const SAFE_BIN: &[u8] = b".tidydrive-safebin";
@@ -47,43 +48,46 @@ pub fn walk(scan: &mut Scan) -> Result<()> {
         None => add_root(scan)?,
     };
     let mut found: Vec<Found> = Vec::new();
-    let mut paths = Paths::default();
+    let mut noted: HashSet<i64> = HashSet::new();
     loop {
-        let todo: Vec<(i64, i64, i64, Vec<u8>)> = scan
+        let todo: Vec<i64> = scan
             .conn
             .prepare_cached(
-                "SELECT id,depth,parent_id,name FROM dirs WHERE generation=?1 AND walked=0 ORDER BY id LIMIT 200",
+                "SELECT id FROM dirs WHERE generation=?1 AND walked=0 ORDER BY id LIMIT 200",
             )?
-            .query_map([scan.generation], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })?
+            .query_map([scan.generation], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
         if todo.is_empty() {
             break;
         }
-        for (dir_id, depth, parent_id, name) in todo {
-            let names = paths.names(&scan.conn, dir_id)?;
-            let outcome = read_folder(scan, &names, dir_id, depth, &mut found);
-            let problem = match outcome {
-                Ok(()) => None,
-                Err(e) => match e.downcast_ref::<ReadError>() {
-                    Some(ReadError::Stopped) | None => return Err(e),
-                    Some(problem) => Some(*problem),
-                },
-            };
+        for dir_id in todo {
+            // Worked out for each folder: TidyDrive may rename or move folders during a scan.
+            let mut names = Paths::default().names(&scan.conn, dir_id)?;
+            let mut problem = problem_of(read_folder(scan, &names, dir_id, &mut found))?;
+            if problem.is_some() {
+                // Renamed or moved just now: once more, where it is by now.
+                let now = Paths::default().names(&scan.conn, dir_id)?;
+                if now != names {
+                    names = now;
+                    problem = problem_of(read_folder(scan, &names, dir_id, &mut found))?;
+                }
+            }
+            if problem == Some(ReadError::Moved) && dir_id != root_dir {
+                not_at_its_place(scan, dir_id, &names, &mut noted)?;
+            }
             match problem {
                 None => {}
                 Some(e) if dir_id == root_dir => bail!("cannot read the root folder ({e})"),
                 Some(e) => {
-                    let reason = if e == ReadError::Denied {
-                        "no_permission"
-                    } else {
-                        "error"
-                    };
+                    let (parent_id, name) = scan.conn.query_row(
+                        "SELECT parent_id,name FROM dirs WHERE id=?1",
+                        [dir_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?;
                     found.push(Found::Skipped {
                         dir_id: parent_id,
                         name,
-                        reason,
+                        reason: reason_of(e),
                     });
                     found.push(Found::Walked {
                         dir_id,
@@ -99,6 +103,97 @@ pub fn walk(scan: &mut Scan) -> Result<()> {
         write(scan, &mut found)?;
     }
     finish(scan)
+}
+
+/// Why something was not read, as `skipped` and the status of a file say it.
+fn reason_of(e: ReadError) -> &'static str {
+    match e {
+        ReadError::Denied => "no_permission",
+        _ => "error",
+    }
+}
+
+/// What stopped the reading of a folder, if anything did; a stop of the scan goes on up.
+fn problem_of(outcome: Result<()>) -> Result<Option<ReadError>> {
+    match outcome {
+        Ok(()) => Ok(None),
+        Err(e) => match e.downcast_ref::<ReadError>() {
+            Some(ReadError::Stopped) | None => Err(e),
+            Some(problem) => Ok(Some(*problem)),
+        },
+    }
+}
+
+/// A folder the scan was to read is not where the index has it: somebody renamed, moved or
+/// deleted it, or a folder above it, since that one was listed. The topmost that is not there is
+/// written down once (`noted`), and the pass after the scan lists it again.
+pub(super) fn not_at_its_place(
+    scan: &Scan,
+    dir_id: i64,
+    names: &[Vec<u8>],
+    noted: &mut HashSet<i64>,
+) -> Result<()> {
+    // From the folder itself up to the root.
+    let chain = Paths::default().chain(&scan.conn, dir_id)?;
+    if chain.iter().any(|id| noted.contains(id)) {
+        return Ok(());
+    }
+    let mut top = names.len();
+    for n in 1..names.len() {
+        scan.gate.before_stat()?;
+        if scan.tree.folder(&names[..n]).err() == Some(ReadError::Moved) {
+            top = n;
+            break;
+        }
+    }
+    let id = names
+        .len()
+        .checked_sub(top)
+        .and_then(|up| chain.get(up))
+        .copied()
+        .unwrap_or(dir_id);
+    noted.insert(id);
+    super::owed::look_again(&scan.conn, id, &names[..top].join(&b'/'), true)
+}
+
+/// When a folder was not at its place, somebody can have moved it into one that this scan had
+/// listed before: nothing in the index says where. A folder something was moved into has another
+/// time than when it was listed, so each one with another time is listed again by the pass after
+/// the scan. One look at each folder, and only after such a move; a scan of some folders leaves
+/// that to the whole scan that is then owed.
+pub(super) fn changed_since(scan: &Scan) -> Result<()> {
+    let moved = super::owed::looks_again(&scan.conn, scan.run_id)?;
+    if !moved || super::scope_of(&scan.conn, scan.run_id)?.is_some() {
+        return Ok(());
+    }
+    let mut after = 0;
+    loop {
+        // One that could not be listed has no time.
+        let some: Vec<(i64, i64)> = scan
+            .conn
+            .prepare_cached(
+                "SELECT id,mtime_ns FROM dirs WHERE generation=?1 AND walked=1 AND mtime_ns<>0 AND id>?2
+                  ORDER BY id LIMIT 200",
+            )?
+            .query_map([scan.generation, after], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        if some.is_empty() {
+            return Ok(());
+        }
+        for (dir, mtime_ns) in some {
+            after = dir;
+            let names = Paths::default().names(&scan.conn, dir)?;
+            scan.gate.before_stat()?;
+            match scan.tree.folder(&names).and_then(|f| f.facts()) {
+                Ok(now) if now.mtime_ns != mtime_ns => {
+                    super::owed::look_again(&scan.conn, dir, &names.join(&b'/'), false)?;
+                }
+                Err(ReadError::Stopped) => return Err(ReadError::Stopped.into()),
+                // One that is not there has changed the folder above it.
+                Ok(_) | Err(_) => {}
+            }
+        }
+    }
 }
 
 /// The folder at `path` when it is in the index of the scan `done` (not a row an older scan
@@ -326,13 +421,26 @@ fn relink(scan: &mut Scan, scope: &[Vec<u8>]) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
-    let mut paths = Paths::default();
     let mut found: Vec<Found> = Vec::new();
     let mut gone: Vec<i64> = Vec::new();
+    let mut unread: Vec<(i64, &str)> = Vec::new();
+    let mut noted: HashSet<i64> = HashSet::new();
     for (id, dir_id, name) in rows {
-        let names = paths.names(&scan.conn, dir_id)?;
+        let names = Paths::default().names(&scan.conn, dir_id)?;
         scan.gate.before_stat()?;
-        match scan.tree.folder(&names).and_then(|f| f.stat(&name)) {
+        let folder = match scan.tree.folder(&names) {
+            Ok(folder) => folder,
+            Err(ReadError::Stopped) => return Err(ReadError::Stopped.into()),
+            // Nobody looked at the file, so nothing says that it is gone.
+            Err(e) => {
+                if e == ReadError::Moved {
+                    not_at_its_place(scan, dir_id, &names, &mut noted)?;
+                }
+                unread.push((id, reason_of(e)));
+                continue;
+            }
+        };
+        match folder.stat(&name) {
             Ok(facts) if facts.kind == Kind::File && facts.dev == scan.tree.dev => {
                 found.push(Found::File {
                     dir_id,
@@ -341,7 +449,8 @@ fn relink(scan: &mut Scan, scope: &[Vec<u8>]) -> Result<()> {
                 });
             }
             Err(ReadError::Stopped) => return Err(ReadError::Stopped.into()),
-            _ => gone.push(id),
+            Ok(_) | Err(ReadError::Moved) => gone.push(id),
+            Err(e) => unread.push((id, reason_of(e))),
         }
     }
     let fresh_ns = scan.settings.fresh_minutes as i64 * 60_000_000_000;
@@ -352,6 +461,13 @@ fn relink(scan: &mut Scan, scope: &[Vec<u8>]) -> Result<()> {
         }
         for id in gone {
             tx.execute("UPDATE files SET status='gone' WHERE id=?1", [id])?;
+        }
+        for (id, why) in unread {
+            tx.execute(
+                "UPDATE files SET generation=?2, status=?3, partial_hash=NULL, full_hash=NULL,
+                   hashed_at=NULL WHERE id=?1",
+                params![id, generation, why],
+            )?;
         }
         Ok(())
     })
@@ -424,7 +540,6 @@ fn read_folder(
     scan: &mut Scan,
     folder_names: &[Vec<u8>],
     dir_id: i64,
-    depth: i64,
     found: &mut Vec<Found>,
 ) -> Result<()> {
     scan.gate.before_stat()?;
@@ -435,6 +550,7 @@ fn read_folder(
         return Err(ReadError::Other(0).into());
     }
     let names = folder.names()?;
+    let depth = folder_names.len() as i64;
     for name in names {
         let Some(entry) = entry(&folder, scan.gate, scan.tree.dev, dir_id, depth, name)? else {
             continue;
@@ -559,6 +675,54 @@ pub(super) fn write_one(
     Ok(())
 }
 
+/// What the index held below a folder that this scan could not read is not gone: nobody looked.
+/// Its rows stay, with a status that says that they were not read; without their hashes, so that
+/// nothing takes them for copies.
+fn keep_unread(tx: &Connection, root_id: i64, run_id: i64, generation: i64) -> Result<()> {
+    let done: i64 = tx.query_row(
+        "SELECT max(coalesce(max(generation),1),1) FROM runs WHERE state='done' AND root_id=?1 AND id<?2",
+        params![root_id, run_id],
+        |r| r.get(0),
+    )?;
+    // The folders `walk` could not open (`Walked` with no time), and the names that were not
+    // even to be looked at and were folders at the last scan.
+    let unread: Vec<(i64, String)> = tx
+        .prepare(
+            "SELECT d.id,coalesce((SELECT s.reason FROM skipped s WHERE s.dir_id=d.parent_id AND s.name=d.name
+                   AND s.generation=?2 AND s.reason='no_permission'),'error') FROM dirs d
+              WHERE d.root_id=?1 AND d.generation=?2 AND d.walked=1 AND d.listed_whole=0 AND d.mtime_ns=0
+             UNION SELECT d.id,s.reason FROM skipped s
+               JOIN dirs d ON d.root_id=?1 AND d.parent_id=s.dir_id AND d.name=s.name
+              WHERE s.generation=?2 AND s.reason IN ('no_permission','error') AND d.generation>=?3",
+        )?
+        .query_map(params![root_id, generation, done], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    for (dir, status) in unread {
+        let below: Vec<i64> = tx
+            .prepare_cached(
+                "WITH RECURSIVE b(id) AS (SELECT ?1 UNION SELECT d.id FROM dirs d JOIN b ON d.parent_id=b.id
+                    WHERE d.generation>=?3 AND d.generation<>?2)
+                 SELECT id FROM b",
+            )?
+            .query_map(params![dir, generation, done], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        for id in below {
+            tx.prepare_cached(
+                "UPDATE files SET generation=?2, status=?4, partial_hash=NULL, full_hash=NULL, hashed_at=NULL
+                  WHERE dir_id=?1 AND generation>=?3 AND generation<>?2 AND status<>'gone'",
+            )?
+            .execute(params![id, generation, done, status])?;
+            tx.prepare_cached(
+                "UPDATE dirs SET generation=?2, walked=1, listed_whole=0 WHERE id=?1 AND generation<>?2",
+            )?
+            .execute([id, generation])?;
+        }
+    }
+    Ok(())
+}
+
 fn finish(scan: &mut Scan) -> Result<()> {
     if let Some(scope) = super::scope_of(&scan.conn, scan.run_id)? {
         relink(scan, &scope)?;
@@ -576,9 +740,12 @@ fn finish(scan: &mut Scan) -> Result<()> {
         |r| r.get(0),
     )?;
     if now_files == 0 && had_files {
-        bail!("the root folder looks empty but had files before; is it mounted?");
+        // Also when it is the very folder of the last scan: with nothing in it, all would be gone.
+        bail!("{}", crate::mounted::NOTHING_THERE);
     }
+    let is = crate::mounted::tree_is(&scan.tree)?;
     scan.commit(|tx| {
+        keep_unread(tx, root_id, run_id, generation)?;
         // "Gone" folders stay as rows, so a returning folder keeps its id.
         tx.execute(
             "UPDATE files SET status='gone' WHERE generation<>?1 AND status<>'gone'",
@@ -590,10 +757,13 @@ fn finish(scan: &mut Scan) -> Result<()> {
             [],
         )?;
         tx.execute(
-            "UPDATE runs SET files_seen=?2,
-               dirs_seen=(SELECT count(*) FROM dirs WHERE generation=?3) WHERE id=?1",
-            params![run_id, now_files, generation],
+            "UPDATE runs SET files_seen=(SELECT count(*) FROM files WHERE generation=?2),
+               dirs_seen=(SELECT count(*) FROM dirs WHERE generation=?2) WHERE id=?1",
+            params![run_id, generation],
         )?;
+        if now_files > 0 {
+            crate::mounted::seen(tx, is)?;
+        }
         set_phase(tx, run_id, "size-group")
     })?;
     tracing::info!(

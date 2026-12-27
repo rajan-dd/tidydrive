@@ -2,6 +2,7 @@
 //! away only when the admin removes it; no scan, restart, export or new index clears one.
 
 use crate::config::Config;
+use crate::findings::View;
 use crate::scan::groups::{self, Scope, Touched};
 use crate::shield::{MarkKind, folder_word};
 use crate::{beside, db, homes, leave, trust};
@@ -229,7 +230,14 @@ pub fn add(
         ],
     )?;
     let id = tx.last_insert_rowid();
-    let now = files_now(&tx, root_id, mark.kind, &mark.path, mark.hash.as_deref())?;
+    let now = files_now(
+        &tx,
+        root_id,
+        mark.kind,
+        &mark.path,
+        mark.hash.as_deref(),
+        "",
+    )?;
     tx.execute(
         "UPDATE protect_marks SET files_then=?2 WHERE id=?1",
         params![id, now.files],
@@ -348,6 +356,7 @@ fn files_now(
     kind: MarkKind,
     path: &[u8],
     hash: Option<&[u8]>,
+    only: &str,
 ) -> Result<Now> {
     let done = last_done(conn, root_id)?;
     let mut now = Now::default();
@@ -369,8 +378,10 @@ fn files_now(
         }
         MarkKind::Same => {
             (now.files, now.bytes) = conn.query_row(
-                "SELECT count(*),coalesce(sum(size),0) FROM files
-                  WHERE full_hash=?1 AND status<>'gone' AND generation>=?2",
+                &format!(
+                    "SELECT count(*),coalesce(sum(size),0) FROM files
+                      WHERE full_hash=?1 AND status<>'gone' AND generation>=?2{only}"
+                ),
                 params![hash, done],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
@@ -386,7 +397,7 @@ fn files_now(
                 (now.files, now.bytes) = conn.query_row(
                     &format!(
                         "{} SELECT count(*),coalesce(sum(size),0) FROM files
-                          WHERE dir_id IN (SELECT id FROM b) AND status<>'gone' AND generation>=?2",
+                          WHERE dir_id IN (SELECT id FROM b) AND status<>'gone' AND generation>=?2{only}",
                         below(kind)
                     ),
                     params![dir, done],
@@ -399,8 +410,16 @@ fn files_now(
 }
 
 /// Whether a folder is there, and the files and bytes in it and below.
-pub fn there(conn: &Connection, root_id: i64, path: &[u8]) -> Result<(bool, i64, i64)> {
-    let now = files_now(conn, root_id, MarkKind::Tree, path, None)?;
+/// (for a reader who is not the owner, without what is hidden; after `View::load_hidden`).
+pub fn there(view: &View, path: &[u8]) -> Result<(bool, i64, i64)> {
+    let now = files_now(
+        view.conn,
+        view.root_id,
+        MarkKind::Tree,
+        path,
+        None,
+        view.not_hidden(),
+    )?;
     Ok((now.there, now.files, now.bytes))
 }
 
@@ -412,8 +431,12 @@ fn below(kind: MarkKind) -> &'static str {
     }
 }
 
-/// Every mark, and whether what it protects is still as it was.
-pub fn list(conn: &Connection, root_id: i64) -> Result<Value> {
+/// Every mark, and whether what it protects is still as it was. To a reader who is not the owner
+/// a mark on a hidden thing is not told, and the figures of the others leave hidden things out.
+pub fn list(view: &View) -> Result<Value> {
+    let (conn, root_id) = (view.conn, view.root_id);
+    view.load_hidden()?;
+    let only = view.not_hidden();
     type Row = (
         i64,
         String,
@@ -440,8 +463,19 @@ pub fn list(conn: &Connection, root_id: i64) -> Result<Value> {
         .collect::<Result<_, _>>()?;
     let mut out = Vec::new();
     for (id, word, path, hash, size, mtime_ns, then, generation, set_by, created) in rows {
+        if view.hides(&path) {
+            continue;
+        }
         let kind = MarkKind::from_word(&word).unwrap_or(MarkKind::Tree);
-        let mut now = files_now(conn, root_id, kind, &path, hash.as_deref())?;
+        let mut now = files_now(conn, root_id, kind, &path, hash.as_deref(), only)?;
+        // How many there were, less those out of sight now: so nothing tells of these, and what
+        // is said to be fewer is fewer by true ones only.
+        let then = if view.others() {
+            let all = files_now(conn, root_id, kind, &path, hash.as_deref(), "")?;
+            (then - (all.files - now.files)).max(0)
+        } else {
+            then
+        };
         match kind {
             MarkKind::Copy if now.there => {
                 let (dir, name) = split(&path);
@@ -460,7 +494,7 @@ pub fn list(conn: &Connection, root_id: i64) -> Result<Value> {
                         &format!(
                             "{} SELECT coalesce(sum(status='gone' AND generation>=?2),0),
                                     coalesce(sum(status<>'gone' AND ctime_ns>=?3),0)
-                               FROM files WHERE dir_id IN (SELECT id FROM b)",
+                               FROM files WHERE dir_id IN (SELECT id FROM b){only}",
                             below(kind)
                         ),
                         params![dir, generation, created.saturating_mul(1_000_000_000)],

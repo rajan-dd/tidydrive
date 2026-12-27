@@ -13,6 +13,7 @@ use crate::immich::{
 };
 use crate::web::{App, Problem, Shared, problem, with_db};
 use crate::web_safe::Access;
+use axum::body::Bytes;
 use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
@@ -92,9 +93,18 @@ struct SaveForm {
 async fn save(
     State(app): Shared,
     Extension(access): Extension<Access>,
-    Json(form): Json<SaveForm>,
+    body: Bytes,
 ) -> Result<Json<Value>, Problem> {
     owner_only(access)?;
+    // Fixed words for a body that cannot be read: the parser's own text can quote what was sent,
+    // and that can be the key in a wrong place.
+    let form: SaveForm = serde_json::from_slice(&body).map_err(|_| {
+        problem(
+            StatusCode::BAD_REQUEST,
+            "The Immich settings could not be read. Nothing was changed.",
+        )
+    })?;
+    drop(body);
     let mut s = read(&app)?.unwrap_or_default();
     if let Some(address) = form.address {
         let address = address.trim().to_string();
@@ -157,6 +167,10 @@ async fn album_of(client: &Client) -> Result<(String, Vec<String>, Album), Fault
         Answer::Status(code) => return Err(status(code, Fault::Key403)),
     };
     let perms = me.permissions;
+    // A key that names no right is not known to only read (security NIT 3 of the T15 panel).
+    if perms.is_empty() {
+        return Err(Fault::Key403);
+    }
     if perms
         .iter()
         .any(|p| !READ_PERMISSIONS.contains(&p.as_str()))

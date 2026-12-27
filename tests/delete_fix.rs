@@ -235,7 +235,7 @@ fn m4_more_than_ten_thousand_files_makes_move_typed() {
 }
 
 #[test]
-fn security_3_family_hears_owner_only_before_the_partly_ticked_words() {
+fn a_family_delete_of_ticks_never_takes_an_only_copy() {
     let w = world();
     let ask: Ask = serde_json::from_value(json!({
         "kind": "things",
@@ -248,11 +248,15 @@ fn security_3_family_hears_owner_only_before_the_partly_ticked_words() {
     .unwrap();
     let r = refusal(
         w.engine
-            .plan(&w.conn, &family(&["Notes"]), &ask, 30)
+            .plan(&w.conn, &known_family(&w.conn, &["Notes"]), &ask, 30)
             .unwrap_err(),
     );
     assert!(r.not_allowed, "{}", r.text);
-    assert!(r.text.starts_with("Only Sam"), "{}", r.text);
+    assert!(
+        r.text.contains("only Sam can move an only copy"),
+        "{}",
+        r.text
+    );
 }
 
 #[test]

@@ -107,7 +107,7 @@
       {/each}
     </div>
     {#if rule.mode === "replace"}
-      <label class="field">Find <input bind:this={first} bind:value={rule.find} autocomplete="off" spellcheck="false" placeholder="Part of the name" /></label>
+      <label class="field" title="Looked for in the name; the extension stays">Find <input bind:this={first} bind:value={rule.find} autocomplete="off" spellcheck="false" placeholder="Part of the name" /></label>
       <label class="field">Put instead <input bind:value={rule.replace} autocomplete="off" spellcheck="false" placeholder="Nothing: it is taken out" /></label>
       <label class="choice-line"><input type="checkbox" bind:checked={rule.matchCase} />Capitals must match</label>
     {:else if rule.mode === "number"}
@@ -128,7 +128,7 @@
       {#each preview as p, i (i)}
         <li class={[p.state !== "change" && "muted"]}>
           <span class="old">{p.from}</span>
-          {#if p.state === "change" || p.state === "dup"}<span aria-hidden="true"> → </span><b>{p.to}</b>{/if}
+          {#if p.state === "change" || p.state === "dup"}<span aria-hidden="true">{" → "}</span><b>{p.to}</b>{/if}
           {#if p.state !== "change"}<span class="muted fine"> · {STATE_WORDS[p.state]}</span>{/if}
         </li>
       {/each}
@@ -141,7 +141,7 @@
     {#if problem}<p class="notice" role="alert">{problem}</p>{/if}
     <div class="buttons end">
       <button type="button" class="quiet" data-key={key("dialog-close")} onclick={() => dialog?.close()}>Cancel</button>
-      <button data-key={key("dialog-go")} disabled={busy || todo.length === 0} title={todo.length === 0 ? "The rule changes no name yet" : undefined}><Icon name="pencil" />{busy ? "Working…" : shown ? shown.button : `Rename ${todo.length} ${todo.length === 1 ? "thing" : "things"}`}</button>
+      <button data-key={key("dialog-go")} disabled={busy || todo.length === 0} title={todo.length === 0 ? "The rule changes no name yet" : undefined}><Icon name="pencil" />{busy ? "Working…" : shown ? shown.button : todo.length === 0 ? "Rename" : `Rename ${todo.length} ${todo.length === 1 ? "thing" : "things"}`}</button>
     </div>
   </form>
 </dialog>

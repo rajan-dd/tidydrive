@@ -436,3 +436,122 @@ fn a_cut_delete_jobs_row_history_and_words_all_say_how_many_moved() {
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(lines[0].1.contains(&n), "the History line: {lines:?}");
 }
+
+/// A delete job whose run was refused, and the program stopped dead between the line that says
+/// so and the job's row: it ends refused at the next start. It is not tried again: History said
+/// that it was refused.
+#[test]
+fn a_refused_delete_job_cut_after_its_line_is_not_tried_again() {
+    let place = place();
+    let port = free_port();
+    let (path, config) = config_file(&place, "data", port, "", &safety_extra(""));
+    let up = || {
+        let end = Instant::now() + Duration::from_secs(20);
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(Instant::now() < end, "the server did not start");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let point = [("TIDYDRIVE_FAILPOINT", "refused_line:1".into())];
+    let mut server = launch(&path, port, &point);
+    up();
+    let owner = server.login();
+    server.scan(&owner);
+    let plan = plan(&server, &owner);
+    let conn = tidydrive::db::open(&config.db_path()).unwrap();
+    // A folder gets its label just as the job begins: the Plan no longer holds.
+    conn.execute_batch(
+        "CREATE TRIGGER label_now AFTER UPDATE OF state ON file_jobs WHEN new.state='running'
+         BEGIN INSERT OR IGNORE INTO folder_labels(path,label,set_by,created) VALUES(CAST('Keep' AS BLOB),'main','owner',1); END;",
+    )
+    .unwrap();
+    let r = press(&server, &owner, &plan);
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    let id = r.json()["job"].as_i64().unwrap();
+    let end = Instant::now() + Duration::from_secs(30);
+    while server.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end, "the failpoint was not reached");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(server);
+    // As the label was before: a second try would go through.
+    conn.execute_batch("DROP TRIGGER label_now; DELETE FROM folder_labels;")
+        .unwrap();
+    let server = launch(&path, port, &[]);
+    up();
+    let owner = server.login();
+    let j = wait_job(&server, &owner, id, ended);
+    assert_eq!(j["state"], "failed", "{j}");
+    assert_eq!(left(&place), MANY, "nothing was moved");
+    let (lines, seq): (i64, i64) = conn
+        .query_row(
+            "SELECT count(*),max(seq) FROM history WHERE kind IN ('refused','moved')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(lines, 1);
+    assert_eq!(j["seq"], seq, "{j}");
+}
+
+/// "Delete for good" in the Archive's Safe Bin removes first and writes its line after. Stopped
+/// dead between the two: the start writes the line, once, in the same words.
+#[test]
+fn a_delete_for_good_cut_before_its_line_gets_it_at_the_start() {
+    let place = place();
+    let port = free_port();
+    let (path, config) = config_file(&place, "data", port, "", &safety_extra(""));
+    let up = || {
+        let end = Instant::now() + Duration::from_secs(20);
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(Instant::now() < end, "the server did not start");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let point = [("TIDYDRIVE_FAILPOINT", "delete_now_line:1".into())];
+    let mut server = launch(&path, port, &point);
+    up();
+    let owner = server.login();
+    server.scan(&owner);
+    let ask = json!({"ask": {"kind": "things", "things": [rel("Keep/notes.txt")]}, "days": 30});
+    let plan = server.post("/api/cleanup/plan", &owner, &ask.to_string());
+    let r = press(&server, &owner, &plan.json());
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    let ran = r.json();
+    let batch = ran["batch"].as_str().unwrap_or_else(|| panic!("{ran}"));
+    let words = server.get(&format!("/api/safebin/delete-words/{batch}/0"), &owner);
+    let words = words.json()["words"].clone();
+    let body = json!({"batch": batch, "n": 0, "typed": words}).to_string();
+    let host = server.host();
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    use std::io::Write;
+    write!(
+        s,
+        "POST /api/safebin/delete-now HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nX-TidyDrive: 1\r\nCookie: {owner}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let end = Instant::now() + Duration::from_secs(30);
+    while server.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end, "the failpoint was not reached");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(server);
+    let conn = tidydrive::db::open(&config.db_path()).unwrap();
+    for _ in 0..2 {
+        let server = launch(&path, port, &[]);
+        up();
+        server.login();
+        let lines: Vec<String> = conn
+            .prepare("SELECT text FROM history WHERE kind='purged'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            lines,
+            ["Sam deleted Keep/notes.txt for good (it was the last copy)."]
+        );
+    }
+}

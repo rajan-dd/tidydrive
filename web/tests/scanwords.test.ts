@@ -6,6 +6,20 @@ import { useRunes } from "./runes.ts";
 
 useRunes();
 const { NO_FILES, SCAN_AGAIN, onlineLine, folderChip, nothingNewHead, notWhole, proofLine, scanAgain, scanEnded, someNames, wasIn } = await import("../src/scanwords.ts");
+const { warnLines } = await import("../src/scanwords.ts");
+
+test("a check of one part of a drive never speaks for the others", () => {
+  const s = { nothingNew: true, all: true, proved: true, haveFiles: 5, emptyFiles: 0, newFiles: 0, unread: 0, files: 5, finished: 1_797_000_000, of: "Home", otherParts: 1 };
+  assert.match(nothingNewHead(s)!, /^Everything on Home was in the Archive \(.+\)$/);
+  assert.deepEqual(warnLines(s), ["The other part of this drive is not in this check."]);
+  assert.deepEqual(warnLines({ ...s, otherParts: 3 }), ["The other 3 parts of this drive are not in this check."]);
+  assert.match(nothingNewHead({ ...s, of: "" })!, /^Everything on this part of the drive was/);
+  assert.match(nothingNewHead({ ...s, all: false })!, /read on Home was/);
+  assert.match(nothingNewHead({ ...s, haveFiles: 0 })!, /^No file on Home held/);
+  assert.match(nothingNewHead({ ...s, otherParts: 0 })!, /^Everything on this drive was/);
+  assert.deepEqual(warnLines({ ...s, otherParts: 0 }), []);
+  assert.match(readFileSync(new URL("../src/pages/Drives.svelte", import.meta.url), "utf8"), /scan\.all && !scan\.otherParts && !viewer \? " You can eject it\."/);
+});
 
 const done = { finished: 1_766_480_000, newFiles: 0, haveFiles: 12, emptyFiles: 0, unread: 0, proved: true, nothingNew: true, all: true, notRead: [], leftOut: 0, leftNames: [] };
 const src = (name: string) => readFileSync(new URL(`../src/pages/${name}`, import.meta.url), "utf8");
@@ -78,7 +92,7 @@ test("a viewer is not told to press what they do not have", () => {
   assert.equal(scanAgain({ proved: false }, false, "Sam"), SCAN_AGAIN);
   assert.equal(scanAgain({ proved: false }, true, "Sam"), "The last check was made before TidyDrive read the Archive files to be sure. Sam can scan it again.");
   assert.equal(scanAgain({ proved: true, changed: true }, false, "Sam"), "Scan this drive again. TidyDrive changed this drive after its last check.");
-  assert.ok(src("Drives.svelte").includes('scan.all && !viewer ? " You can eject it."'));
+  assert.ok(src("Drives.svelte").includes('scan.all && !scan.otherParts && !viewer ? " You can eject it."'));
 });
 
 test("a drive file's place in the Archive is said with the date of the check, on every page", () => {

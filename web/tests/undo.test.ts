@@ -22,7 +22,7 @@ test("2. pressed again, or after a reload, it asks instead of acting", () => {
   assert.equal(undoStep(null, true), "confirm");
 });
 
-test("not the owner: nothing happens", () => {
+test("no file actions (a viewer): nothing happens", () => {
   assert.equal(undoStep({ seq: 5 }, false), "nothing");
   assert.equal(undoStep(null, false), "nothing");
 });

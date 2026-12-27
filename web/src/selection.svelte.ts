@@ -1,6 +1,7 @@
 /** The one tick selection of the page (10 A): ticks live in one place at a time, kept as rules
  *  (`ticks.ts`), shared by Two panels and the Folders screen. Ticking in another place lets go
  *  of the old ticks. Ticks are not kept over a reload (ruling M15). */
+import type { Facts } from "./may";
 import { Rules, type Tri } from "./ticks";
 
 /** What the server needs to know of a ticked or unticked thing. */
@@ -8,6 +9,8 @@ export interface TickRef {
   kind: "file" | "folder";
   /** An Archive file or folder: its index id. */
   id?: number;
+  /** An Archive file's folder, for Hide Safe Bin folders. */
+  dir?: number;
   /** A drive's: hex of its path below the drive's top. */
   rel?: string;
   /** A Safe Bin item. */
@@ -17,6 +20,8 @@ export interface TickRef {
   name: string;
   /** A Safe Bin item this person may act on. */
   canAct?: boolean;
+  /** An Archive thing: what this person may do with it (may.ts). */
+  facts?: Facts;
 }
 
 /** A key from a drive path in hex: its names, each in hex, joined by "/" (names are bytes). */
@@ -40,6 +45,13 @@ export function keyHex(key: string): string {
   return key.split("/").join("2f");
 }
 
+/** A drive folder's own name, from the hex of its path: what it is called while its list
+ *  has not come, or cannot be read. */
+export function relName(rel: string): string {
+  const last = hexKey(rel).split("/").at(-1) ?? "";
+  return new TextDecoder().decode(new Uint8Array((last.match(/../g) ?? []).map((b) => parseInt(b, 16))));
+}
+
 /** An Archive key: the folder's path and a name below it ("" is the top). */
 export function archiveKey(folder: string, name: string): string {
   return folder ? `${folder}/${name}` : name;
@@ -52,6 +64,22 @@ class Selection {
   version = $state(0);
   private rules = new Rules();
   private refs = new Map<string, TickRef>();
+  /** Set while Hide Safe Bin folders looks at the Archive's ticks (`dropHiddenTicks`). */
+  looking = $state("");
+  /** Bumped when a look begins or is over with: an older one then ends. */
+  round = 0;
+
+  /** Why the file actions on the ticks wait now; "" when they do not. */
+  get waiting(): string {
+    void this.version;
+    return this.place === "archive" && this.rules.include.size > 0 ? this.looking : "";
+  }
+
+  /** Nothing is waited for any more. */
+  looked() {
+    this.round += 1;
+    this.looking = "";
+  }
 
   state(place: string, key: string, folder: boolean): Tri {
     void this.version;
@@ -64,6 +92,7 @@ class Selection {
     const dropped = this.rules.size > 0;
     this.rules.clear();
     this.refs.clear();
+    this.looked();
     this.place = place;
     return dropped;
   }
@@ -71,6 +100,7 @@ class Selection {
   private keep() {
     for (const k of [...this.refs.keys()]) if (!this.rules.include.has(k) && !this.rules.exclude.has(k)) this.refs.delete(k);
     this.version += 1;
+    if (!this.rules.include.size) this.looked();
   }
 
   toggle(place: string, key: string, ref: TickRef): boolean {
@@ -89,10 +119,21 @@ class Selection {
     return dropped;
   }
 
+  /** Ticks these things of a folder, and not the folder itself (`top`). */
+  setInside(place: string, top: { key: string; ref: TickRef }, items: readonly { key: string; ref: TickRef }[]): boolean {
+    const dropped = this.enter(place);
+    this.rules.set(top.key, false);
+    this.rules.setAll([...items], true);
+    for (const x of [top, ...items]) this.refs.set(x.key, x.ref);
+    this.keep();
+    return dropped;
+  }
+
   clear() {
     this.rules.clear();
     this.refs.clear();
     this.version += 1;
+    this.looked();
   }
 
   /** How many rules there are: 0 means nothing is ticked. */

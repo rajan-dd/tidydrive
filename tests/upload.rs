@@ -43,7 +43,18 @@ struct World {
 }
 
 fn world(env: &[(&'static str, String)]) -> World {
+    world_of(env, "")
+}
+
+/// `world`, with more settings of the Archive (`[root]`).
+fn world_of(env: &[(&'static str, String)], root: &str) -> World {
     let place = Place::new();
+    if !root.is_empty() {
+        place.put("Owner/Private/notes.txt", &noise(5, 500));
+        place.put("Kids/Asha/Diary/day.txt", &noise(6, 500));
+        place.put("Kids/Ravi/r.txt", &noise(7, 500));
+        place.put("Shared/s.txt", &noise(8, 500));
+    }
     place.put("Photos/old.jpg", &noise(1, 900));
     place.put("Photos/A.JPG", &noise(2, 800));
     place.put("Photos/Trip/kept.jpg", &noise(3, 700));
@@ -53,7 +64,14 @@ fn world(env: &[(&'static str, String)]) -> World {
     let mut env: Vec<(&'static str, String)> = env.to_vec();
     env.push(("TIDYDRIVE_FAKE_NOW_FILE", now_file.display().to_string()));
     let port = free_port();
-    let (path, config) = config_file(&place, "data", port, "", &safety_extra(""));
+    let (path, _) = config_file(&place, "data", port, "", &safety_extra(""));
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        text.replace("[root]\n", &format!("[root]\n{root}\n")),
+    )
+    .unwrap();
+    let config = Config::load(&path).unwrap();
     let server = launch(&path, port, &env);
     wait_up(&server, port);
     let owner = server.login();
@@ -84,22 +102,30 @@ fn wait_up(server: &Server, port: u16) {
 
 impl World {
     fn plan(&self, files: Value, to: &str) -> Reply {
+        self.plan_as(&self.owner, files, to)
+    }
+
+    fn plan_as(&self, cookie: &str, files: Value, to: &str) -> Reply {
         self.server.post(
             "/api/files/plan",
-            &self.owner,
+            cookie,
             &json!({"action": "upload", "to": rel(to), "files": files}).to_string(),
         )
     }
 
     /// A Plan, pressed: the job's id.
     fn start(&self, files: Value, to: &str) -> i64 {
-        let r = self.plan(files, to);
+        self.start_as(&self.owner, files, to)
+    }
+
+    fn start_as(&self, cookie: &str, files: Value, to: &str) -> i64 {
+        let r = self.plan_as(cookie, files, to);
         assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
         let p = r.json();
         assert_eq!(p["problem"], "", "{p}");
         let run = self.server.post(
             "/api/files/run",
-            &self.owner,
+            cookie,
             &json!({"id": p["id"], "confirm": p["button"], "shown": true}).to_string(),
         );
         assert_eq!(run.code, 200, "{}", String::from_utf8_lossy(&run.body));
@@ -411,36 +437,6 @@ fn a_file_whose_size_changed_since_the_plan_is_refused_and_the_job_ends_by_its_r
     assert_eq!(j["doneFiles"], 0, "{j}");
     assert!(j["message"].as_str().unwrap().contains("not kept"), "{j}");
     assert!(w.part_files().is_empty());
-}
-
-/// BL.2 plan test 3: upload is the owner's. Family and viewers are refused at the wall and by
-/// the handler; the route is in neither list.
-#[test]
-fn family_and_viewers_cannot_upload() {
-    let w = world(&[]);
-    assert!(!tidydrive::web_safe::family_may_use("/api/files/upload"));
-    for everything in [true, false] {
-        assert!(!tidydrive::web_safe::viewer_may_use(
-            "/api/files/upload",
-            false,
-            everything
-        ));
-    }
-    let family = w.server.person(&w.owner, "Asha", "family", &["Other"]);
-    let viewer = w.server.person(&w.owner, "Tara", "viewer", &[]);
-    let job = w.start(json!([file("one.bin", 5, None)]), "Other");
-    for cookie in [&family, &viewer] {
-        let r = send_as(&w, cookie, job, 0, 5, 5, b"12345", false).unwrap();
-        assert_eq!(r.code, 403, "{}", String::from_utf8_lossy(&r.body));
-        let p = w.server.post(
-            "/api/files/plan",
-            cookie,
-            &json!({"action": "upload", "to": rel("Other"), "files": [file("a", 1, None)]})
-                .to_string(),
-        );
-        assert_eq!(p.code, 403, "{}", String::from_utf8_lossy(&p.body));
-    }
-    assert_eq!(w.job(job)["state"], "receiving");
 }
 
 /// BL.2 e: every name and folder name is checked at the Plan: empty, ".", "..", a slash inside a
@@ -834,7 +830,17 @@ fn send_later(
     n: usize,
     body: Vec<u8>,
 ) -> std::thread::JoinHandle<Option<Reply>> {
-    let (port, host, cookie) = (w.port, w.server.host(), w.owner.clone());
+    send_later_as(w, &w.owner, job, n, body)
+}
+
+fn send_later_as(
+    w: &World,
+    cookie: &str,
+    job: i64,
+    n: usize,
+    body: Vec<u8>,
+) -> std::thread::JoinHandle<Option<Reply>> {
+    let (port, host, cookie) = (w.port, w.server.host(), cookie.to_string());
     std::thread::spawn(move || {
         let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let head = format!(
@@ -1330,4 +1336,851 @@ fn a_whole_scan_during_an_upload_does_not_lose_the_file() {
             .unwrap();
         assert_eq!(runs, 2, "no scan but the two that were asked for");
     }
+}
+
+// ---- P2: family members upload into their own folders ----
+
+const HIDDEN: &str = "hidden_prefixes=['Owner/Private', 'Kids/Asha/Diary', 'Kids/Asha/Box']";
+
+fn text(r: &Reply) -> String {
+    String::from_utf8_lossy(&r.body).into_owned()
+}
+
+fn error(r: &Reply) -> String {
+    r.json()["error"].as_str().unwrap_or_default().to_string()
+}
+
+fn send_by(w: &World, cookie: &str, job: i64, n: usize, body: &[u8]) -> Reply {
+    send_as(w, cookie, job, n, body.len(), body.len(), body, false).expect("an answer")
+}
+
+/// The shared folders are the owner's setting.
+fn share(w: &World, folder: &str) {
+    let r = w.server.post(
+        "/api/people/shared",
+        &w.owner,
+        &json!({"folders": [folder]}).to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", text(&r));
+}
+
+fn id_of(w: &World, name: &str) -> i64 {
+    let conn = tidydrive::db::open(&w.config.db_path()).unwrap();
+    conn.query_row("SELECT id FROM people WHERE name=?1", [name], |r| r.get(0))
+        .unwrap()
+}
+
+/// What the owner changes of a person: their role, their folders, or that they are there.
+fn change(w: &World, name: &str, how: &str) {
+    let id = id_of(w, name);
+    let (path, body) = match how {
+        "folder" => (
+            "/api/people/save",
+            json!({"id": id, "name": name, "role": "family", "folders": ["Work"]}),
+        ),
+        "viewer" => (
+            "/api/people/save",
+            json!({"id": id, "name": name, "role": "viewer", "folders": ["Kids/Asha"]}),
+        ),
+        _ => ("/api/people/remove", json!({"id": id})),
+    };
+    let r = w.server.post(path, &w.owner, &body.to_string());
+    assert_eq!(r.code, 200, "{how}: {}", text(&r));
+}
+
+/// Family uploads into their own folders, a dropped folder too; never into another person's
+/// folder, a shared one, a hidden one, the top, or a drive, and the refusal is one sentence for
+/// all of these that tells of none. A viewer uploads nowhere.
+#[test]
+fn family_uploads_into_own_folders_only_and_a_viewer_nowhere() {
+    let w = world_of(&[], HIDDEN);
+    share(&w, "Shared");
+    assert!(tidydrive::web_safe::family_may_use("/api/files/upload"));
+    for everything in [true, false] {
+        assert!(!tidydrive::web_safe::viewer_may_use(
+            "/api/files/upload",
+            false,
+            everything
+        ));
+    }
+    let asha = w.server.person(&w.owner, "Asha", "family", &["Kids/Asha"]);
+    let tara = w.server.person(&w.owner, "Tara", "viewer", &[]);
+    let (a, b) = (noise(200, 3000), noise(201, 2000));
+    let files = json!([
+        file("a.jpg", a.len(), None),
+        file("b.jpg", b.len(), Some("Trip"))
+    ]);
+    let job = w.start_as(&asha, files, "Kids/Asha");
+    let r = send_as(&w, &tara, job, 0, a.len(), a.len(), &a, false).unwrap();
+    assert_eq!(r.code, 403, "{}", text(&r));
+    let r = send_by(&w, &asha, job, 0, &a);
+    assert_eq!(r.code, 200, "{}", text(&r));
+    let r = send_by(&w, &asha, job, 1, &b);
+    assert_eq!(r.code, 200, "{}", text(&r));
+    assert_eq!(r.json()["ended"], true);
+    let root = w.place.root();
+    assert_eq!(std::fs::read(root.join("Kids/Asha/a.jpg")).unwrap(), a);
+    assert_eq!(std::fs::read(root.join("Kids/Asha/Trip/b.jpg")).unwrap(), b);
+    assert!(
+        w.history_texts()
+            .iter()
+            .any(|t| t.starts_with("Asha uploaded 2 files")),
+        "{:?}",
+        w.history_texts()
+    );
+    let one = json!([file("a", 1, None)]);
+    let mut said = std::collections::BTreeSet::new();
+    for to in [
+        "",
+        "Kids",
+        "Kids/Ravi",
+        "Kids/Nobody",
+        "Shared",
+        "Owner/Private",
+        "Kids/Asha/Diary",
+        "Kids/Asha/Box",
+    ] {
+        let r = w.plan_as(&asha, one.clone(), to);
+        assert_eq!(r.code, 403, "{to}: {}", text(&r));
+        said.insert(error(&r));
+    }
+    assert_eq!(said.len(), 1, "{said:?}");
+    let r = w.server.post(
+        "/api/files/plan",
+        &asha,
+        &json!({"action": "upload", "to": {"place": "drive:none", "rel": ""}, "files": one})
+            .to_string(),
+    );
+    assert_eq!(r.code, 403, "{}", text(&r));
+    let r = w.plan_as(&tara, one, "Kids/Asha");
+    assert_eq!(r.code, 403, "{}", text(&r));
+}
+
+/// A name of the upload that would be a hidden folder of the owner's, or lie in one, is refused
+/// at the Plan whether that folder is there or not, in the same words, that do not say why.
+#[test]
+fn a_dropped_folder_never_lands_in_a_hidden_one_and_the_words_tell_nothing() {
+    let w = world_of(&[], HIDDEN);
+    let asha = w.server.person(&w.owner, "Asha", "family", &["Kids/Asha"]);
+    let mut said = std::collections::BTreeSet::new();
+    // Diary is there, Box is not; in any capitals; as a folder and as a file.
+    for (name, folder) in [
+        ("x.txt", Some("Diary")),
+        ("x.txt", Some("BOX")),
+        ("x.txt", Some("Box/deep")),
+        ("diary", None),
+        ("Box", None),
+    ] {
+        let r = w.plan_as(&asha, json!([file(name, 5, folder)]), "Kids/Asha");
+        assert_eq!(r.code, 409, "{name} {folder:?}: {}", text(&r));
+        let e = error(&r);
+        for word in ["hidden", "owner", "Sam", "taken"] {
+            assert!(!e.contains(word), "{e}");
+        }
+        said.insert(e.split(" cannot").nth(1).unwrap_or(&e).to_string());
+    }
+    assert_eq!(said.len(), 1, "{said:?}");
+    // The owner may.
+    let r = w.plan(json!([file("x.txt", 5, Some("Box"))]), "Kids/Asha");
+    assert_eq!(r.code, 200, "{}", text(&r));
+}
+
+/// A folder that became hidden after the Plan: the next file into it is refused, in the same
+/// words; the job goes on for the others.
+#[test]
+fn a_folder_hidden_after_the_plan_gets_no_file() {
+    let w = world_of(&[], HIDDEN);
+    let asha = w.server.person(&w.owner, "Asha", "family", &["Kids/Asha"]);
+    let files = json!([file("x.txt", 5, Some("New")), file("y.txt", 5, None)]);
+    let job = w.start_as(&asha, files, "Kids/Asha");
+    let conn = tidydrive::db::open(&w.config.db_path()).unwrap();
+    conn.execute(
+        "UPDATE roots SET hidden_prefixes=?1",
+        [json!(["Owner/Private", "Kids/Asha/New"]).to_string()],
+    )
+    .unwrap();
+    let r = send_by(&w, &asha, job, 0, b"12345");
+    assert_eq!(r.code, 409, "{}", text(&r));
+    assert!(!error(&r).contains("hidden"), "{}", error(&r));
+    assert!(!w.place.root().join("Kids/Asha/New").exists());
+    assert_eq!(send_by(&w, &asha, job, 1, b"12345").code, 200);
+    assert_eq!(w.job(job)["state"], "done");
+}
+
+/// Another person's job answers as a missing one: at each request of a file, at Stop, at its
+/// view and at the run of a Plan.
+#[test]
+fn another_persons_upload_answers_as_a_missing_one() {
+    let w = world_of(&[], HIDDEN);
+    let asha = w.server.person(&w.owner, "Asha", "family", &["Kids/Asha"]);
+    let ravi = w.server.person(&w.owner, "Ravi", "family", &["Kids/Ravi"]);
+    let one = json!([file("a.txt", 5, None)]);
+    let of_asha = w.start_as(&asha, one.clone(), "Kids/Asha");
+    let of_sam = w.start(one.clone(), "Owner/Private");
+    let same = |a: Reply, b: Reply| {
+        assert_ne!(a.code, 200, "{}", text(&a));
+        assert_eq!((a.code, text(&a)), (b.code, text(&b)));
+    };
+    let stop_as = |job: i64| {
+        w.server.post(
+            "/api/files/jobs/stop",
+            &ravi,
+            &json!({"id": job}).to_string(),
+        )
+    };
+    for job in [of_asha, of_sam] {
+        same(
+            send_by(&w, &ravi, job, 0, b"12345"),
+            send_by(&w, &ravi, 999_999, 0, b"12345"),
+        );
+        same(stop_as(job), stop_as(999_999));
+        let get = |id: i64| w.server.get(&format!("/api/files/jobs/{id}"), &ravi);
+        same(get(job), get(999_999));
+        assert_eq!(w.job(job)["state"], "receiving");
+    }
+    let plan = w.plan(one, "Work");
+    let plan = if plan.code == 200 {
+        plan.json()
+    } else {
+        w.plan(json!([file("b.txt", 5, None)]), "Kids/Ravi").json()
+    };
+    let run = |id: &Value| {
+        w.server.post(
+            "/api/files/run",
+            &ravi,
+            &json!({"id": id, "confirm": plan["button"], "shown": true}).to_string(),
+        )
+    };
+    same(run(&plan["id"]), run(&json!(999_999)));
+}
+
+/// An owner's job that holds a family member's folder is not told to them: they are told to
+/// wait.
+#[test]
+fn a_plan_that_waits_for_the_owners_job_does_not_name_it() {
+    let w = world_of(&[], HIDDEN);
+    let asha = w.server.person(&w.owner, "Asha", "family", &["Kids/Asha"]);
+    w.start(json!([file("a.txt", 5, Some("Album"))]), "Kids/Asha");
+    let r = w.plan_as(&asha, json!([file("b.txt", 5, None)]), "Kids/Asha");
+    assert_eq!(r.code, 200, "{}", text(&r));
+    assert_eq!(r.json()["problem"], "Wait for another job to finish.");
+}
+
+/// The rules are asked as the person is at that moment: their folder taken away, made a viewer,
+/// or removed, while the second file of three is being checked. That file is refused in words
+/// and gets no name, the upload ends in words, and what arrived before stays and is in History.
+#[test]
+fn a_right_taken_away_in_the_middle_of_an_upload_ends_it_and_what_arrived_stays() {
+    for how in ["folder", "viewer", "removed"] {
+        let w = world_of(&[("TIDYDRIVE_SLOW", "upload_named:1500".into())], HIDDEN);
+        let asha = w.server.person(&w.owner, "Asha", "family", &["Kids/Asha"]);
+        let (a, b) = (noise(210, 3000), noise(211, 3000));
+        let files = json!([
+            file("a.jpg", a.len(), None),
+            file("b.jpg", b.len(), None),
+            file("c.jpg", 5, None)
+        ]);
+        let job = w.start_as(&asha, files, "Kids/Asha");
+        assert_eq!(send_by(&w, &asha, job, 0, &a).code, 200);
+        let sent = send_later_as(&w, &asha, job, 1, b);
+        std::thread::sleep(Duration::from_millis(600));
+        change(&w, "Asha", how);
+        let r = sent.join().unwrap().expect("an answer");
+        assert_eq!(r.code, 409, "{how}: {}", text(&r));
+        assert!(error(&r).contains("not kept"), "{how}: {}", error(&r));
+        let j = w.wait_state(job, "stopped");
+        let root = w.place.root();
+        assert_eq!(std::fs::read(root.join("Kids/Asha/a.jpg")).unwrap(), a);
+        assert!(!root.join("Kids/Asha/b.jpg").exists(), "{how}");
+        assert!(w.part_files().is_empty(), "{how}: {:?}", w.part_files());
+        assert_eq!(j["doneFiles"], 1, "{how}: {j}");
+        // Of someone removed the line says so: the name can be another person's later.
+        let by = match how {
+            "removed" => "Asha (removed)",
+            _ => "Asha",
+        };
+        let texts = w.history_texts();
+        let line = texts
+            .iter()
+            .find(|t| t.starts_with(&format!("{by} uploaded 1 file")))
+            .unwrap_or_else(|| panic!("{how}: {texts:?}"));
+        assert!(
+            line.contains("may not change that folder any more, after 1 of 3 files"),
+            "{how}: {line}"
+        );
+        assert!(line.contains("what arrived stays"), "{how}: {line}");
+        assert!(!line.contains("can be undone"), "{how}: {line}");
+        // Nothing more is taken.
+        assert_ne!(send_by(&w, &asha, job, 2, b"12345").code, 200);
+    }
+}
+
+/// The same between two files, with no request of the person any more (a viewer's never gets
+/// past the wall): the upload ends by itself, not after ten minutes.
+#[test]
+fn an_upload_of_a_person_made_a_viewer_ends_without_another_request() {
+    let w = world_of(&[], HIDDEN);
+    let asha = w.server.person(&w.owner, "Asha", "family", &["Kids/Asha"]);
+    let files = json!([file("a.jpg", 5, None), file("b.jpg", 5, None)]);
+    let job = w.start_as(&asha, files, "Kids/Asha");
+    assert_eq!(send_by(&w, &asha, job, 0, b"12345").code, 200);
+    change(&w, "Asha", "viewer");
+    let j = w.wait_state(job, "stopped");
+    assert_eq!(j["doneFiles"], 1, "{j}");
+}
+
+/// A folder taken away between two files: the next request is refused in words.
+#[test]
+fn a_folder_taken_away_between_two_files_refuses_the_next() {
+    let w = world_of(&[], HIDDEN);
+    let asha = w.server.person(&w.owner, "Asha", "family", &["Kids/Asha"]);
+    let files = json!([file("a.jpg", 5, None), file("b.jpg", 5, None)]);
+    let job = w.start_as(&asha, files, "Kids/Asha");
+    assert_eq!(send_by(&w, &asha, job, 0, b"12345").code, 200);
+    // Behind the pages, which would log Asha out too.
+    let conn = tidydrive::db::open(&w.config.db_path()).unwrap();
+    conn.execute(
+        "UPDATE people SET folders=?1 WHERE name='Asha'",
+        [json!(["Work"]).to_string()],
+    )
+    .unwrap();
+    // Refused by the rule, or the upload has ended for it already.
+    let r = send_by(&w, &asha, job, 1, b"12345");
+    assert!([403, 404].contains(&r.code), "{}", text(&r));
+    w.wait_state(job, "stopped");
+    assert!(!w.place.root().join("Kids/Asha/b.jpg").exists());
+}
+
+// ---- P2: what was carried over ----
+
+fn killed(w: &mut World) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while w.server.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end, "the failpoint was not reached");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    w.env.clear();
+    let now = w.now_file.display().to_string();
+    w.env.push(("TIDYDRIVE_FAKE_NOW_FILE", now));
+    w.restart();
+}
+
+fn upload_line(w: &World) -> Value {
+    w.server.get("/api/history", &w.owner).json()["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["kind"] == "uploaded")
+        .cloned()
+        .expect("an upload line")
+}
+
+fn undo(w: &World, line: &Value) {
+    let r = w.server.post(
+        "/api/files/undo",
+        &w.owner,
+        &json!({"seq": line["seq"]}).to_string(),
+    );
+    assert_eq!(r.code, 200, "{}", text(&r));
+}
+
+/// A kill right after a file got a numbered name: it is found by device and inode at the name of
+/// its `renaming` line, and is in History and Undo.
+#[test]
+fn a_file_given_a_numbered_name_just_before_a_kill_is_in_history_and_undo() {
+    let mut w = world(&[("TIDYDRIVE_FAILPOINT", "upload_named_file:1".into())]);
+    let a = noise(10, 3000);
+    let job = w.start(json!([file("a.jpg", a.len(), None)]), "Photos");
+    let _ = send_as(&w, &w.owner, job, 0, a.len(), a.len(), &a, false);
+    killed(&mut w);
+    w.wait_state(job, "stopped");
+    let at = w.place.root().join("Photos/a (2).jpg");
+    assert_eq!(std::fs::read(&at).unwrap(), a);
+    let line = upload_line(&w);
+    assert_eq!(line["detail"]["files"], 1, "{line}");
+    undo(&w, &line);
+    assert!(!at.exists());
+    assert!(w.place.root().join("Photos/A.JPG").exists());
+}
+
+/// The name chosen first was taken in that instant and the file's own name became free, so it
+/// got that one; then the kill. The last `renaming` line names it.
+#[test]
+fn a_file_that_got_its_own_name_back_just_before_a_kill_is_in_history_and_undo() {
+    let mut w = world(&[
+        ("TIDYDRIVE_FAILPOINT", "upload_named_file:1".into()),
+        ("TIDYDRIVE_SLOW", "upload_name_chosen:1200".into()),
+    ]);
+    let a = noise(10, 3000);
+    let job = w.start(json!([file("a.jpg", a.len(), None)]), "Photos");
+    let sent = send_later(&w, job, 0, a.clone());
+    std::thread::sleep(Duration::from_millis(600));
+    let photos = w.place.root().join("Photos");
+    std::fs::rename(photos.join("A.JPG"), photos.join("a (2).jpg")).unwrap();
+    let _ = sent.join();
+    killed(&mut w);
+    w.wait_state(job, "stopped");
+    assert_eq!(std::fs::read(photos.join("a.jpg")).unwrap(), a);
+    let line = upload_line(&w);
+    assert_eq!(line["detail"]["files"], 1, "{line}");
+    undo(&w, &line);
+    assert!(!photos.join("a.jpg").exists());
+    assert_eq!(
+        std::fs::read(photos.join("a (2).jpg")).unwrap(),
+        noise(2, 800)
+    );
+}
+
+/// A file whose `made` line could not be written: the upload's end finds it by device and
+/// inode, so it is in History and Undo without a restart.
+#[test]
+fn a_file_whose_made_line_could_not_be_written_is_in_history_and_undo() {
+    let w = world(&[("TIDYDRIVE_FAILSTEP", "upload_made_line:1".into())]);
+    let a = noise(10, 3000);
+    let job = w.start(json!([file("a.jpg", a.len(), None)]), "Photos");
+    assert_eq!(send(&w, job, 0, &a).code, 200);
+    let j = w.wait_state(job, "done");
+    assert_eq!(j["doneFiles"], 1, "{j}");
+    let line = upload_line(&w);
+    assert_eq!(line["detail"]["files"], 1, "{line}");
+    undo(&w, &line);
+    assert!(!w.place.root().join("Photos/a (2).jpg").exists());
+}
+
+/// The program again with a slow walk, and `more` in its environment.
+fn slow_walk(w: &mut World, stats: u32, more: &[(&'static str, String)]) {
+    let _ = w.server.child.kill();
+    let _ = w.server.child.wait();
+    let text = std::fs::read_to_string(&w.path).unwrap();
+    let slow = text.replace("stats_per_s=10000000", &format!("stats_per_s={stats}"));
+    assert_ne!(slow, text);
+    std::fs::write(&w.path, slow).unwrap();
+    w.env.extend(more.iter().cloned());
+    w.restart();
+}
+
+fn scanning(w: &World) -> bool {
+    w.server.get("/api/progress", &w.owner).json()["state"] == "running"
+}
+
+/// A long scan holds the one worker: an upload that gets no file ends after its ten minutes all
+/// the same, and one whose only request was dropped ends at once.
+#[test]
+fn an_idle_upload_ends_while_a_long_scan_runs() {
+    let mut w = world(&[]);
+    for i in 0..60u64 {
+        w.place.put(&format!("Many/f{i}.bin"), &noise(300 + i, 600));
+    }
+    slow_walk(&mut w, 4, &[("TIDYDRIVE_SLOW", "upload_abort:1".into())]);
+    let idle = w.start(json!([file("a.bin", 5, None)]), "Photos");
+    let dropped = w.start(json!([file("b.bin", 5, None)]), "Other");
+    let r = w.server.post("/api/scan/start", &w.owner, "{}");
+    assert_eq!(r.code, 200, "{}", text(&r));
+    let r = send(&w, dropped, 0, b"12345");
+    assert_eq!(r.code, 400, "{}", text(&r));
+    let ends = |job: i64, want: &str| {
+        let end = Instant::now() + Duration::from_secs(4);
+        while w.job(job)["state"] != want {
+            assert!(Instant::now() < end, "{want}: {}", w.job(job));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(scanning(&w), "the scan was over before {want}");
+    };
+    ends(dropped, "done");
+    assert_eq!(w.job(idle)["state"], "receiving");
+    later(&w, 601);
+    ends(idle, "stopped");
+    // One end each.
+    let texts = w.history_texts();
+    assert_eq!(texts.iter().filter(|t| t.contains("uploaded")).count(), 2);
+    // The program stops at once with the timer (SIGTERM).
+    let began = Instant::now();
+    let pid = rustix::process::Pid::from_raw(w.server.child.id() as i32).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    assert!(w.server.child.wait().unwrap().success());
+    assert!(began.elapsed() < Duration::from_secs(8));
+}
+
+/// An upload that ended with nothing open is never read again at a start; one that ended while
+/// a file still came is, until its part-file is settled
+/// (`an_upload_stopped_while_a_file_is_still_coming_leaves_no_part_file_after_a_kill`).
+#[test]
+fn a_start_does_not_read_the_journals_of_uploads_that_are_settled() {
+    let mut w = world(&[]);
+    let job = w.start(json!([file("a.bin", 5, None)]), "Other");
+    assert_eq!(send(&w, job, 0, b"12345").code, 200);
+    // A line that a start would act on, if it read this journal: `dropped` would follow it.
+    let journal = tidydrive::safe::journal::Journal::jobs(&w.config.data_dir);
+    let open = json!({"making": {"place": "archive", "dir": hex_of(b"Other"),
+        "part": hex_of(b".tidydrive-part-none"), "dev": 1, "ino": 1, "n": 0}});
+    journal.add(job, open, 1).unwrap();
+    let lines = journal.lines(job).len();
+    w.restart();
+    assert_eq!(journal.lines(job).len(), lines, "it was read");
+    // One of a version before this is read once, and settled then.
+    let conn = tidydrive::db::open(&w.config.db_path()).unwrap();
+    conn.execute("UPDATE file_jobs SET result='{}' WHERE id=?1", [job])
+        .unwrap();
+    w.restart();
+    let journal = tidydrive::safe::journal::Journal::jobs(&w.config.data_dir);
+    assert_eq!(journal.lines(job).len(), lines + 1, "read, and settled");
+    let again = json!({"making": {"place": "archive", "dir": hex_of(b"Other"),
+        "part": hex_of(b".tidydrive-part-more"), "dev": 1, "ino": 1, "n": 0}});
+    journal.add(job, again, 1).unwrap();
+    w.restart();
+    assert_eq!(journal.lines(job).len(), lines + 2, "not read again");
+}
+
+/// What of a file must be on the disk before it gets its name is in one line when the browser
+/// sent its modified time; without one, the time is written down when it is known.
+#[test]
+fn a_file_costs_two_journal_lines_when_its_time_is_known_from_the_start() {
+    let w = world(&[]);
+    let files = json!([file("a.bin", 5, None), file("b.bin", 5, None)]);
+    let job = w.start(files, "Other");
+    let journal = tidydrive::safe::journal::Journal::jobs(&w.config.data_dir);
+    let before = journal.lines(job).len();
+    assert_eq!(send(&w, job, 0, b"12345").code, 200);
+    let lines = journal.lines(job);
+    let keys = |lines: &[Value]| -> Vec<String> {
+        lines
+            .iter()
+            .flat_map(|l| l.as_object().unwrap().keys().cloned())
+            .filter(|k| k != "at")
+            .collect()
+    };
+    assert_eq!(keys(&lines[before..]), ["making", "made"]);
+    let sent = send_later(&w, job, 1, b"12345".to_vec());
+    assert_eq!(sent.join().unwrap().unwrap().code, 200);
+    let more = journal.lines(job);
+    assert_eq!(
+        keys(&more[lines.len()..lines.len() + 3]),
+        ["making", "came", "made"]
+    );
+}
+
+/// A file still coming when the upload is stopped is not kept, and History says so, once.
+#[test]
+fn a_file_still_coming_at_the_end_is_counted_as_not_kept() {
+    let w = world(&[]);
+    let data = noise(61, 300_000);
+    let files = json!([file("a.bin", 5, None), file("big.bin", data.len(), None)]);
+    let job = w.start(files, "Other");
+    assert_eq!(send(&w, job, 0, b"12345").code, 200);
+    let mut s = TcpStream::connect(("127.0.0.1", w.port)).unwrap();
+    let host = w.server.host();
+    let head = format!(
+        "POST /api/files/upload?job={job}&n=1&size={} HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n\
+         X-TidyDrive: 1\r\nCookie: {}\r\nContent-Length: {}\r\n\r\n",
+        data.len(),
+        w.owner,
+        data.len()
+    );
+    s.write_all(head.as_bytes()).unwrap();
+    s.write_all(&data[..150_000]).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(w.part_files().len(), 1);
+    assert_eq!(stop(&w, job).code, 200);
+    // The browser goes away: its writer takes the part-file away and finds it counted.
+    drop(s);
+    let end = Instant::now() + Duration::from_secs(10);
+    while !w.part_files().is_empty() {
+        assert!(Instant::now() < end, "{:?}", w.part_files());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let line = upload_line(&w);
+    let said = line["text"].as_str().unwrap();
+    assert!(said.contains("1 file was not kept."), "{said}");
+    assert_eq!(line["detail"]["left"], 1, "{line}");
+    assert_eq!(w.job(job)["skipped"], 1, "{}", w.job(job));
+    let lines = tidydrive::safe::journal::Journal::jobs(&w.config.data_dir).lines(job);
+    let left = lines.iter().filter(|l| l.get("left").is_some()).count();
+    assert_eq!(left, 1, "{lines:?}");
+}
+
+/// The same when the program is killed while the file comes: the start takes the part-file away
+/// and says the file was not kept.
+#[test]
+fn a_file_still_coming_at_a_kill_is_counted_as_not_kept() {
+    let mut w = world(&[("TIDYDRIVE_SLOW", "upload_named:9000".into())]);
+    let job = w.start(json!([file("a.bin", 3000, None)]), "Other");
+    let _sent = send_later(&w, job, 0, noise(62, 3000));
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(w.part_files().len(), 1);
+    w.restart();
+    assert!(w.part_files().is_empty());
+    let line = upload_line(&w);
+    let said = line["text"].as_str().unwrap();
+    assert!(said.contains("1 file was not kept."), "{said}");
+}
+
+/// A scan of only some folders (a merge's) runs while an upload into another folder ends: the
+/// rows of what arrived, in folders it made too, are in the index soon after that scan, without
+/// a whole one.
+#[test]
+fn a_scan_of_some_folders_during_an_upload_does_not_lose_the_file() {
+    // While that scan lists its folder, and while it reads files after that.
+    for walk in [true, false] {
+        an_upload_during_a_scan_of_some_folders(walk);
+    }
+}
+
+fn an_upload_during_a_scan_of_some_folders(walk: bool) {
+    let mut w = world(&[]);
+    for i in 0..4 {
+        w.place
+            .put(&format!("Many/big{i}.bin"), &noise(400, 2_000_000));
+    }
+    for i in 0..30u64 {
+        w.place.put(&format!("Many/f{i}.bin"), &noise(300 + i, 600));
+    }
+    scan_free(&w);
+    let _ = w.server.child.kill();
+    let _ = w.server.child.wait();
+    let conn = tidydrive::db::open(&w.config.db_path()).unwrap();
+    // As after a clean stop, so that no whole scan is owed.
+    conn.execute("DELETE FROM settings WHERE key='program_running'", [])
+        .unwrap();
+    let run = tidydrive::scan::begin_scoped(&conn, &w.config, &[b"Many".to_vec()])
+        .unwrap()
+        .expect("a scan of one folder");
+    if walk {
+        slow_walk(&mut w, 5, &[]);
+    } else {
+        // New files to read, at 1 MB each second.
+        for i in 0..4 {
+            w.place
+                .put(&format!("Many/new{i}.bin"), &noise(401, 2_000_000));
+        }
+        let text = std::fs::read_to_string(&w.path).unwrap();
+        std::fs::write(&w.path, text.replace("mb_per_s=1000000", "mb_per_s=1")).unwrap();
+        slow_walk(&mut w, 1000, &[]);
+    }
+    let end = Instant::now() + Duration::from_secs(10);
+    // Its rows are carried over; it lists its folder now, or reads its files.
+    let at = if walk {
+        "SELECT phase='walk' AND cursor=1 FROM runs WHERE id=?1"
+    } else {
+        "SELECT phase IN ('partial','full') FROM runs WHERE id=?1"
+    };
+    while !conn.query_row(at, [run], |r| r.get::<_, bool>(0)).unwrap() {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let data = noise(4, 600);
+    let files = json!([
+        file("top.bin", data.len(), None),
+        file("in.bin", data.len(), Some("New/Deep"))
+    ]);
+    let job = w.start(files, "Other");
+    assert_eq!(send(&w, job, 0, &data).code, 200);
+    let r = send(&w, job, 1, &data);
+    assert_eq!(r.json()["ended"], true, "{}", text(&r));
+    assert!(scanning(&w), "the upload ended after the scan");
+    w.server
+        .wait_for(&w.owner, "/api/progress", |p| p["state"] == "done");
+    let over = Instant::now();
+    loop {
+        let there: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM files f JOIN dirs d ON d.id=f.dir_id
+                   JOIN group_members m ON m.item_id=f.id
+                  WHERE f.name IN (CAST('top.bin' AS BLOB),CAST('in.bin' AS BLOB))
+                    AND f.status='ok' AND f.generation=?1 AND d.generation=?1",
+                [run],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if there == 2 {
+            break;
+        }
+        assert!(
+            over.elapsed() < Duration::from_secs(30),
+            "{there} of 2 files are in the index"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    println!("in the index {:?} after the scan", over.elapsed());
+    let runs: i64 = conn
+        .query_row("SELECT count(*) FROM runs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(runs, run, "no other scan");
+}
+
+/// The right goes after the job's last look and before the name: the look just before the name
+/// refuses the file.
+#[test]
+fn a_right_taken_away_just_before_the_name_refuses_the_file() {
+    let w = world_of(&[("TIDYDRIVE_SLOW", "upload_naming:1500".into())], HIDDEN);
+    let asha = w.server.person(&w.owner, "Asha", "family", &["Kids/Asha"]);
+    let job = w.start_as(&asha, json!([file("a.jpg", 3000, None)]), "Kids/Asha");
+    let sent = send_later_as(&w, &asha, job, 0, noise(1, 3000));
+    std::thread::sleep(Duration::from_millis(600));
+    change(&w, "Asha", "folder");
+    let r = sent.join().unwrap().expect("an answer");
+    assert_eq!(r.code, 409, "{}", text(&r));
+    assert!(!w.place.root().join("Kids/Asha/a.jpg").exists());
+    assert!(w.part_files().is_empty());
+}
+
+/// The target is moved into a hidden folder by hand (a network share) while a file comes: the
+/// file does not land there, whether the target is gone or another folder has its name.
+#[test]
+fn a_target_moved_by_hand_gets_no_file_in_its_new_place() {
+    for again in [false, true] {
+        let w = world_of(&[("TIDYDRIVE_SLOW", "upload_named:1500".into())], HIDDEN);
+        w.place.put("Kids/Asha/Album/k.jpg", &noise(9, 100));
+        scan_free(&w);
+        w.server
+            .wait_for(&w.owner, "/api/progress", |p| p["state"] == "done");
+        let asha = w.server.person(&w.owner, "Asha", "family", &["Kids/Asha"]);
+        let job = w.start_as(&asha, json!([file("a.jpg", 3000, None)]), "Kids/Asha/Album");
+        let sent = send_later_as(&w, &asha, job, 0, noise(1, 3000));
+        std::thread::sleep(Duration::from_millis(600));
+        let root = w.place.root();
+        let (album, there) = (
+            root.join("Kids/Asha/Album"),
+            root.join("Owner/Private/Album"),
+        );
+        std::fs::rename(&album, &there).unwrap();
+        if again {
+            std::fs::create_dir(&album).unwrap();
+        }
+        let r = sent.join().unwrap().expect("an answer");
+        assert_eq!(r.code, 409, "{}", text(&r));
+        assert_eq!(
+            error(&r),
+            "The file was not kept: the folder was moved.",
+            "{again}"
+        );
+        assert!(!there.join("a.jpg").exists());
+        assert!(!album.join("a.jpg").exists());
+        assert!(w.part_files().is_empty(), "{:?}", w.part_files());
+    }
+}
+
+/// A file cut by Stop: the answer says that the upload ended, not that the browser stopped.
+#[test]
+fn a_file_cut_by_stop_is_not_put_on_the_browser() {
+    let w = world(&[]);
+    let job = w.start(json!([file("big.bin", 300_000, None)]), "Other");
+    let mut s = TcpStream::connect(("127.0.0.1", w.port)).unwrap();
+    let host = w.server.host();
+    let head = format!(
+        "POST /api/files/upload?job={job}&n=0&size=300000 HTTP/1.1\r\nHost: {host}\r\n\
+         Origin: http://{host}\r\nX-TidyDrive: 1\r\nCookie: {}\r\nContent-Length: 300000\r\n\r\n",
+        w.owner
+    );
+    s.write_all(head.as_bytes()).unwrap();
+    s.write_all(&noise(1, 100_000)).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(stop(&w, job).code, 200);
+    s.write_all(&noise(1, 100_000)).unwrap();
+    let mut came = Vec::new();
+    let mut buf = [0u8; 4096];
+    while !String::from_utf8_lossy(&came).contains("not kept") {
+        let n = s.read(&mut buf).unwrap();
+        assert!(n > 0, "{}", String::from_utf8_lossy(&came));
+        came.extend_from_slice(&buf[..n]);
+    }
+    let words = String::from_utf8_lossy(&came).into_owned();
+    assert!(
+        words.contains("The file was not kept: the upload ended while it came."),
+        "{words}"
+    );
+}
+
+/// A numbered name that is hidden is passed by, there or not: the Plan says the same, a folder
+/// and a file arrive under the next name, and nothing is made at the hidden ones.
+#[test]
+fn numbered_names_pass_by_a_hidden_one() {
+    let hidden = "hidden_prefixes=['Kids/Asha/Trip 2019 (2)', 'Kids/Asha/a (2).jpg']";
+    let w = world_of(&[], hidden);
+    w.place.put("Kids/Asha/Trip 2019/a.jpg", &noise(9, 100));
+    w.place.put("Kids/Asha/a.jpg", &noise(9, 100));
+    let asha = w.server.person(&w.owner, "Asha", "family", &["Kids/Asha"]);
+    let files = json!([file("x.txt", 5, Some("Trip 2019")), file("a.jpg", 5, None)]);
+    let lines = || {
+        let r = w.plan_as(&asha, files.clone(), "Kids/Asha");
+        assert_eq!(r.code, 200, "{}", text(&r));
+        r.json()["lines"].to_string()
+    };
+    let absent = lines();
+    assert!(absent.contains("Trip 2019 (3)"), "{absent}");
+    assert!(absent.contains("a (3).jpg"), "{absent}");
+    let job = w.start_as(&asha, files.clone(), "Kids/Asha");
+    for n in 0..2 {
+        let r = send_by(&w, &asha, job, n, b"12345");
+        assert_eq!(r.code, 200, "{}", text(&r));
+    }
+    let at = w.place.root().join("Kids/Asha");
+    assert_eq!(
+        std::fs::read(at.join("Trip 2019 (3)/x.txt")).unwrap(),
+        b"12345"
+    );
+    assert_eq!(std::fs::read(at.join("a (3).jpg")).unwrap(), b"12345");
+    for name in ["Trip 2019 (2)", "a (2).jpg"] {
+        assert!(!at.join(name).exists(), "{name}");
+    }
+    // The same words when the hidden ones are there.
+    for name in ["Trip 2019 (3)", "Trip 2019 (2)"] {
+        let _ = std::fs::remove_dir_all(at.join(name));
+    }
+    std::fs::remove_file(at.join("a (3).jpg")).unwrap();
+    w.place.put("Kids/Asha/Trip 2019 (2)/s.jpg", &noise(9, 100));
+    w.place.put("Kids/Asha/a (2).jpg", &noise(9, 100));
+    assert_eq!(lines(), absent);
+}
+
+/// Stop while the folder of a file is being made: the end waits for it, so the folder is in the
+/// upload's History line and its Undo takes it away.
+#[test]
+fn a_folder_being_made_when_the_upload_is_stopped_is_in_history_and_undo() {
+    let w = world(&[("TIDYDRIVE_SLOW", "upload_folders:1500".into())]);
+    let job = w.start(json!([file("x.txt", 5, Some("Album"))]), "Other");
+    let sent = send_later(&w, job, 0, b"12345".to_vec());
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(stop(&w, job).code, 200);
+    let r = sent.join().unwrap().expect("an answer");
+    assert_ne!(r.code, 200, "{}", text(&r));
+    let album = w.place.root().join("Other/Album");
+    assert!(album.is_dir());
+    assert!(w.part_files().is_empty(), "{:?}", w.part_files());
+    let line = upload_line(&w);
+    assert_eq!(
+        line["detail"]["items"].as_array().unwrap().len(),
+        1,
+        "{line}"
+    );
+    undo(&w, &line);
+    assert!(!album.exists());
+}
+
+/// An upload that ended done, and the program stopped dead between its line and its row: its
+/// row says done too, as the line does, and there is one line.
+#[test]
+fn an_upload_cut_between_its_line_and_its_end_ends_as_its_line_says() {
+    let mut w = world(&[("TIDYDRIVE_FAILPOINT", "upload_end_between:1".into())]);
+    let x = noise(90, 3000);
+    let job = w.start(json!([file("x.bin", x.len(), None)]), "Other");
+    let _ = send_as(&w, &w.owner, job, 0, x.len(), x.len(), &x, false);
+    let end = Instant::now() + Duration::from_secs(30);
+    while w.server.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end, "the failpoint was not reached");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    w.env.retain(|(k, _)| *k != "TIDYDRIVE_FAILPOINT");
+    w.restart();
+    let j = w.wait_state(job, "done");
+    let conn = tidydrive::db::open(&w.config.db_path()).unwrap();
+    let lines: Vec<String> = conn
+        .prepare("SELECT text FROM history WHERE kind='uploaded'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(j["message"], json!(lines[0]), "{j}");
 }

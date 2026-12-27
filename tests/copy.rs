@@ -1008,6 +1008,26 @@ fn a_merge_stopped_just_after_its_rename_finishes_what_follows_and_can_be_undone
     }
 }
 
+/// The device number of the Archive can be another one after the restart (MERGE-3, a crash
+/// between two steps): the rename that was made is known by the folder's inode.
+#[test]
+fn a_merge_stopped_just_after_its_rename_finishes_when_the_device_number_changed() {
+    let stopped = merge_stopped_at("merge_rename_done:1", false);
+    let conn =
+        rusqlite::Connection::open(stopped.place.dir.path().join("data/tidydrive.db")).unwrap();
+    let n = conn
+        .execute(
+            "UPDATE copy_jobs SET result=json_set(result,'$.renaming.dev',1)
+              WHERE json_extract(result,'$.renaming.ino') IS NOT NULL",
+            [],
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+    let (server, owner) = stopped.relaunch();
+    let job = wait_job(&server, &owner, stopped.job);
+    assert_eq!(job["renamed"], "Both", "{job}");
+}
+
 #[test]
 fn a_main_folder_gone_since_the_plan_stops_the_copy_and_is_not_made_again() {
     let place = Place::new();
@@ -2075,4 +2095,54 @@ fn a_merge_rename_whose_sync_failed_is_done_and_keeps_hidden_folders_hidden() {
             "{step}: {hidden:?}"
         );
     }
+}
+
+/// Undo merge writes its line first. The program stopped dead before the merge's row said that
+/// it is undone: the next start says it from the line, and it cannot be undone twice.
+#[test]
+fn an_undo_merge_cut_after_its_line_is_undone_after_the_restart() {
+    let point = ("TIDYDRIVE_FAILPOINT", "merge_undone_between:1".to_string());
+    let (place, mut server, config, owner, id) = merge_done_env("", &[point]);
+    let body = json!({"id": id}).to_string();
+    let host = server.host();
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    use std::io::Write;
+    write!(
+        s,
+        "POST /api/copy/undo HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nX-TidyDrive: 1\r\nCookie: {owner}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let end = std::time::Instant::now() + Duration::from_secs(30);
+    while server.child.try_wait().unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < end,
+            "the failpoint was not reached"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let port = server.port;
+    drop(server);
+    let server = launch(&place.dir.path().join("data.toml"), port, &[]);
+    up(&server);
+    let owner = server.login();
+    let conn = tidydrive::db::open(&config.db_path()).unwrap();
+    let lines: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM history WHERE kind='merge_undone'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(lines, 1, "one line says that it was undone");
+    let undone: Option<i64> = conn
+        .query_row(
+            "SELECT json_extract(result,'$.undone') FROM copy_jobs WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(undone.is_some(), "the merge's row says it too");
+    let again = server.post("/api/copy/undo", &owner, &body);
+    assert_eq!(again.code, 409, "{}", String::from_utf8_lossy(&again.body));
 }

@@ -63,3 +63,10 @@ export function sortPlan(plan: Pick<MovePlan, "items">): Sorted {
 export function said(path: string): string {
   return path.split("/").join(" > ");
 }
+
+/** What of a Plan has no other copy, for a family member: they never delete an only copy (the
+ *  server refuses it in words, so `barred` is empty). What is left holds nothing: empty files,
+ *  and folders with no file in them. */
+export function familyOnly<T extends { bytes: number }>(only: readonly T[]): { empty: T[]; barred: T[] } {
+  return { empty: only.filter((o) => o.bytes === 0), barred: only.filter((o) => o.bytes > 0) };
+}

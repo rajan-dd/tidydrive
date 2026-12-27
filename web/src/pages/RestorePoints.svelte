@@ -74,7 +74,7 @@
 
 <h1>Restore points</h1>
 <p class="lead">
-  Before the first clean-up of each day the whole drive is photographed (a ZFS snapshot). Each one stays
+  Before the first clean-up of each day TidyDrive keeps a picture of the whole Archive as it was (a ZFS snapshot). Each one stays
   {data?.keepDays ?? 14} days unless you keep it. Opening one only reads it; a file copied back never replaces anything.
 </p>
 {#if problem}<Notice text={problem} again={() => (tries += 1)} />{/if}
@@ -136,7 +136,7 @@
 <dialog bind:this={dialog} onclose={() => (removing = null)} closedby="any" aria-labelledby="remove-title">
   <form onsubmit={remove}>
     <h1 id="remove-title"><Icon name="warn" />Remove restore point</h1>
-    <p class="proof bad"><Icon name="warn" /><span>Removing {removing} cannot be undone.</span></p>
+    <p class="proof bad"><Icon name="warn" /><span>Removing the restore point of {when(data?.points.find((x) => x.name === removing)?.created ?? 0)} cannot be undone.</span></p>
     <label class="field">To go on, type <b>{WORDS}</b><input bind:value={typed} class:match={typed.trim() === WORDS} autocomplete="off" spellcheck="false" /></label>
     <p class="typed-state" role="status">{typed.trim() === WORDS ? "The words match. The button is ready." : typed ? "Not the same words yet." : ""}</p>
     {#if removeProblem}<Notice text={removeProblem} />{/if}

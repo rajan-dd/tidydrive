@@ -42,6 +42,8 @@ export interface DeleteItem {
   path: string;
   place?: string;
   mark?: string | null;
+  /** The row's `heldMark`: which reason to stay the page showed. */
+  held?: string | null;
 }
 
 /** Where and what "Delete now" asks. For a drive an address of its own, which a program from
@@ -49,7 +51,7 @@ export interface DeleteItem {
 export function deleteAsk(item: DeleteItem, typed: string): { to: string; ask: Record<string, unknown> } {
   const one = { batch: item.batch, n: item.n, typed };
   return item.place
-    ? { to: "/api/safebin/delete-shown", ask: { ...one, place: item.place, mark: item.mark ?? undefined } }
+    ? { to: "/api/safebin/delete-shown", ask: { ...one, place: item.place, mark: item.mark ?? undefined, ...(item.held ? { held: item.held } : {}) } }
     : { to: "/api/safebin/delete-now", ask: one };
 }
 

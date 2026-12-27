@@ -7,6 +7,11 @@ Run as root, on a machine with ZFS, after `pool.sh create`:
 TIDYDRIVE must be a test build (cargo build --features testing): drills 5, 6 and 8 move its clock.
 Each of the 13 drills must pass before the next starts. Every drill ends with the tree check, an
 independent read of the disk that knows nothing of TidyDrive's records.
+
+This runs TidyDrive as root, so it cannot see a wrong owner: Linux gives root the read lease that
+the engine takes before each move, but no other user unless they own the file. Before a rehearsal
+counts for a real service, run the ownership drill too, which needs no ZFS:
+  scripts/test-service-user.sh TIDYDRIVE
 """
 
 import argparse
@@ -545,6 +550,14 @@ def drill5(base):
     return "30, 90, 180 and 365 days each went on their own day (checked daily over 366 days); Never and the only copy stayed"
 
 
+def rounds(start, first, last):
+    """A round of removals each day, as on a server that is on: after a clock that jumps by more
+    than 2 days nothing goes for 7 days (safe/purge.rs, clock_wait)."""
+    for day in range(first, last + 1):
+        set_now(start + day * DAY)
+        tidy("safebin", "purge-due")
+
+
 def in_bin_path(path, items=None):
     for i in items if items is not None else bin_items():
         if i["path"] == path.decode() and i["state"] == "in_bin":
@@ -577,9 +590,7 @@ def drill6(base):
         f.write(b"changed by drill 6")
     os.unlink(f"{ROOT}/Drills/d6/keep/1.bin")
     start = now()
-    for day in range(28, 33):
-        set_now(start + day * DAY)
-        tidy("safebin", "purge-due")
+    rounds(start, 1, 32)
     need(in_bin_path(b"Drills/d6/extra/0.bin") and in_bin_path(b"Drills/d6/extra/1.bin"), "an item with a broken kept copy was removed")
     held = [i for i in bin_items() if i["held"] and i["path"].startswith("Drills/d6/")]
     need(len(held) == 2, f"held: {held}")
@@ -697,8 +708,8 @@ def drill8(base):
     out = clean({"kind": "members", "members": d8}, days=30)
     need(out["moved_items"] == 100, f"d8: {out}")
     start = now()
-    set_now(start + 29 * DAY)
-    tidy("safebin", "purge-due")
+    rounds(start, 1, 29)
+    need(all(in_bin_path(f"Drills/d8/extra/{i}.bin".encode()) for i in (0, 99)), "d8 items went before their day")
     set_now(start + 31 * DAY)
     for _ in range(10):
         p = subprocess.Popen([A.tidydrive, "safebin", "purge-due", "--config", CONF], env=env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

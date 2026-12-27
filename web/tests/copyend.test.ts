@@ -110,7 +110,7 @@ test("a count the person stopped is not bad and never opens the folder picker", 
   const page = readFileSync(new URL("../src/pages/CopyToArchive.svelte", import.meta.url), "utf8");
   const stop = page.slice(page.indexOf("async function stopCount"), page.indexOf("// A choice and a folder"));
   assert.match(stop, /stopped = true/);
-  const refused = page.slice(page.indexOf("} catch (e) {\n      // A refused Plan"), page.indexOf("} finally {\n      unwatch();"));
+  const refused = page.slice(page.indexOf("// A refused Plan"), page.indexOf("} finally {\n      end();"));
   assert.match(refused, /afterRefusedPlan\(\{ stopped, into: !!into, family: me\.role === "family" \}\)/);
   assert.match(refused, /say\(problemText\(e\), then\.bad\);/);
   assert.match(refused, /if \(then\.pick\) picking = true;/);

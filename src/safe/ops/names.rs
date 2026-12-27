@@ -12,6 +12,7 @@
 //! Links are never followed; every name is found one name at a time from the top.
 
 use super::things::{CHANGED_SINCE, hard_link_words, other_name};
+use crate::access::Seen;
 use crate::db::Paths;
 use crate::paths::at_or_below;
 use crate::safe::Refusal;
@@ -30,8 +31,8 @@ pub struct NamesFact {
     pub nlink: i64,
     /// Hex of its names this delete takes (chosen, or inside a chosen folder), sorted.
     pub inside: Vec<String>,
-    /// Hex of its names outside this delete and outside the Safe Bin, found on the disk as this
-    /// very file: they keep it.
+    /// Hex of its names outside this delete and outside the Safe Bin, in sight of the person the
+    /// Plan is for, found on the disk as this very file: they keep it.
     pub outside: Vec<String>,
 }
 
@@ -114,6 +115,7 @@ pub(crate) fn names_at_plan(
     root: &Folder,
     chosen: &[Vec<u8>],
     in_bin: &HashSet<Vec<u8>>,
+    seen: &Seen,
 ) -> Result<Vec<NamesFact>> {
     let mut paths = Paths::default();
     let mut facts = Vec::new();
@@ -153,9 +155,15 @@ pub(crate) fn names_at_plan(
         let known = inside.len() as i64 + outside.len() as i64 + binned_paths.max(binned_items);
         if nlink > known {
             let first = &inside[0];
-            let other = other_name(conn, &mut paths, dev, ino, first)?;
-            return Err(Refusal::new(hard_link_words(first, other.as_deref())).into());
+            let other = other_name(conn, &mut paths, dev, ino, first)?.filter(|p| seen.sees(p));
+            // To anyone but the owner a name they may not see is not there: the file goes, or
+            // stays, by the copies in their sight.
+            if seen.is_owner() || other.is_some() {
+                return Err(Refusal::new(hard_link_words(first, other.as_deref())).into());
+            }
         }
+        // A name out of the person's sight keeps nothing for them, and is not told of (T10).
+        outside.retain(|p| seen.sees(p));
         outside.sort();
         facts.push(NamesFact {
             dev,
@@ -178,13 +186,18 @@ pub(crate) fn names_as_planned(
     root: &Folder,
     chosen: &[Vec<u8>],
     facts: &[NamesFact],
+    seen: &Seen,
 ) -> Result<()> {
     let now = linked_below(root, chosen);
     let by_inode = by_inode(facts);
     for ((dev, ino), (nlink, _, inside)) in &now {
         let Some(f) = by_inode.get(&(*dev, *ino)) else {
             let first = &inside[0];
-            let other = other_name(conn, &mut Paths::default(), *dev, *ino, first)?;
+            let other = other_name(conn, &mut Paths::default(), *dev, *ino, first)?
+                .filter(|p| seen.sees(p));
+            if !seen.is_owner() && other.is_none() {
+                return Err(Refusal::new(CHANGED_SINCE).into());
+            }
             return Err(Refusal::new(hard_link_words(first, other.as_deref())).into());
         };
         if *nlink != f.nlink || *inside != f.inside_paths() {
@@ -240,6 +253,17 @@ pub(crate) fn still_as_planned(
         }
     }
     None
+}
+
+/// Whether every name that keeps a file at or below `path` is still in the person's sight.
+pub(crate) fn kept_in_sight(facts: &[NamesFact], path: &[u8], seen: &Seen) -> bool {
+    let sees = |o: &String| hex::decode(o).is_ok_and(|p| seen.sees(&p));
+    // Compared as the hex they are kept in, since each of many things asks this of all of them.
+    let at = hex::encode(path);
+    let here = |p: &String| {
+        (p.strip_prefix(&at)).is_some_and(|rest| rest.is_empty() || rest.starts_with("2f"))
+    };
+    (facts.iter().filter(|f| f.inside.iter().any(here))).all(|f| f.outside.iter().all(sees))
 }
 
 /// The names of second names at or below `folder`: names this delete takes of files that keep

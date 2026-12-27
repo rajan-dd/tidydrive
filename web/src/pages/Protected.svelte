@@ -56,16 +56,18 @@
     if (!leaving) return;
     busy = true;
     said = "";
+    // Said after the list is read again, which empties the line.
+    let refused = "";
     try {
       const answer = await send<ProtectAnswer>(`/api/protect/${leaving.id}/remove`, { confirm: true });
       said = answer.settled ? "The mark is removed." : `The mark is removed. ${LATER}`;
-      problem = "";
     } catch (e) {
-      problem = problemText(e);
+      refused = problemText(e);
     }
     dialog?.close();
     busy = false;
     await load();
+    if (refused) problem = refused;
   }
 </script>
 

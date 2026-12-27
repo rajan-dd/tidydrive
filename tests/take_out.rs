@@ -128,8 +128,8 @@ fn the_take_out_is_the_owners_and_its_answer_is_the_plan_not_the_list() {
             .all(|i| i["role"] == "second_name"),
         "{plan}"
     );
-    // Family may not run the owner's Plan either.
-    assert_eq!(run(&server, &family, &plan).code, 403);
+    // Family may not run the owner's Plan either: it is not there for them.
+    assert_eq!(run(&server, &family, &plan).code, 409);
     let ran = run(&server, &owner, &plan);
     assert_eq!(ran.code, 200, "{}", String::from_utf8_lossy(&ran.body));
     assert_eq!(names_left(&place, n), 0);

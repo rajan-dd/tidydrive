@@ -1,7 +1,7 @@
 // Rename many: the new names a rule makes (11 section D). Run: npm run -s test
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DEFAULT_RULE, doneWords, newName, previewOf, splitName, titled, toRename, type ManyRule } from "../src/renamemany.ts";
+import { DEFAULT_RULE, newName, previewOf, splitName, titled, toRename, type ManyRule } from "../src/renamemany.ts";
 
 const rule = (over: Partial<ManyRule>): ManyRule => ({ ...DEFAULT_RULE, ...over });
 
@@ -50,7 +50,16 @@ test("what changes is asked of the engine in order, with its place in the list",
   assert.deepEqual(toRename(p).map((x) => [x.i, x.from, x.to]), [[0, "a.jpg", "p1.jpg"], [1, "b.jpg", "p2.jpg"]]);
 });
 
-test("the sentence after it ran", () => {
-  assert.equal(doneWords(3, 0, 0), "Renamed 3 things.");
-  assert.equal(doneWords(1, 2, 1), "Renamed 1 thing. 2 were not renamed: the reasons are listed. 1 kept its name.");
+test("find and replace keeps the extension", () => {
+  assert.equal(newName(rule({ find: "jpg", replace: "png" }), "jpg 01.jpg", 0), "png 01.jpg");
+  assert.equal(newName(rule({ find: "p", replace: "q", matchCase: true }), "trip.mp4", 0), "triq.mp4");
+  assert.equal(newName(rule({ find: ".", replace: " " }), "a.b.tar.gz", 0), "a b tar.gz");
+  // A name that is only a start-dot has no extension: all of it is looked in.
+  assert.equal(newName(rule({ find: "pro", replace: "my" }), ".profile", 0), ".myfile");
+});
+
+test("a name with everything before the extension taken out has no name", () => {
+  const p = previewOf(rule({ find: "a", replace: "" }), ["a.jpg", "ab.jpg"]);
+  assert.deepEqual(p.map((x) => x.state), ["empty", "change"]);
+  assert.equal(p[1]!.to, "b.jpg");
 });

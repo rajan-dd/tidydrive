@@ -2,13 +2,20 @@
   import { untrack } from "svelte";
   import { goTakesFocus, type FocusAt } from "../dialogs";
   import { key } from "../keytable";
-  import { get, hexOf, problemText, send, type FileJob, type FileRef, type FilesDone, type FilesPlan, type Me, type TakenChoice, type TreeAnswer } from "../api";
+  import { get, hexOf, problemText, send, type FileJob, type FileRef, type FilesDone, type FilesPlan, type Me, type TakenChoice, type TreeAnswer, unanswered } from "../api";
   import { ops, archiveRef, type OpsWant } from "../ops.svelte";
+  import { handToArchive, routeOf, sessionOrNull, driveChoice } from "../drivewire";
+  import { fromPlace, pickerStart } from "../pickplaces";
+  import { latest } from "../latest";
+  import { places } from "../places.svelte";
+  import { actedNames } from "../rowacts";
+  import { selection } from "../selection.svelte";
   import { asksTaken, clashWords, DEFAULT_TAKEN, FILE_CHOICES, FOLDER_CHOICES, spaceWords, splitClashes } from "../clashes";
   import { fjobs, follow, stop } from "../filejobs.svelte";
   import { endLine, isLive, sentenceOf, stopLabel, titleOf } from "../jobwords";
   import { size } from "../words";
   import FolderPick from "./FolderPick.svelte";
+  import { folderFacts, whyMay } from "../may";
   import Icon, { type IconName } from "./Icon.svelte";
   import JobMeter from "./JobMeter.svelte";
 
@@ -30,6 +37,10 @@
   // svelte-ignore state_referenced_locally
   let toWords = $state(want.toWords ?? "");
   let plan = $state<FilesPlan | null>(null);
+  /** The last Plan of this destination: its choices stay on screen (and keep the focus) while
+   *  the next one is made. Its button is never pressed. */
+  let held = $state<FilesPlan | null>(null);
+  const askPlan = latest();
   /** The name the Plan shown was made for (a name action that needs the press). */
   let planned = $state("");
   let problem = $state("");
@@ -45,8 +56,24 @@
   let job = $state<FileJob | null>(null);
   let jobId = $state<number | null>(null);
   let listed = $state(false);
+  // What a copy or a move is on, by name: read once, as the dialog opens.
+  // svelte-ignore state_referenced_locally
+  const acted = actedNames(want, selection.place, selection.list());
 
   const naming = $derived(want.action !== "move" && want.action !== "copy");
+  // Where what is moved or copied is (a drive's words are its own).
+  // svelte-ignore state_referenced_locally
+  const from = fromPlace(want);
+
+  /** Copy from a drive into the Archive is Copy to Archive's (one engine, drivewire): the
+   *  choice is handed to it and this dialog goes. */
+  function handOver(action: "copy" | "move", target: FileRef | undefined, words: string): boolean {
+    const r = routeOf(action, from, driveChoice(want), target);
+    if (r.kind !== "to-archive" || !target) return false;
+    location.hash = handToArchive(sessionOrNull(), r, words);
+    close();
+    return true;
+  }
   const TITLE: Record<OpsWant["action"], [IconName, string]> = {
     rename: ["pencil", "Rename"],
     new_folder: ["folder", "New folder"],
@@ -55,7 +82,7 @@
     copy: ["copies", "Copy"],
   };
   const title = $derived(naming ? TITLE[want.action] : TITLE[mode]);
-  const clashes = $derived(splitClashes(plan?.clashes));
+  const clashes = $derived(splitClashes((plan ?? held)?.clashes));
 
   $effect(() => {
     if (!picking) dialog?.showModal();
@@ -112,7 +139,9 @@
     return want.words.startsWith("'") ? [want.words.slice(1, -1)] : [];
   }
 
+  /** Null also when a newer Plan was asked for meanwhile: that answer is not this one's. */
   async function makePlan(): Promise<FilesPlan | null> {
+    const still = askPlan();
     problem = "";
     try {
       const p = await send<FilesPlan>(
@@ -126,12 +155,16 @@
         },
         true,
       );
+      if (!still()) return null;
       plan = p;
+      held = p;
       planned = name;
       if (p.problem) problem = p.problem;
       return p;
     } catch (e) {
+      if (!still()) return null;
       plan = null;
+      held = null;
       problem = problemText(e);
       return null;
     }
@@ -162,6 +195,8 @@
       dialog?.close();
     } catch (e) {
       problem = problemText(e);
+      // Not known whether it was done: the lists are read again.
+      if (unanswered(e)) want.after?.(touched(), naming ? undefined : mode);
       box?.focus();
     }
     busy = false;
@@ -200,6 +235,8 @@
     void mode;
     void taken.file;
     void taken.folder;
+    // Nothing made for another folder, mode or choice can be pressed.
+    plan = null;
     void makePlan();
   });
 
@@ -213,13 +250,19 @@
 {#if picking}
   <FolderPick
     {me}
-    start={want.start ?? 0}
+    rule={(n) => whyMay(me, "into", folderFacts(n))}
+    {...pickerStart(to, from, want.start ?? 0)}
     title={`${mode === "copy" ? "Copy" : "Move"} ${want.words} into which folder?`}
-    note="Nothing happens until you press the button of the Plan. A copy or a move inside a drive, or to a drive, is done on Two panels."
+    note="Nothing happens until you press the button of the Plan."
     fresh={false}
     word={mode === "copy" ? "Copy into" : "Move into"}
+    {from}
     done={(p) => {
-      to = archiveRef("folder", p.dir);
+      const target = p.drive ?? archiveRef("folder", p.dir);
+      if (handOver(mode, target, p.shown)) return;
+      plan = null;
+      held = null;
+      to = target;
       toWords = p.shown;
       picking = false;
     }}
@@ -258,16 +301,24 @@
       {:else}
         {#if want.flip}
           <div class="modes" role="group" aria-label="Copy or move">
-            <button type="button" class={["chip-button", mode === "copy" && "on"]} aria-pressed={mode === "copy"} onclick={() => { mode = "copy"; plan = null; }}><Icon name="copies" />Copy</button>
-            <button type="button" class={["chip-button", mode === "move" && "on"]} aria-pressed={mode === "move"} onclick={() => { mode = "move"; plan = null; }}><Icon name="next" />Move</button>
+            <button type="button" class={["chip-button", mode === "copy" && "on"]} aria-pressed={mode === "copy"} onclick={() => { if (handOver("copy", to, toWords)) return; mode = "copy"; plan = null; held = null; }}><Icon name="copies" />Copy</button>
+            <button type="button" class={["chip-button", mode === "move" && "on"]} aria-pressed={mode === "move"} disabled={!!want.noMove} title={want.noMove || undefined} onclick={() => { mode = "move"; plan = null; held = null; }}><Icon name="next" />Move</button>
           </div>
+          {#if want.noMove}<p class="muted fine">Move: {want.noMove}</p>{/if}
         {/if}
         <p class="lead-in">
           {mode === "copy" ? "Copy" : "Move"} <b>{want.words}</b> to: <b class="path">{toWords || "…"}</b>
           <button type="button" class="small quiet" onclick={() => (picking = true)}><Icon name="folder" />Change…</button>
         </p>
-        {#if plan}
-          {#if mode === "copy" && asksTaken(plan)}
+        {#if acted}
+          <ul class="plain small-list acted" aria-label="What it acts on">
+            {#each acted as a, i (i)}
+              <li class={["path", a.left && "muted"]}><Icon name={a.kind === "folder" ? "folder" : "file"} /> {a.name}{#if a.left}<span class="fine">{" · left out"}</span>{/if}</li>
+            {/each}
+          </ul>
+        {/if}
+        {@const asked = plan ?? held}
+        {#if asked && mode === "copy" && asksTaken(asked)}
             <fieldset class="taken">
               <legend>Some names are taken there</legend>
               {#if clashes.files.length}
@@ -285,15 +336,16 @@
                 </div>
               {/if}
               <p class="muted fine">A file with the same content that is there already is never copied again.</p>
-              <button type="button" class="small quiet" aria-expanded={listed} onclick={() => (listed = !listed)}>{listed ? "Hide the names" : `Show the ${plan.clashes!.length.toLocaleString("en-GB")} names`}</button>
+              <button type="button" class="small quiet" aria-expanded={listed} onclick={() => (listed = !listed)}>{listed ? "Hide the names" : asked.clashes!.length === 1 ? "Show the name" : `Show the ${asked.clashes!.length.toLocaleString("en-GB")} names`}</button>
               {#if listed}
-                <ul class="plain small-list">{#each plan.clashes! as c, i (i)}<li>{clashWords(c)}</li>{/each}</ul>
+                <ul class="plain small-list">{#each asked.clashes! as c, i (i)}<li>{clashWords(c)}</li>{/each}</ul>
               {/if}
             </fieldset>
-          {/if}
+        {/if}
+        {#if plan}
           <ul class="plain small-list">
             {#each plan.lines as l, i (i)}<li>{l}</li>{/each}
-            {#if mode === "move" && plan.instant}<li class="muted">A move inside the Archive is a rename: it is instant, and Undo puts it back.</li>{/if}
+            {#if mode === "move" && plan.instant}<li class="muted">A move inside {from.startsWith("drive:") ? places.name(from) : "the Archive"} is a rename: it is instant, and Undo puts it back.</li>{/if}
             {#if mode === "move" && !plan.instant}<li class="muted">It runs as a job, one thing at a time: Jobs shows how far it is, and it can be stopped there. Undo moves back what it moved.</li>{/if}
             {#if mode === "copy" && plan.free !== undefined}<li class="muted">{spaceWords(plan, size)}</li>{/if}
           </ul>
@@ -306,7 +358,7 @@
         {#if jobId !== null}
           {#if !job || isLive(job)}
             <button type="button" class="quiet" disabled={!job || job.state === "stopping"} onclick={stopJob}><Icon name="close" />{job?.state === "stopping" ? "Stopping…" : job?.state === "waiting" ? "Stop" : job ? stopLabel(job) : "Stop"}</button>
-            <button type="button" data-key={key("dialog-close")} onclick={() => dialog?.close()}>Close: it goes on</button>
+            <button type="button" data-key={key("dialog-close")} onclick={() => dialog?.close()}><Icon name="check" />Close: it goes on</button>
           {:else}
             <button type="button" data-key={key("dialog-close")} onclick={() => dialog?.close()}><Icon name="check" />Done</button>
           {/if}
@@ -328,6 +380,7 @@
   .lead-in { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; margin: 0.4rem 0; }
   .path { overflow-wrap: anywhere; }
   .modes { display: flex; gap: 0.4rem; margin: 0.2rem 0 0.4rem; }
+  .acted { max-height: min(8rem, 20dvh); }
   .taken { border: 1px solid var(--line); border-radius: 10px; padding: 0.5rem 0.75rem; margin: 0.5rem 0; }
   .taken legend { padding: 0 0.3rem; font-weight: 600; font-size: 0.9rem; }
   .choice-line { display: flex; align-items: center; gap: 0.5rem; min-height: 2rem; }

@@ -21,7 +21,7 @@ REPO = os.path.dirname(os.path.dirname(HERE))
 NEW = os.path.join(REPO, "helper", "tidydrive-drives.py")
 BASE = os.path.join(REPO, "helper-base", "tidydrive-drives.py")
 FAKE = os.path.join(HERE, "fakecmd.py")
-COMMANDS = ("mount", "umount", "sync", "fuser", "blockdev", "lsblk", "smartctl", "dmesg")
+COMMANDS = ("mount", "umount", "sync", "fuser", "blockdev", "lsblk", "smartctl", "dmesg", "dmsetup")
 _count = itertools.count()
 
 # Made-up test data (handover file 13): people Sam, Asha; folders Photos, Backup 2019,

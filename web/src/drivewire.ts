@@ -22,6 +22,10 @@ export function rowKey(drive: { id: string }, part: { id: string; key: string; t
   return part ? (part.twin ? part.id : part.key) : drive.id;
 }
 
+/** The place a Copy to Archive reads, as the folder lists know it: a share's key says already
+ *  that it is one, a drive's does not. */
+export const placeOf = (key: string): string => (key.startsWith("share:") ? key : `drive:${key}`);
+
 /** The end of a drive's own serial, from the server's name of the disk ("sdi-SERIAL"); "" when
  *  the disk gives none. */
 export function serialEnd(driveId: string): string {
@@ -165,3 +169,10 @@ export function targetWords(target: string): { head: string; rest: string } {
   const [first, ...rest] = target.split("/");
   return { head: `Archive/${first}/`, rest: rest.join("/") };
 }
+
+/** What is chosen on a drive, for the route of a copy or a move (drivewire's `routeOf`). */
+export function driveChoice(c: { things?: FileRef[]; pick?: { base: FileRef; include?: FileRef[]; exclude?: FileRef[] } }): { things?: FileRef[]; drivePick?: { include: string[]; exclude: string[] } } {
+  const rels = (refs: FileRef[] | undefined) => (refs ?? []).map((r) => r.rel ?? "");
+  return c.pick ? { drivePick: { include: rels(c.pick.include), exclude: rels(c.pick.exclude) } } : { things: c.things };
+}
+

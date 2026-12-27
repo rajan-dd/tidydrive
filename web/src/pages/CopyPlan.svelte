@@ -324,7 +324,7 @@
                 <span class="k">Now</span>
                 <span>{plan.sourceName}: <b>{count(plan.files)}</b> not in a Main folder, <b>{count(plan.already)}</b> in one already</span>
                 <span class="k">After</span>
-                <span>{plan.sourceName} is a <b>whole copy</b>: every file is also in {plan.targetName}. <span class="none">Nothing moved, none missing.</span></span>
+                <span>{plan.sourceName} is a <b>whole copy</b>: every file that holds something is also in a Main folder ({plan.targetName} or another). <span class="none">Nothing moved, none missing.</span></span>
               </div>
             </div>
           {/if}
@@ -526,7 +526,8 @@
   .left summary { cursor: pointer; color: var(--muted); font-size: 0.9rem; }
   .small-list { margin: 0.4rem 0 0; max-height: 12rem; overflow: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--sunk); }
   .small-list li { display: flex; justify-content: space-between; gap: 1rem; padding: 0.25rem 0.6rem; border-bottom: 1px solid var(--line); font-size: 0.86rem; }
-  .small-list .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  /* A long path breaks onto the next line: nothing is cut or scrolled sideways, also on a phone. */
+  .small-list .path { min-width: 0; overflow-wrap: anywhere; }
   .steps { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.45rem; }
   .steps li { display: grid; grid-template-columns: 1.7rem auto 1fr; gap: 0.6rem; align-items: center; font-size: 0.95rem; }
   .steps .small { justify-self: end; font-size: 0.84rem; }

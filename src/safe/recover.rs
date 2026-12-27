@@ -1,12 +1,13 @@
 //! At start-up: what a stop left half done in the Safe Bin is finished or undone from the
 //! manifests, and the index copy of the Safe Bin is made again from them.
 
-use super::back::{BatchDir, all_batches, batch_problems, purge_date};
+use super::back::{BatchDir, batch_problems, batches_and_unread, purge_date};
 use super::disk::Folder;
 use super::manifest::{self, ItemState, Line, State};
 use super::spot::{Place, Spot};
 use super::verify::{self, Look};
 use super::{Engine, Lock, Who, count, lossy, mirror, size_words};
+use crate::db;
 use anyhow::{Result, anyhow};
 use rusqlite::Connection;
 use rustix::io::Errno;
@@ -14,12 +15,16 @@ use serde_json::json;
 use std::collections::BTreeMap;
 
 /// Said when a folder's removal was stopped and what is left of it cannot be read.
-pub(super) const NOT_CHECKED: &str =
+pub(crate) const NOT_CHECKED: &str =
     "its removal was stopped, so a part of it may be gone, and it cannot be checked now";
 /// Why an item is held that is not what was moved there.
-pub(super) const CHANGED: &str = "it changed while in the Safe Bin";
+pub(crate) const CHANGED: &str = "it changed while in the Safe Bin";
 /// Before the reason why the rest of a folder stays, for the owner to look at.
-pub(super) const PART_GONE: &str = "a part of it may be gone: its removal was stopped, and now ";
+pub(crate) const PART_GONE: &str = "a part of it may be gone: its removal was stopped, and now ";
+
+/// Why an item stays whose removal was begun before the clock jumped (`purge::clock_waits`).
+pub(crate) const CLOCK_WAITS: &str =
+    "the clock of the server jumped, so nothing goes for good for some days";
 
 /// The setting that names what could not be finished, for the Safe Bin page and the doctor: a
 /// batch, a file job ("job <id>") or the whole Safe Bin (""), and the words.
@@ -60,10 +65,84 @@ pub(super) fn forget_waits(conn: &Connection, jobs: bool) -> Result<()> {
     Ok(())
 }
 
+/// In the log of a start when History took no line.
+const NOT_WRITTEN: &str =
+    "A line of History about the Safe Bin could not be written; it is tried again later";
+
+/// The setting with the ids (a JSON list) of the batches that cannot be read and whose things were
+/// written down as not saved (`doubt_unread`).
+const UNREAD_NOTED: &str = "unread_batches_noted";
+
 /// Whether a put back in this batch was begun and is not settled.
 pub(super) fn putting_back(bd: &BatchDir) -> bool {
     let mut items = bd.batch.items.values();
     items.any(|s| s.state == State::PuttingBack)
+}
+
+/// The batches `unread` cannot be read, so nobody can finish a put back that was left open in
+/// one. The index knows what they held: a thing that it has in the Safe Bin still, and that stands
+/// at its place all the same, was put back, and nobody knows whether its name was saved. It is
+/// written down as not saved, so it is no kept copy. Without the index nothing goes in any case.
+/// This is done once for a batch (`UNREAD_NOTED`): nothing is put back from one that cannot be
+/// read, so noted anew at each start the doubt would never end (`unsaved` ends it when the machine
+/// started again).
+fn doubt_unread(root: &Folder, conn: Option<&Connection>, unread: &[String]) -> Result<()> {
+    let Some(conn) = conn else {
+        return Ok(());
+    };
+    let was: Vec<String> = db::setting(conn, UNREAD_NOTED)?
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    // One that can be read again is forgotten here.
+    let mut noted: Vec<&String> = unread.iter().filter(|id| was.contains(id)).collect();
+    for id in unread.iter().filter(|id| !was.contains(id)) {
+        if doubt_batch(root, conn, id)? {
+            noted.push(id);
+        }
+    }
+    if noted.len() != was.len() || noted.iter().any(|id| !was.contains(id)) {
+        let text = serde_json::to_string(&noted)?;
+        if let Err(e) = db::set_setting(conn, UNREAD_NOTED, &text) {
+            tracing::warn!(problem = %format!("{e:#}"), "the batches that cannot be read are looked at again");
+        }
+    }
+    Ok(())
+}
+
+/// Notes the things of the batch `id` that stand at their places. False when one could not be
+/// looked at or not be written down: then the batch is looked at again.
+fn doubt_batch(root: &Folder, conn: &Connection, id: &str) -> Result<bool> {
+    let things: Vec<(Vec<u8>, Option<Vec<u8>>, i64)> = conn
+        .prepare(&format!(
+            "SELECT path,put_back_to,ino FROM bin_items WHERE batch=?1 AND state IN ('{}','{}')",
+            State::Moved.word(),
+            State::PuttingBack.word()
+        ))?
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut all = true;
+    for (path, to, ino) in things {
+        for at in std::iter::once(path).chain(to) {
+            let f = match verify::find(root, &at) {
+                Ok(f) => f,
+                Err(e) => {
+                    all &= matches!(e, Errno::NOENT | Errno::NOTDIR | Errno::LOOP);
+                    continue;
+                }
+            };
+            let archive = Place::Archive;
+            let known = super::unsaved::is(conn, &archive, &f.parent, &at, &f.stat);
+            if f.stat.ino == ino
+                && !matches!(known, Ok(true))
+                && let Err(e) = super::unsaved::note_unsure(conn, &archive, &f.parent, &at, &f.stat)
+            {
+                // It waits in memory, and nothing goes until it is written.
+                all = false;
+                tracing::warn!(problem = %format!("{e:#}"), "a thing of a batch that cannot be read could not be written down");
+            }
+        }
+    }
+    Ok(all)
 }
 
 impl Engine {
@@ -72,14 +151,18 @@ impl Engine {
     pub(super) fn settle_records(&self, conn: &Connection, bd: &mut BatchDir) -> Result<()> {
         for (n, what) in mirror::disagreements(conn, &bd.batch)? {
             let path = lossy(&bd.batch.items[&n].item.path_bytes());
-            self.log(
+            // The item is held in any case: that says it too.
+            let said = self.log(
                 Some(conn),
                 "TidyDrive",
                 "records",
                 &bd.batch.id,
                 &format!("The index and the manifest disagreed about {what} of {path}. The manifest was followed."),
                 json!({"n": n}),
-            )?;
+            );
+            if let Err(e) = said {
+                tracing::error!(batch = bd.batch.id, problem = %format!("{e:#}"), "a line of History was not written");
+            }
             if bd.batch.items[&n].held.is_none() {
                 bd.add(Line::Held {
                     n,
@@ -101,7 +184,9 @@ impl Engine {
         bin: &Folder,
         conn: Option<&Connection>,
     ) -> Result<()> {
-        for mut bd in all_batches(bin)? {
+        let (all, unread) = batches_and_unread(bin)?;
+        doubt_unread(root, conn, &unread)?;
+        for mut bd in all {
             if !putting_back(&bd) {
                 continue;
             }
@@ -225,7 +310,7 @@ impl Engine {
             Err(Errno::NOENT) => None,
             Err(e) => return Err(anyhow!("cannot open the items of a batch: {e}")),
         };
-        let open: Vec<ItemState> = bd
+        let mut open: Vec<ItemState> = bd
             .batch
             .items
             .values()
@@ -237,6 +322,8 @@ impl Engine {
             })
             .cloned()
             .collect();
+        // What was being put back first: it can be the kept copy of a removal that was cut.
+        open.sort_by_key(|s| s.state != State::PuttingBack);
         for s in open {
             let n = s.item.n;
             let key = n.to_string().into_bytes();
@@ -251,7 +338,13 @@ impl Engine {
                         && let Some(to) = s.put_back_to.as_ref().and_then(|t| hex::decode(t).ok())
                         && let Ok(f) = verify::find(root, &to)
                     {
-                        super::unsaved::note_later(&Place::Archive, &f.parent, &to, &f.stat);
+                        super::unsaved::note_found_later(
+                            &Place::Archive,
+                            &f.parent,
+                            &to,
+                            &f.stat,
+                            false,
+                        );
                     }
                     said.push(format!("{shown} cannot be looked at in the Safe Bin now ({e}); it is left as it is, and looked at again later."));
                     continue;
@@ -357,12 +450,16 @@ impl Engine {
                         // Another content than the books say is not moved about at the start.
                         let same = s.item.is_folder()
                             || (f.stat.size, f.stat.mtime_ns) == (s.item.size, s.item.mtime_ns);
-                        let out = match &items {
+                        let (out, failed) = match &items {
                             Some(bin) if same => {
                                 super::unsaved::out_again(bin, &key, &f.parent, &f.name, is)
                             }
-                            _ => Out::Unsaved,
+                            _ => (Out::Unsaved, false),
                         };
+                        if failed && out != Out::Unsaved {
+                            let up = crate::shield::parent(&to);
+                            super::unsaved::note_near_later(&Place::Archive, &f.parent, up);
+                        }
                         if out == Out::InBin {
                             self.back_to_bin(bd, &s)?;
                             said.push(format!("{shown} was about to be put back when the program stopped; it is still in the Safe Bin."));
@@ -373,20 +470,22 @@ impl Engine {
                         // where it is, it is asked again later.
                         let known = saved
                             || match conn.filter(|_| out == Out::Unsaved) {
-                                Some(conn) => super::unsaved::note(
+                                Some(conn) => super::unsaved::note_found_back(
                                     conn,
                                     &Place::Archive,
                                     &f.parent,
                                     &to,
                                     &f.stat,
+                                    failed,
                                 )
                                 .is_ok(),
                                 None => {
-                                    super::unsaved::note_later(
+                                    super::unsaved::note_found_later(
                                         &Place::Archive,
                                         &f.parent,
                                         &to,
                                         &f.stat,
+                                        failed,
                                     );
                                     false
                                 }
@@ -401,8 +500,18 @@ impl Engine {
                             to: hex::encode(&to),
                             by: "system".into(),
                             changed: false,
+                            told: None,
                         })?;
-                        said.push(format!("{shown} had been put back when the program stopped; it is recorded as put back.{}", if saved { "" } else { " But it may not be saved on the disk. Check the disk, and keep any other copy of it." }));
+                        let part = match s.lost_part() {
+                            Some(manifest::Part::Gone) => {
+                                " Only a part of it is back: its removal was begun before, and what was removed then is gone for good."
+                            }
+                            Some(manifest::Part::Maybe) => {
+                                " Its removal was begun before, so a part of it may be gone for good."
+                            }
+                            None => "",
+                        };
+                        said.push(format!("{shown} had been put back when the program stopped; it is recorded as put back.{part}{}", if saved { "" } else { " But it may not be saved on the disk. Check the disk, and keep any other copy of it." }));
                     } else {
                         let why = "after a restart it was found neither in the Safe Bin nor at its old place";
                         self.back_to_bin(bd, &s)?;
@@ -454,7 +563,25 @@ impl Engine {
                             said.push(format!("{shown} stays in the Safe Bin: {why}."));
                             continue;
                         }
-                        if let Err(why) = self.check_keeper(conn, root, &s, f, &key) {
+                        // Nothing goes in the wait after the clock jumped, also what was begun
+                        // before it. It is in the books again, so that it can be put back
+                        // meanwhile; the first round after the wait takes it.
+                        if super::purge::clock_waits(conn, self.now()) {
+                            self.back_to_bin(bd, &s)?;
+                            let why = if whole {
+                                format!("its removal was stopped, and {CLOCK_WAITS}")
+                            } else {
+                                let fewer = read.as_ref().is_ok_and(|c| c.files < s.item.files);
+                                self.hold_stuck(bd, &s, fewer, CLOCK_WAITS)?
+                            };
+                            said.push(format!("{shown} stays in the Safe Bin: {why}."));
+                            continue;
+                        }
+                        let kept = self.check_keeper(conn, root, &s, f, &key).and_then(|k| {
+                            super::purge::keeper_as_read(root, k.as_ref())?;
+                            Ok(k)
+                        });
+                        if let Err(why) = &kept {
                             if why.later && !whole {
                                 // It stays a removal that was begun, and is finished later.
                                 said.push(format!("{shown}: its removal was stopped, and now {why}. What is left of it stays in the Safe Bin, and it is tried again later."));
@@ -479,9 +606,10 @@ impl Engine {
                             said.push(format!("{shown} stays in the Safe Bin: {why}."));
                             continue;
                         }
+                        let kept = kept.ok().flatten();
                         // What was added or changed since may be nowhere else.
                         if !whole {
-                            let why = match self.is_part(root, &s, f, &key) {
+                            let why = match self.is_part(root, f, &key, kept.as_ref()) {
                                 Ok(true) => None,
                                 Ok(false) => {
                                     self.back_to_bin(bd, &s)?;
@@ -501,8 +629,13 @@ impl Engine {
                                 said.push(format!("{shown} stays in the Safe Bin: {why}."));
                                 continue;
                             }
+                            // The last look before the removal: comparing the two can have taken hours.
+                            if let Err(why) = super::purge::keeper_as_read(root, kept.as_ref()) {
+                                said.push(format!("{shown}: its removal was stopped, and now {why}. What is left of it stays in the Safe Bin, and it is tried again later."));
+                                continue;
+                            }
                         }
-                        if let Err(why) = self.take_out(bd, f, n, &Who::System, !whole)? {
+                        if let Err(why) = self.take_out(bd, f, n, (&Who::System, None), !whole)? {
                             said.push(format!(
                                 "{shown} stays in the Safe Bin: {why}. It is tried again in a day."
                             ));
@@ -513,6 +646,8 @@ impl Engine {
                             n,
                             at: self.now(),
                             by: "system".into(),
+                            not_found: false,
+                            told: None,
                         })?;
                     }
                     said.push(format!("{shown} was being removed for good when the program stopped; that was finished."));
@@ -521,14 +656,11 @@ impl Engine {
             }
         }
         for line in &said {
-            self.log(
-                conn,
-                "TidyDrive",
-                "recovered",
-                &bd.batch.id,
-                line,
-                json!({}),
-            )?;
+            // What was finished is finished: a History that takes no line stops nothing here.
+            let id = &bd.batch.id;
+            if let Err(e) = self.log(conn, "TidyDrive", "recovered", id, line, json!({})) {
+                tracing::error!(batch = id, line, problem = %format!("{e:#}"), "a line of History was not written");
+            }
         }
         // The run wrote its own line before the stop that kept "closed" out of the manifest:
         // never a second line for one clean-up (safety NIT 3).
@@ -608,9 +740,14 @@ impl Engine {
                     detail["of"] = json!(of);
                 }
             }
-            self.log(conn, "TidyDrive", "moved", &bd.batch.id, &text, detail)?;
-            said.push(text);
-            bd.add(Line::Closed { at: self.now() }).ok();
+            match self.log(conn, "TidyDrive", "moved", &bd.batch.id, &text, detail) {
+                Ok(()) => {
+                    said.push(text);
+                    bd.add(Line::Closed { at: self.now() }).ok();
+                }
+                // Not closed, so the next look at this batch writes the line.
+                Err(e) => said.push(format!("{NOT_WRITTEN}: {e:#}")),
+            }
         }
         Ok(said)
     }
@@ -667,9 +804,18 @@ impl Engine {
                 }
                 said.push(words);
             }
-            let mut all = all_batches(&bin)?;
+            let (mut all, unread) = batches_and_unread(&bin)?;
+            // Each removal asks for this again first (`settle_put_backs`), so nothing goes when it
+            // could not be noted now, and the other batches are gone through all the same.
+            if let Err(e) = doubt_unread(&root, conn.as_ref(), &unread) {
+                said.push(format!(
+                    "What cannot be read in the Safe Bin could not be noted: {e:#}"
+                ));
+            }
             // First what was being put back: it can be the kept copy of a removal that was cut.
             all.sort_by_key(|bd| !putting_back(bd));
+            // The lines of History, read once and only when an item asks for them.
+            let mut lines = None;
             for mut bd in all {
                 // One batch that cannot be finished never stops the others, or the program.
                 let mut done = Ok(());
@@ -692,6 +838,11 @@ impl Engine {
                         count(bd.batch.bad_lines as i64, "line", "lines")
                     ));
                 }
+                // The manifest keeps what it owes: the next look or start tells it.
+                match self.tell_untold(&mut lines, &bd.batch, conn.as_ref()) {
+                    Ok(told) => said.extend(told),
+                    Err(e) => said.push(format!("{NOT_WRITTEN}: {e:#}")),
+                }
                 if let Some(conn) = &conn {
                     // The pages, and what counts the copies, still get the batch as it is.
                     let kept = self
@@ -703,6 +854,15 @@ impl Engine {
                 if writable && done.is_ok() {
                     self.batch_done(&bd.batch.id);
                 }
+            }
+        }
+        if writable {
+            // What cannot be settled now is only a part-file: never a reason not to start.
+            match self.settle_copies_back(&root, conn.as_ref()) {
+                Ok(lines) => said.extend(lines),
+                Err(e) => said.push(format!(
+                    "What a cut copy back from a restore point left is looked at again later: {e:#}"
+                )),
             }
         }
         Ok(said)

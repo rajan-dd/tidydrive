@@ -31,8 +31,12 @@ pub mod reindex;
 pub mod run;
 pub mod snap;
 pub mod spot;
+pub mod told;
 pub mod transfer;
 pub mod unsaved;
+mod unsaved_near;
+mod unsaved_wait;
+pub(crate) mod untold;
 pub mod verify;
 
 use crate::config::Config;
@@ -44,6 +48,7 @@ use rusqlite::Connection;
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering::SeqCst;
 
 /// The hidden folder at the top of the root that holds the Safe Bin.
 pub const BIN: &[u8] = crate::scan::walk::SAFE_BIN;
@@ -96,6 +101,17 @@ impl Who {
         }
     }
 
+    /// `may_touch` by the folders the person has at this moment: they can lose one while a long
+    /// run goes on.
+    pub fn may_touch_now(&self, conn: &Connection, path: &[u8]) -> Result<bool> {
+        Ok(match self {
+            Who::Owner | Who::System => true,
+            Who::Family { id, .. } => {
+                Who::family(conn, *id)?.is_some_and(|now| now.may_touch(path))
+            }
+        })
+    }
+
     /// A family member as the index knows them now, by id; None when they are gone.
     pub fn family(conn: &Connection, id: i64) -> Result<Option<Who>> {
         Ok(
@@ -143,6 +159,8 @@ pub struct Refusal {
     pub groups: Vec<(i64, String)>,
     /// True when the person may not do this at all (a family member), rather than "not now".
     pub not_allowed: bool,
+    /// A Stop came too late: what it was for has begun and goes on to its end (planning BQ 4).
+    pub begun: bool,
 }
 
 impl Refusal {
@@ -151,6 +169,14 @@ impl Refusal {
             text: text.into(),
             groups: Vec::new(),
             not_allowed: false,
+            begun: false,
+        }
+    }
+    /// The answer to a Stop of something that has begun and goes on to its end.
+    pub fn begun(text: impl Into<String>) -> Refusal {
+        Refusal {
+            begun: true,
+            ..Refusal::new(text)
         }
     }
     pub fn not_allowed(text: impl Into<String>) -> Refusal {
@@ -158,6 +184,7 @@ impl Refusal {
             text: text.into(),
             groups: Vec::new(),
             not_allowed: true,
+            begun: false,
         }
     }
 }
@@ -195,12 +222,25 @@ pub struct Engine {
     pub(crate) jobs_wait: std::sync::Mutex<std::collections::HashMap<i64, Option<String>>>,
     /// The batches this program went through to their end since its start.
     pub(crate) batches_done: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// The instant actions that are done on the disk and whose end could not be written yet
+    /// (`ops::recover`, `finish_ends`).
+    pub(crate) ends_wait: std::sync::Mutex<std::collections::BTreeSet<i64>>,
     /// The next pass does not wait `SETTLE_AFTER`: the marks of an action are behind.
     soon: std::sync::atomic::AtomicBool,
+    /// The findings an action touched could not even be taken off the pages in the index: the
+    /// number of that action, 0 for none. Until they are right, each request takes them off for
+    /// itself (`marks_behind`).
+    behind: std::sync::atomic::AtomicU64,
     /// Who asked for a check of folders, and when (`ask_check`).
     asks: std::sync::Mutex<Vec<(String, std::time::Instant)>>,
     /// Who waits for the end of which check (`waits_for`).
     waiting: std::sync::Mutex<Vec<(String, Vec<u8>, std::time::Instant)>>,
+    /// The root folder (device, inode) that was seen to be the Archive, and whether the start
+    /// waits for it (`crate::mounted`).
+    pub(crate) archive: std::sync::Mutex<Option<(i64, i64)>>,
+    /// The folder the log said last is not the Archive.
+    pub(crate) not_archive: std::sync::Mutex<Option<(i64, i64)>>,
+    pub(crate) begun: std::sync::Mutex<crate::mounted::Begun>,
 }
 
 /// While it lives, the lock's holder is named (`Engine::holding`).
@@ -243,6 +283,7 @@ pub fn action_at_work(config: &Config) -> Result<bool> {
 
 impl Engine {
     pub fn new(config: &Config, clock: Arc<dyn Clock>) -> Engine {
+        unsaved::belongs_in(&config.data_dir);
         Engine {
             history: History::new(&config.data_dir),
             config: config.clone(),
@@ -254,9 +295,14 @@ impl Engine {
             uploads: Default::default(),
             jobs_wait: Default::default(),
             batches_done: Default::default(),
+            ends_wait: Default::default(),
             soon: Default::default(),
+            behind: Default::default(),
             waiting: std::sync::Mutex::default(),
             asks: Default::default(),
+            archive: Default::default(),
+            not_archive: Default::default(),
+            begun: Default::default(),
         }
     }
 
@@ -279,7 +325,7 @@ impl Engine {
     /// An action changes the Archive: the pass is due `SETTLE_AFTER` seconds from now, and
     /// later when more actions come, but at most `SETTLE_LATEST` after the first.
     pub fn changed_now(&self) {
-        self.acts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.acts.fetch_add(1, SeqCst);
         let now = self.now();
         let mut at = self.settle_at.lock().unwrap_or_else(|e| e.into_inner());
         if at.1 == 0 {
@@ -294,10 +340,17 @@ impl Engine {
     /// comes at once.
     pub fn marks_now(&self, conn: &rusqlite::Connection) {
         use crate::scan::part::{self, Now};
-        let now = crate::scan::owed::marks_late(conn).and_then(|late| match late {
-            false => Ok(Now::Right),
-            true => reindex::in_one(conn, || part::now(conn, &self.config)),
-        });
+        // What this request alone took off the pages is over: the lists of the index count now.
+        let now = crate::scan::owed::off_here_ends(conn)
+            .and_then(|_| crate::scan::owed::marks_late(conn))
+            .and_then(|late| match late {
+                false => Ok(Now::Right),
+                true => reindex::in_one(conn, || part::now(conn, &self.config)),
+            });
+        // What this wrote is of all that is owed, that of an earlier action too.
+        if now.is_ok() {
+            self.behind.store(0, SeqCst);
+        }
         match now {
             Ok(Now::Right) => {}
             Ok(Now::Reading | Now::Later) => {
@@ -308,7 +361,38 @@ impl Engine {
                 tracing::warn!(problem = %format!("{e:#}"), "the marks of an action are left to the pass");
                 self.changed_now();
                 self.settle_soon();
+                self.behind.store(self.acts(), SeqCst);
             }
+        }
+    }
+
+    /// Whether findings that lost a copy are still in the index as if they had not, because that
+    /// could not be written (`marks_now`): then nobody reads them from it as they are.
+    pub fn marks_behind(&self, conn: &rusqlite::Connection) -> Result<bool> {
+        let behind = self.behind.load(SeqCst);
+        if behind == 0 {
+            return Ok(false);
+        }
+        let late = crate::scan::owed::marks_late(conn)?;
+        if !late {
+            // The pass made them right; never over an action that failed meanwhile.
+            let _ = (self.behind).compare_exchange(behind, 0, SeqCst, SeqCst);
+        }
+        Ok(late)
+    }
+
+    /// At a start: a stop can have come between the edit of an action and its marks.
+    pub fn marks_at_start(&self, conn: &rusqlite::Connection) {
+        use crate::scan::owed::{lost_off, marks_late};
+        let off = marks_late(conn).and_then(|late| match late {
+            false => Ok(()),
+            true if failpoint::fails("lost_off") => Err(anyhow::anyhow!("a test made it fail")),
+            true => reindex::in_one(conn, || lost_off(conn)),
+        });
+        if let Err(e) = off {
+            tracing::warn!(problem = %format!("{e:#}"), "the findings that lost a copy could not be taken off the pages");
+            self.changed_now();
+            self.behind.store(self.acts(), SeqCst);
         }
     }
 
@@ -360,17 +444,17 @@ impl Engine {
 
     /// The marks of an action are still behind: its pass does not wait for more actions.
     pub fn settle_soon(&self) {
-        self.soon.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.soon.store(true, SeqCst);
     }
 
     /// Whether the pass is due now; it is then no longer due (the caller runs it). A later
     /// action makes it due again.
     pub fn settle_due(&self) -> bool {
         let mut at = self.settle_at.lock().unwrap_or_else(|e| e.into_inner());
-        let soon = self.soon.load(std::sync::atomic::Ordering::SeqCst);
+        let soon = self.soon.load(SeqCst);
         let due = at.0 > 0 && (soon || self.now() >= at.0);
         if due {
-            self.soon.store(false, std::sync::atomic::Ordering::SeqCst);
+            self.soon.store(false, SeqCst);
             *at = (0, 0);
         }
         due
@@ -386,7 +470,7 @@ impl Engine {
     }
 
     pub fn acts(&self) -> u64 {
-        self.acts.load(std::sync::atomic::Ordering::SeqCst)
+        self.acts.load(SeqCst)
     }
 
     pub fn now(&self) -> i64 {
@@ -440,9 +524,12 @@ impl Engine {
         Some(conn)
     }
 
+    /// The Archive's root folder; refused when it does not look mounted (`crate::mounted`), so
+    /// no action, job, purge or start works in the empty folder below its mount.
     pub fn root(&self) -> Result<Folder> {
-        Folder::open_path(&self.config.root.path)
-            .map_err(|e| anyhow::anyhow!("cannot open the root folder: {e}"))
+        let root = Folder::open_path(&self.config.root.path)
+            .map_err(|e| anyhow::anyhow!("cannot open the root folder: {e}"))?;
+        self.mounted(root)
     }
 
     /// The Safe Bin folder, made (0700) when `make` is set and it is not there.
@@ -472,9 +559,26 @@ impl Engine {
         text: &str,
         detail: Value,
     ) -> Result<()> {
-        self.history
-            .add(conn, self.now(), who, kind, batch, text, detail)
-            .map(|_| ())
+        self.log_at(self.now(), conn, who, kind, batch, text, detail)
+    }
+
+    /// `log` for something done at another time: a line that comes late says when it was done.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn log_at(
+        &self,
+        at: i64,
+        conn: Option<&Connection>,
+        who: &str,
+        kind: &str,
+        batch: &str,
+        text: &str,
+        detail: Value,
+    ) -> Result<()> {
+        let written = self.history.add(conn, at, who, kind, batch, text, detail);
+        if written.is_err() {
+            untold::later();
+        }
+        written.map(|_| ())
     }
 }
 

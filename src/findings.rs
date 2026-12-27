@@ -4,16 +4,23 @@ use crate::config::RootConfig;
 use crate::db::{self, Paths};
 use crate::homes::Totals;
 use crate::marks::NewMark;
+use crate::rollup::{self, Rollup, Scope};
 use crate::scan::groups::find_hidden;
 use crate::shield::{MarkKind, Reason, Shield, Why, folder_word};
+use crate::web_safe::Access;
 use anyhow::Result;
 use rusqlite::types::Value as Sql;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde_json::{Value, json};
+use std::cell::OnceCell;
+use std::sync::Arc;
 
 pub const PAGE: i64 = 50;
 /// With something to remove, or with everything protected or left alone, or waiting.
 const SHOWN: &str = "g.hidden=0 AND g.nested=0 AND (g.reclaimable>0 OR g.guard<>'')";
+
+/// Added to a query over `files` for a reader who is not the owner; after `load_hidden`.
+pub(crate) const NOT_HIDDEN: &str = " AND dir_id NOT IN (SELECT id FROM temp.hidden_dirs) AND id NOT IN (SELECT id FROM temp.hidden_files)";
 
 pub struct View<'a> {
     pub conn: &'a Connection,
@@ -21,6 +28,10 @@ pub struct View<'a> {
     pub root_path: String,
     pub paths: Paths,
     pub shield: Shield,
+    /// The hidden prefixes, when the reader is not the owner (`for_reader`): what is at or below
+    /// one is then in no name, no number and no word. None: the owner reads.
+    pub(crate) hidden: Option<Vec<Vec<String>>>,
+    rolled: OnceCell<Arc<Rollup>>,
 }
 
 /// The choices on the Findings page.
@@ -74,7 +85,47 @@ impl<'a> View<'a> {
             root_path,
             paths: Paths::default(),
             shield: Shield::load(conn, root)?,
+            hidden: None,
+            rolled: OnceCell::new(),
         })
+    }
+
+    /// The same view for the person who asks. Only the owner and a viewer of everything reach
+    /// these pages; hidden folders are the owner's, so the viewer's answers are those of an
+    /// Archive without them.
+    pub fn for_reader(mut self, access: Access) -> Result<View<'a>> {
+        self.hidden = match access {
+            Access::Owner => None,
+            _ => Some(db::hidden_keys(self.conn)?),
+        };
+        Ok(self)
+    }
+
+    /// The reader is not the owner.
+    pub(crate) fn others(&self) -> bool {
+        self.hidden.is_some()
+    }
+
+    /// What a query over `files` adds for this reader; after `load_hidden`.
+    pub(crate) fn not_hidden(&self) -> &'static str {
+        if self.others() { NOT_HIDDEN } else { "" }
+    }
+
+    /// At or below a hidden prefix, for a reader who is not the owner.
+    pub(crate) fn hides(&self, path: &[u8]) -> bool {
+        self.hidden
+            .as_ref()
+            .is_some_and(|h| db::under_prefix(path, h))
+    }
+
+    /// The counts of the whole Archive without its hidden folders, the same for one answer.
+    pub(crate) fn roll(&self) -> Result<Arc<Rollup>> {
+        if let Some(roll) = self.rolled.get() {
+            return Ok(roll.clone());
+        }
+        let mains = rollup::main_paths(self.conn)?;
+        let roll = rollup::get(self.conn, self.root_id, &mains, &Scope(None))?;
+        Ok(self.rolled.get_or_init(|| roll).clone())
     }
 
     pub fn members(&mut self, group: i64, kind: &str, limit: i64) -> Result<Vec<Member>> {
@@ -219,11 +270,16 @@ impl<'a> View<'a> {
             )?)
         };
         let (folders, files) = (count("folder")?, count("file")?);
-        let hidden: i64 = self.conn.query_row(
-            "SELECT count(*) FROM shown_groups WHERE hidden=1",
-            [],
-            |r| r.get(0),
-        )?;
+        // How many are in hidden folders is the owner's to know.
+        let hidden: i64 = if self.others() {
+            0
+        } else {
+            self.conn.query_row(
+                "SELECT count(*) FROM shown_groups WHERE hidden=1",
+                [],
+                |r| r.get(0),
+            )?
+        };
         let top = self.summaries(
             &format!("SELECT g.id,g.kind FROM shown_groups g WHERE {SHOWN} AND g.reclaimable>0 ORDER BY g.reclaimable DESC,g.id LIMIT 5"),
             vec![],
@@ -233,11 +289,20 @@ impl<'a> View<'a> {
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let marks: i64 = self
+        let marks = self
             .conn
-            .query_row("SELECT count(*) FROM protect_marks", [], |r| r.get(0))?;
+            .prepare("SELECT path FROM protect_marks")?
+            .query_map([], |r| r.get::<_, Vec<u8>>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .filter(|p| !self.hides(p))
+            .count();
+        self.load_hidden()?;
         let (seen_files, seen_bytes): (i64, i64) = self.conn.query_row(
-            "SELECT count(*),coalesce(sum(size),0) FROM files WHERE status<>'gone'",
+            &format!(
+                "SELECT count(*),coalesce(sum(size),0) FROM files WHERE status<>'gone'{}",
+                self.not_hidden()
+            ),
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -723,7 +788,29 @@ impl<'a> View<'a> {
         self.load_hidden()?;
         let all = "(SELECT dir_id,name,reason,NULL AS id FROM skipped
              UNION ALL SELECT dir_id,name,status,id FROM files WHERE status NOT IN ('ok','gone'))";
-        let open = "dir_id NOT IN (SELECT id FROM hidden_dirs) AND (id IS NULL OR id NOT IN (SELECT id FROM hidden_files))";
+        // A folder that could not be read has no row of its own, only its name in the one above:
+        // a hidden one is found by its path.
+        self.conn.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS hidden_skipped(dir_id INTEGER, name BLOB); DELETE FROM hidden_skipped;",
+        )?;
+        if self.others() {
+            let rows: Vec<(i64, Vec<u8>)> = self
+                .conn
+                .prepare("SELECT dir_id,name FROM skipped WHERE dir_id IN (SELECT id FROM hidden_parents)")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            for (dir, name) in rows {
+                let path = self.paths.bytes(self.conn, dir, Some(&name))?;
+                if self.hides(&path) {
+                    self.conn.execute(
+                        "INSERT INTO hidden_skipped VALUES(?1,?2)",
+                        params![dir, name],
+                    )?;
+                }
+            }
+        }
+        let open = "dir_id NOT IN (SELECT id FROM hidden_dirs) AND (id IS NULL OR id NOT IN (SELECT id FROM hidden_files))
+             AND (dir_id,CAST(name AS BLOB)) NOT IN (SELECT dir_id,CAST(name AS BLOB) FROM hidden_skipped)";
         let mut counts = serde_json::Map::new();
         let mut stmt = self.conn.prepare(&format!(
             "SELECT reason,count(*) FROM {all} WHERE {open} GROUP BY reason ORDER BY reason"
@@ -732,11 +819,15 @@ impl<'a> View<'a> {
         while let Some(r) = rows.next()? {
             counts.insert(r.get(0)?, json!(r.get::<_, i64>(1)?));
         }
-        let hidden_count: i64 = self.conn.query_row(
-            &format!("SELECT count(*) FROM {all} WHERE NOT ({open})"),
-            [],
-            |r| r.get(0),
-        )?;
+        let hidden_count: i64 = if self.others() {
+            0
+        } else {
+            self.conn.query_row(
+                &format!("SELECT count(*) FROM {all} WHERE NOT ({open})"),
+                [],
+                |r| r.get(0),
+            )?
+        };
         let mut stmt = self.conn.prepare(&format!(
             "SELECT dir_id,name,reason FROM {all} WHERE {open} AND (?1='' OR reason=?1)
               ORDER BY reason,dir_id,name LIMIT {PAGE} OFFSET ?2"

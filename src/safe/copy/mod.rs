@@ -50,6 +50,8 @@ mod set;
 
 use queue::Flow;
 pub use queue::{LIVE, any_live, held};
+pub use run::take_end_waits;
+pub use run::words_seen;
 pub use set::{MOST_IN_SET, SetCount, set_count};
 
 use crate::paths::last_name;
@@ -124,6 +126,10 @@ pub struct CopyPlan {
     /// Merge: files of the other folder changed in the last day. The Safe Bin leaves them.
     #[serde(default)]
     pub fresh: i64,
+    /// Merge: files of the other folder that stay where they are, as another name of the same
+    /// file is elsewhere or they are protected; their content is copied all the same.
+    #[serde(default)]
+    pub stay: i64,
     pub source_files: i64,
     pub target_files: i64,
     /// Merge: the name the folder that stays has at the end, and the Safe Bin's days.
@@ -169,6 +175,10 @@ impl CopyPlan {
     }
 }
 
+/// Said of a number that is no Plan, and of another person's Plan: one answer, before any other
+/// question about it.
+pub const NO_PLAN: &str = "That is not a Plan TidyDrive made. Make a Plan first.";
+
 /// Who asked, kept with the job. The worker reads the person again from the People list each
 /// time it takes the job up (queue::who_now); `id` and `folders` are kept for a merge that must
 /// finish after the person left the list (queue::saved_who) and for the older program the undo
@@ -187,6 +197,30 @@ pub struct WhoSaved {
 pub(super) fn copy_out_of_hidden(conn: &Connection, source: &[u8], dest: &[u8]) -> Result<bool> {
     let keys = db::hidden_keys(conn)?;
     Ok(db::touches_prefix(source, &keys) && !db::under_prefix(dest, &keys))
+}
+
+impl WhoSaved {
+    /// The name the person has now, for a line written at the end of a job: they can get another
+    /// while it runs, and lines are theirs by name (`history::is_theirs`). The saved one when
+    /// the list cannot be read. Of someone removed it says so: the bare name can be another
+    /// person's by now.
+    pub(crate) fn name_now(&self, conn: &Connection) -> String {
+        let id = self
+            .key
+            .strip_prefix("family:")
+            .and_then(|n| n.parse::<i64>().ok());
+        let Some(id) = id else {
+            return self.name.clone();
+        };
+        let now = conn
+            .query_row("SELECT name FROM people WHERE id=?1", [id], |r| r.get(0))
+            .optional();
+        match now {
+            Ok(Some(name)) => name,
+            Ok(None) => format!("{} (removed)", self.name),
+            Err(_) => self.name.clone(),
+        }
+    }
 }
 
 pub(crate) fn save_who(who: &Who, owner: &str) -> WhoSaved {
@@ -214,6 +248,9 @@ struct FileRow {
     hash: Option<Vec<u8>>,
     ok: bool,
     group: Option<i64>,
+    dev: i64,
+    ino: i64,
+    nlink: i64,
 }
 
 fn done_generation(conn: &Connection, root_id: i64) -> Result<i64> {
@@ -236,19 +273,33 @@ fn files_below(
         let path = paths.bytes(conn, d, None)?;
         Ok(seen.inside(&path) && !seen.hidden_for_me(&path))
     })?;
-    let rows: Vec<(i64, i64, Vec<u8>, i64, i64, Option<Vec<u8>>, String, Option<i64>)> = conn
+    type Row = (
+        i64,
+        i64,
+        Vec<u8>,
+        i64,
+        i64,
+        Option<Vec<u8>>,
+        String,
+        Option<i64>,
+    );
+    let rows: Vec<(Row, (i64, i64, i64))> = conn
         .prepare(
             "WITH RECURSIVE b(id) AS (SELECT ?1 UNION ALL SELECT d.id FROM dirs d JOIN b ON d.parent_id=b.id WHERE d.generation>=?2)
              SELECT f.id,f.dir_id,f.name,f.size,f.mtime_ns,f.full_hash,f.status,
-                    (SELECT m.group_id FROM group_members m JOIN shown_groups g ON g.id=m.group_id AND g.kind='file' WHERE m.item_id=f.id)
+                    (SELECT m.group_id FROM group_members m JOIN shown_groups g ON g.id=m.group_id AND g.kind='file' WHERE m.item_id=f.id),
+                    f.dev,f.ino,f.nlink
                FROM b JOIN shown_files f ON f.dir_id=b.id WHERE f.generation>=?2 AND f.status<>'gone' ORDER BY f.dir_id,f.name",
         )?
         .query_map(params![dir, done], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+            Ok((
+                (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?),
+                (r.get(8)?, r.get(9)?, r.get(10)?),
+            ))
         })?
         .collect::<Result<_, _>>()?;
     let mut out = Vec::with_capacity(rows.len());
-    for (id, fdir, name, size, mtime_ns, hash, status, group) in rows {
+    for ((id, fdir, name, size, mtime_ns, hash, status, group), (dev, ino, nlink)) in rows {
         out.push(FileRow {
             id,
             path: paths.bytes(conn, fdir, Some(&name))?,
@@ -257,6 +308,9 @@ fn files_below(
             hash,
             ok: status == "ok" || (status == "off" && off.contains_key(&id)),
             group: group.or_else(|| off.get(&id).copied().flatten()),
+            dev,
+            ino,
+            nlink,
         });
     }
     Ok(out)
@@ -473,7 +527,7 @@ impl Engine {
 
     /// The new name of the folder a merge keeps is a new place: it is asked the rule of a plain
     /// rename (`Rules::take`, ruling S addition 1): the same rule, the same words and the same
-    /// answer per role ("That name is kept for the owner." for family, in any capitals, whether
+    /// answer per role ("... cannot be used as a name here." for family, in any capitals, whether
     /// a folder is there or not). Asked before anything says whether that name is taken
     /// (security review of the hotfix, MUST 1; planning BC).
     pub(crate) fn rename_rule(
@@ -571,12 +625,19 @@ fn other_name_for(rel: &[u8], from: &str, n: usize) -> Vec<u8> {
 
 /// Jobs for the pages: the latest first.
 pub fn jobs(conn: &Connection, who: &Who, limit: i64) -> Result<Vec<Value>> {
+    jobs_of(conn, who, limit, None)
+}
+
+/// `jobs`, or the one with the number `only`: the person's own ones are counted, not everybody's.
+fn jobs_of(conn: &Connection, who: &Who, limit: i64, only: Option<i64>) -> Result<Vec<Value>> {
+    let mine = (!who.is_owner()).then(|| who.key());
     let rows: Vec<(i64, String, String, String, String, String, i64, Option<i64>, Option<i64>, i64, i64, i64, String, String)> = conn
         .prepare(
             "SELECT id,kind,who,state,step,plan,created,started,finished,done_files,done_bytes,cloned_bytes,message,result
-               FROM copy_jobs WHERE state<>'planned' ORDER BY id DESC LIMIT ?1",
+               FROM copy_jobs WHERE state<>'planned' AND (?2 IS NULL OR json_extract(who,'$.key')=?2)
+                AND (?3 IS NULL OR id=?3) ORDER BY id DESC LIMIT ?1",
         )?
-        .query_map([limit], |r| {
+        .query_map(params![limit, mine, only], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?))
         })?
         .collect::<Result<_, _>>()?;
@@ -688,7 +749,7 @@ pub fn in_line(conn: &Connection, who: &Who) -> Result<Vec<Value>> {
 
 /// One job, for the page that follows it.
 pub fn job(conn: &Connection, who: &Who, id: i64) -> Result<Option<Value>> {
-    Ok(jobs(conn, who, 200)?.into_iter().find(|j| j["id"] == id))
+    Ok(jobs_of(conn, who, 1, Some(id))?.pop())
 }
 
 /// The plan of a job, for the page.

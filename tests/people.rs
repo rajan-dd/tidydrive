@@ -66,7 +66,10 @@ fn people_are_added_invited_told_and_removed() {
         add(json!({"name": "Ravi", "role": "family", "folders": ["Kids/Ravi"]})).code,
         200
     );
-    assert_eq!(add(json!({"name": "ASHA", "role": "viewer"})).code, 409);
+    assert_eq!(
+        add(json!({"name": "ASHA", "role": "viewer", "everything": true})).code,
+        409
+    );
     assert_eq!(
         server
             .post(

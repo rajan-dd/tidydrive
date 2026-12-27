@@ -101,7 +101,7 @@ test("the row menu on a share: Copy is Copy to Archive; every change says the sh
 test("Folders: a share is no place of changes (T8 made every non-Archive place a drive's)", () => {
   const page = src("pages/Folders.svelte");
   assert.match(page, /const locked = \$derived\(placeId \? \(onShare\(placeId\) \? ON_A_SHARE : lockedWhy\(placeId, places\.find\(placeId\)\)\) : ""\);/);
-  assert.match(page, /const mayChange = \$derived\(me\.owner && \(\(placeId === null && !!current\) \|\| \(placeId !== null && !onShare\(placeId\)\)\)\);/);
+  assert.match(page, /const mayChange = \$derived\(offers\(me, placeId\) && \(\(placeId === null && !!current\) \|\| \(placeId !== null && !onShare\(placeId\)\)\)\);/);
   assert.match(page, /if \(placeId\) \{\s*\/\/[^\n]*\n\s*if \(onShare\(placeId\)\) return null;/, "nothing on a share is chosen for the file actions");
   assert.match(page, /if \(onShare\(placeId\)\) return dragShare\(r\);/, "a share's row is dragged as a share's");
 });
@@ -180,6 +180,6 @@ test("a share with ticks has one Copy to Archive button, not two that go to diff
 
 test("Folders: Ctrl+C, Ctrl+X and Ctrl+V work on a drive too; a share is read as a share", () => {
   const page = src("pages/Folders.svelte");
-  assert.match(page, /function edit\(id: string\) \{\s*if \(!me\.owner\) return;/);
+  assert.match(page, /function edit\(id: string\) \{\s*if \(!mayAct\(me\)\) return;/);
   assert.match(page, /onShare\(placeId\) \? "Reading the share…" : "Reading the drive…"/);
 });

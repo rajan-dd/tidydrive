@@ -59,6 +59,21 @@
     };
   });
 
+  // A download that fails, as a part of the file is missing on the share, says no reason in the
+  // browser. So once Download was pressed, the file is asked about again when the person comes
+  // back to the page: the note then says why.
+  let pressed = $state("");
+  async function again() {
+    const url = key;
+    if (!target || !what || pressed !== url) return;
+    try {
+      const w = await get<ViewWhat>(viewUrl(target, "what"), true);
+      if (found?.url === url) found = { ...found, what: w };
+    } catch {
+      // What was known of it stays.
+    }
+  }
+
   /** Media stop loading when they leave the page. */
   function quiet(el: HTMLMediaElement) {
     return {
@@ -70,6 +85,8 @@
     };
   }
 </script>
+
+<svelte:window onfocus={again} />
 
 {#if !target || folder}
   <!-- Nothing to show: the facts beside say what it is. -->
@@ -102,10 +119,11 @@
     {:else}
       <Empty icon="file" title="No preview for this kind of file">Download it to open it.</Empty>
     {/if}
+    {#if what.note}<p class="muted fine">{what.note}</p>{/if}
     <figcaption class="muted">
       <span class="path">{name}</span>{" · "}{size(what.size)}{#if what.modified}{" · "}{when(what.modified)}{/if}
       {#if what.kind}· <a href={viewUrl(target)} target="_blank" rel="noopener">Open in a new tab</a>{/if}
-      · <a href={viewUrl(target, "download")} download><Icon name="save" />Download</a>
+      · <a href={viewUrl(target, "download")} download onclick={() => (pressed = key)}><Icon name="save" />Download</a>
     </figcaption>
   </figure>
 {/if}

@@ -53,3 +53,10 @@ test("the cards say nothing is counting once the Plan was refused", () => {
   assert.equal(countingWords(""), "Counting…");
   assert.equal(countingWords("Only Sam can change that folder."), "…");
 });
+
+test("the bar's line of a set says where it goes and which merge", async () => {
+  const { useRunes } = await import("./runes.ts");
+  useRunes();
+  const { setBarWords } = await import("../src/copyjob.svelte.ts");
+  assert.equal(setBarWords({ targetName: "Backup 2019", newName: null, inSet: { id: 1, nth: 1, of: 2 } } as never), "Merging folders into Backup 2019 · merge 1 of 2");
+});

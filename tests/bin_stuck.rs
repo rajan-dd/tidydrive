@@ -832,6 +832,7 @@ impl Drive {
         if let Some(row) = row {
             body["batch"] = row["batch"].clone();
             body["n"] = row["n"].clone();
+            body["held"] = row["heldMark"].clone();
         } else {
             body["shown"] = self.section()["shown"].clone();
         }
@@ -1160,7 +1161,8 @@ fn a_drive_item_that_is_not_found_can_be_taken_off_the_list() {
             let r = d.act("delete-shown", Some(&d.row("Cam/Trip")));
             assert_eq!(r.code, 200, "{}", text(&r));
             assert!(d.rows().is_empty(), "{:?}", d.rows());
-            assert!(!d.dir().exists(), "the empty batch stayed");
+            // The manifest stays: it is all that knows the items if they are seen again.
+            assert!(d.dir().join("manifest.jsonl").exists());
         }
     }
 }
@@ -1188,4 +1190,258 @@ fn empty_leaves_what_it_has_just_held() {
     let new = d.dir().join(format!("items/{n}/new.jpg"));
     assert!(new.exists(), "new.jpg went");
     assert_eq!(d.rows().len(), 1, "the other one went");
+}
+
+/// A failing drive did not show a file, and it was taken off the list: it is listed when it is
+/// seen again, also when it was the last one of its batch.
+#[test]
+fn a_drive_item_that_is_seen_again_is_listed_again() {
+    for alone in [false, true] {
+        let d = Drive::new("sub");
+        if alone {
+            let r = d.act("delete-shown", Some(&d.row("Cam/Trip")));
+            assert_eq!(r.code, 200, "{}", text(&r));
+        }
+        let z = d.row("Cam/z.jpg");
+        let file = d.dir().join(format!("items/{}", z["n"]));
+        let aside = d.b.place.dir.path().join("aside");
+        std::fs::rename(&file, &aside).unwrap();
+        let r = d.act("delete-shown", Some(&z));
+        assert_eq!(r.code, 200, "{}", text(&r));
+        assert_eq!(d.rows().len(), usize::from(!alone), "{:?}", d.rows());
+        std::fs::rename(&aside, &file).unwrap();
+        let row = d.row("Cam/z.jpg");
+        assert_eq!(row["canAct"], true, "{row}");
+        let r = d.act("put-back", Some(&row));
+        assert_eq!(r.code, 200, "{}", text(&r));
+        assert_eq!(std::fs::read(d.drive.join("Cam/z.jpg")).unwrap(), b"zz");
+        assert_eq!(d.rows().len(), usize::from(!alone), "{:?}", d.rows());
+    }
+}
+
+/// A cut removal whose whole `items` folder is gone does not stay "not finished" for ever.
+#[test]
+fn a_cut_removal_without_its_folder_is_taken_off_the_list() {
+    let mut d = Drive::new("sub");
+    let n = d.row("Cam/Trip")["n"].clone();
+    d.cut(&n);
+    std::fs::remove_dir_all(d.dir().join("items")).unwrap();
+    assert_eq!(d.section()["unfinished"], 1, "{}", d.section());
+    let r = d.act("empty-shown", None);
+    assert_eq!(r.code, 200, "{}", text(&r));
+    let paths: Vec<Value> = d.rows().iter().map(|r| r["path"].clone()).collect();
+    assert_eq!(paths, ["Cam/z.jpg"], "only the one nobody asked about");
+    let told = d.history();
+    let words = "1 item in the Safe Bin of Test Drive, whose removal was begun before, was not found on the drive; taken off the list.";
+    assert_eq!(told.matches(words).count(), 1, "{told}");
+}
+
+/// An older page offers Delete now of an item that this very press found changed: it stays.
+#[test]
+fn delete_now_leaves_what_it_has_just_held() {
+    let mut d = Drive::new("sub");
+    let old = d.row("Cam/Trip");
+    d.cut_and(&old["n"], |item| {
+        put_on(item, "new.jpg", &noise(5, 900));
+    });
+    let r = d.act("delete-shown", Some(&old));
+    assert_eq!(r.code, 409, "{}", text(&r));
+    let why = "added or changed since its removal began";
+    assert!(text(&r).contains(why), "{}", text(&r));
+    let new = d.dir().join(format!("items/{}/new.jpg", old["n"]));
+    assert!(new.exists(), "new.jpg went");
+    // The same press again, or a page in another window: it did not show that either.
+    let r = d.act("delete-shown", Some(&old));
+    assert_eq!(r.code, 409, "{}", text(&r));
+    assert!(text(&r).contains("Load the page again"), "{}", text(&r));
+    assert!(new.exists(), "new.jpg went at the second press");
+    // The page has shown it now: the person may delete it.
+    let r = d.act("delete-shown", Some(&d.row("Cam/Trip")));
+    assert_eq!(r.code, 200, "{}", text(&r));
+    assert!(!new.exists());
+}
+
+/// On FAT a file from before the move can have a time that reads as later: the drive's zone says so.
+#[test]
+fn a_time_of_another_clock_does_not_hold_a_cut_removal() {
+    for (minutes, goes) in [(-300, true), (0, false)] {
+        let mut d = Drive::new("sub");
+        d._helper.set("time_offset_min", json!(minutes));
+        let n = d.row("Cam/Trip")["n"].clone();
+        d.cut_and(&n, |item| {
+            let ahead = Duration::from_secs(300 * 60 - 120);
+            let f = std::fs::File::options()
+                .write(true)
+                .open(item.join("sub/b.jpg"))
+                .unwrap();
+            f.set_modified(std::time::SystemTime::now() + ahead)
+                .unwrap();
+        });
+        let r = d.act("put-back", Some(&d.row("Cam/z.jpg")));
+        assert_eq!(r.code, 200, "{}", text(&r));
+        assert_eq!(d.rows().is_empty(), goes, "{minutes}: {:?}", d.rows());
+    }
+}
+
+/// Empty of a page from before an item was held leaves it, at every press, and takes the rest.
+#[test]
+fn empty_leaves_what_the_page_did_not_show_as_held() {
+    let mut d = Drive::new("sub");
+    let n = d.row("Cam/Trip")["n"].clone();
+    let shown = d.section()["shown"].clone();
+    d.cut_and(&n, |item| {
+        put_on(item, "new.jpg", &noise(5, 900));
+    });
+    // Another window settles it.
+    let r = d.act("put-back", Some(&d.row("Cam/z.jpg")));
+    assert_eq!(r.code, 200, "{}", text(&r));
+    let new = d.dir().join(format!("items/{n}/new.jpg"));
+    for _ in 0..2 {
+        let mark = d.section()["mark"].clone();
+        let body =
+            json!({"place": PLACE, "typed": "delete for good", "mark": mark, "shown": shown});
+        let r = d
+            .server
+            .post("/api/safebin/empty-shown", &d.owner, &body.to_string());
+        assert_eq!(r.code, 200, "{}", text(&r));
+        let words = "1 item stayed, as this page did not show why it is held";
+        assert!(text(&r).contains(words), "{}", text(&r));
+        assert!(new.exists(), "new.jpg went");
+    }
+    let r = d.act("empty-shown", None);
+    assert_eq!(r.code, 200, "{}", text(&r));
+    assert!(d.rows().is_empty(), "{:?}", d.rows());
+}
+
+/// A file written after a cut removal, soon after the move: by the drive's other clock it would
+/// be from before it, but its time can be a true one.
+#[test]
+fn a_file_written_after_a_cut_removal_is_kept_whatever_the_zone() {
+    let mut d = Drive::new("sub");
+    d._helper.set("time_offset_min", json!(-300));
+    let n = d.row("Cam/Trip")["n"].clone();
+    d.cut_and(&n, |item| {
+        std::thread::sleep(Duration::from_millis(4100));
+        std::fs::write(item.join("sub/b.jpg"), b"BBBBB").unwrap();
+    });
+    let r = d.act("put-back", Some(&d.row("Cam/z.jpg")));
+    assert_eq!(r.code, 200, "{}", text(&r));
+    let file = d.dir().join(format!("items/{n}/sub/b.jpg"));
+    assert_eq!(std::fs::read(file).unwrap(), b"BBBBB");
+    let row = d.row("Cam/Trip");
+    let held = row["held"].as_str().unwrap();
+    assert!(held.contains("added or changed since"), "{row}");
+}
+
+/// A cut removal whose item is not found is never said to be removed, and is listed when it is
+/// seen again, with the word that a part may be gone; put back, its batch goes.
+#[test]
+fn a_cut_removal_that_is_not_found_is_not_called_removed() {
+    let mut d = Drive::new("sub");
+    let n = d.row("Cam/Trip")["n"].clone();
+    d.cut(&n);
+    let item = d.dir().join(format!("items/{n}"));
+    let aside = d.b.place.dir.path().join("aside");
+    std::fs::rename(&item, &aside).unwrap();
+    let r = d.act("put-back", Some(&d.row("Cam/z.jpg")));
+    assert_eq!(r.code, 200, "{}", text(&r));
+    assert!(d.rows().is_empty(), "{:?}", d.rows());
+    let told = d.history();
+    assert!(!told.contains("for good"), "{told}");
+    let words = "was not found on the drive; taken off the list";
+    assert!(told.contains(words), "{told}");
+    std::fs::rename(&aside, &item).unwrap();
+    let row = d.row("Cam/Trip");
+    let held = row["held"].as_str().unwrap();
+    assert!(held.contains("a part of it may be gone"), "{row}");
+    let r = d.act("put-back", Some(&row));
+    assert_eq!(r.code, 200, "{}", text(&r));
+    assert!(!d.dir().exists(), "the settled batch stayed");
+}
+
+/// Only "not there" keeps an item off the list: one that cannot be looked at is listed.
+#[test]
+fn a_drive_item_that_cannot_be_looked_at_is_listed() {
+    let d = Drive::new("sub");
+    let z = d.row("Cam/z.jpg");
+    let items = d.dir().join("items");
+    std::fs::remove_file(items.join(z["n"].to_string())).unwrap();
+    let r = d.act("delete-shown", Some(&z));
+    assert_eq!(r.code, 200, "{}", text(&r));
+    assert_eq!(d.rows().len(), 1, "{:?}", d.rows());
+    mode(&items, 0);
+    let rows = d.rows();
+    mode(&items, 0o700);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+}
+
+/// The clock jumped 400 days while a removal stood half done: it is not finished in the wait that
+/// follows, neither by a round nor at a start (also one that comes before the first round). The
+/// thing can be put back meanwhile, and goes when the wait is over.
+#[test]
+fn a_cut_removal_waits_too_after_the_clock_jumped() {
+    let jumped = T0 + 430 * DAY;
+    for part in [false, true] {
+        for way in ["a round", "a start in the wait", "a start before the round"] {
+            let b = planted(None);
+            let (engine, clock) = b.due();
+            clock.set(jumped);
+            if way == "a start in the wait" {
+                engine.purge_due().unwrap();
+            }
+            b.left_purging();
+            if part {
+                std::fs::remove_file(b.item(0).join("a.bin")).unwrap();
+            }
+            if way != "a round" {
+                engine.recover().unwrap();
+                assert!(b.item(0).exists(), "{way}, part: {part}");
+            }
+            for day in 0..7 {
+                clock.set(jumped + day * DAY);
+                engine.purge_due().unwrap();
+                assert!(b.item(0).exists(), "{way}, part: {part}, day {day}");
+            }
+            assert_eq!(b.held(0).contains("a part of it is gone"), part, "{way}");
+            clock.set(jumped + 7 * DAY);
+            engine.purge_due().unwrap();
+            assert!(!b.item(0).exists(), "{way}, part: {part}: {}", b.held(0));
+            assert!(exists(&b.place, "Keep/F/a.bin"));
+        }
+    }
+    // A press of Put back in the wait gives it back.
+    let b = planted(None);
+    let (engine, clock) = b.due();
+    clock.set(jumped);
+    b.left_purging();
+    let out = b.put_back(&engine, 0);
+    assert_eq!(out.back.len(), 1, "{:?}", out.not_back);
+    assert!(exists(&b.place, "Old/F/a.bin") && exists(&b.place, "Old/F/sub/b.bin"));
+}
+
+/// The History line of a put back that comes late says too that only a part came back.
+#[test]
+fn a_late_line_of_a_put_back_says_that_only_a_part_is_back() {
+    let b = planted(None);
+    b.left_purging();
+    std::fs::remove_file(b.item(0).join("a.bin")).unwrap();
+    std::fs::remove_file(b.place.root().join("Keep/F/a.bin")).unwrap();
+    let (engine, clock) = engine(&b.config);
+    clock.set(T0 + 30 * DAY);
+    engine.recover().unwrap();
+    // A History that takes no line for a while.
+    let data = &b.config.data_dir;
+    let (file, aside) = (data.join("history.log"), data.join("aside.log"));
+    std::fs::rename(&file, &aside).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let _ = engine.put_back(&Who::Owner, Target::Item(&b.batch, 0));
+    assert!(exists(&b.place, "Old/F/sub/b.bin"));
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&aside, &file).unwrap();
+    engine.recover().unwrap();
+    let told = history_texts(&b.config);
+    let line = told.iter().find(|t| t.contains("Put back 3 files"));
+    let line = line.unwrap_or_else(|| panic!("no line: {told:#?}"));
+    assert!(line.contains("only a part of Old/F is back"), "{line}");
+    assert!(!line.contains("Something changed"), "{line}");
 }

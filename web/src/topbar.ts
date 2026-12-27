@@ -13,6 +13,14 @@ export interface LineFacts {
   held: number;
 }
 
+/** The bar's way to Drives and shares: while a USB drive is connected; for family and viewers,
+ *  who have no More page, also while there is only a Windows share. */
+export function driveChip(drives: number, shares: number, owner: boolean): { text: string; title: string } | null {
+  if (drives > 0) return { text: `Drives · ${drives}`, title: "USB drives connected to the server" };
+  if (!owner && shares > 0) return { text: `Shares · ${shares}`, title: "Windows shares of other computers" };
+  return null;
+}
+
 /** When something in the Safe Bin needs a look (a kept copy lost, an item held), the line in the
  *  bar is a small warning sign with a count; its full words are its tooltip and its name, and it
  *  opens the Safe Bin as the line did. null when all is well: the green line stays as it was. */
@@ -20,7 +28,7 @@ export function warnChip(line: LineFacts | null): { count: number; words: string
   if (!line || (!line.keepers_missing && !line.held)) return null;
   const held = line.held ? ` · ${line.held} ${line.held === 1 ? "item" : "items"} held to look at` : "";
   const words = `${line.text}${held}`;
-  return { count: line.keepers_missing || line.held, words, label: `${words}. Open the Safe Bin.`, href: "#/safebin" };
+  return { count: line.keepers_missing + line.held, words, label: `${words}. Open the Safe Bin.`, href: "#/safebin" };
 }
 
 /** The green line's first words ("Every file still has a verified copy"), which a desktop shows
@@ -55,13 +63,14 @@ export function paneWhy(pairChosen: boolean, fileChosen: boolean): PaneWhy {
   return pairChosen ? "merge" : fileChosen ? "file" : "";
 }
 
-/** The switch for the panel on the right of Folders (section 3). Pressed while the panel is
- *  shown, also when only a file or a merge brings it back (`why`); then it says so. */
+/** The switch for the panel on the right of Folders (section 3). Pressed is the setting, not
+ *  the panel: while a file or a merge brings a switched-off panel back (`why`), the switch stays
+ *  unpressed and its tooltip says why the panel shows. */
 export function paneButton(on: boolean, why: PaneWhy = ""): { label: string; pressed: boolean; tip: string } {
   const label = "Panel on the right";
   if (on) return { label, pressed: true, tip: `${label}: on. Press to hide it, so the folders get its room.` };
-  if (why === "file") return { label, pressed: true, tip: `${label}: off, shown now for the file you pressed. It hides again when you close the file. Press to keep it on.` };
-  if (why === "merge") return { label, pressed: true, tip: `${label}: off, shown now for the two folders to merge. It hides again when they are no longer chosen. Press to keep it on.` };
+  if (why === "file") return { label: `${label} (shown for the file)`, pressed: false, tip: `${label}: off, shown now for the file you pressed. It hides again when you close the file. Press to keep it on.` };
+  if (why === "merge") return { label: `${label} (shown for the merge)`, pressed: false, tip: `${label}: off, shown now for the two folders to merge. It hides again when they are no longer chosen. Press to keep it on.` };
   return { label, pressed: false, tip: `${label}: off. Press to show it again: why a folder has its mark, and what you can do with it.` };
 }
 

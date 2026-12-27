@@ -541,3 +541,47 @@ fn an_old_mark_at_the_new_place_does_not_stop_the_marks_of_what_comes_there() {
         .unwrap();
     assert_eq!(missed, 0);
 }
+
+/// The program stopped dead right after the History line of a move, before its journal had it:
+/// the job ends done with that one line, and its row points at it.
+#[test]
+fn a_move_cut_right_after_its_line_has_one_line() {
+    let place = place();
+    let port = free_port();
+    let (path, config) = config_file(&place, "data", port, "", &safety_extra(""));
+    let up = || {
+        let end = Instant::now() + Duration::from_secs(20);
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(Instant::now() < end, "the server did not start");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let point = [("TIDYDRIVE_FAILPOINT", "move_line_between:1".into())];
+    let mut server = launch(&path, port, &point);
+    up();
+    let owner = server.login();
+    server.scan(&owner);
+    let id = press_web(&server, &owner);
+    let end = Instant::now() + Duration::from_secs(60);
+    while server.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end, "the failpoint was not reached");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(server);
+    let server = launch(&path, port, &[]);
+    up();
+    let owner = server.login();
+    let j = wait_web(&server, &owner, id, ended);
+    assert_eq!(j["state"], "done", "{j}");
+    assert_eq!(j["doneFiles"], MANY, "{j}");
+    let conn = tidydrive::db::open(&config.db_path()).unwrap();
+    let lines: Vec<i64> = conn
+        .prepare("SELECT seq FROM history WHERE kind='moved_to'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(lines.len(), 1, "one line for the move: {lines:?}");
+    assert_eq!(j["seq"], lines[0], "{j}");
+}

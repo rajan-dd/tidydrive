@@ -2,13 +2,14 @@
 //!
 //! `POST /api/files/upload?job=<id>&n=<index>&size=<bytes>&mtime=<ms>`, the raw file as the
 //! body. The file's name and folder come from the stored Plan's entry `n`; the request never
-//! names a path. It is the owner's in this version: the route is in neither `family_may_use`
-//! nor `viewer_may_use` (`/api/files/*`), and the handler checks the person itself too.
+//! names a path. The owner uploads anywhere, family into their own folders (T10), a viewer never:
+//! the route is in `family_may_use` and not in `viewer_may_use`, the handler checks the role
+//! itself too, and the engine asks the rules for each file, as the person is then.
 //! `Content-Length` must be the size the Plan holds for the entry. A body that stands still
 //! for 60 seconds is cut and its part-file goes (BL.2 b). An upload request takes one of the
 //! view route's stream slots, so the LAN link is not swamped (two per login, four in all).
 
-use crate::safe::ops::upload::{BadRequest, MOST_FILE, NotThere};
+use crate::safe::ops::upload::{BadRequest, ENDED_MEANWHILE, MOST_FILE, NotThere};
 use crate::web::{Answer, App, Problem, Shared, problem, with_db};
 use crate::web_safe::{Access, Caller, answer, who};
 use axum::Json;
@@ -79,15 +80,7 @@ async fn upload(
     Query(q): Query<UploadQuery>,
     body: Body,
 ) -> Answer {
-    if access != Access::Owner {
-        return Err(problem(
-            StatusCode::FORBIDDEN,
-            &format!(
-                "Uploading is for {} only in this version.",
-                app.engine.owner()
-            ),
-        ));
-    }
+    crate::web_ops::may_act(access, app.engine.owner())?;
     if q.size < 0 || q.size > MOST_FILE {
         return Err(problem(
             StatusCode::BAD_REQUEST,
@@ -106,7 +99,7 @@ async fn upload(
     }
     let session = crate::web::cookie(&headers).unwrap_or_default();
     let session = blake3::hash(session.as_bytes()).to_hex().to_string();
-    let Some(slot) = app.streams.take(true, &session, None) else {
+    let Some(slot) = app.streams.take(access == Access::Owner, &session, None) else {
         return Err(problem(
             StatusCode::TOO_MANY_REQUESTS,
             "Too many files are being sent or downloaded at once. The page sends this one again in a moment.",
@@ -116,7 +109,7 @@ async fn upload(
     let rec = with_db(&app, move |conn, app| {
         let who = who(conn, caller)?;
         app.engine
-            .upload_begin(conn, &who, q.job, q.n, q.size)
+            .upload_begin(conn, &who, q.job, q.n, q.size, q.mtime)
             .map_err(upload_answer)
     })
     .await?;
@@ -142,7 +135,6 @@ async fn upload(
     let writer = {
         let app = app.clone();
         let stalled = stalled.clone();
-        let mtime = q.mtime;
         tokio::task::spawn_blocking(move || -> Result<serde_json::Value, Problem> {
             let _slot = slot;
             let conn = crate::db::open(&app.config.db_path())?;
@@ -168,7 +160,7 @@ async fn upload(
                     Some(Block::End) => {
                         let name = app
                             .engine
-                            .upload_finish_file(&conn, rec, mtime)
+                            .upload_finish_file(&conn, rec)
                             .map_err(upload_answer)?;
                         let ended =
                             crate::safe::ops::load(&conn, job)?.is_some_and(|j| j.state.ended());
@@ -177,6 +169,9 @@ async fn upload(
                     None => {
                         let words = if stalled.load(Ordering::SeqCst) {
                             "nothing came for 60 seconds"
+                        } else if app.engine.uploads.ending(job) {
+                            // Stop, or a right that is gone: not the browser's doing.
+                            ENDED_MEANWHILE
                         } else {
                             "the browser stopped sending it"
                         };

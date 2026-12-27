@@ -8,7 +8,7 @@ one does not start until the gate is passed. There are no dates.
 
 1. **Never lose the last copy.** The part that moves files refuses any plan that leaves a group with no kept copy.
    The check is in that engine, not in the pages, so a bug in the pages or the rules cannot get past it.
-2. **Reversible by default.** "Delete" means a move to a Safe Bin for 30 days. Purging is a separate, admin-only step.
+2. **Reversible by default.** "Delete" means a move to a Safe Bin (30 days unless you choose otherwise). Removing for good is a separate, owner-only step.
 3. **Prove before acting.** Each file is checked and hashed again at the moment of the move.
 4. **Be a polite neighbour.** TidyDrive limits its own reads.
 5. **Plain language.** Copies, folders, Safe Bin, space. Hashes and rules stay on an Advanced tab.
@@ -39,7 +39,8 @@ the disk just before each move (hard links are one copy; a copy in the Safe Bin 
 count); time in the Safe Bin chosen at the move (30, 90, 180, 365 days or until deleted), with the kept copy read
 again before anything goes; append-only History with a hash chain; one restore point (ZFS snapshot) a day through a
 root helper; family logins limited to their folders. Rehearsed on a throwaway ZFS pool: 13 drills, two seeds.
-**Still to come here:** old drives (import, SMART, "safe to wipe"), the Inbox, a viewer role, the Advanced options.
+**Still to come here:** "safe to wipe" for old drives, the Inbox share, the Advanced options. (Built since:
+viewer logins, drives with Copy to Archive, upload from the browser.)
 
 **Safe Bin**
 - A cleanup is an atomic rename into a hidden folder on the same file system, so times, permissions, ACLs and
@@ -62,10 +63,10 @@ against itself and Primary on the same pool; Backup is never cleaned. By default
 proposed. A copy on another disk is shown as information.
 
 **Old drives**
-- Plug in read-only, check SMART health first, and image a failing drive before anything else reads it.
-- Copy and hash in one read, re-read and verify the copy, take a snapshot, then clean up as usual.
+- Plug in read-only (built), check SMART health first (built), and image a failing drive before anything else reads it.
+- Copy and hash in one read, re-read and verify the copy (built), take a snapshot, then clean up as usual.
 - "Safe to wipe" only when every file on the drive has a verified copy and nothing failed; otherwise a list of what
-  stops it. TidyDrive never changes or wipes the drive itself.
+  stops it. TidyDrive never wipes or formats a drive, and changes one only after **Allow changes**.
 - Windows system folders are skipped by default, or kept whole.
 - An Inbox share or an upload page for one-off copies from a laptop, through the same verify step.
 
@@ -83,11 +84,28 @@ databases); links; files changed in the last 24 hours or in use; anything withou
 
 **Gate:** the fault tests below pass, and one real cleanup is restored in full as a drill.
 
+## Built since phase 2: the file manager
+
+Not one of the first phases; it grew on top of them.
+
+- Folders screen with one mark per folder, Main folders, Merge (two or several folders, queued).
+- Copy, move, rename, rename many, new folder and file, delete to the Safe Bin, Undo, and Jobs that resume.
+- Upload from the browser, preview, download as zip.
+- USB drives: scan, Copy to Archive, second names, Allow changes with a Safe Bin on the drive.
+- Windows shares of other computers, read-only.
+- The index follows TidyDrive's own actions, with one whole scan each night.
+
+**Still to come:** family members doing more file actions in their own folders; better phone and tablet
+layouts and themes; the list of drive formats that open.
+
 ## Phase 3: always-on
+
+The nightly scan is built. The rest is planned:
+
 
 - A file watcher as a *hint*, and a regular walk as the *truth*: watchers miss events. Events go to a debounce queue
   that re-checks one folder; they never start a hash directly.
-- Nightly walks for local disks, walk-only every 6 hours for network mounts; both are settings.
+- Walk-only scans every 6 hours for network mounts, as a setting.
 - Adaptive throttle: when read times rise above the quiet-time baseline, halve the rate and recover slowly. One
   reader per spinning pool, more on SSD. A weekly schedule by the hour, with Gentle, Normal, Fast and Paused.
 - Live progress by Server-Sent Events, auto-purge with a summary to the admin first, and several locations at once.
@@ -101,7 +119,8 @@ databases); links; files changed in the last 24 hours or in use; anything withou
 - Windows: a real service, UNC paths, background priority, hard links by volume and file index.
 - macOS: launchd, Full Disk Access explained in the setup, a signed and notarised build.
 - Cloud placeholders (OneDrive, iCloud) are skipped, as hashing them would download them.
-- Network shares, walk-only: any file might be hard-linked, times may be coarse, and the page says so.
+- A network share as the tree itself, walk-only: any file might be hard-linked, times may be coarse, and the page says so.
+  (Copying *from* a Windows share is built.)
 - A first-run setup wizard.
 
 **Gate:** tested on one family Windows PC and one Mac.
@@ -109,7 +128,6 @@ databases); links; files changed in the last 24 hours or in use; anything withou
 ## Phase 5: polish
 
 - Email summaries.
-- Previews of images, PDFs and videos from a read-only link.
 - "Same files, renamed" and "92% of this folder already exists elsewhere" folder findings.
 
 ## Beside backup tools, not instead of them

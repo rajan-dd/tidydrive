@@ -26,6 +26,16 @@ pub fn content_key(hash: Option<&[u8]>, id: i64) -> u128 {
     }
 }
 
+/// The key of a file by the file itself (device and inode), for a file with several names and no
+/// hash: all its names have this one key.
+pub fn inode_key(dev: i64, ino: i64) -> u128 {
+    let mut h = blake3::Hasher::new();
+    h.update(b"names of one file");
+    h.update(&dev.to_le_bytes());
+    h.update(&ino.to_le_bytes());
+    u128::from_le_bytes(h.finalize().as_bytes()[..16].try_into().unwrap())
+}
+
 impl Sets {
     fn of(&mut self, conn: &Connection, generation: i64, dir: i64) -> Result<Rc<Vec<u128>>> {
         if let Some(set) = self.known.get(&dir) {

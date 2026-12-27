@@ -1,6 +1,6 @@
 # Security
 
-TidyDrive holds the names of your files and can move them to its Safe Bin, so it is built to stay on your
+TidyDrive holds the names of your files and can copy, move and remove them, so it is built to stay on your
 own network and to trust nothing that comes from the browser.
 
 ## Reporting a problem
@@ -15,8 +15,8 @@ Include a small made-up tree or the steps that show it. You will get an answer, 
 - Listen on one address of this machine (`bind`), and name the networks that may open the pages
   (`allowed_cidrs`). `0.0.0.0` and `[::]` are refused.
 - Use the firewall in `deploy/nftables.conf`. It also blocks a public IPv6 address, which is easy to forget.
-- Run it as its own user, with the systemd sandbox in `deploy/tidydrive.service`. Run as root only if a
-  normal user cannot read the files.
+- Run it as its own user, with the systemd sandbox in `deploy/tidydrive.service`. Running as root does not get round
+  file rights: the service file gives it no extra ones.
 - Mount the folder read-only until you want to clean up. Back up the data folder (index, marks, History).
 
 ## How TidyDrive is kept safe
@@ -36,6 +36,13 @@ Include a small made-up tree or the steps that show it. You will get an answer, 
   anything else is sent only as an attachment. Every answer forbids scripts, sandboxes the file and may only be framed
   by TidyDrive itself. At most four files stream at once (one kept for the owner), two per login; Eject cuts a
   drive's streams first.
+- Uploads are the owner's. Each goes into a new part-file, is read back, and is named without replacing
+  anything. Nothing sent to the server is unpacked there.
+- Changes on a drive need **Allow changes**, switched on by the owner for that drive.
+- A Windows share's password is kept by the helper in a root-only file on the host, not by TidyDrive. Shares
+  are mounted read-only.
+- The Immich key is kept in `immich.json` (mode 0600) in the data folder. A key that can do more than read
+  is refused. It travels over plain http on your network.
 - Family may look into drives, preview and download; changes on drives are the owner's. Viewers see the drives'
   names only. A preview or download whose reader takes nothing for a minute stops.
 - An export is a moment in time. **Re-verify before you delete.**

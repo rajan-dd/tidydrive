@@ -52,9 +52,9 @@ export const STEP_WORDS: Record<string, string> = {
 };
 
 /** "Copy 12 files to Photos > 2024", "Move 201 files to the Safe Bin": what the job is. */
-export function titleOf(j: Pick<FileJob, "action" | "from" | "to" | "files" | "undoOf">): string {
+export function titleOf(j: Pick<FileJob, "action" | "from" | "to" | "files" | "undoOf" | "folders">): string {
   const verb = j.action === "copy" ? "Copy" : j.action === "upload" ? "Upload" : j.action === "move" || j.action === "delete" ? "Move" : j.action;
-  const what = j.from.length === 1 ? `'${j.from[0]!.split(" > ").at(-1)}'` : j.files > 0 ? plural(j.files, "file", "files") : plural(j.from.length, "thing", "things");
+  const what = j.from.length === 1 ? `'${j.from[0]!.split(" > ").at(-1)}'` : j.files > 0 && !(j.action === "delete" && j.folders) ? plural(j.files, "file", "files") : plural(j.from.length, "thing", "things");
   // An Undo that runs as a job (UI review of group 2, SHOULD 5).
   if (j.undoOf != null && j.action === "move") return `Undo: move ${what} back to ${j.to}`;
   return `${verb} ${what} to ${j.action === "delete" ? "the Safe Bin" : j.to}`;
@@ -187,11 +187,15 @@ export function leftOut(j: Pick<FileJob, "skipped" | "unsaved">): number {
 
 /** What the dialog says under a job that ended: how many stayed or were left out, and whether
  *  the Jobs page has lists of it. */
+export function stayedWords(n: number): string {
+  return `${plural(n, "thing", "things")} stayed where ${n === 1 ? "it was" : "they were"}`;
+}
+
 export function endLine(j: Pick<FileJob, "action" | "skipped" | "unsaved">): { text: string; lists: boolean } {
   const left = leftOut(j);
   if (hasLists(j)) return { text: left ? `${left.toLocaleString("en-GB")} left out or already there. ` : "", lists: true };
   if (!j.skipped) return { text: "", lists: false };
-  return { text: `${plural(j.skipped, "thing", "things")} stayed where ${j.skipped === 1 ? "it was" : "they were"}.`, lists: false };
+  return { text: `${stayedWords(j.skipped)}.`, lists: false };
 }
 
 /** Whether the original's Undo may be pressed now: the server says it can, and no Undo job of

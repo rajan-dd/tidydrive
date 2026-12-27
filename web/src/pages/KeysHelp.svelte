@@ -58,13 +58,13 @@
   function keyLines(p: Part): Line[] {
     return (Object.entries(KEYS) as [KeyId, KeyRow][])
       .filter(([, r]) => r.parts.includes(p) && (!find || has(r.what, r.keys.join(" "), r.say, r.page)))
-      .map(([id, r]) => ({ id, keys: r, no: why(me, p, r.who) }));
+      .map(([id, r]) => ({ id, keys: r, no: why(me, p, r.who, r.page) }));
   }
   function mouseLines(p: Part): Line[] {
     return MOUSE.map((r, n) => ({ r, n }))
       .filter(({ r }) => r.parts.includes(p) && (touch ? r.touch !== null && (r.touch ?? r.mouse) !== null : r.mouse !== null))
       .filter(({ r }) => !find || has(r.what, touch ? (r.touch ?? r.mouse) : r.mouse, r.page))
-      .map(({ r, n }) => ({ id: `m${n}`, mouse: r, no: why(me, p, r.who) }));
+      .map(({ r, n }) => ({ id: `m${n}`, mouse: r, no: why(me, p, r.who, r.page) }));
   }
 
   // While words are typed, every part that has them, each once; otherwise the chosen part.
@@ -175,8 +175,9 @@
     .kh-head { padding-top: 0.8rem; }
     .kh-close { min-width: 2.75rem; min-height: 2.75rem; }
     .kh-find input { min-height: 2.75rem; }
-    .kh-parts { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; padding-inline: 1rem; }
-    .kh-parts button { flex: none; min-height: 2.75rem; }
+    /* Every part in sight: the names wrap instead of hiding off the right edge. */
+    .kh-parts { padding-inline: 1rem; }
+    .kh-parts button { flex: 1 0 auto; min-height: 2.75rem; }
     .kh-body { padding-inline: 1rem; }
     .kh-tables { grid-template-columns: 1fr; }
     .kh-keys { width: auto; white-space: normal; }

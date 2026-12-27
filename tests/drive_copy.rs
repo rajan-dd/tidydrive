@@ -63,6 +63,17 @@ fn bench_with(
     env: &[(&str, String)],
     folder: DriveFolder,
 ) -> Bench {
+    bench_of(archive, on_drive, used, env, folder, "ntfs")
+}
+
+fn bench_of(
+    archive: &[(&str, Vec<u8>)],
+    on_drive: &[(&str, Vec<u8>)],
+    used: i64,
+    env: &[(&str, String)],
+    folder: DriveFolder,
+    fstype: &'static str,
+) -> Bench {
     let place = Place::new();
     for (rel, content) in archive {
         place.put(rel, content);
@@ -89,7 +100,7 @@ fn bench_with(
         _ => vec![("TIDYDRIVE_FAKE_MOUNT", drive.display().to_string())],
     };
     let socket = place.dir.path().join("drives.sock");
-    let helper = helper_saying(&socket, &drive, used);
+    let helper = helper_saying_of(&socket, &drive, used, fstype);
     let port = free_port();
     let (path, config) = config_file(
         &place,
@@ -128,7 +139,7 @@ impl Bench {
     fn plan(&self) -> Value {
         let plan = self
             .server
-            .post("/api/drives/plan", &self.owner, &self.key());
+            .post("/api/drives/plan", &self.owner, &left_out(&self.key()));
         assert_eq!(plan.code, 200, "{}", String::from_utf8_lossy(&plan.body));
         plan.json()
     }
@@ -402,6 +413,47 @@ fn the_archive_must_have_room_for_the_worst_case() {
     assert_eq!(job["state"], "done", "{job}");
     assert_eq!(job["copied"], 1, "{job}");
     assert!(into.join("new.jpg").exists());
+}
+
+/// Linux drives are shown through a program, so the kernel calls them FUSE, as it does NTFS,
+/// exFAT and Mac drives. What a scan found is still trusted for them, by the format the helper
+/// names; for the others, and for a format nobody names, nothing is.
+#[test]
+fn what_a_scan_found_counts_on_a_linux_drive_shown_through_fuse() {
+    for (fstype, fits) in [
+        ("ext4", true),
+        ("btrfs", true),
+        ("squashfs", true),
+        ("ntfs", false),
+        ("exfat", false),
+        ("", false),
+    ] {
+        let env = [
+            ("TIDYDRIVE_FAKE_FREE", ((1i64 << 30) + 6000).to_string()),
+            ("TIDYDRIVE_FAKE_FUSE", "1".to_string()),
+        ];
+        let b = bench_of(
+            &[("Photos/a.jpg", noise(1, 4000))],
+            &[("a again.jpg", noise(1, 4000)), ("new.jpg", noise(2, 5000))],
+            9000,
+            &env,
+            DriveFolder::FakeMount,
+            fstype,
+        );
+        b.scan_drive();
+        let (job, into) = b.copy();
+        if fits {
+            assert_eq!(job["state"], "done", "{fstype}: {job}");
+            assert_eq!(job["copied"], 1, "{fstype}: {job}");
+            assert!(into.join("new.jpg").exists(), "{fstype}");
+        } else {
+            assert_eq!(job["state"], "failed", "{fstype}: {job}");
+            assert!(
+                job["message"].as_str().unwrap().contains("may need up to"),
+                "{fstype}: {job}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1121,5 +1173,327 @@ fn a_copy_cut_after_its_naming_is_named_again_before_it_counts() {
             job["copied"], copied,
             "fails: {fails}, picked: {picked}: {job}"
         );
+    }
+}
+
+/// S2 of the last mends: the program is killed right after a file got its name, and the copy ends
+/// without coming to that file again: the drive is not plugged in, Stop was pressed, or it was a
+/// share's. Nobody knows whether the name was saved, so the file is no proof later. The file is
+/// known by its number, or searched for where an older program wrote none. Also when the copy goes
+/// on and the file's original changed meanwhile: then it is made anew beside the first.
+#[test]
+fn a_copy_that_ends_before_its_cut_file_notes_that_it_may_not_be_saved() {
+    for way in [
+        "no drive",
+        "stop",
+        "share",
+        "no number",
+        "goes on",
+        "changed",
+    ] {
+        let mut b = bench(
+            &[("Photos/a.jpg", noise(1, 1000))],
+            &[("Cam/x.jpg", noise(2, 5000)), ("Cam/y.jpg", noise(3, 5000))],
+            10_000,
+            &[("TIDYDRIVE_FAILPOINT", "drive_copy_rename_done:1".into())],
+        );
+        let plan = b.plan();
+        let id = plan["id"].as_i64().unwrap();
+        let body = json!({"id": id}).to_string();
+        assert_eq!(b.server.post("/api/drives/copy", &b.owner, &body).code, 200);
+        let end = Instant::now() + Duration::from_secs(20);
+        while b.server.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < end, "the failpoint was not reached");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut env = b.mount.to_vec();
+        match way {
+            "no drive" => env.clear(),
+            // Stop was pressed just before.
+            "stop" => {
+                let sql = "UPDATE drive_copies SET state='stopping' WHERE id=?1";
+                b.index().execute(sql, [id]).unwrap();
+            }
+            "share" => {
+                let sql = "UPDATE drive_copies SET drive='share:1' WHERE id=?1";
+                b.index().execute(sql, [id]).unwrap();
+            }
+            "no number" => {
+                env.clear();
+                let conn = b.index();
+                conn.execute(
+                    "INSERT INTO settings(key,value) SELECT 'drive_copy_cut:'||id,part_dev||':'||part_ino
+                       FROM drive_copies WHERE id=?1",
+                    [id],
+                )
+                .unwrap();
+                conn.execute("UPDATE drive_copies SET part_name=NULL WHERE id=?1", [id])
+                    .unwrap();
+            }
+            // The original is another file now: a new row when the drive is listed again.
+            "changed" => std::fs::write(b.drive.join("Cam/x.jpg"), noise(9, 7000)).unwrap(),
+            _ => {}
+        }
+        b.server = launch(&b.path, b.port, &env);
+        up(b.port);
+        b.owner = b.server.login();
+        let job = wait_copy(&b.server, &b.owner, id);
+        let conn = b.index();
+        let noted: Vec<String> = conn
+            .prepare("SELECT CAST(path AS TEXT) FROM unsaved")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let left: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM settings WHERE key GLOB 'drive_copy_cut:*'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let x = format!("{}/Cam/x.jpg", plan["target"].as_str().unwrap());
+        assert!(b.place.root().join(&x).exists(), "{way}: {job}");
+        let want = if way == "goes on" { vec![] } else { vec![x] };
+        assert_eq!(noted, want, "{way}: {job}");
+        assert_eq!(left, 0, "{way}: {job}");
+        if !["goes on", "changed"].contains(&way) {
+            assert_ne!(job["state"], "done", "{way}: {job}");
+        }
+    }
+}
+
+/// S3 of the final risk review: another program's file is in the folder the person picked, and a
+/// save of that folder failed for a file of this copy, named there or taken from there into a
+/// folder in it. A later good save is no proof that their file is on the disk: the drive's own is
+/// copied beside it.
+#[test]
+fn another_programs_file_in_a_folder_whose_save_failed_is_no_proof() {
+    for (x, y, copy) in [
+        ("x.jpg", "y.jpg", "Photos/y (2).jpg"),
+        ("Cam/x.jpg", "Dog/y.jpg", "Photos/Dog/y.jpg"),
+    ] {
+        let b = bench(
+            // `Cam` is there already: making it would be a good save of `Photos`.
+            &[
+                ("Photos/Cam/k.jpg", noise(4, 1000)),
+                ("Photos/y.jpg", noise(3, 5000)),
+            ],
+            &[(x, noise(2, 5000)), (y, noise(3, 5000))],
+            10_000,
+            &[("TIDYDRIVE_FAILSTEP", "drive_copy_rename_sync:1".into())],
+        );
+        let photos = tidydrive::db::dir_at(&b.index(), 1, b"Photos").unwrap();
+        let ask = json!({"part": KEY, "into": {"dir": photos}}).to_string();
+        let plan = b.server.post("/api/drives/plan", &b.owner, &ask);
+        assert_eq!(plan.code, 200, "{}", String::from_utf8_lossy(&plan.body));
+        let id = plan.json()["id"].as_i64().unwrap();
+        let body = json!({"id": id}).to_string();
+        assert_eq!(b.server.post("/api/drives/copy", &b.owner, &body).code, 200);
+        let job = wait_copy(&b.server, &b.owner, id);
+        let sql = "SELECT state FROM drive_files WHERE rel=?1";
+        let state: String = b
+            .index()
+            .query_row(sql, [y.as_bytes()], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "copied", "{y}: {job}");
+        let there = std::fs::read(b.place.root().join(copy)).ok();
+        assert_eq!(there, Some(noise(3, 5000)), "{y}: {job}");
+    }
+}
+
+/// The program is killed right after a file got its name; it starts again, and Stop is pressed
+/// before the worker comes to the copy. The copy had begun: its cut file is noted, and it ends
+/// with a line in History as every copy does. One that never began has no line.
+#[test]
+fn a_copy_stopped_before_the_worker_comes_to_it_again_notes_its_cut_file() {
+    let mut b = bench(
+        &[("Photos/a.jpg", noise(1, 1000))],
+        &[("Cam/x.jpg", noise(2, 5000)), ("Cam/y.jpg", noise(3, 5000))],
+        10_000,
+        &[("TIDYDRIVE_FAILPOINT", "drive_copy_rename_done:1".into())],
+    );
+    let plan = b.plan();
+    let id = plan["id"].as_i64().unwrap();
+    let body = json!({"id": id}).to_string();
+    assert_eq!(b.server.post("/api/drives/copy", &b.owner, &body).code, 200);
+    let end = Instant::now() + Duration::from_secs(20);
+    while b.server.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end, "the failpoint was not reached");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let conn = b.index();
+    let clock = tidydrive::safe::clock::from_env();
+    let engine = tidydrive::safe::Engine::new(&b.config, clock);
+    // The start, then Stop, then the worker.
+    tidydrive::drive_copy::clean_left_parts(&conn, &engine).unwrap();
+    tidydrive::drive_copy::ended_at_start(&conn, &engine).unwrap();
+    let gate = b.place.gate(&b.config);
+    let stop = |id: i64| {
+        let sql = "UPDATE drive_copies SET state='stopping' WHERE id=?1";
+        conn.execute(sql, [id]).unwrap();
+        tidydrive::drive_copy::run_copy(&conn, &engine, &gate, id).unwrap();
+    };
+    stop(id);
+    let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(
+        count("SELECT count(*) FROM drive_copies WHERE state='stopped'"),
+        1
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM unsaved WHERE CAST(path AS TEXT) LIKE '%/Cam/x.jpg'"),
+        1,
+        "the cut file is noted"
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM settings WHERE key GLOB 'drive_copy_cut:*'"),
+        0
+    );
+    let ends = "SELECT count(*) FROM history WHERE kind='drive' AND json_extract(detail,'$.ended')='stopped'";
+    assert_eq!(count(ends), 1, "its line in History");
+    // The same for one the worker never came to: it has no first line, so no last one.
+    let new = "INSERT INTO drive_copies(drive,part,scan,label,path,who,target,created,files,bytes,state)
+               SELECT drive,part,scan,label,path,who,target,created,files,bytes,'waiting' FROM drive_copies WHERE id=?1";
+    conn.execute(new, [id]).unwrap();
+    stop(conn.last_insert_rowid());
+    assert_eq!(
+        count("SELECT count(*) FROM drive_copies WHERE state='stopped'"),
+        2
+    );
+    assert_eq!(count(ends), 1);
+}
+
+/// A folder taken away from the drive while the Plan counts what is chosen: it is passed by, the
+/// rest is counted, and nothing of it is said to be copied.
+#[test]
+fn a_folder_that_goes_while_a_choice_is_counted_is_passed_by() {
+    let b = bench(
+        &[("Photos/a.jpg", noise(1, 1000))],
+        &[
+            ("Cam/x.jpg", noise(2, 5000)),
+            ("Cam/Old/y.jpg", noise(3, 5000)),
+        ],
+        10_000,
+        &[("TIDYDRIVE_SLOW", "plan_count_folder:1500".into())],
+    );
+    let ask = json!({"part": KEY, "pick": {"include": [hex::encode("Cam")]}}).to_string();
+    let old = b.drive.join("Cam/Old");
+    let plan = std::thread::scope(|s| {
+        // The count waits before `Cam`, and then, with its names read, before `Cam/Old`.
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(2200));
+            std::fs::remove_dir_all(&old).unwrap();
+        });
+        b.server.post("/api/drives/plan", &b.owner, &ask)
+    });
+    assert_eq!(plan.code, 200, "{}", String::from_utf8_lossy(&plan.body));
+    let plan = plan.json();
+    assert_eq!(plan["chosen"], json!({"files": 1, "bytes": 5000}), "{plan}");
+    let id = plan["id"].as_i64().unwrap();
+    let body = json!({"id": id}).to_string();
+    assert_eq!(b.server.post("/api/drives/copy", &b.owner, &body).code, 200);
+    let job = wait_copy(&b.server, &b.owner, id);
+    assert_eq!(
+        (&job["copied"], &job["files"]),
+        (&json!(1), &json!(1)),
+        "{job}"
+    );
+}
+
+/// A copy whose program was killed right after `Cam/x.jpg` got its name, and the path of that
+/// file in the Archive.
+fn cut_at_a_naming() -> (Bench, i64, String) {
+    let mut b = bench(
+        &[("Photos/a.jpg", noise(1, 1000))],
+        &[("Cam/x.jpg", noise(2, 5000)), ("Cam/y.jpg", noise(3, 5000))],
+        10_000,
+        &[("TIDYDRIVE_FAILPOINT", "drive_copy_rename_done:1".into())],
+    );
+    let plan = b.plan();
+    let id = plan["id"].as_i64().unwrap();
+    let body = json!({"id": id}).to_string();
+    assert_eq!(b.server.post("/api/drives/copy", &b.owner, &body).code, 200);
+    let end = Instant::now() + Duration::from_secs(20);
+    while b.server.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end, "the failpoint was not reached");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let x = format!("{}/Cam/x.jpg", plan["target"].as_str().unwrap());
+    (b, id, x)
+}
+
+/// A power cut right after a file got its name: the machine itself started again, so the file that
+/// is there was read from the disk, and no doubt is left. It is not noted with a time from after
+/// that start, which nothing would end; the pass reads it, and it counts.
+#[test]
+fn a_file_cut_at_its_naming_is_no_doubt_after_the_machine_started_again() {
+    let (mut b, id, x) = cut_at_a_naming();
+    // The time since the start of the machine is lower now than when the part-file was made.
+    let sql = "UPDATE drive_copies SET part_up=part_up+1000000000000000 WHERE id=?1";
+    let known = b.index().execute(sql, [id]);
+    // Without the drive the copy ends.
+    b.server = launch(&b.path, b.port, &[]);
+    up(b.port);
+    b.owner = b.server.login();
+    let job = wait_copy(&b.server, &b.owner, id);
+    assert_eq!(job["state"], "failed", "{job}");
+    let conn = b.index();
+    let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(count("SELECT count(*) FROM unsaved"), 0, "{job}");
+    assert!(known.is_ok(), "{known:?}");
+    assert_eq!(
+        count("SELECT count(*) FROM settings WHERE key GLOB 'drive_copy_cut:*'"),
+        0
+    );
+    b.server.scan_when_free(&b.owner);
+    let file = tidydrive::db::file_at(&conn, 1, x.as_bytes()).unwrap();
+    let status: String = conn
+        .query_row("SELECT status FROM files WHERE id=?1", [file], |r| r.get(0))
+        .unwrap();
+    assert_eq!(status, "ok");
+}
+
+/// The time a part-file was made at is never taken for another part-file's, which a program from
+/// before that time was kept wrote down.
+#[test]
+fn the_time_of_a_part_file_goes_when_an_older_program_writes_another() {
+    let (b, id, _) = cut_at_a_naming();
+    let conn = b.index();
+    let up = || -> Option<i64> {
+        let sql = "SELECT part_up FROM drive_copies WHERE id=?1";
+        conn.query_row(sql, [id], |r| r.get(0)).unwrap()
+    };
+    assert!(up().is_some());
+    let old = "UPDATE drive_copies SET part_name=part_name, part_dev=1, part_ino=2 WHERE id=?1";
+    conn.execute(old, [id]).unwrap();
+    assert_eq!(up(), None);
+}
+
+/// The folder of a file a copy was cut at cannot be opened when the copy ends: the worker looks
+/// again, and the file is noted without a new start of the program.
+#[test]
+fn a_cut_file_that_cannot_be_looked_at_when_the_copy_ends_is_noted_later() {
+    use std::os::unix::fs::PermissionsExt;
+    let (mut b, id, x) = cut_at_a_naming();
+    let folder = b.place.root().join(&x).parent().unwrap().to_path_buf();
+    let mode = |m: u32| std::fs::Permissions::from_mode(m);
+    std::fs::set_permissions(&folder, mode(0o000)).unwrap();
+    b.server = launch(&b.path, b.port, &[]);
+    up(b.port);
+    b.owner = b.server.login();
+    let job = wait_copy(&b.server, &b.owner, id);
+    let conn = b.index();
+    let noted = || -> i64 {
+        let sql = "SELECT count(*) FROM unsaved WHERE CAST(path AS TEXT)=?1";
+        conn.query_row(sql, [&x], |r| r.get(0)).unwrap()
+    };
+    let before = noted();
+    std::fs::set_permissions(&folder, mode(0o755)).unwrap();
+    assert_eq!(before, 0, "{job}");
+    let end = Instant::now() + Duration::from_secs(25);
+    while noted() == 0 {
+        assert!(Instant::now() < end, "the file was not noted: {job}");
+        std::thread::sleep(Duration::from_millis(200));
     }
 }

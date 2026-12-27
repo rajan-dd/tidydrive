@@ -1,7 +1,7 @@
 /** Rename many (11 section D): the new names of several things from one rule, as a preview.
- *  The rule only makes names. Whether a name is free, or allowed, is the engine's to say: each
- *  rename is its own Plan and its own History line, and a refusal shows in words beside the
- *  name (the page never decides anything about files). Pure, so that node can test it. */
+ *  The rule only makes names. Whether a name is free, or allowed, is the engine's to say: it
+ *  checks all of them together as one action with one History line (the page never decides
+ *  anything about files). Pure, so that node can test it. */
 
 export type ManyMode = "replace" | "number" | "case";
 export type CaseTo = "lower" | "upper" | "title";
@@ -51,11 +51,15 @@ export function titled(text: string): string {
 export function newName(rule: ManyRule, name: string, index: number): string {
   const { stem, ext } = splitName(name);
   switch (rule.mode) {
-    case "replace":
-      return replaceAll(name, rule.find, rule.replace, rule.matchCase);
+    case "replace": {
+      const f = replaceAll(stem, rule.find, rule.replace, rule.matchCase);
+      // All of the name taken out: no name, not a file that is only its extension.
+      return f === "" ? "" : f + ext;
+    }
     case "number": {
       const n = String(rule.start + index).padStart(Math.max(1, rule.digits), "0");
-      return rule.template.replaceAll("{name}", stem).replaceAll("{n}", n) + ext;
+      // One pass, and a function: a "$" or a "{n}" of the old name stays as it is.
+      return rule.template.replace(/\{name\}|\{n\}/g, (mark) => (mark === "{n}" ? n : stem)) + ext;
     }
     case "case": {
       const f = rule.caseTo === "lower" ? stem.toLowerCase() : rule.caseTo === "upper" ? stem.toUpperCase() : titled(stem);
@@ -88,13 +92,4 @@ export function previewOf(rule: ManyRule, names: string[]): Preview[] {
 /** The ones that will be asked of the engine, in order. */
 export function toRename(p: Preview[]): Preview[] {
   return p.filter((x) => x.state === "change");
-}
-
-/** The sentence after it ran: how many were renamed and how many were not. */
-export function doneWords(renamed: number, failed: number, same: number): string {
-  const r = renamed === 1 ? "1 thing" : `${renamed} things`;
-  const parts = [`Renamed ${r}.`];
-  if (failed) parts.push(`${failed === 1 ? "1 was" : `${failed} were`} not renamed: the reasons are listed.`);
-  if (same) parts.push(`${same === 1 ? "1 kept" : `${same} kept`} its name.`);
-  return parts.join(" ");
 }

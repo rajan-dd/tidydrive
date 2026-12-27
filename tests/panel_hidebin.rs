@@ -176,6 +176,73 @@ fn leaves_out(normal: bool) {
     assert_eq!(server.get(&url(""), &owner).json(), plain);
 }
 
+/// T11, G4s S4: a folder made new where a binned one was is shown at once, although the row of
+/// the old one is still in the index and nothing in TidyDrive changed since the last look.
+#[test]
+fn a_folder_made_new_at_a_binned_path_is_shown_again_at_once() {
+    let place = Place::new();
+    place.put("Photos/a.jpg", &noise(1, 3000));
+    place.put("Photos/Trip 2019/0.jpg", &noise(3, 3000));
+    // The rows stay until the pass, as after a very big delete.
+    let steps = [
+        ("TIDYDRIVE_FAILSTEP", "bin_rows:1+".to_string()),
+        ("TIDYDRIVE_SLOW", "pass_folder:10000".to_string()),
+    ];
+    let (server, _config) = serve_env(&place, "data", "", &safety_extra(""), &steps);
+    let owner = server.login();
+    server.scan(&owner);
+    let top = server.get("/api/panel/0", &owner).json();
+    let url = format!("/api/panel/{}?hideBin=1", id_of(&top, "Photos"));
+    to_bin(&server, &owner, &["Photos/Trip 2019"]);
+    assert_eq!(names(&server.get(&url, &owner).json()), ["a.jpg"]);
+    place.put("Photos/Trip 2019/new.jpg", &noise(9, 3000));
+    let now = server.get(&url, &owner).json();
+    assert_eq!(names(&now), ["Trip 2019", "a.jpg"], "{now}");
+}
+
+/// The disk is looked at for each binned path once, not on every page: the answer is kept while
+/// the Safe Bin and the folders its things came from are as they were. A folder made new where a
+/// binned one was changes its folder, so it is shown at once all the same.
+#[test]
+fn the_look_at_each_binned_path_is_kept_until_something_comes_there() {
+    let place = Place::new();
+    place.put("Photos/a.jpg", &noise(1, 3000));
+    place.put("Photos/Trip 2019/0.jpg", &noise(3, 3000));
+    place.put("Photos/Album/1.jpg", &noise(4, 3000));
+    let steps = [
+        ("TIDYDRIVE_FAILSTEP", "bin_rows:1+".to_string()),
+        (
+            "TIDYDRIVE_SLOW",
+            "pass_folder:10000,bin_look:1500".to_string(),
+        ),
+    ];
+    let (server, _config) = serve_env(&place, "data", "", &safety_extra(""), &steps);
+    let owner = server.login();
+    server.scan(&owner);
+    let top = server.get("/api/panel/0", &owner).json();
+    let url = format!("/api/panel/{}?hideBin=1", id_of(&top, "Photos"));
+    to_bin(&server, &owner, &["Photos/Trip 2019"]);
+    // The folder it came from is at rest.
+    std::thread::sleep(std::time::Duration::from_millis(2200));
+    let page = || {
+        let from = std::time::Instant::now();
+        let shown = names(&server.get(&url, &owner).json());
+        (shown, from.elapsed().as_millis())
+    };
+    assert_eq!(page().0, ["Album", "a.jpg"]);
+    let (shown, took) = page();
+    assert_eq!(shown, ["Album", "a.jpg"]);
+    assert!(took < 1500, "each page looks at the disk again: {took} ms");
+    // Another thing goes to the Safe Bin: seen at once.
+    to_bin(&server, &owner, &["Photos/Album"]);
+    assert_eq!(page().0, ["a.jpg"]);
+    std::thread::sleep(std::time::Duration::from_millis(2200));
+    assert_eq!(page().0, ["a.jpg"]);
+    assert!(page().1 < 1500);
+    place.put("Photos/Trip 2019/new.jpg", &noise(9, 3000));
+    assert_eq!(page().0, ["Trip 2019", "a.jpg"]);
+}
+
 /// The names a screen hides with the switch on: on the panel, the rows that go with
 /// `hideBin=1`; on the Folders screen, the rows it marks "binned" (a file's state, a folder's
 /// mark), which `hidebin.ts` hides.

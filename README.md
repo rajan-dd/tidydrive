@@ -4,7 +4,7 @@
 
 **Clean up years of hand-made backups, without risking a single file.**
 
-A self-hosted duplicate finder for home and small-office file servers.
+A self-hosted duplicate finder and careful file manager for home and small-office file servers.
 It finds the exact copies, whole folders included, and explains them in plain words.
 Nothing is ever deleted on the spot.
 
@@ -127,25 +127,35 @@ All screenshots use a made-up archive.
 
 - **Two panels**, as in a file manager, with keys as in Windows Explorer (arrows, Space, Enter, Backspace,
   Tab, typing filters by name) and Ctrl+K for every command and file name.
-- **Places:** each panel opens the archive, a plugged-in USB drive (read-only) or the Safe Bin.
-  A drive row says "in the Archive" or "new" after the drive is checked. (Drives need a small helper on
-  the server that opens them; it will be published with a later file manager stage.)
+- **Places:** each panel opens the archive, a plugged-in USB drive, a Windows share or the Safe Bin.
 - **Preview and download:** pictures, PDFs, videos, sound and plain text, shown safely (no scripts,
-  sandboxed, checked against the file's first bytes).
+  sandboxed, checked against the file's first bytes). Several ticked things download as one zip.
 - Works on a phone, with a bottom bar.
+
+### Working with files
+
+- Copy, move, rename, rename many, new folder and file, delete (to the Safe Bin), with drag and drop,
+  cut and paste, and Undo. Each shows its Plan first, and nothing is ever replaced.
+- **Upload** files and folders from your browser.
+- Long actions run as **Jobs** you can watch and stop; copies, moves and deletes go on after a restart.
+
+### Drives, shares and other places
+
+- **USB drives:** scan to see what is new, copy only that into the Archive, show what the Archive already
+  has as second names (no extra space), and, when you allow it, change the drive, with its own Safe Bin.
+- **Windows shares** of other computers: look and copy from them, never change them.
+- **Immich:** delete what you put in its "To delete" album, through the Safe Bin.
+- Drives and shares need a small helper on the server
+  ([install guide](docs/install.md#usb-drives-and-windows-shares)).
+
+**Which drive formats open:** _this list will be added here._
 
 ### People
 
 - **Owner:** everything.
 - **Family:** a name, a password and their own folders. They see, plan and put back only there,
   with their own view of the Safe Bin and History.
-- **Viewer:** looks only, at the folders you choose.
-
-### Coming next
-
-The file manager is being built now, stage by stage: tick boxes, copy from a drive into a folder you
-pick, then copy, move, rename, delete (to the Safe Bin) and new folder in the archive and on drives,
-and Windows shares read-only. See [ROADMAP.md](ROADMAP.md).
+- **Viewer:** looks only, at the folders you choose (all folders if you choose none).
 
 ## How it compares
 
@@ -174,12 +184,13 @@ other people need to trust the result too.
 | Browser | Any current Chrome, Edge, Firefox or Safari, also on a phone |
 | To build | Rust 1.91 or newer, a C compiler, and Node 22 (only at build time) |
 
-Windows and macOS servers are planned, not built. Network shares are on the roadmap.
+Windows and macOS servers are planned, not built. The tree TidyDrive looks after must be on a local disk.
 
 ## Install
 
 The short version is below. The full guide, including a Proxmox container, firewall, family logins,
-restore points and upgrades, is in **[docs/install.md](docs/install.md)**.
+restore points and upgrades, is in **[docs/install.md](docs/install.md)**. How to use it is in the
+**[user guide](docs/user-guide.md)**.
 
 ### Try it on your laptop in five minutes
 
@@ -214,17 +225,17 @@ Then:
 ./target/release/tidydrive serve --config ~/td-try/config.toml
 ```
 
-`doctor` will say the folder can be written. For a try-out that is expected. Open
+Every `doctor` line should start with `ok` or `note`. Open
 <http://127.0.0.1:8420/>, log in and press **Scan now**.
 
 ### On a server
 
-1. Build once (above). The result is one file, `target/release/tidydrive`. A program built on Ubuntu
-   24.04 runs on Debian 12.
+1. Build once (above). The result is one file, `target/release/tidydrive`. A program built on Debian 12
+   runs on Debian 12 and newer.
 2. Copy it to `/usr/local/bin`, and the config to `/etc/tidydrive/config.toml` (mode 0600).
 3. Mount the folder you want to check **read-only** at first. TidyDrive refuses to scan a writable mount
    until you say otherwise, so you can try it with no risk at all.
-4. Add a service user, set the password, run `tidydrive doctor` until every line says ok.
+4. Add a service user, set the password, run `tidydrive doctor` until every line says ok or note.
 5. Install `deploy/tidydrive.service` and the firewall in `deploy/nftables.conf`.
 
 Step by step: [docs/install.md](docs/install.md).
@@ -244,6 +255,7 @@ explains every line. The ones you will change:
 | `[[root.leave_alone]]` | Folders never suggested for removal, such as program data |
 | `[rates]`, `[pause]` | Reading speed in and out of office hours, and a nightly window with no reading |
 | `[safety]` | Restore points on or off, the snapshot helper, the default time in the Safe Bin |
+| `[drives]` | Where the drive helper is, and the folder Copy to Archive offers first |
 
 ## Commands
 
@@ -266,8 +278,8 @@ walk ──> same size ──> partial hash ──> full hash ──> file group
 
 Each step looks only at what survived the step before. The step and its place are stored in SQLite in
 the same transaction as the results, which is what makes a scan safe to stop anywhere. The browser never
-reaches the disk: the web layer reads the index and queues work, and only the safety engine, in one file
-(`src/safe/disk.rs`), may change the tree.
+opens the disk itself: it names things by index numbers and places, and only one file
+(`src/safe/disk.rs`) may change a tree.
 
 All the rules, exactly as the code applies them: **[docs/how-it-works.md](docs/how-it-works.md)**.
 
@@ -284,11 +296,13 @@ service runs under a tight systemd sandbox. Details and how to report a problem:
 ./test.sh
 ```
 
-One command runs everything, and no change is done until it passes: type checks, Clippy with warnings
+One command runs everything, and no change is done until it passes. It needs sudo and Docker for some
+steps, and says which step did not run: type checks, Clippy with warnings
 as errors, a check that the reading code cannot write, planted trees full of traps, random trees checked
 against an independent reading, files changed while they are hashed, `kill -9` at every step and then
 resume, 200 rounds of crashes at random points in moves and put backs, and a tree check after every
-Safe Bin test (every file in exactly one place, same bytes, time, mode, owner and inode).
+Safe Bin test (every file in exactly one place, same bytes, time, mode, owner and inode), and a drill
+that runs the program as an ordinary user, so a wrong file owner is caught.
 On real data, a cross-check with rmlint found 0 differences.
 
 ## Roadmap
@@ -297,9 +311,9 @@ On real data, a cross-check with rmlint found 0 differences.
 | --- | --- | --- |
 | 1. Read-only finder | Walk, index, hashes, folder fingerprints, findings, login, export | Done; rmlint cross-check 0 differences |
 | 2. Safe Bin | Safe Bin, put back, retention, History, restore points, family and viewer logins | Done |
-| 2+. Folders and file manager | Folders screen, Main folders, Merge, USB drives, preview; copy, move, rename, delete | Folders done; file manager in progress |
-| 3. Always-on | File watcher, schedules, adaptive throttle | Planned |
-| 4. Other platforms | Windows service, macOS, network shares, setup wizard | Planned |
+| 2+. Folders and file manager | Folders screen, Main folders, Merge, file actions, upload, USB drives, Windows shares | Built |
+| 3. Always-on | A nightly scan is built. File watcher and adaptive throttle | Partly planned |
+| 4. Other platforms | Windows service, macOS, setup wizard | Planned |
 
 TidyDrive will not become a backup program. Good ones exist; it sits beside them.
 All of it, with the gate each phase must pass: [ROADMAP.md](ROADMAP.md).

@@ -393,3 +393,101 @@ fn a_cut_off_clean_up_still_gets_its_history_line() {
     assert_eq!(lines.iter().filter(|l| l.kind == "moved").count(), 1);
     history_ok(&s.config);
 }
+
+/// The History lines of one kind.
+fn lines_of(s: &Setup, kind: &str) -> Vec<tidydrive::safe::history::Line> {
+    let (lines, _) = History::new(&s.config.data_dir).read_all().unwrap();
+    lines.into_iter().filter(|l| l.kind == kind).collect()
+}
+
+/// A put back is done on the disk first and gets its line at its end. Stopped dead before that
+/// line, or in the middle: the start writes it, naming what came back, and writes it once.
+#[test]
+fn a_put_back_stopped_before_its_history_line_gets_it_at_the_start() {
+    let s = setup(3);
+    let m = members(&s);
+    let b = button(&s, &m);
+    let run = ["clean-up", "members", &m, "--confirm", &b];
+    assert!(tidy(&s, &run, None).status.success());
+    // In the middle: the first item is back, the second was only about to be.
+    let o = tidy(&s, &["safebin", "put-back-all"], Some("put_back_rename:2"));
+    assert!(killed(&o), "{}", text(&o));
+    recover(&s);
+    let lines = lines_of(&s, "put_back");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].detail["items"].as_array().unwrap().len(), 1);
+    // All of the rest are back, and not yet in History.
+    let o = tidy(&s, &["safebin", "put-back-all"], Some("put_back_line:1"));
+    assert!(killed(&o), "{}", text(&o));
+    recover(&s);
+    recover(&s);
+    let lines = lines_of(&s, "put_back");
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    // Three files, and folder G with two: one file came back before.
+    assert!(
+        lines[1].text.contains(": Put back ") && lines[1].who == lines[0].who,
+        "{lines:?}"
+    );
+    let mut all: Vec<i64> = (lines.iter())
+        .flat_map(|l| l.detail["items"].as_array().unwrap().clone())
+        .map(|i| i["n"].as_i64().unwrap())
+        .collect();
+    all.sort_unstable();
+    assert_eq!(all, [0, 1, 2, 3], "each thing in one line: {lines:?}");
+    history_ok(&s.config);
+}
+
+/// The same for what is removed for good when its time is over.
+#[test]
+fn a_removal_stopped_before_its_history_line_gets_it_at_the_start() {
+    let s = setup(3);
+    let m = members(&s);
+    let b = button(&s, &m);
+    let run = ["clean-up", "members", &m, "--confirm", &b];
+    assert!(tidy(&s, &run, None).status.success());
+    std::fs::write(&s.now_file, (T0 + 29 * 86_400).to_string()).unwrap();
+    assert!(tidy(&s, &["safebin", "purge-due"], None).status.success());
+    std::fs::write(&s.now_file, (T0 + 30 * 86_400 + 60).to_string()).unwrap();
+    let o = tidy(&s, &["safebin", "purge-due"], Some("purge_line:1"));
+    assert!(killed(&o), "{}", text(&o));
+    recover(&s);
+    recover(&s);
+    let lines = lines_of(&s, "purged");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].text.starts_with("Removed 4 items for good (")
+            && lines[0].text.contains("their kept copies were checked"),
+        "{lines:?}"
+    );
+    // A round that goes to its end is not said again at the next start.
+    assert!(tidy(&s, &["safebin", "purge-due"], None).status.success());
+    recover(&s);
+    assert_eq!(lines_of(&s, "purged").len(), 1);
+    history_ok(&s.config);
+}
+
+/// A put back and a removal that went to their end have their one line, and a start adds none.
+#[test]
+fn a_start_says_nothing_again_of_what_history_has() {
+    let s = setup(3);
+    let m = members(&s);
+    let b = button(&s, &m);
+    let run = ["clean-up", "members", &m, "--confirm", &b];
+    assert!(tidy(&s, &run, None).status.success());
+    std::fs::write(&s.now_file, (T0 + 29 * 86_400).to_string()).unwrap();
+    assert!(tidy(&s, &["safebin", "purge-due"], None).status.success());
+    std::fs::write(&s.now_file, (T0 + 30 * 86_400 + 60).to_string()).unwrap();
+    assert!(tidy(&s, &["safebin", "purge-due"], None).status.success());
+    recover(&s);
+    assert_eq!(lines_of(&s, "purged").len(), 1);
+
+    let s = setup(3);
+    let m = members(&s);
+    let b = button(&s, &m);
+    let run = ["clean-up", "members", &m, "--confirm", &b];
+    assert!(tidy(&s, &run, None).status.success());
+    all_back(&s);
+    let then = lines_of(&s, "put_back").len();
+    recover(&s);
+    assert_eq!(lines_of(&s, "put_back").len(), then);
+}

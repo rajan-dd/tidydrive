@@ -1,9 +1,9 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { key } from "../keytable";
-  import { get, problemText, send, type DeleteJobStarted, type FileJobView, type Me, type MoveOutcome, type MovePlan } from "../api";
+  import { get, problemText, send, type DeleteJobStarted, type FileJobView, type Me, type MoveOutcome, type MovePlan, notThere, unanswered } from "../api";
   import { ops, type DeleteWant } from "../ops.svelte";
-  import { said, sortPlan } from "../delete";
+  import { familyOnly, said, sortPlan } from "../delete";
   import { count, plural, size } from "../words";
   import Icon from "./Icon.svelte";
 
@@ -76,6 +76,8 @@
   });
 
   const sorted = $derived(plan ? sortPlan(plan) : null);
+  /** Family never deletes an only copy: should a Plan hold one, its button stays off. */
+  const barred = $derived(!me.owner && !!sorted && familyOnly(sorted.only).barred.length > 0);
   const shown = $derived(plan ? plan.items.length : 0);
   const total = $derived(plan ? (plan.itemsCount ?? plan.groups) : 0);
   // A take-out says how many go and how many stay, from the server's count.
@@ -93,16 +95,28 @@
     ops.deleting = null;
   }
 
+  /** The run's answer was lost: the Plan is not pressed again. */
+  let lost = $state(false);
+  let gone = false;
+  $effect(() => () => {
+    gone = true;
+  });
+
   /** How far the delete job is, twice a second, until it ends (also after the dialog closed:
-   *  the bar below then says its end). */
+   *  the bar below then says its end). A look that fails is tried again. */
   async function follow(id: number) {
-    for (;;) {
+    for (let failed = 0; ; ) {
       try {
         job = await get<FileJobView>(`/api/files/jobs/${id}`);
       } catch (e) {
         problem = problemText(e);
-        return;
+        // Not there any more, or the dialog is gone and the server stays away: no more looks.
+        if (notThere(e) || (gone && ++failed > 60)) return;
+        await new Promise((r) => setTimeout(r, 1000));
+        continue;
       }
+      problem = "";
+      failed = 0;
       if (["done", "stopped", "failed"].includes(job.state)) {
         ops.last = { text: job.message, seq: null, batch: null };
         want.after?.({ whole: job.state === "done" && !job.skipped && job.doneFiles >= job.files, text: job.message });
@@ -125,7 +139,7 @@
 
   async function submit(event: SubmitEvent) {
     event.preventDefault();
-    if (!plan || !typedOk || busy) return;
+    if (!plan || !typedOk || busy || barred) return;
     busy = true;
     problem = "";
     try {
@@ -141,6 +155,10 @@
       dialog?.close();
     } catch (e) {
       problem = problemText(e);
+      if (unanswered(e)) {
+        lost = true;
+        want.after?.({ whole: false, text: problem });
+      }
     }
     busy = false;
   }
@@ -149,7 +167,7 @@
 <dialog bind:this={dialog} onclose={close} closedby="any" aria-labelledby="del-title">
   <form onsubmit={submit}>
     <header class="top">
-      <h1 id="del-title"><Icon name="bin" />Delete · nothing has moved yet</h1>
+      <h1 id="del-title"><Icon name="bin" />Delete · {job ? (!jobOver ? "moving to the Safe Bin" : job.state === "done" ? "finished" : "stopped") : lost ? "not known whether it was done" : "nothing has moved yet"}</h1>
       <span class="muted ell">{words}</span>
     </header>
 
@@ -187,11 +205,14 @@
         {/if}
         {#if sorted.only.length}
           <section class="only">
-            <h2><Icon name="warn" />Only copies · they stay in the Safe Bin until you delete them</h2>
+            <h2><Icon name="warn" />{me.owner ? "Only copies · they stay in the Safe Bin until you delete them" : barred ? `Only copies · only ${me.ownerName} can delete these. Untick them and try again.` : `Empty · nothing in them is lost. They stay in the Safe Bin until ${me.ownerName} deletes them.`}</h2>
             <ul class="plain small-list">
               {#each sorted.only as o (o.path)}<li><span class="path">{said(o.path)}</span><span class="muted">&nbsp;· {plural(o.files, "file", "files")} · {size(o.bytes)}</span></li>{/each}
             </ul>
           </section>
+        {/if}
+        {#if plan.onlyCopies && shown < total}
+          <ul class="plain notes"><li><Icon name="warn" />{plural(plan.onlyCopies.files, "file has", "files have")} no other copy ({size(plan.onlyCopies.bytes)}): only copies stay in the Safe Bin until you delete them.</li></ul>
         {/if}
         {#if shown < total}<p class="muted fine">The first {count(shown)} are listed, and {count(total - shown)} more.</p>{/if}
         {#if plan.notes?.length}
@@ -230,7 +251,7 @@
       {#if job}
         {#if !jobOver}<button type="button" class="quiet" disabled={stopping || job.state === "stopping"} onclick={stopJob}>Stop</button>{/if}
       {:else if plan}
-        <button class="go" bind:this={go} data-key={key("dialog-go")} disabled={busy || making || !typedOk}>
+        <button class="go" bind:this={go} data-key={key("dialog-go")} disabled={busy || making || !typedOk || barred || lost}>
           <Icon name="bin" />{busy ? "Moving… each file is read once more" : plan.button}
         </button>
       {/if}
@@ -241,8 +262,8 @@
 <style>
   dialog { width: min(46rem, calc(100vw - 2rem)); padding: 0; }
   form { display: grid; grid-template-columns: minmax(0, 1fr); }
-  .top { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; padding: 0.8rem 1rem; border-bottom: 1px solid var(--line); }
-  .top h1 { display: flex; gap: 0.4rem; align-items: center; font-size: 1.05rem; margin: 0; white-space: nowrap; }
+  .top { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0.2rem 1rem; padding: 0.8rem 1rem; border-bottom: 1px solid var(--line); }
+  .top h1 { display: flex; gap: 0.4rem; align-items: center; font-size: 1.05rem; margin: 0; }
   .ell { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
   .body { display: grid; gap: 0.75rem; padding: 0.9rem 1rem; transition: opacity 160ms; }
   .body.making { opacity: 0.5; }

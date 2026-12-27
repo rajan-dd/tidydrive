@@ -2,7 +2,7 @@
 //! before the step it announces. It is the truth about the Safe Bin. The index only keeps a
 //! copy of it for the pages, so a Put back works with the manifest alone.
 
-use crate::paths::rename_path;
+use crate::paths::{at_or_below, rename_path};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -109,6 +109,36 @@ impl Item {
     }
 }
 
+/// What a removal begun before took of an item that is put back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Part {
+    /// A part of it is gone.
+    Gone,
+    /// A part of it may be gone: nobody can say.
+    Maybe,
+}
+
+/// In the line of a put back or a removal for good: what its History line says besides. The
+/// program that writes it names each such item in History too, right after; so a start that does
+/// not find the item there writes the line then (`untold`). Older programs neither write it nor
+/// read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Told {
+    /// Put back, but it may not be saved on the disk.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsaved: bool,
+    /// The bytes a removal freed.
+    #[serde(default)]
+    pub bytes: i64,
+    /// It was the last copy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub last: bool,
+    /// Put back, but not whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<Part>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Line {
@@ -163,6 +193,8 @@ pub enum Line {
         to: String,
         by: String,
         changed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        told: Option<Told>,
     },
     Announced {
         n: u32,
@@ -176,6 +208,12 @@ pub enum Line {
         n: u32,
         at: i64,
         by: String,
+        /// Nothing was removed: it was not found, and was taken off the list. An older program
+        /// does not read this.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        not_found: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        told: Option<Told>,
     },
     Held {
         n: u32,
@@ -243,6 +281,18 @@ pub struct ItemState {
     pub removal_begun: bool,
     /// When it was begun last.
     pub purging_at: Option<i64>,
+    /// Taken off the list as it was not found.
+    pub not_found: bool,
+    /// Who put it back or removed it for good, and what its History line says besides.
+    pub told: Option<(String, Told)>,
+    /// Where programs before `Followed` took its own place to, when that is another one: the
+    /// index can still say that place (`mirror::disagreements`).
+    pub path_before: Option<Vec<u8>>,
+    /// Where its kept copy is when that follows only the folder it was in, as the item's own
+    /// place does, and that is another place than `item.keeper` says (`kept_places`).
+    pub keeper_own: Option<Vec<u8>>,
+    /// The same for `item.twins_at`.
+    pub twins_own: Option<Vec<u8>>,
 }
 
 /// Why a whole item waits in the Safe Bin that was due or asked to go: some of it cannot be
@@ -256,6 +306,30 @@ impl ItemState {
     pub fn tries_again(&self) -> bool {
         let why = self.held.as_deref().unwrap_or_default();
         why.starts_with(CANNOT_GO) || why.starts_with(REST_STAYS)
+    }
+
+    /// What the manifest alone says of a part that went at a removal begun before.
+    pub fn lost_part(&self) -> Option<Part> {
+        if (self.held.as_deref()).is_some_and(|h| h.starts_with(REST_STAYS)) {
+            Some(Part::Gone)
+        } else {
+            (self.removal_begun && self.item.is_folder()).then_some(Part::Maybe)
+        }
+    }
+
+    /// The places its kept copy can be at. A merged folder that took another folder's name can
+    /// hold the copy, or the other folder that is back under it: the renames alone cannot say,
+    /// so each is a place to look at and to read, and no more than that.
+    pub fn kept_places(&self) -> Vec<Vec<u8>> {
+        let own = self.keeper_own.clone();
+        self.item.keeper_bytes().into_iter().chain(own).collect()
+    }
+
+    /// The same for the place of the empty twins of a folder a merge left.
+    pub fn twin_places(&self) -> Vec<Vec<u8>> {
+        let at = self.item.twins_at.as_ref();
+        let at = at.and_then(|t| hex::decode(t).ok());
+        at.into_iter().chain(self.twins_own.clone()).collect()
     }
 }
 
@@ -274,40 +348,165 @@ pub struct Batch {
     pub renames_at: Option<u64>,
 }
 
+/// Which renames were read already, so that one written down twice (before a stop, and again at
+/// the start after it) counts once. What a place holds is known by where it went and came from.
+#[derive(Default)]
+struct Followed {
+    /// Where the thing that was at a place went, and where the thing now at a place came from.
+    went: BTreeMap<Vec<u8>, Vec<u8>>,
+    came: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+impl Followed {
+    /// False for the same rename again, with nothing written in between that could make it true
+    /// a second time: the thing is still at `to`, and nothing came to `from`.
+    fn new_one(&mut self, from: &[u8], to: &[u8]) -> bool {
+        if self.went.get(from).is_some_and(|t| t == to)
+            && self.came.get(to).is_some_and(|f| f == from)
+        {
+            return false;
+        }
+        let drop_below = |map: &mut BTreeMap<Vec<u8>, Vec<u8>>, at: &[u8]| {
+            map.remove(at);
+            let first = [at, b"/"].concat();
+            let gone: Vec<Vec<u8>> = (map.range(first.clone()..))
+                .map(|(k, _)| k.clone())
+                .take_while(|k| k.starts_with(&first))
+                .collect();
+            for k in gone {
+                map.remove(&k);
+            }
+        };
+        drop_below(&mut self.came, from);
+        drop_below(&mut self.went, to);
+        self.went.insert(from.to_vec(), to.to_vec());
+        self.came.insert(to.to_vec(), from.to_vec());
+        true
+    }
+}
+
+/// Where an item's own place `at` is after `from` became `to`. `there`: the place at or above it
+/// where another folder is now, if any; `set` keeps the new one. `stands`: the thing is at its
+/// place, so it can be what was renamed itself (a kept copy; an item is in the Safe Bin).
+fn own_place(
+    at: &[u8],
+    there: Option<Vec<u8>>,
+    from: &[u8],
+    to: &[u8],
+    stands: bool,
+    set: impl FnOnce(Option<Vec<u8>>),
+) -> Vec<u8> {
+    // The other folder, or something in it, was renamed: that is not where the item was.
+    if let Some(t) = &there
+        && at_or_below(from, t)
+    {
+        if from == t.as_slice() {
+            set(None);
+        }
+        return at.to_vec();
+    }
+    if (stands || at != from)
+        && let Some(now) = rename_path(at, from, to)
+    {
+        // A folder above both: the item goes with it, and so does what is at its name.
+        if let Some(t) = there.and_then(|t| rename_path(&t, from, to)) {
+            set(Some(t));
+        }
+        return now;
+    }
+    if at_or_below(at, to) && !there.is_some_and(|t| at_or_below(to, &t)) {
+        set(Some(to.to_vec()));
+    }
+    at.to_vec()
+}
+
+/// A kept copy's place (`kept`, hex) after one rename: by name, as before, and by the rule of an
+/// item's own place, which stays in `own` while it is another one. `there` as in `follow_renames`.
+fn follow_kept(
+    n: u32,
+    kept: &mut Option<String>,
+    own: &mut Option<Vec<u8>>,
+    there: &mut BTreeMap<u32, Vec<u8>>,
+    (from, to, new_one): (&[u8], &[u8], bool),
+) {
+    let Some(by_name) = kept.as_ref().and_then(|k| hex::decode(k).ok()) else {
+        return;
+    };
+    let mut at = own.take().unwrap_or_else(|| by_name.clone());
+    if new_one {
+        let was = there.get(&n).cloned();
+        at = own_place(&at, was, from, to, true, |t| {
+            match t {
+                Some(t) => there.insert(n, t),
+                None => there.remove(&n),
+            };
+        });
+    }
+    let by_name = match rename_path(&by_name, from, to) {
+        Some(now) => {
+            *kept = Some(hex::encode(&now));
+            now
+        }
+        None => by_name,
+    };
+    *own = (at != by_name).then_some(at);
+}
+
 impl Batch {
     /// Kept copies, and each item's own place, follow the folders renamed after this batch was
-    /// made, in order.
+    /// made, in order. An item's place follows only the folder it was in: once a rename put
+    /// another folder at that name (a merged folder that took the other folder's name), the item
+    /// does not follow that one, which never held it, until it has left the name. A kept copy can
+    /// have been put into that folder (a merge does), so both its places are known (`kept_places`).
     pub fn follow_renames(&mut self, renames: &[Rename]) {
+        let mut followed = Followed::default();
+        // Item number -> the place at or above its own where another folder is now.
+        let mut other_there: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+        // The same for its kept copy and for the place of its empty twins.
+        let mut other_kept: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+        let mut other_twins: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
         for r in renames {
             let before = match self.renames_at {
                 Some(at) => r.pos < at,
                 None => r.at < self.created,
             };
-            if before {
-                continue;
-            }
             let (Ok(from), Ok(to)) = (hex::decode(&r.from), hex::decode(&r.to)) else {
                 continue;
             };
-            for s in self.items.values_mut() {
+            // Also of a line from before the batch: a stop can repeat that one after it.
+            let new_one = followed.new_one(&from, &to);
+            if before {
+                continue;
+            }
+            for (n, s) in self.items.iter_mut() {
                 // The item's own place follows a folder renamed or moved above it, so Put back
                 // lands at the new place and never makes the old folder again (06 #12).
                 let at = s.item.path_bytes();
-                if at != from
-                    && let Some(n) = rename_path(&at, &from, &to)
-                {
-                    s.item.path = hex::encode(n);
+                if s.path_before.is_some() || at_or_below(&at, &from) || at_or_below(&at, &to) {
+                    let old = s.path_before.take().unwrap_or_else(|| at.clone());
+                    let old =
+                        (rename_path(&old, &from, &to).filter(|_| old != from)).unwrap_or(old);
+                    let there = other_there.get(n).cloned();
+                    let now = if new_one {
+                        own_place(&at, there, &from, &to, false, |t| {
+                            match t {
+                                Some(t) => other_there.insert(*n, t),
+                                None => other_there.remove(n),
+                            };
+                        })
+                    } else {
+                        at.clone()
+                    };
+                    s.path_before = (old != now).then_some(old);
+                    if now != at {
+                        s.item.path = hex::encode(now);
+                    }
                 }
-                if let Some(k) = s.item.keeper_bytes()
-                    && let Some(n) = rename_path(&k, &from, &to)
-                {
-                    s.item.keeper = Some(hex::encode(n));
-                }
-                if let Some(t) = s.item.twins_at.as_ref().and_then(|t| hex::decode(t).ok())
-                    && let Some(n) = rename_path(&t, &from, &to)
-                {
-                    s.item.twins_at = Some(hex::encode(n));
-                }
+                let step = (from.as_slice(), to.as_slice(), new_one);
+                let (kept, own) = (&mut s.item.keeper, &mut s.keeper_own);
+                follow_kept(*n, kept, own, &mut other_kept, step);
+                let (twins, own) = (&mut s.item.twins_at, &mut s.twins_own);
+                follow_kept(*n, twins, own, &mut other_twins, step);
                 if let Some(t) = &s.putting_to
                     && let Some(n) = rename_path(t, &from, &to)
                 {
@@ -389,6 +588,11 @@ impl Batch {
                         held_at: None,
                         removal_begun: false,
                         purging_at: None,
+                        not_found: false,
+                        told: None,
+                        path_before: None,
+                        keeper_own: None,
+                        twins_own: None,
                     },
                 );
             }
@@ -404,6 +608,7 @@ impl Batch {
                 ctime,
             } => self.with(*n, |s| {
                 s.state = State::Moved;
+                s.not_found = false;
                 s.moved_at = Some(*at);
                 s.bin_ino = Some(*ino);
                 s.bin_ctime = *ctime;
@@ -419,9 +624,16 @@ impl Batch {
                 s.put_back_to = Some(to.clone());
             }),
             Line::PutBack {
-                n, at, to, changed, ..
+                n,
+                at,
+                to,
+                by,
+                changed,
+                told,
             } => self.with(*n, |s| {
+                s.told = told.map(|t| (by.clone(), t));
                 s.state = State::PutBack;
+                s.not_found = false;
                 s.put_back_at = Some(*at);
                 s.put_back_to = Some(to.clone());
                 s.changed_in_bin |= *changed;
@@ -433,8 +645,16 @@ impl Batch {
                 s.removal_begun = true;
                 s.purging_at = Some(*at);
             }),
-            Line::Purged { n, at, .. } => self.with(*n, |s| {
+            Line::Purged {
+                n,
+                at,
+                by,
+                not_found,
+                told,
+            } => self.with(*n, |s| {
+                s.told = told.map(|t| (by.clone(), t));
                 s.state = State::Purged;
+                s.not_found = *not_found;
                 s.purged_at = Some(*at);
             }),
             Line::Closed { .. } => self.closed = true,
@@ -543,6 +763,214 @@ mod tests {
         assert_eq!(batch.bad_lines, 1);
         assert_eq!(batch.items[&0].state, State::Moved);
         assert_eq!(batch.items[&0].purge_after, Some(100));
+    }
+
+    /// Where an item at `path` is after these renames, by today's rule and by the one before it.
+    fn after(path: &str, renames: &[(&str, &str)]) -> (String, String) {
+        let mut b = Batch::read(&encode(&Line::Batch {
+            batch: "x".into(),
+            version: VERSION,
+            created: 1,
+            by: "owner".into(),
+            plan: "p".into(),
+            root_dev: 1,
+            renames_at: Some(0),
+            fs_kind: None,
+            place: None,
+        }))
+        .unwrap();
+        b.apply(&Line::Item(Item {
+            path: hex::encode(path),
+            ..item(0)
+        }));
+        let list: Vec<Rename> = (renames.iter().enumerate())
+            .map(|(k, (f, t))| Rename {
+                at: 5,
+                from: hex::encode(f),
+                to: hex::encode(t),
+                pos: k as u64,
+            })
+            .collect();
+        b.follow_renames(&list);
+        let s = &b.items[&0];
+        let now = s.item.path_bytes();
+        let before = s.path_before.clone().unwrap_or_else(|| now.clone());
+        let word = |p: Vec<u8>| String::from_utf8(p).unwrap();
+        (word(now), word(before))
+    }
+
+    /// MERGE-2: an item follows the folder it was in, never another one that took its name.
+    #[test]
+    fn an_items_place_follows_only_the_folder_it_was_in() {
+        let one = |path, renames: &[(&str, &str)], want| {
+            assert_eq!(after(path, renames).0, want, "{path} {renames:?}");
+        };
+        one("Other/f", &[("Other", "Old")], "Old/f");
+        one("Other/f", &[("Other", "Old"), ("Old", "Other")], "Other/f");
+        // Keep takes the name Other, and leaves it again: an Undo merge, or a rename by hand.
+        one("Other/f", &[("Keep", "Other")], "Other/f");
+        one(
+            "Other/f",
+            &[("Keep", "Other"), ("Other", "Keep")],
+            "Other/f",
+        );
+        one(
+            "Other/f",
+            &[("Keep", "Other"), ("Other/f", "Other/g")],
+            "Other/f",
+        );
+        one("Other", &[("Keep", "Other"), ("Other", "Keep")], "Other");
+        // Written twice by a stop: once more is not one more time.
+        let undo = ("Other", "Keep");
+        one("Other/f", &[("Keep", "Other"), undo, undo], "Other/f");
+        one(
+            "Other/f",
+            &[("Keep", "Other"), ("Keep", "Other"), undo],
+            "Other/f",
+        );
+        let there = ("Other", "Old");
+        one("Other/f", &[there, there, ("Old", "New")], "New/f");
+        // Away and back and away again is no repeat.
+        one("Other/f", &[there, ("Old", "Other"), there], "Old/f");
+        // Something else was at the name and left it: the folder above still takes the item along.
+        let above = ("Kids", "Work");
+        one(
+            "Kids/Other/f",
+            &[("Keep", "Kids/Other"), above],
+            "Work/Other/f",
+        );
+        let left = ("Work/Other", "Keep");
+        one(
+            "Kids/Other/f",
+            &[("Keep", "Kids/Other"), above, left],
+            "Work/Other/f",
+        );
+        let inside = ("Trip", "Other/f");
+        one(
+            "Other/f/g",
+            &[("Keep", "Other"), inside, ("Other", "Keep")],
+            "Other/f/g",
+        );
+        // The place of the rule before is known as long as it is another one.
+        let (now, before) = after("Other/f", &[("Keep", "Other"), undo]);
+        assert_eq!((now.as_str(), before.as_str()), ("Other/f", "Keep/f"));
+    }
+
+    /// N-1 of the review of P6: a rename from before the batch that a stop wrote once more after
+    /// it is no new one, so the item is in the renamed folder and goes with it.
+    #[test]
+    fn a_repeat_of_a_rename_from_before_the_batch_is_no_new_one() {
+        let (took, left) = (("Keep", "Other"), ("Other", "Keep"));
+        for (renames_at, at, want) in [
+            (Some(1), [5, 5, 5], "Keep/f"),
+            (None, [0, 5, 5], "Keep/f"),
+            // All of them after it: the item was in the folder before.
+            (Some(0), [5, 5, 5], "Other/f"),
+        ] {
+            let mut b = Batch::read(&encode(&Line::Batch {
+                batch: "x".into(),
+                version: VERSION,
+                created: 1,
+                by: "owner".into(),
+                plan: "p".into(),
+                root_dev: 1,
+                renames_at,
+                fs_kind: None,
+                place: None,
+            }))
+            .unwrap();
+            b.apply(&Line::Item(Item {
+                path: hex::encode("Other/f"),
+                ..item(0)
+            }));
+            let list: Vec<Rename> = ([took, took, left].iter().zip(at).enumerate())
+                .map(|(k, ((f, t), at))| Rename {
+                    at,
+                    from: hex::encode(f),
+                    to: hex::encode(t),
+                    pos: k as u64,
+                })
+                .collect();
+            b.follow_renames(&list);
+            assert_eq!(b.items[&0].item.path_bytes(), want.as_bytes());
+        }
+    }
+
+    /// S-2 of the review of P6: a kept copy is looked for where the renames take its name, as
+    /// ever, and where the folder it was in is, when that is another place.
+    #[test]
+    fn a_kept_copy_is_looked_for_in_the_folder_it_was_in_too() {
+        let one = |kept: &str, renames: &[(&str, &str)], want: &[&str]| {
+            for twins in [false, true] {
+                let mut b = Batch::read(&encode(&Line::Batch {
+                    batch: "x".into(),
+                    version: VERSION,
+                    created: 1,
+                    by: "owner".into(),
+                    plan: "p".into(),
+                    root_dev: 1,
+                    renames_at: Some(0),
+                    fs_kind: None,
+                    place: None,
+                }))
+                .unwrap();
+                let (keeper, twins_at) = match twins {
+                    false => (Some(hex::encode(kept)), None),
+                    true => (None, Some(hex::encode(kept))),
+                };
+                b.apply(&Line::Item(Item {
+                    keeper,
+                    twins_at,
+                    ..item(0)
+                }));
+                let list: Vec<Rename> = (renames.iter().enumerate())
+                    .map(|(k, (f, t))| Rename {
+                        at: 5,
+                        from: hex::encode(f),
+                        to: hex::encode(t),
+                        pos: k as u64,
+                    })
+                    .collect();
+                b.follow_renames(&list);
+                let s = &b.items[&0];
+                let (got, none) = match twins {
+                    false => (s.kept_places(), s.twin_places()),
+                    true => (s.twin_places(), s.kept_places()),
+                };
+                let got: Vec<&str> = (got.iter())
+                    .map(|p| std::str::from_utf8(p).unwrap())
+                    .collect();
+                assert_eq!(got, want, "{kept} {renames:?}");
+                assert!(none.is_empty());
+            }
+        };
+        one("Other/f", &[], &["Other/f"]);
+        // Plain renames: one place, also for a copy that was renamed itself.
+        one("Other/f", &[("Other", "Old")], &["Old/f"]);
+        one("Other/f", &[("Other/f", "Other/g")], &["Other/g"]);
+        one(
+            "Other",
+            &[("Other", "Old"), ("Old", "Other/Old")],
+            &["Other/Old"],
+        );
+        // Keep took the name Other: in either of the two. Then it left the name again (an Undo
+        // merge), or got one more name.
+        let took = ("Keep", "Other");
+        one("Other/f", &[took], &["Other/f"]);
+        let undo = ("Other", "Keep");
+        one("Other/f", &[took, undo], &["Keep/f", "Other/f"]);
+        one("Other/f", &[took, undo, undo], &["Keep/f", "Other/f"]);
+        one("Other/f", &[took, ("Other", "Old")], &["Old/f", "Other/f"]);
+        // Each place goes on by its own rule, and one place is named once.
+        one(
+            "Other/f",
+            &[took, undo, ("Other", "Old"), ("Keep", "Work")],
+            &["Work/f", "Old/f"],
+        );
+        one("Other/f", &[took, undo, took], &["Other/f"]);
+        // One in the folder that stayed goes with it.
+        one("Keep/f", &[took, undo], &["Keep/f"]);
+        one("Keep/f", &[took, ("Other", "Old")], &["Old/f"]);
     }
 
     #[test]

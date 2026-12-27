@@ -228,13 +228,15 @@ impl<'a> Linker<'a> {
         found: &[u8],
     ) -> Result<(Vec<Candidate>, Option<Why>)> {
         // A file that went to the Safe Bin and whose place is listed since has a 'gone' row: it
-        // is no candidate, and still the reason to say.
+        // is no candidate, and still the reason to say. One whose findings are still to be worked
+        // out ('added': a copy a moment ago brought it) is a candidate, as the match takes it too:
+        // `link` compares each with the disk and proves its content before it is named.
         let rows: Vec<(i64, Vec<u8>, i64, i64, i64, i64, i64, bool)> = self
             .conn
             .prepare_cached(
                 "SELECT dir_id,name,dev,ino,size,mtime_ns,ctime_ns,status='gone' FROM files
                   WHERE full_hash=?1 AND size=?2
-                    AND ((status='ok' AND generation>=?3) OR status='gone') ORDER BY id",
+                    AND ((status IN ('ok','added') AND generation>=?3) OR status='gone') ORDER BY id",
             )?
             .query_map(params![hash, size, self.done], |r| {
                 Ok((
@@ -276,6 +278,12 @@ impl<'a> Linker<'a> {
                 },
                 made: false,
             });
+        }
+        if let Some(c) = self.found_unread(size, hash, found, &out)? {
+            match c {
+                Ok(c) => out.push(c),
+                Err(why) => not = not.max(Some(why)),
+            }
         }
         // The files this copy made itself, which the index may not hold yet (a second equal
         // file of the drive, planning AG MUST 3): as the copy wrote each down when it named it,
@@ -323,6 +331,55 @@ impl<'a> Linker<'a> {
         let in_main = |p: &[u8]| self.mains.iter().any(|m| crate::paths::within(p, m));
         out.sort_by_key(|c| (!in_main(&c.path), c.path != found));
         Ok((out, not))
+    }
+
+    /// The file the match found, when its row holds no fingerprint: the scan reads no file whose
+    /// size no other file has, so most files of an Archive are such ones. The copy read it and
+    /// found the content; `link` proves it again, as for every candidate, before it is named.
+    fn found_unread(
+        &mut self,
+        size: i64,
+        hash: &[u8],
+        found: &[u8],
+        out: &[Candidate],
+    ) -> Result<Option<std::result::Result<Candidate, Why>>> {
+        if found.is_empty() || out.iter().any(|c| c.path == found) {
+            return Ok(None);
+        }
+        let root_id = crate::scan::root_id(self.conn, &self.engine.config)?;
+        let (above, name) = split(found);
+        let Some(dir) = db::dir_at(self.conn, root_id, &above.join(&b'/'))? else {
+            return Ok(None);
+        };
+        let row = self
+            .conn
+            .prepare_cached(
+                "SELECT dev,ino,mtime_ns,ctime_ns FROM files
+                  WHERE dir_id=?1 AND name=?2 AND size=?3 AND full_hash IS NULL
+                    AND status IN ('ok','added')
+                    AND generation>=?4",
+            )?
+            .query_row(params![dir, name, size, self.done], |r| {
+                Ok(disk::Stat {
+                    kind: Kind::File,
+                    size,
+                    dev: r.get(0)?,
+                    ino: r.get(1)?,
+                    mtime_ns: r.get(2)?,
+                    ctime_ns: r.get(3)?,
+                    ..disk::Stat::default()
+                })
+            })
+            .optional()?;
+        let Some(row) = row else { return Ok(None) };
+        Ok(Some(match self.may_name(found, hash) {
+            Some(why) => Err(why),
+            None => Ok(Candidate {
+                path: found.to_vec(),
+                row,
+                made: false,
+            }),
+        }))
     }
 
     fn note(

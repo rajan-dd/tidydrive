@@ -5,8 +5,10 @@ use crate::fsread::Tree;
 use crate::gate::Gate;
 use crate::{auth, db, marks};
 use anyhow::Result;
+use std::ffi::OsStr;
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 /// Below this the index and the exports may not fit.
@@ -34,16 +36,92 @@ fn mode_of(path: &Path) -> Option<u32> {
         .map(|m| m.permissions().mode() & 0o777)
 }
 
+/// The root may be writable only when the config allows changes; then the user that runs
+/// TidyDrive must own the files, or clean-ups are refused (Linux gives the lease that the
+/// check before each move needs only to a file's owner, or to root).
+fn root_mount(config: &Config, tree: &Tree, read_only: bool, r: &mut Report) {
+    match (read_only, config.root.require_read_only) {
+        (true, true) => r.line(true, "the root folder is on a read-only mount"),
+        (true, false) => r.note(
+            "the root folder is on a read-only mount, though the config allows changes: nothing can be cleaned up",
+        ),
+        (false, true) => r.line(
+            false,
+            "the root folder is on a mount that can be written, but require_read_only = true",
+        ),
+        (false, false) => {
+            r.line(true, "the root folder can be written, as clean-ups need");
+            owner(config, tree, r);
+        }
+    }
+}
+
+/// Whether this user can write in the root folder, and owns what is directly in it (not the
+/// whole tree). The root folder itself may belong to someone else.
+fn owner(config: &Config, tree: &Tree, r: &mut Report) {
+    let me = rustix::process::geteuid().as_raw();
+    if me == 0 {
+        r.note("run as root, so file ownership was not checked: run doctor as the user the service runs as (under the shipped service file, root too must own the files)");
+        return;
+    }
+    let can_write = rustix::fs::accessat(
+        rustix::fs::CWD,
+        &config.root.path,
+        rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
+        rustix::fs::AtFlags::EACCESS,
+    )
+    .is_ok();
+    r.line(
+        can_write,
+        &format!("user {me} can write in the root folder (the Safe Bin is made there)"),
+    );
+    let names = match tree.folder(&[]).and_then(|f| f.names()) {
+        Ok(n) => n,
+        Err(e) => return r.line(false, &format!("the root folder cannot be listed: {e}")),
+    };
+    let (mut mine, mut others) = (0, 0);
+    for name in &names {
+        if [b".zfs".as_slice(), b".tidydrive-safebin", b"lost+found"].contains(&name.as_slice()) {
+            continue;
+        }
+        match std::fs::symlink_metadata(config.root.path.join(OsStr::from_bytes(name))) {
+            Ok(m) if m.uid() == me => mine += 1,
+            Ok(_) => others += 1,
+            Err(_) => {}
+        }
+    }
+    if others > 0 && mine == 0 {
+        r.line(
+            false,
+            &format!("everything directly in the root folder belongs to another user than {me}: clean-ups are refused for files this user does not own"),
+        );
+    } else if others > 0 {
+        r.note(&format!(
+            "things directly in the root folder that another user owns: {others}. Clean-ups are refused for files this user does not own"
+        ));
+    } else {
+        r.note(
+            "what is directly in the root folder is this user's; deeper files were not looked at",
+        );
+    }
+}
+
 /// Prints every check; the answer is how many failed.
 pub fn run(config: &Config, config_path: &Path) -> Result<u32> {
     let mut r = Report { bad: 0 };
     match Tree::open(&config.root.path) {
         Err(e) => r.line(false, &format!("the root folder cannot be opened: {e}")),
         Ok(tree) => match tree.is_read_only() {
-            Ok(true) => r.line(true, "the root folder is on a read-only mount"),
-            Ok(false) => r.line(false, "the root folder is on a mount that can be written"),
+            Ok(read_only) => root_mount(config, &tree, read_only, &mut r),
             Err(e) => r.line(false, &format!("the root mount cannot be checked: {e}")),
         },
+    }
+    if let Ok(tree) = Tree::open(&config.root.path)
+        && config.db_path().exists()
+        && let Ok(conn) = crate::db::open(&config.db_path())
+        && let Err(e) = crate::mounted::for_scan(&conn, config, &tree)
+    {
+        r.line(false, &e.to_string());
     }
     if rustix::process::geteuid().is_root() {
         r.note("running as root; use a normal user unless it cannot read the files");

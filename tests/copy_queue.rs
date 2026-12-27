@@ -1634,3 +1634,240 @@ fn a_folder_moved_during_a_merges_scan_sends_nothing_to_the_safe_bin_wrongly() {
         }
     }
 }
+
+fn gone(server: &mut Server) {
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    while server.child.try_wait().unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < end,
+            "the failpoint was not reached"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn again(place: &Place, port: u16) -> Server {
+    let server = launch(&place.dir.path().join("data.toml"), port, &[]);
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(std::time::Instant::now() < end, "the server did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    server
+}
+
+/// The words of the lines that end this copy or merge, or say that it was undone or skipped.
+fn end_lines(conn: &Connection, job: &Value) -> Vec<String> {
+    conn.prepare(
+        "SELECT text FROM history WHERE json_extract(detail,'$.job')=?1
+            AND (text LIKE '%before it began%' OR text LIKE '%was skipped%' OR kind='merged')
+          ORDER BY seq",
+    )
+    .unwrap()
+    .query_map([job.as_i64().unwrap()], |r| r.get(0))
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap()
+}
+
+/// A waiting merge that was stopped, or skipped at its turn, and the program stopped dead
+/// between its row and its History line: after the restart it is over, with its one line.
+#[test]
+fn a_waiting_merge_stopped_or_skipped_just_before_a_kill_has_its_history_line() {
+    for skip in [false, true] {
+        let place = Place::new();
+        place.put("Keep/notes.txt", &noise(1, 1500));
+        place.put("Other/a.jpg", &noise(2, 3000));
+        place.put("Backup 2019/0.jpg", &noise(3, 2000));
+        place.put("Backup 2020/1.jpg", &noise(4, 2000));
+        // The first merge's own end is the first time there.
+        let point = format!("copy_end_between:{}", if skip { 2 } else { 1 });
+        let (mut server, config) = serve_env(
+            &place,
+            "data",
+            "",
+            &safety_extra(""),
+            &[("TIDYDRIVE_FAILPOINT", point)],
+        );
+        let owner = server.login();
+        server.scan(&owner);
+        let of = |keep: &str, goes: &str| {
+            let (keep, goes) = (id_of(&server, &owner, keep), id_of(&server, &owner, goes));
+            plan_merge(&server, &owner, keep, goes)
+        };
+        let a = of("Keep", "Other");
+        let b = of("Backup 2019", "Backup 2020");
+        assert_eq!(server.post("/api/pause", &owner, "{}").code, 200);
+        assert_eq!(run(&server, &owner, &a).code, 200);
+        assert_eq!(run(&server, &owner, &b).json()["queued"], true);
+        // Held open: the program is to be in the middle of its answer when it stops.
+        let mut _asked = None;
+        if skip {
+            std::fs::write(place.root().join("Backup 2020/1.jpg"), noise(9, 2500)).unwrap();
+            assert_eq!(server.post("/api/resume", &owner, "{}").code, 200);
+        } else {
+            let host = server.host();
+            let body = json!({"id": b["id"]}).to_string();
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+            use std::io::Write;
+            write!(
+                s,
+                "POST /api/copy/stop HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nX-TidyDrive: 1\r\nCookie: {owner}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            _asked = Some(s);
+        }
+        gone(&mut server);
+        let port = server.port;
+        drop(server);
+        let server = again(&place, port);
+        let owner = server.login();
+        server.post("/api/resume", &owner, "{}");
+        let over =
+            |j: &Value| !matches!(j["state"].as_str(), Some("queued" | "waiting" | "running"));
+        let j = server.wait_for(&owner, &format!("/api/copy/jobs/{}", b["id"]), over);
+        assert_eq!(j["state"], if skip { "skipped" } else { "stopped" }, "{j}");
+        let conn = tidydrive::db::open(&config.db_path()).unwrap();
+        let lines = end_lines(&conn, &b["id"]);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(j["message"], json!(lines[0]));
+        assert!(place.root().join("Backup 2020/1.jpg").exists());
+    }
+}
+
+/// The disk refuses the History line of a merge's end: the merge is over all the same, and the
+/// line is kept and written at the next start, once.
+#[test]
+fn an_end_line_the_disk_refused_is_written_at_the_next_start() {
+    end_line_refused(false);
+}
+
+#[test]
+fn an_end_line_the_disk_refused_is_written_by_itself() {
+    end_line_refused(true);
+}
+
+fn end_line_refused(by_itself: bool) {
+    let place = Place::new();
+    place.put("Keep/notes.txt", &noise(1, 1500));
+    place.put("Other/a.jpg", &noise(2, 3000));
+    let (server, config) = serve_env(
+        &place,
+        "data",
+        "",
+        &safety_extra(""),
+        &[("TIDYDRIVE_FAILSTEP", "job_end_line:1".into())],
+    );
+    let owner = server.login();
+    server.scan(&owner);
+    let (keep, goes) = (
+        id_of(&server, &owner, "Keep"),
+        id_of(&server, &owner, "Other"),
+    );
+    let a = plan_merge(&server, &owner, keep, goes);
+    assert_eq!(run(&server, &owner, &a).code, 200);
+    let over = |j: &Value| matches!(j["state"].as_str(), Some("done" | "failed" | "stopped"));
+    let j = server.wait_for(&owner, &format!("/api/copy/jobs/{}", a["id"]), over);
+    assert_eq!(j["state"], "done", "{j}");
+    let conn = tidydrive::db::open(&config.db_path()).unwrap();
+    assert!(end_lines(&conn, &a["id"]).is_empty());
+    let mut port = server.port;
+    let ended = j["finished"].as_i64().unwrap();
+    // The worker's idle look writes it by itself too, with the time of the end.
+    if by_itself {
+        let end = std::time::Instant::now() + Duration::from_secs(40);
+        while end_lines(&conn, &a["id"]).is_empty() {
+            assert!(std::time::Instant::now() < end, "the line did not come");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let sql = "SELECT at FROM history WHERE kind='merged'";
+        let at: i64 = conn.query_row(sql, [], |r| r.get(0)).unwrap();
+        assert!((at - ended).abs() <= 1, "{at} {ended}");
+    }
+    drop(server);
+    for _ in 0..2 {
+        let server = again(&place, port);
+        server.login();
+        let lines = end_lines(&conn, &a["id"]);
+        assert_eq!(lines, [j["message"].as_str().unwrap()]);
+        port = server.port;
+    }
+}
+
+/// An index made anew gives the numbers of merges again from 1, and History keeps the lines of
+/// the old ones: an old merge's line never ends a new one that did nothing yet.
+#[test]
+fn an_older_merges_line_does_not_end_a_new_one_with_its_number() {
+    let w = world(&[("Keep", "Other")]);
+    let a = w.merge(&Who::Owner, "Keep", "Other");
+    tidydrive::safe::history::History::new(&w.config.data_dir)
+        .add(
+            Some(&w.conn),
+            1_600_000_000,
+            "Sam",
+            "merged",
+            "",
+            "Sam merged Old into Spare.",
+            json!({"job": a.0, "end": "done"}),
+        )
+        .unwrap();
+    w.start(&Who::Owner, &a);
+    w.turn();
+    assert_eq!(w.state(a.0), "done", "{}", w.message(a.0));
+    assert!(
+        !w.message(a.0).contains("Old into Spare"),
+        "{}",
+        w.message(a.0)
+    );
+    assert!(w.exists("Keep/0.jpg") && !w.exists("Other/0.jpg"));
+    assert_eq!(w.merged(), [a.0, a.0]);
+}
+
+/// A merge whose row, or the index copy of its line too, could not be written at its end: it
+/// did all it had to, so it ends done, by itself, with one line in the History file, and the
+/// merge behind it has its turn too.
+#[test]
+fn a_merge_whose_row_was_refused_at_its_end_ends_as_its_line_says() {
+    for step in [
+        "copy_end_row:1",
+        "copy_end_row:1,history_index:1+",
+        "copy_end_row:1,job_end_line:1",
+    ] {
+        let place = Place::new();
+        place.put("Keep/notes.txt", &noise(1, 1500));
+        place.put("Other/a.jpg", &noise(2, 3000));
+        place.put("Backup 2019/0.jpg", &noise(3, 2000));
+        place.put("Backup 2020/1.jpg", &noise(4, 2000));
+        let env = [("TIDYDRIVE_FAILSTEP", step.to_string())];
+        let (server, config) = serve_env(&place, "data", "", &safety_extra(""), &env);
+        let owner = server.login();
+        server.scan(&owner);
+        let of = |keep: &str, goes: &str| {
+            let (keep, goes) = (id_of(&server, &owner, keep), id_of(&server, &owner, goes));
+            plan_merge(&server, &owner, keep, goes)
+        };
+        let (a, b) = (of("Keep", "Other"), of("Backup 2019", "Backup 2020"));
+        assert_eq!(run(&server, &owner, &a).code, 200);
+        assert_eq!(run(&server, &owner, &b).code, 200);
+        let over = |j: &Value| matches!(j["state"].as_str(), Some("done" | "failed" | "stopped"));
+        let (lines, _) = {
+            for job in [&a, &b] {
+                let j = server.wait_for(&owner, &format!("/api/copy/jobs/{}", job["id"]), over);
+                assert_eq!(j["state"], "done", "{step}: {j}");
+                assert!(!j["message"].as_str().unwrap().contains("stopped"), "{j}");
+            }
+            tidydrive::safe::history::History::new(&config.data_dir)
+                .read_all()
+                .unwrap()
+        };
+        let ends = |job: &Value| {
+            let of = |l: &&tidydrive::safe::history::Line| {
+                l.detail["job"] == job["id"] && l.detail.get("end").is_some()
+            };
+            lines.iter().filter(of).count()
+        };
+        assert_eq!((ends(&a), ends(&b)), (1, 1), "{step}");
+        assert!(!place.root().join("Other/a.jpg").exists());
+    }
+}

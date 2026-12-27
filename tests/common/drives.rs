@@ -21,6 +21,16 @@ pub fn fake_helper(socket: &Path, part_path: &Path) -> FakeHelper {
 
 /// The same, saying the drive holds `used` bytes.
 pub fn helper_saying(socket: &Path, part_path: &Path, used: i64) -> FakeHelper {
+    helper_saying_of(socket, part_path, used, "ntfs")
+}
+
+/// `helper_saying`, of a drive of this format.
+pub fn helper_saying_of(
+    socket: &Path,
+    part_path: &Path,
+    used: i64,
+    fstype: &'static str,
+) -> FakeHelper {
     let listener = UnixListener::bind(socket).unwrap();
     let asked = Arc::new(Mutex::new(Vec::new()));
     let state = Arc::new(Mutex::new("mounted-ro".to_string()));
@@ -43,7 +53,7 @@ pub fn helper_saying(socket: &Path, part_path: &Path, used: i64) -> FakeHelper {
                         "can_eject": true,
                         "parts": [{
                             "id": "sdb1", "uuid": "7E57D71E7E57D71E", "label": "Old Drive",
-                            "fstype": "ntfs", "incomplete": false, "size": 500_105_249_280i64, "free": 400_000_000_000i64,
+                            "fstype": fstype, "incomplete": false, "size": 500_105_249_280i64, "free": 400_000_000_000i64,
                             "used": used, "state": st, "message": "",
                             "path": part_path, "can_allow_changes": st == "mounted-ro",
                         }],
@@ -92,6 +102,14 @@ pub fn files_below(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     out
 }
 
+/// A Plan's ask with the files the Archive has already left out: for the tests of that way. (Asked
+/// without the choice, a Plan comes with second names.)
+pub fn left_out(ask: &str) -> String {
+    let mut ask: Value = serde_json::from_str(ask).unwrap();
+    ask["names"] = json!(false);
+    ask.to_string()
+}
+
 pub fn part_of(list: &Value) -> Value {
     list["drives"][0]["parts"][0].clone()
 }
@@ -135,6 +153,8 @@ pub fn test_part(path: &Path, state: &str, fstype: &str) -> Value {
 pub struct FakeDrives {
     pub opens: Arc<AtomicBool>,
     pub drives: Arc<Mutex<Value>>,
+    /// The drives that were ejected and are still in their port; `reconnect` takes one off.
+    pub ejected: Arc<Mutex<Vec<Value>>>,
     pub asked: Arc<Mutex<Vec<Value>>>,
 }
 
@@ -147,6 +167,8 @@ pub fn fake_drives(socket: &Path, parts: Vec<Value>) -> FakeDrives {
     }])));
     let asked = Arc::new(Mutex::new(Vec::new()));
     let (list, log) = (drives.clone(), asked.clone());
+    let ejected = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let out = ejected.clone();
     let opens = Arc::new(AtomicBool::new(false));
     let opens_now = opens.clone();
     std::thread::spawn(move || {
@@ -161,12 +183,37 @@ pub fn fake_drives(socket: &Path, parts: Vec<Value>) -> FakeDrives {
             };
             log.lock().unwrap().push(req.clone());
             let answer = match req["op"].as_str() {
-                Some("list") => json!({"ok": true, "drives": list.lock().unwrap().clone()}),
+                Some("list") => {
+                    let mut all = json!({"ok": true, "drives": list.lock().unwrap().clone()});
+                    let out = out.lock().unwrap().clone();
+                    // None: as a helper from before "Connect again" answers.
+                    if !out.is_empty() {
+                        all["ejected"] = json!(out);
+                    }
+                    all
+                }
+                Some("reconnect") => {
+                    let mut out = out.lock().unwrap();
+                    match out.iter().position(|e| e["id"] == req["disk"]) {
+                        Some(at) if out[at]["silent"] == true => {
+                            json!({"ok": false, "error": "no-answer", "message": "The drive does not answer: it switched itself off. Unplug it and plug it in again."})
+                        }
+                        Some(at) => {
+                            out.remove(at);
+                            json!({"ok": true})
+                        }
+                        None => json!({"ok": false, "error": "gone", "message": "Gone."}),
+                    }
+                }
                 Some(op @ ("allow_changes" | "read_only" | "eject")) => {
                     if op == "allow_changes" && opens_now.load(Ordering::SeqCst) {
                         list.lock().unwrap()[0]["parts"][0]["state"] = json!("mounted-rw");
                     }
                     json!({"ok": true})
+                }
+                Some("unlock") => {
+                    let mut drives = list.lock().unwrap();
+                    unlocked(&mut drives[0]["parts"], &req)
                 }
                 // As the helper on the host answers a request it does not know (a share
                 // request, before the shares step there).
@@ -180,15 +227,60 @@ pub fn fake_drives(socket: &Path, parts: Vec<Value>) -> FakeDrives {
     FakeDrives {
         opens,
         drives,
+        ejected,
         asked,
     }
+}
+
+/// What opens the locked parts of `fake_drives`.
+pub const RIGHT_PASSWORD: &str = "Made-up, \"pw\" = 'é' \\ 1";
+
+/// The helper's answer to `unlock`: the part it names holds a volume from now on.
+fn unlocked(parts: &mut Value, req: &Value) -> Value {
+    let all = parts.as_array_mut().unwrap();
+    let Some(at) = all.iter().position(|p| p["id"] == req["part"]) else {
+        return json!({"ok": false, "error": "unknown", "message": "That drive isn't connected."});
+    };
+    if req["secret"] == "ask me later" {
+        return json!({"ok": false, "error": "too-many-tries", "message": "Too many wrong tries. Wait 40 seconds, then try again."});
+    }
+    if req["secret"] == "break" {
+        return json!({"ok": false, "error": "unsupported", "message": "This drive is locked in a way TidyDrive can't open."});
+    }
+    if req["secret"] != RIGHT_PASSWORD {
+        return json!({"ok": false, "error": "wrong-password", "message": "That is not the right password. Nothing was changed."});
+    }
+    let mut inside = all[at].clone();
+    all[at]["state"] = json!("volumes");
+    all[at]["unlock"] = json!([]);
+    inside["id"] = json!(format!("{}/unlocked", req["part"].as_str().unwrap()));
+    inside["inside"] = req["part"].clone();
+    inside["uuid"] = json!("7E57D7");
+    inside["state"] = json!("mounted-ro");
+    inside["fstype"] = json!("ntfs");
+    inside["unlock"] = json!([]);
+    inside["can_allow_changes"] = json!(false);
+    all.insert(at + 1, inside);
+    json!({"ok": true, "drives": []})
 }
 
 impl FakeDrives {
     /// Changes one field of the first part, and waits until the program's copy of the list
     /// (at most a second old, `drives::fresh_list`) has gone stale.
     pub fn set(&self, field: &str, value: Value) {
-        self.drives.lock().unwrap()[0]["parts"][0][field] = value;
+        {
+            let mut drives = self.drives.lock().unwrap();
+            let part = &mut drives[0]["parts"][0];
+            part[field] = value;
+            // As the helper says it: only what is open read-only, and in a Windows format.
+            if field == "state" {
+                let fits = matches!(
+                    part["fstype"].as_str(),
+                    Some("exfat" | "vfat" | "ntfs" | "ntfs3")
+                );
+                part["can_allow_changes"] = json!(fits && part["state"] == "mounted-ro");
+            }
+        }
         std::thread::sleep(Duration::from_millis(1100));
     }
 }

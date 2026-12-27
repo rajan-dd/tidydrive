@@ -1,6 +1,6 @@
 """Unit tests for tidydrive-drives with every system command faked.
 Run from the td-drives folder: python3 -I -m unittest discover -s tests"""
-import importlib.util, os, tempfile, unittest
+import importlib.util, os, shutil, tempfile, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("tdd", os.path.join(HERE, "..", "tidydrive-drives.py"))
@@ -53,6 +53,8 @@ class Fake:
             if opts[0] == "rw" and self.fail_rw: return 32, "", "mount failed"
             if opts[0] == "ro": assert cmd[6] in self.ro_devs, "read-only mount without blockdev --setro"
             self.mounted[cmd[-1]] = {"fstype": cmd[3], "rw": opts[0] == "rw"}; return 0, "", ""
+        if c == "fsapfsinfo":              # as the program says it: a drive with one volume
+            return 0, "Container information:\n\tNumber of volumes\t\t: 1\n\nVolume: 1 information:\n\tName\t\t\t\t: Mac\n", ""
         if c == "fsapfsmount":
             self.mounted[cmd[-1]] = {"fstype": "fuse.fsapfsmount", "rw": True}; return 0, "", ""
         if c == "umount":
@@ -73,7 +75,7 @@ class Fake:
 
 class Base(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp()
+        self.tmp = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         fstab = os.path.join(self.tmp, "fstab"); open(fstab, "w").write("UUID=AAAA-SERVER /backup ext4 defaults,nofail 0 0\n")
         tdd.CONF.update(root=os.path.join(self.tmp, "drives"), log=os.path.join(self.tmp, "log"), fstab=fstab)
         os.makedirs(tdd.CONF["root"])

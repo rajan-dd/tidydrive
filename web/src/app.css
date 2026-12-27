@@ -66,6 +66,8 @@ ul { padding-left: 1.2rem; }
 .pp { display: flex; align-items: baseline; gap: 0.5rem; min-width: 0; padding: 0.1rem 0 0.1rem 0.6rem; border-left: 4px solid var(--pair-a); border-radius: 2px; }
 .pp-b { border-left-style: dashed; border-left-color: var(--pair-b); }
 .pp-tag { flex: none; display: inline-grid; place-items: center; width: 1.2rem; height: 1.2rem; border: 1.5px solid var(--pair-a); border-radius: 3px; color: var(--pair-a); font-size: 0.7rem; font-weight: 700; line-height: 1; }
+/* The A and B tags are drawn only: selecting the paths does not copy the letters. */
+.pp-tag { user-select: none; }
 .pp-b .pp-tag { border-color: var(--pair-b); color: var(--pair-b); border-radius: 50%; }
 /* A word never breaks: a line wraps after a "/" or at a space. Only one word wider than its whole line is cut with "…" in the list, or scrolls inside its block on the finding's page; the full path is the tooltip. */
 .pp-text { min-width: 0; overflow-wrap: normal; word-break: normal; }
@@ -193,8 +195,6 @@ a.tile:hover { background: var(--hero-tile-on); transform: translateY(-1px); }
 .card:not(.list) .finding a { margin: 0 -0.5rem; padding-inline: 0.5rem; }
 .finding a:hover { background: var(--sunk); }
 .finding + .finding { border-top: 1px solid var(--line); }
-/* A very long path must not fill the screen; its own page shows all of it. */
-.finding .lines { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; line-clamp: 4; overflow: hidden; }
 .finding .chips { margin-top: 0.15rem; font-size: 0.9rem; }
 .frees { display: grid; justify-items: end; text-align: right; line-height: 1.3; margin: 0; }
 .frees strong { font-size: 1.15rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -563,7 +563,7 @@ dialog h1 { display: flex; align-items: center; gap: 0.55rem; font-size: 1.25rem
   .copy-row button { grid-column: 1; }
   .modes button { font-size: 0.8rem; padding-inline: 0.2rem; }
   .modes button .icon { display: none; }
-  .action-bar { position: fixed; left: 0; right: 0; bottom: calc(4.2rem + env(safe-area-inset-bottom)); margin: 0; border-radius: 18px 18px 0 0; border-width: 1px 0 0; }
+  .action-bar { position: fixed; left: 0; right: 0; bottom: calc(3.9rem + env(safe-area-inset-bottom)); margin: 0; border-radius: 18px 18px 0 0; border-width: 1px 0 0; }
   /* The page ends above the fixed action bar, so nothing stays under it. */
   main { padding-bottom: calc(7rem + var(--action-bar-h, 0px)); }
   /* Two panels fill the window and do not scroll as a page: they end above the fixed action
@@ -711,7 +711,7 @@ main .lead { display: none; }
 .toolbar .short { width: 7rem; }
 .toolbar .inline { display: inline-flex; align-items: center; gap: 0.35rem; color: var(--muted); font-size: 0.88rem; white-space: nowrap; }
 .toolbar .inline input[type="number"] { width: 4.5rem; }
-/* A finding is one line: what, how sure, how much. */
+/* A finding row: what, how sure, how much. Its two paths are shown whole, so it may be several lines. */
 .finding a, .card:not(.list) .finding a { grid-template-columns: auto minmax(0, 1fr) auto; gap: 0 0.6rem; margin: 0; padding: 0.3rem 0.75rem; border-radius: 0; min-height: 2.3rem; }
 .finding.on a { background: var(--accent-soft); box-shadow: inset 4px 0 0 var(--accent); }
 .finding .badge { width: 1.5rem; height: 1.5rem; border-radius: 6px; background: transparent; color: var(--muted); }
@@ -1000,3 +1000,62 @@ button.ib[aria-pressed="true"] { background: var(--accent-soft); color: var(--ac
 }
 @media (min-width: 941px) and (max-width: 1400px) { header:has(.drives-chip) nav .icon { display: none; } }
 @media (max-width: 1250px) and (min-width: 941px) { header .safety { flex: none; } }
+
+/* ---- The top bar: the safety line whole where there is room; the brand and Drives 44 px on a phone ---- */
+@media (min-width: 1251px) { header .safety { flex: 0 1 auto; max-width: none; } header .safety .rest { flex: 0 1 auto; width: auto; } }
+@media (max-width: 760px) { header .brand, header .drives-chip { min-width: 2.75rem; min-height: 2.75rem; justify-content: center; } }
+
+/* ---- Two panels on a phone ---- */
+/* The label round a tick box is only there for the finger: a desktop draws the box as before. */
+.ptap, .ttap { display: contents; }
+@media (max-width: 940px) {
+  /* The two dots are drawn as before, each in 44 px to tap. */
+  .panels-page > .pager { gap: 0; margin: -0.5rem 0 0; }
+  .panels-page > .pager .dot-button, .panels-page > .pager .dot-button.on { width: 2.75rem; height: 2.75rem; min-height: 2.75rem !important; background: none; display: grid; place-items: center; }
+  .panels-page > .pager .dot-button::before { content: ""; width: 0.8rem; height: 0.8rem; border-radius: 999px; background: var(--line); }
+  .panels-page > .pager .dot-button.on::before { width: 1.8rem; background: var(--accent); }
+}
+@media (max-width: 760px) {
+  .ptap, .ttap { display: grid; place-items: center; width: 2.75rem; height: 2.75rem; flex: none; }
+  .ptap { margin: 0 -0.775rem; }
+  .pacts button.row-more { min-width: 2.75rem; min-height: 2.75rem !important; }
+  .small-crumbs a { display: inline-flex; align-items: center; min-height: 2.75rem; }
+  .tree .node { min-height: 2.75rem; }
+  .tree summary { width: 2.75rem; height: 2.75rem; }
+  .plain.level > li:not(.card) { grid-template-columns: 2.75rem minmax(0, 1fr); }
+  /* A rail button's tip stays inside the screen, so it never widens the page (group 4 R3-1). */
+  button.rail::after, button.rail[data-key]::after { position: fixed; top: auto; bottom: calc(4.5rem + var(--action-bar-h, 0px) + env(safe-area-inset-bottom)); left: 0.75rem; right: 0.75rem; transform: none; width: auto; max-width: none; white-space: normal; }
+}
+/* Two panels fill the window: the list takes what is left, so the status line and what is under a
+   previewed file end above the fixed action bar and the tabs. A very low window scrolls as before. */
+@media (max-width: 760px) and (min-height: 600px) {
+  #app:has(.panels-page) { height: 100dvh; display: flex; flex-direction: column; }
+  #app:has(.panels-page) > header { flex: none; }
+  main:has(.panels-page) { flex: 1; min-height: 0; display: flex; flex-direction: column; padding-bottom: calc(3.9rem + var(--action-bar-h, 0px) + env(safe-area-inset-bottom) + 0.4rem); }
+  main:has(.panels-page) > .page { flex: 1; min-height: 0; }
+  main .panels-page { flex: 1; min-height: 0; padding-bottom: 0; }
+  .panels-page > .two { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .panels-page .scroller { flex: 1; height: auto; min-height: 4rem; }
+  .panels-page > .status-line { padding-block: 0; align-items: center; }
+  .panels-page > .status-line > .icon { margin-top: 0; }
+}
+
+/* ---- Every page on a phone: what is tapped is 44 px; a desktop is drawn as before ---- */
+@media (max-width: 760px) {
+  button.small, button.quiet.small, .toolbar button.small, .stack > .foot button.small, .ov-side .buttons button, .tools button.small { min-width: 2.75rem; min-height: 2.75rem; }
+  .detail .copy .buttons button, .item .buttons button { width: 2.75rem; min-height: 2.75rem; }
+  input:not([type='checkbox'], [type='radio']), select, .toolbar input:not([type='checkbox']), .toolbar select, dialog .field.inline select { min-height: 2.75rem; }
+  label:has(> input:is([type='checkbox'], [type='radio'])) { min-height: 2.75rem; align-content: center; }
+  summary { min-height: 2.75rem; align-content: center; }
+  .palette-list li { min-height: 2.75rem; }
+  main a.tile, main a.small, .ov-main a:not([class]), .ov-side a:not([class]), .last-done a, .figures a, .plan-row a:not([class]) { display: inline-flex; align-items: center; justify-content: center; min-width: 2.75rem; min-height: 2.75rem; }
+}
+
+/* A narrow list (Main folders at 1200 px): the label buttons go to a second line rather than
+   making the list scroll sideways. */
+.line-row:has(> .labels.compact) { flex-wrap: wrap; }
+.line-row > .labels.compact { margin-left: auto; }
+
+/* A card's own <header> (a drive's part of the Safe Bin) is not the top bar: it does not stick or
+   lie over the bottom tabs. */
+main section > header { position: static; z-index: auto; }

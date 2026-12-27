@@ -149,6 +149,7 @@ fn go(
         owed::owe(conn, owed::NEW_DISK, true)?;
         return Ok(Ended::NotNow);
     }
+    crate::mounted::for_scan(conn, config, &tree)?;
     let mut pass = Pass {
         conn,
         config,
@@ -421,7 +422,7 @@ impl Pass<'_> {
         };
         let (found, whole, mtime_ns) = seen;
         if names.is_empty() && found.is_empty() && self.holds_something(dir)? {
-            bail!("the root folder looks empty but had files before; is it mounted?");
+            bail!("{}", crate::mounted::NOTHING_THERE);
         }
         for gone in self.not_among(dir, &found)? {
             self.empty(gone)?;
@@ -466,21 +467,28 @@ impl Pass<'_> {
         )?)
     }
 
-    /// A folder that could not be read: gone with all below it, or skipped as a scan skips it.
+    /// A folder that could not be read: gone with all below it, or skipped as a scan skips it
+    /// (what the index held below it is then not gone, but not read).
     /// True when it could not be read before either.
     fn not_listed(&self, dir: i64, names: &[Vec<u8>], e: ReadError) -> Result<bool> {
         let there = self.tree.folder(&names[..names.len() - 1]).and_then(|f| {
             f.stat(&names[names.len() - 1])
                 .map(|facts| facts.kind == Kind::Folder)
         });
-        self.empty(dir)?;
+        let unread = match there {
+            Ok(folder) => folder,
+            Err(why) => why != ReadError::Moved,
+        };
+        if !unread {
+            self.empty(dir)?;
+        }
         self.write(|| {
             let up: i64 =
                 self.conn
                     .query_row("SELECT parent_id FROM dirs WHERE id=?1", [dir], |r| {
                         r.get(0)
                     })?;
-            if !matches!(there, Ok(true)) {
+            if !unread {
                 self.missing(dir)?;
                 self.folder_gone(dir)?;
                 self.conn
@@ -492,12 +500,12 @@ impl Pass<'_> {
                 params![up, names[names.len() - 1]],
                 |r| r.get(0),
             )?;
-            self.gone_inside(dir)?;
             let reason = if e == ReadError::Denied {
                 "no_permission"
             } else {
                 "error"
             };
+            self.not_read_inside(dir, reason)?;
             self.conn.execute(
                 "INSERT INTO skipped(dir_id,name,reason,generation) VALUES(?1,?2,?3,?4)
                  ON CONFLICT(dir_id,name) DO UPDATE SET reason=?3, generation=?4",
@@ -599,6 +607,13 @@ impl Pass<'_> {
                  ON CONFLICT(dir) DO NOTHING",
             )?
             .execute([dir])?;
+            // While it could not be read, nobody looked at the folders below it either.
+            conn.prepare_cached(
+                "WITH RECURSIVE b(id) AS (SELECT id FROM dirs WHERE parent_id=?1
+                   UNION ALL SELECT d.id FROM dirs d JOIN b ON d.parent_id=b.id)
+                 UPDATE dirs SET walked=0 WHERE generation=?2 AND id IN (SELECT id FROM b)",
+            )?
+            .execute([dir, done])?;
         }
         as_before &= !readable_now;
         let mut later: Option<i64> = None;
@@ -823,6 +838,23 @@ impl Pass<'_> {
                 .prepare_cached("UPDATE dirs SET walked=0 WHERE id=?1 AND generation=?2")?
                 .execute([*d, self.done])?;
         }
+        Ok(())
+    }
+
+    /// The files at and below a folder that cannot be read stay, as files that were not read:
+    /// nothing takes them for copies, and nothing says that they are gone.
+    fn not_read_inside(&self, dir: i64, why: &str) -> Result<()> {
+        self.conn.execute(
+            "WITH RECURSIVE b(id) AS (SELECT ?1 UNION ALL SELECT d.id FROM dirs d JOIN b ON d.parent_id=b.id)
+             UPDATE files SET status=?2, partial_hash=NULL, full_hash=NULL, hashed_at=NULL
+              WHERE status NOT IN ('gone',?2) AND generation=?3 AND dir_id IN (SELECT id FROM b)",
+            params![dir, why, self.done],
+        )?;
+        self.conn.execute(
+            "WITH RECURSIVE b(id) AS (SELECT ?1 UNION ALL SELECT d.id FROM dirs d JOIN b ON d.parent_id=b.id)
+             UPDATE dirs SET listed_whole=0, fingerprint=NULL WHERE generation=?2 AND id IN (SELECT id FROM b)",
+            [dir, self.done],
+        )?;
         Ok(())
     }
 
@@ -1074,6 +1106,7 @@ impl Pass<'_> {
         read.execute_batch("PRAGMA temp.cache_size=-32000")?;
         let ask = self.ask.clone();
         read.progress_handler(20_000, Some(move || ask()))?;
+        // One moment for all of it; this connection can only read, so there is no lock to take.
         read.execute_batch("BEGIN")?;
         let state = State::of(&read)?;
         crate::safe::failpoint::slow("pass_findings");

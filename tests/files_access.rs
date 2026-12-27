@@ -117,9 +117,10 @@ fn every_route_of_places_against_every_role() {
             format!("/api/view?place=archive&id=f{a}"),
             [200, 200, 200, 200],
         ),
+        // By its number, a thing out of sight answers as one that is not there.
         (
             format!("/api/view?place=archive&id=f{b}"),
-            [200, 403, 200, 403],
+            [200, 409, 200, 409],
         ),
         (
             format!(
@@ -183,5 +184,26 @@ fn every_route_of_places_against_every_role() {
         assert!(viewer_may_use(path, true, false), "{path}");
         assert!(!viewer_may_use(path, false, true), "{path}");
         assert!(!viewer_may_use(path, false, false), "{path}");
+    }
+}
+
+/// Group 4, security NIT 1: a route under /api/shares/ is never a viewer's, also one that is
+/// added later and forgets to ask.
+#[test]
+fn no_viewer_reaches_a_route_of_the_shares() {
+    for path in [
+        "/api/shares/add",
+        "/api/shares/connect",
+        "/api/shares/disconnect",
+        "/api/shares/forget",
+        "/api/shares/x",
+    ] {
+        for (get, everything) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert!(
+                !viewer_may_use(path, get, everything),
+                "{path} get={get} everything={everything}"
+            );
+        }
+        assert!(!family_may_use(path), "{path}");
     }
 }

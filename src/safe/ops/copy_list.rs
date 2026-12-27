@@ -7,6 +7,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
+/// The journal's word that the Archive has another device number since here, and that all the
+/// job relies on was compared with it (`new_number`): in the lines before it, the number of what
+/// was made (`made`) or is to be read (`work`) in the Archive is the new one.
+pub(super) const NEW_DEV: &str = "new_dev";
+
 /// One thing of the work list: a file to copy or a folder to make (or to go inside), in the
 /// order they are done (a folder before what goes into it).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,6 +161,9 @@ impl Replay {
     pub fn of(lines: &[Value]) -> Replay {
         let mut r = Replay::default();
         for line in lines {
+            if let Some(now) = line.get(NEW_DEV).and_then(|v| v["now"].as_i64()) {
+                r.renumber(now, &line[NEW_DEV]);
+            }
             if let Some(c) = line.get("counted") {
                 r.counted = serde_json::from_value(c.clone()).ok();
             }
@@ -253,6 +261,26 @@ impl Replay {
             }
         }
         r
+    }
+
+    /// What was read so far of the Archive has the device number `now` (`NEW_DEV`). Not a file
+    /// that was being made (`making`): nothing of it was compared, so it is not known as the
+    /// job's own any more, and is left. A folder is known by its inode on the root's device,
+    /// which is looked at where it is used.
+    fn renumber(&mut self, now: i64, which: &Value) {
+        if which["work"] == json!(true)
+            && let Some(c) = &mut self.counted
+        {
+            c.work.iter_mut().for_each(|w| w.dev = now);
+        }
+        if which["made"] == json!(true) {
+            let files = self.made.iter_mut().chain(&mut self.unsaved);
+            files.for_each(|m| m.dev = now);
+            self.folders.values_mut().for_each(|f| f.dev = now);
+            for m in self.making_folder.values_mut() {
+                m.dev = m.dev.map(|_| now);
+            }
+        }
     }
 
     /// Files done (made, there or left) and their bytes, by the work list; one that may not be

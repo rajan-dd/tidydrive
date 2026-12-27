@@ -115,6 +115,40 @@ impl Chosen {
     pub fn may_hold_below(&self, folder: &[u8]) -> bool {
         self.holds(folder) || self.above_ticks.contains(trim(folder))
     }
+
+    /// The ticks that none of these paths is at or below, in order of name: what a person ticked
+    /// and nothing was found of. A path below an untick does not count for the ticks above it.
+    /// The top itself is not named: a drive without files has its own words.
+    pub(crate) fn ticks_without<'a>(&self, found: impl Iterator<Item = &'a [u8]>) -> Vec<Vec<u8>> {
+        let mut left: HashSet<&[u8]> = self
+            .rules
+            .iter()
+            .filter(|(path, on)| **on && !path.is_empty())
+            .map(|(path, _)| path.as_slice())
+            .collect();
+        for rel in found {
+            if left.is_empty() {
+                break;
+            }
+            for up in ancestors(rel) {
+                match self.rules.get(up) {
+                    Some(true) => {
+                        left.remove(up);
+                    }
+                    Some(false) => break,
+                    None => {}
+                }
+            }
+        }
+        let mut left: Vec<Vec<u8>> = left.into_iter().map(<[u8]>::to_vec).collect();
+        left.sort();
+        left
+    }
+}
+
+/// Whether `path` is below `folder` (a slash at its end does not count), not it itself.
+pub(crate) fn is_below(path: &[u8], folder: &[u8]) -> bool {
+    ancestors(path).skip(1).any(|up| up == trim(folder))
 }
 
 #[cfg(test)]
@@ -180,6 +214,36 @@ mod tests {
         assert!(!c.holds(b"Cam/b.jpg"));
         let tie = pick(&["Cam"], &["Cam"]);
         assert!(!tie.holds(b"Cam/a.jpg"), "at the same path the untick wins");
+    }
+
+    #[test]
+    fn a_tick_that_nothing_was_found_of_is_named() {
+        let c = pick(
+            &["Cam", "Cam/2019/keep", "Old/x.jpg", "Empty"],
+            &["Cam/2019"],
+        );
+        let left = |found: &[&str]| -> Vec<String> {
+            c.ticks_without(found.iter().map(|f| f.as_bytes()))
+                .into_iter()
+                .map(|p| String::from_utf8(p).unwrap())
+                .collect()
+        };
+        assert_eq!(
+            left(&["Cam/a.jpg", "Old/x.jpg"]),
+            ["Cam/2019/keep", "Empty"]
+        );
+        assert_eq!(
+            left(&["Cam/2019/keep/b.jpg"]),
+            ["Cam", "Empty", "Old/x.jpg"],
+            "a file below an untick is not one of the tick above it"
+        );
+        assert_eq!(left(&["Old"]).len(), 4, "a folder above a tick is not it");
+        let all = pick(&[""], &[]);
+        assert!(all.ticks_without(std::iter::empty()).is_empty());
+        assert!(is_below(b"Old/x.jpg", b"Old/"));
+        assert!(!is_below(b"Old", b"Old"));
+        assert!(!is_below(b"Older/x", b"Old"));
+        assert!(is_below(b"Old", b""));
     }
 
     /// Security review 2b #4: a file costs its depth, not the number of rules.

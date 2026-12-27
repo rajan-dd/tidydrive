@@ -1,0 +1,13 @@
+# TidyDrive's own device maps and arrays over USB drives: no other rule or service of this server may
+# look into them, make links for them, mount them, or start a volume group that lies on them.
+# Installed by TidyDrive's helper/install.sh. Its number puts it before every rule file that
+# reads these marks (Debian 13: 55-dm.rules, 56-lvm.rules, 60-persistent-storage-dm.rules, 69-lvm.rules).
+SUBSYSTEM!="block", GOTO="tidydrive_end"
+KERNEL=="dm-*", ATTR{dm/name}=="tidydrive-*", GOTO="tidydrive_own"
+KERNEL=="md_tidydrive-*", GOTO="tidydrive_own"
+GOTO="tidydrive_end"
+LABEL="tidydrive_own"
+ENV{DM_UDEV_DISABLE_DISK_RULES_FLAG}="1"
+ENV{DM_UDEV_DISABLE_OTHER_RULES_FLAG}="1"
+ENV{SYSTEMD_READY}="0"
+LABEL="tidydrive_end"

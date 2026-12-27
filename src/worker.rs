@@ -5,7 +5,7 @@ use crate::gate::{Gate, Stopped};
 use crate::safe::Engine;
 use crate::{db, export, scan};
 use anyhow::Result;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -46,23 +46,18 @@ impl Worker {
         let (sender, receiver) = channel();
         let cut = scan::unfinished(&conn)?.is_some()
             || !crate::safe::copy::unfinished(&conn)?.is_empty()
-            || !crate::safe::ops::unfinished(&conn)?.is_empty()
+            || crate::safe::ops::any_busy(&conn)?
             || conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM drive_copies WHERE state IN ('running','stopping'))",
                 [],
                 |r| r.get(0),
             )?;
         scan::owed::at_start(&conn, &config, cut)?;
-        if let Some(run) = scan::unfinished(&conn)? {
-            tracing::info!(run, "going on with the scan that was cut short");
-            sender.send(Job::Scan(run))?;
-        }
-        for job in crate::safe::copy::unfinished(&conn)? {
-            tracing::info!(
-                job,
-                "going on with the copies and merges that were not over"
-            );
-            sender.send(Job::Copy(job))?;
+        engine.marks_at_start(&conn);
+        // An Archive that is not mounted: what would go on in it waits (`begin_late`).
+        let there = !engine.waits_for_archive();
+        if there {
+            go_on(&conn, &sender)?;
         }
         // A part-file left by a copy that was cut, stopped or failed goes first (it is ours,
         // checked by name, device and inode); a copy that goes on would clean its own anyway.
@@ -72,6 +67,9 @@ impl Worker {
         // A share copy cut by the restart is never resumed: it ends here with its History line,
         // and no share read is stuck in a new program (code round 1, SHOULD 5).
         crate::drive_copy::ended_at_start(&conn, &engine)?;
+        if let Err(e) = crate::drive_copy::places_at_start(&conn, &engine) {
+            tracing::warn!("the places of earlier copies were not looked at: {e}");
+        }
         let (scans, copies) = crate::drives::unfinished(&conn)?;
         db::set_setting(&conn, "shares_stuck", "0")?;
         for id in scans {
@@ -80,23 +78,22 @@ impl Worker {
         for id in copies {
             sender.send(Job::DriveCopy(id))?;
         }
-        // Part-files a file job was making go first, matched by name, device and inode.
-        for note in engine.recover_files(&conn)? {
-            tracing::warn!(note = %note, "file jobs at start");
-        }
-        for id in crate::safe::ops::unfinished(&conn)? {
-            // What it did could not be written down (`recover_files`): it does not go on over it.
-            if engine.job_is_waiting(id) {
-                continue;
-            }
-            tracing::info!(job = id, "going on with the file job that was cut short");
-            sender.send(Job::Files(id))?;
+        if there {
+            files_go_on(&conn, &engine, &sender)?;
         }
         let waiting = Arc::new(AtomicUsize::new(0));
         let to_do = waiting.clone();
+        let later = sender.clone();
         let thread = std::thread::Builder::new()
             .name("worker".into())
-            .spawn(move || work(&config, &gate, &engine, &receiver, &to_do))?;
+            .spawn(move || {
+                let over = AtomicBool::new(false);
+                std::thread::scope(|s| {
+                    s.spawn(|| end_uploads(&config, &gate, &engine, &over));
+                    let _over = Over(&over);
+                    work(&config, &gate, &engine, (&receiver, &later), &to_do);
+                });
+            })?;
         Ok((
             Worker {
                 sender: Mutex::new(sender),
@@ -113,14 +110,155 @@ impl Worker {
     }
 }
 
+/// At a start: the scan, the copies and the merges that were cut short go on.
+fn go_on(conn: &rusqlite::Connection, sender: &Sender<Job>) -> Result<()> {
+    if let Some(run) = scan::unfinished(conn)? {
+        tracing::info!(run, "going on with the scan that was cut short");
+        sender.send(Job::Scan(run))?;
+    }
+    for job in crate::safe::copy::unfinished(conn)? {
+        tracing::info!(
+            job,
+            "going on with the copies and merges that were not over"
+        );
+        sender.send(Job::Copy(job))?;
+    }
+    Ok(())
+}
+
+/// At a start: the file jobs go on. Part-files one was making go first, matched by name, device
+/// and inode.
+fn files_go_on(conn: &rusqlite::Connection, engine: &Engine, sender: &Sender<Job>) -> Result<()> {
+    for note in engine.recover_files(conn)? {
+        tracing::warn!(note = %note, "file jobs at start");
+    }
+    for id in crate::safe::ops::unfinished(conn)? {
+        // What it did could not be written down (`recover_files`): it does not go on over it.
+        if engine.job_is_waiting(id) {
+            continue;
+        }
+        tracing::info!(job = id, "going on with the file job that was cut short");
+        sender.send(Job::Files(id))?;
+    }
+    Ok(())
+}
+
+/// How often a program that started without its Archive looks whether it is there. After a try
+/// that failed for another reason, longer each time, up to LOOK_AT_MOST.
+const LOOK_FOR_ARCHIVE: Duration = Duration::from_secs(5);
+const LOOK_AT_MOST: Duration = Duration::from_secs(300);
+
+/// When the worker looks for the Archive next, and the reason it wrote in the log last.
+struct Late {
+    looked: Instant,
+    wait: Duration,
+    said: String,
+}
+
+impl Late {
+    fn look(&mut self, config: &Config, engine: &Engine, sender: &Sender<Job>) {
+        if !engine.waits_for_archive() || self.looked.elapsed() < self.wait {
+            return;
+        }
+        let out = begin_late(config, engine, sender);
+        self.looked = Instant::now();
+        let Err(e) = out else {
+            (self.wait, self.said) = (LOOK_FOR_ARCHIVE, String::new());
+            return;
+        };
+        let why = format!("{e:#}");
+        let new = why != self.said;
+        if !engine.could_not_begin() {
+            // Its folder cannot even be opened: looked for as often as an empty one.
+            self.wait = LOOK_FOR_ARCHIVE;
+            if new {
+                tracing::error!(problem = %why, "whether the Archive is mounted could not be seen; it is looked for again");
+            }
+            self.said = why;
+            return;
+        }
+        self.wait = LOOK_AT_MOST.min(self.wait * 2);
+        if new {
+            tracing::error!(problem = %why, "what a stop left half done could not be finished; it is tried again, and nothing is changed in the Archive till then");
+            self.said = why;
+        }
+    }
+}
+
+/// The Archive was not mounted at the start. Once it is, what a start does first is done now:
+/// the Safe Bin's half done steps, the part-files, and the jobs that were cut.
+fn begin_late(config: &Config, engine: &Engine, sender: &Sender<Job>) -> Result<()> {
+    let conn = db::open(&config.db_path())?;
+    // Sent only when all of it was done: a try that fails is done again from the start.
+    let (hold, held) = channel();
+    let began = engine.begin_late(&conn, || {
+        // Test builds only: a fault that is not a missing disk.
+        if crate::safe::failpoint::fails("late_start") {
+            anyhow::bail!("a file could not be read");
+        }
+        for line in engine.recover()? {
+            tracing::warn!(note = %line, "safe bin at start");
+        }
+        go_on(&conn, &hold)?;
+        if let Err(e) = crate::drive_copy::clean_left_parts(&conn, engine) {
+            tracing::warn!("the part-files of copies were not looked at: {e}");
+        }
+        if let Err(e) = crate::drive_copy::places_at_start(&conn, engine) {
+            tracing::warn!("the places of earlier copies were not looked at: {e}");
+        }
+        files_go_on(&conn, engine, &hold)
+    })?;
+    if began {
+        for job in held.try_iter() {
+            sender.send(job)?;
+        }
+        tracing::info!("the Archive is mounted now; what waited for it goes on");
+        engine.changed_now();
+    }
+    Ok(())
+}
+
+/// Says that the worker is over, however it ended.
+struct Over<'a>(&'a AtomicBool);
+
+impl Drop for Over<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// How often the uploads that are receiving are looked at.
+const UPLOADS_LOOK: Duration = Duration::from_millis(300);
+
+/// The uploads' own timer, on a thread of its own, as the worker can be at a scan for hours: an
+/// upload that got no byte for 10 minutes ends (group 3 T5, BL.2 b), and so does one whose
+/// last request was dropped or whose person may not write there any more. The engine ends each
+/// once, whoever asks. It stops with the program, and the worker's thread waits for it.
+fn end_uploads(config: &Config, gate: &Gate, engine: &Engine, over: &AtomicBool) {
+    while !gate.stopping() && !over.load(Ordering::SeqCst) {
+        if engine.uploads_receiving()
+            && let Err(e) = db::open(&config.db_path()).and_then(|conn| engine.upload_idle(&conn))
+        {
+            tracing::warn!(problem = %format!("{e:#}"), "an idle upload could not be ended");
+        }
+        std::thread::sleep(UPLOADS_LOOK);
+    }
+}
+
 fn work(
     config: &Config,
     gate: &Gate,
     engine: &Engine,
-    jobs: &Receiver<Job>,
+    (jobs, sender): (&Receiver<Job>, &Sender<Job>),
     waiting: &Arc<AtomicUsize>,
 ) {
     let mut follow = Follow::default();
+    let mut noted = Instant::now();
+    let mut late = Late {
+        looked: Instant::now(),
+        wait: LOOK_FOR_ARCHIVE,
+        said: String::new(),
+    };
     loop {
         let job = match jobs.recv_timeout(Duration::from_millis(300)) {
             Ok(job) => {
@@ -131,16 +269,11 @@ fn work(
                 job
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !gate.stopping() => {
-                // An upload that got no byte for 10 minutes ends (group 3 T5, BL.2 b).
-                if engine.uploads_receiving()
-                    && let Err(e) =
-                        db::open(&config.db_path()).and_then(|conn| engine.upload_idle(&conn))
-                {
-                    tracing::warn!(problem = %e, "an idle upload could not be ended");
-                }
+                late.look(config, engine, sender);
                 // Jobs waiting for a drive (brief 18 i): a stop asked of one, or its drive back.
                 // Never holds other work: each runs only here, between other jobs (BT.1 2).
-                let away = if crate::safe::ops::drive_job::any_away() {
+                let away = if !engine.waits_for_archive() && crate::safe::ops::drive_job::any_away()
+                {
                     db::open(&config.db_path()).and_then(|conn| {
                     for id in engine.away_due(&conn)? {
                         if let Err(e) = engine.run_files_job(&conn, gate, id) {
@@ -182,25 +315,41 @@ fn work(
                 }
                 // History lines of shares that stopped answering, written even when no page
                 // asks (code round 1, SHOULD 5).
-                let events = crate::shares::io::take_events();
-                if !events.is_empty()
-                    && let Ok(conn) = db::open(&config.db_path())
-                {
-                    for text in events {
-                        let _ = engine.log(
-                            Some(&conn),
-                            &config.safety.owner_name,
-                            "share",
-                            "",
-                            &text,
-                            serde_json::json!({}),
-                        );
+                crate::share_lines::write(engine, &config.safety.owner_name, || {
+                    db::open(&config.db_path())
+                });
+                // What may not be saved and could not be written down when it was found.
+                // (Not before the Archive is there: what was cut is finished first.)
+                if noted.elapsed() >= LOOK && !engine.waits_for_archive() {
+                    // And the History lines of actions that could not be written.
+                    if crate::safe::ops::owed::any()
+                        && let Err(e) = db::open(&config.db_path())
+                            .and_then(|conn| engine.pay_owed_actions(&conn).map(|_| ()))
+                    {
+                        tracing::warn!(problem = %format!("{e:#}"), "the History lines owed were not looked at");
                     }
-                    let _ = db::set_setting(
-                        &conn,
-                        "shares_stuck",
-                        &crate::shares::io::stuck().to_string(),
-                    );
+                    // And the ends of those whose row could not say so either.
+                    if let Err(e) = engine.finish_ends(|| db::open(&config.db_path())) {
+                        tracing::warn!(problem = %format!("{e:#}"), "the end of an action still waits");
+                    }
+                    // The same for the ends of copies and merges, and for the Safe Bin.
+                    if let Err(e) = engine.pay_owed_lines() {
+                        tracing::warn!(problem = %format!("{e:#}"), "the History lines owed were not written");
+                    }
+                    // And for the ends of copies from a drive.
+                    crate::drive_copy::pay_later(|| db::open(&config.db_path()), engine);
+                    // A copy or merge that is over, and whose row could not say so.
+                    if crate::safe::copy::take_end_waits()
+                        && let Err(e) = db::open(&config.db_path())
+                            .and_then(|conn| engine.run_copy_queue(&conn, gate))
+                            .inspect(|()| engine.changed_now())
+                        && !e.is::<Stopped>()
+                    {
+                        tracing::warn!(problem = %format!("{e:#}"), "the end of a copy or merge still waits");
+                    }
+                    crate::safe::unsaved::write_waiting(|| db::open(&config.db_path()));
+                    crate::drive_copy::look_again(|| db::open(&config.db_path()), engine);
+                    noted = Instant::now();
                 }
                 if let Err(e) = follow.tick(config, gate, engine, waiting)
                     && !e.is::<Stopped>()
@@ -295,6 +444,7 @@ impl Follow {
         }
         // Not while actions are still being made, unless their pass is due.
         if (due || !engine.settle_waits())
+            && !engine.waits_for_archive()
             && self.again.is_none_or(|at| at <= Instant::now())
             && scan::owed::pass_due(&conn)?
         {

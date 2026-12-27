@@ -8,7 +8,7 @@ import { useRunes } from "./runes.ts";
 
 // delete.ts imports a value of rowmenu.ts: the pages' own loader finds it.
 useRunes();
-const { IN_THE_BIN, ON_A_DRIVE, said, sortPlan, whyNotDelete } = await import("../src/delete.ts");
+const { familyOnly, IN_THE_BIN, ON_A_DRIVE, said, sortPlan, whyNotDelete } = await import("../src/delete.ts");
 
 const page = (name: string) => readFileSync(new URL(`../src/pages/${name}`, import.meta.url), "utf8");
 
@@ -52,12 +52,12 @@ test("what cannot be deleted says why in words, never a dead button", () => {
   assert.ok(!/data-key=\{key\("file-delete"\)\}[^>]*disabled/.test(page("FileTools.svelte")));
 });
 
-test("Delete and F8 open the dialog on both screens, for the owner, with a help row", () => {
+test("Delete and F8 open the dialog on both screens, for the owner, and family in their own folders, with a help row", () => {
   assert.deepEqual([...KEYS["file-delete"].keys], ["F8", "Delete"]);
   assert.equal(keyWords("file-delete"), "F8 or Delete");
-  assert.equal(KEYS["file-delete"].who, "owner");
+  assert.equal(KEYS["file-delete"].who, "own");
   assert.deepEqual([...KEYS["file-delete"].parts], ["folders", "panels"]);
-  // Both screens hand the Delete button to the bar, owner only, and have it on Ctrl+K.
+  // Both screens hand the Delete button to the bar and have it on Ctrl+K.
   for (const name of ["Folders.svelte", "TwoPanels.svelte"]) {
     const src = page(name);
     assert.ok(src.includes("deleteIt"), `${name} has no Delete`);
@@ -74,6 +74,15 @@ test("the dialog shows the engine's own lines: a Main folder, a big delete", () 
   const dialog = page("DeleteDialog.svelte");
   assert.ok(dialog.includes("plan.notes"), "the Plan's lines (Main folder, a big delete) are shown");
   assert.ok(dialog.includes("until you delete"), "only copies say they stay until deleted by hand");
+});
+
+test("family is never offered an only copy: the button stays off, and what is empty has its own words", () => {
+  const f = familyOnly([{ path: "Kids/Asha/empty.txt", bytes: 0 }, { path: "Kids/Asha/one.jpg", bytes: 10 }]);
+  assert.deepEqual([f.empty.map((x) => x.path), f.barred.map((x) => x.path)], [["Kids/Asha/empty.txt"], ["Kids/Asha/one.jpg"]]);
+  const dialog = page("DeleteDialog.svelte");
+  assert.match(dialog, /if \(!plan \|\| !typedOk \|\| busy \|\| barred\) return;/);
+  assert.match(dialog, /disabled=\{busy \|\| making \|\| !typedOk \|\| barred \|\| lost\}/);
+  assert.match(dialog, /me\.owner \? "Only copies · they stay/, "those words are the owner's");
 });
 
 test("after a delete, the bar offers Put back of what it moved", () => {
@@ -117,8 +126,8 @@ test("U2: on a drive the owner has Delete whatever is ticked, so F8 and Delete a
 test("UI NITs: true words on Folders and History, and the focus after the days", () => {
   const folders = page("Folders.svelte");
   assert.ok(!folders.includes(`"one that is" : `), "the singular/plural of 'stay'");
-  assert.ok(folders.includes("only here stays where it is") || folders.includes(`"one that is only here stays"`), "one file stays");
-  assert.match(folders, /Rename, Move and Delete work on/, "the hint names Delete too");
+  assert.ok(folders.includes("The one that is only here stays") || folders.includes(`"one that is only here stays"`), "one file stays");
+  assert.match(folders, /Rename, Copy, Move and Delete work on/, "the hint names Delete too");
   const history = page("History.svelte");
   assert.ok(!history.includes("Put back everything this clean-up moved"));
   const dialog = page("DeleteDialog.svelte");
@@ -129,5 +138,5 @@ test("UI NITs: true words on Folders and History, and the focus after the days",
 test("round 6: on a phone the status line stands above the fixed action bar, so its Undo can be tapped", () => {
   const bar = page("ActionBar.svelte");
   assert.match(bar, /--action-bar-h/, "the bar says how tall it is");
-  assert.match(page("Folders.svelte"), /\.st \{[^}]*bottom: calc\(4\.4rem \+ var\(--action-bar-h, 0px\)/, "the status line stands above it");
+  assert.match(page("Folders.svelte"), /\.st \{[^}]*bottom: calc\(3\.9rem \+ var\(--action-bar-h, 0px\)/, "the status line stands above it");
 });

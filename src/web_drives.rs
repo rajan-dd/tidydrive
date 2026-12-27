@@ -5,6 +5,7 @@ use crate::web::{Answer, App, Shared, problem, with_db};
 use crate::web_safe::{Access, Caller, answer, who};
 use crate::worker::Job;
 use crate::{drive_copy, drives};
+use axum::body::Bytes;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
@@ -32,6 +33,11 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/drives/allow-changes", post(allow_changes))
         .route("/api/drives/read-only", post(read_only))
         .route("/api/drives/eject", post(eject))
+        .route("/api/drives/reconnect", post(reconnect))
+        .route(
+            "/api/drives/unlock",
+            post(unlock).layer(axum::extract::DefaultBodyLimit::max(8 * 1024)),
+        )
 }
 
 /// How long Eject and Read-only wait for the previews and downloads of a drive to close.
@@ -294,10 +300,14 @@ async fn copy(
 ) -> Answer {
     with_db(&app, move |conn, app| {
         let seen = crate::access::seen(conn, caller, access)?;
-        drive_copy::start_copy(conn, &app.engine, &seen, form.id).map_err(answer)?;
+        let started = drive_copy::start_copy(conn, &app.engine, &seen, form.id).map_err(answer)?;
         app.worker.add(Job::DriveCopy(form.id));
         forget_list();
-        Ok(Json(json!({"ok": true, "id": form.id})))
+        // Where it goes now, and whether that is another folder than the Plan named.
+        Ok(Json(json!({
+            "ok": true, "id": form.id,
+            "target": started.target, "otherFolder": started.other_folder,
+        })))
     })
     .await
 }
@@ -472,6 +482,13 @@ async fn switch(app: Arc<App>, key: String, op: &'static str) -> Answer {
     with_db(&app, move |conn, app| {
         let (_, part) = drives::find_part(&app.config, &key).map_err(answer)?;
         let keys = [drives::part_key(&part)];
+        // A format that can only be read: the helper says so, and is not asked to change it.
+        if op == "allow_changes"
+            && part["state"] == "mounted-ro"
+            && part["can_allow_changes"] != Value::Bool(true)
+        {
+            return Err(problem(StatusCode::CONFLICT, drives::change::FORMAT_READ_ONLY));
+        }
         // Allow changes makes a fresh mount, which would cut a scan or Copy to Archive that
         // reads the drive (planning BT.1); a job that waits for this drive to come back does
         // not stop it (BT.1 MUST 1).
@@ -564,6 +581,155 @@ async fn switch(app: Arc<App>, key: String, op: &'static str) -> Answer {
     .await
 }
 
+/// What the owner types to open a locked drive. Never logged, echoed or kept.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnlockForm {
+    part: String,
+    kind: String,
+    secret: drives::Secret,
+}
+
+/// Opens a locked drive, read-only, with the password or recovery key the owner typed. As the
+/// password of a share (`web_shares`): the body is read here alone, so no error text repeats a
+/// part of it, and the secret goes to the helper and nowhere else. A wrong password is an answer
+/// (`ok` false, `error`, `text`), so the dialog can stay open and ask again.
+async fn unlock(
+    State(app): Shared,
+    Extension(caller): Extension<Caller>,
+    Extension(access): Extension<Access>,
+    body: Bytes,
+) -> Answer {
+    if access != Access::Owner {
+        return Err(problem(
+            StatusCode::FORBIDDEN,
+            "Only the owner can unlock a drive.",
+        ));
+    }
+    let form: Option<UnlockForm> = serde_json::from_slice(&body).ok();
+    if let Ok(mut bytes) = body.try_into_mut() {
+        bytes.fill(0);
+    }
+    let form = form
+        .filter(|f| matches!(f.kind.as_str(), "password" | "recovery-key") && !f.secret.is_empty())
+        .ok_or_else(|| {
+            problem(
+                StatusCode::BAD_REQUEST,
+                "Type the password or the recovery key of the drive.",
+            )
+        })?;
+    not_for_share(
+        &form.part,
+        "A share is not a locked drive. Nothing was changed.",
+    )?;
+    with_db(&app, move |conn, app| {
+        let who = who(conn, caller)?;
+        let part = drives::part_to_unlock(&app.config, &form.part).map_err(answer)?;
+        if part["state"] != "needs-password" {
+            forget_list();
+            return Err(problem(
+                StatusCode::CONFLICT,
+                "This drive is not waiting for a password any more.",
+            ));
+        }
+        let id = part["id"].as_str().unwrap_or("").to_string();
+        let asked = drives::unlock(&app.config, &id, &form.kind, form.secret);
+        forget_list();
+        drives::change::forget_answer();
+        let said = match asked {
+            Ok(a) => a,
+            Err(e) if e.is::<drives::Away>() => {
+                return Err(problem(
+                    StatusCode::CONFLICT,
+                    "The drive helper is not running on the server.",
+                ));
+            }
+            Err(_) => {
+                return Err(problem(
+                    StatusCode::CONFLICT,
+                    "The server did not answer in time. Look at the list again in a minute.",
+                ));
+            }
+        };
+        if said["ok"] != Value::Bool(true) {
+            let error = said["error"].as_str().unwrap_or("");
+            if error == "bad-op" {
+                return Err(problem(
+                    StatusCode::CONFLICT,
+                    "The drive helper on the server cannot unlock drives yet. It needs its update first.",
+                ));
+            }
+            let text = said["message"]
+                .as_str()
+                .unwrap_or("The drive could not be unlocked.");
+            if matches!(error, "wrong-password" | "too-many-tries" | "busy") {
+                return Ok(Json(json!({"ok": false, "error": error, "text": text})));
+            }
+            return Err(problem(StatusCode::CONFLICT, text));
+        }
+        // A job that waits for what is inside goes on at the worker's next look.
+        crate::safe::ops::drive_job::look_for_away_now();
+        let name = drives::shown_name(&part);
+        let text = format!("{name} was unlocked, read-only.");
+        app.engine.log(
+            Some(conn),
+            &who.name(&app.config.safety.owner_name),
+            "drive",
+            "",
+            &text,
+            json!({"part": id}),
+        )?;
+        Ok(Json(json!({"ok": true, "text": text})))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct ReconnectForm {
+    /// One of `ejected` of the list.
+    id: String,
+}
+
+/// "Connect again": an ejected drive that is still in its USB port, as if it was plugged in now.
+/// It opens read-only, by the helper's next look.
+async fn reconnect(
+    State(app): Shared,
+    Extension(caller): Extension<Caller>,
+    Json(form): Json<ReconnectForm>,
+) -> Answer {
+    with_db(&app, move |conn, app| {
+        let who = who(conn, caller)?;
+        let listed = drives::list(conn, &app.config)?;
+        let name = (listed["ejected"].as_array().into_iter().flatten())
+            .find(|e| e["id"].as_str() == Some(form.id.as_str()))
+            .and_then(|e| e["name"].as_str())
+            .ok_or_else(|| {
+                problem(
+                    StatusCode::CONFLICT,
+                    "That drive is not in its USB port any more, or it is connected already.",
+                )
+            })?
+            .to_string();
+        let asked = drives::ask(&app.config, &json!({"op": "reconnect", "disk": form.id}));
+        forget_list();
+        drives::change::forget_answer();
+        asked.map_err(answer)?;
+        // A job that waits for this drive goes on at the worker's next look.
+        crate::safe::ops::drive_job::look_for_away_now();
+        let text = format!("{name} is connected again.");
+        app.engine.log(
+            Some(conn),
+            &who.name(&app.config.safety.owner_name),
+            "drive",
+            "",
+            &text,
+            json!({"disk": form.id}),
+        )?;
+        Ok(Json(json!({"ok": true, "text": text})))
+    })
+    .await
+}
+
 #[derive(Deserialize)]
 struct EjectForm {
     disk: String,
@@ -596,12 +762,11 @@ async fn eject(
                     "That drive is not connected any more.",
                 )
             })?;
-        let keys: Vec<String> = drive["parts"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(drives::part_key)
-            .collect();
+        // The volumes of a set are on each of its drives, whichever one lists them.
+        let on = drives::parts_on(&listed, &form.disk);
+        let keys: std::collections::BTreeSet<String> =
+            on.iter().copied().map(drives::part_key).collect();
+        let keys: Vec<String> = keys.into_iter().collect();
         // Work that reads or writes the drive now refuses Eject. A job that waits for this
         // drive to come back does not: the owner is asked, never left where they can neither
         // go on nor eject (planning BT.1 1); the job keeps waiting.
@@ -650,12 +815,23 @@ async fn eject(
         }
         drop(closing);
         asked.map_err(answer)?;
-        let name = drive["parts"]
+        let one = drive["parts"]
             .as_array()
-            .and_then(|p| p.first())
+            .and_then(|p| {
+                let named = |p: &&Value| p["label"].as_str().is_some_and(|l| !l.is_empty());
+                p.iter().find(named).or(p.first())
+            })
             .map(drives::shown_name)
             .unwrap_or_else(|| "The drive".into());
-        let text = format!("{name} was ejected. It is safe to unplug.");
+        let name = if drives::has_volume_rows(&drive) {
+            drives::drive_name(&drive)
+        } else {
+            one
+        };
+        let mut text = format!("{name} was ejected. It is safe to unplug.");
+        if drive["sharesSet"] == true {
+            text += " The files of the other drives of its set closed too.";
+        }
         app.engine.log(
             Some(conn),
             &who.name(&app.config.safety.owner_name),

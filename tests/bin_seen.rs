@@ -482,10 +482,16 @@ fn a_hidden_item_is_put_back_by_the_owner_only() {
     let family = server.person(&owner, "Asha", "family", &["Kids/Asha", "Private-configs"]);
     let item = |batch: &str| format!(r#"{{"batch":"{batch}","n":0}}"#);
     let batch = |batch: &str| format!(r#"{{"batch":"{batch}"}}"#);
-    for body in [item(&hidden.batch), batch(&hidden.batch)] {
-        let got = server.post("/api/safebin/put-back", &family, &body);
-        assert_eq!(got.code, 403, "{}", String::from_utf8_lossy(&got.body));
-    }
+    // As for any item outside their folders: the item is refused, the batch stays and is counted.
+    let got = server.post("/api/safebin/put-back", &family, &item(&hidden.batch));
+    assert_eq!(got.code, 403, "{}", String::from_utf8_lossy(&got.body));
+    assert_eq!(got.json()["error"], "That is not in your folders. Ask Sam.");
+    let got = server.post("/api/safebin/put-back", &family, &batch(&hidden.batch));
+    assert_eq!(got.code, 200, "{}", String::from_utf8_lossy(&got.body));
+    assert_eq!(
+        got.json()["text"],
+        "1 item outside your folders stays in the Safe Bin. Ask Sam."
+    );
     assert!(!place.root().join("Private-configs/k.txt").exists());
     let mine = server.post("/api/safebin/put-back", &family, &item(&own.batch));
     assert_eq!(mine.code, 200, "{}", String::from_utf8_lossy(&mine.body));

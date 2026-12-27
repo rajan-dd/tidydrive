@@ -36,7 +36,7 @@ trap cleanup EXIT
 
 mkdir -p "$D/build/fake" "$D/build/new"
 cp "$HELPER"/install.sh "$HELPER"/uninstall.sh "$HELPER"/conf-edit.sh "$HELPER"/ranges-check.py \
-   "$HELPER"/tidydrive-drives.py "$HELPER"/tidydrive-drives.service "$D/build/new/"
+   "$HELPER"/tidydrive-drives.py "$HELPER"/tidydrive-drives.service "$HELPER"/12-tidydrive.rules "$D/build/new/"
 # The stand-ins. Their state is in /fake/state; every call is written to /fake/calls.
 cat > "$D/build/fake/common.sh" <<'EOF'
 S=/fake/state; mkdir -p $S; echo "$(basename "$0") $*" >> /fake/calls
@@ -115,6 +115,7 @@ x 'TD_ACCEPT_HELPER_DIFF=1 bash /root/new/install.sh > /root/install.out 2>&1; e
 x 'tail -5 /root/install.out'
 check "installed" 'grep -q "^== 7/7 INSTALLED" /root/install.out && grep -q "^exit 0" /root/install.out'
 check "the reviewed helper is the one installed" 'cmp /root/new/tidydrive-drives.py /usr/local/sbin/tidydrive-drives'
+check "the rule for our own maps" 'cmp /root/new/12-tidydrive.rules /etc/udev/rules.d/12-tidydrive.rules'
 check "the second bind into CT 100" 'grep -qxF "lxc.mount.entry: /mnt/tidydrive-shares srv/shares none rbind,create=dir,rslave 0 0" /etc/pve/lxc/100.conf'
 check "the snapshot section left alone" '[ "$(grep -c tidydrive-shares /etc/pve/lxc/100.conf)" = 1 ]'
 check "cifs-utils installed by name" 'grep -q "apt-get install -y cifs-utils" /fake/calls'
@@ -130,6 +131,7 @@ x "touch /etc/tidydrive-shares/creds/x.cred; bash /root/new/uninstall.sh $BK > /
 x 'tail -4 /root/uninstall.out'
 check "undone" 'grep -q "^Undone" /root/uninstall.out && grep -q "^exit 0" /root/uninstall.out'
 check "the old helper back" 'grep -q "made-up installed drive helper" /usr/local/sbin/tidydrive-drives'
+check "the rule for our own maps gone" '[ ! -e /etc/udev/rules.d/12-tidydrive.rules ]'
 check "the CT config as before" 'sha256sum -c /root/before 2>/dev/null | grep -q "100.conf: OK"'
 check "share settings and passwords gone" '[ ! -e /etc/tidydrive-shares ]'
 check "cifs-utils removed again (it was not there before)" 'grep -q "apt-get remove -y cifs-utils" /fake/calls && [ ! -e /usr/sbin/mount.cifs ]'

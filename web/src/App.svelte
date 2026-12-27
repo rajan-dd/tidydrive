@@ -26,7 +26,7 @@
   import TwoPanels from "./pages/TwoPanels.svelte";
   import TrustTest from "./pages/TrustTest.svelte";
   import ViewBar from "./pages/ViewBar.svelte";
-  import { greenWords, warnChip } from "./topbar";
+  import { driveChip, greenWords, warnChip } from "./topbar";
   import { HELP_EVENT, onKey } from "./keys";
   import { key, tip } from "./keytable";
   import { partOf } from "./help";
@@ -39,6 +39,7 @@
   import { ops } from "./ops.svelte";
   import UploadDialog from "./pages/UploadDialog.svelte";
   import { uploads } from "./upload.svelte";
+  import { mayAct, mayOpenPage } from "./may";
 
   const OWNER_TABS: { at: string; name: string; icon: IconName }[] = [
     { at: "", name: "Folders", icon: "tree" },
@@ -53,9 +54,11 @@
     { at: "safebin", name: "Safe Bin", icon: "bin" },
     { at: "history", name: "History", icon: "clock" },
   ];
+  /** Family starts file jobs of their own (may.ts), so they have their page; a viewer has none. */
+  const JOBS_TAB: { at: string; name: string; icon: IconName } = { at: "jobs", name: "Jobs", icon: "copies" };
   let me = $state<Me | null>(null);
   let line = $state<SafetyLine | null>(null);
-  const tabs = $derived(me && !me.owner ? FAMILY_TABS : OWNER_TABS);
+  const tabs = $derived(!me || me.owner ? OWNER_TABS : mayAct(me) ? [...FAMILY_TABS, JOBS_TAB] : FAMILY_TABS);
   /** A kept copy lost, or an item held: the line in the bar is a warning sign (item 16). */
   const warn = $derived(warnChip(line));
 
@@ -86,7 +89,7 @@
     advanced: "Advanced",
   };
   const tab = $derived(
-    parts[0] === "folders" ? "" : parts[0] === "finding" ? "more" : parts[0] === "drives" && me && !me.owner ? "drives" : MORE[parts[0] ?? ""] && !(me && !me.owner && parts[0] === "history") ? "more" : (parts[0] ?? ""),
+    parts[0] === "folders" ? "" : parts[0] === "finding" ? "more" : parts[0] === "drives" && me && !me.owner ? "drives" : MORE[parts[0] ?? ""] && !(me && !me.owner && (parts[0] === "history" || parts[0] === "jobs")) ? "more" : (parts[0] ?? ""),
   );
   const name = $derived(MORE[parts[0] ?? ""] ?? tabs.find((t) => t.at === tab)?.name ?? "Folders");
   const pill = $derived.by(() => {
@@ -138,9 +141,14 @@
 
   // USB drives: a chip in the bar while one is connected, asked for every ten seconds.
   let drives = $state(0);
+  let shares = $state(0);
+  const way = $derived(driveChip(drives, shares, !!me?.owner));
   const lookDrives = () =>
-    get<{ drives?: { parts: unknown[] }[] }>("/api/drives", true).then(
-      (d) => (drives = (d.drives ?? []).reduce((n, x) => n + Math.max(1, x.parts.length), 0)),
+    get<{ drives?: unknown[]; shares?: unknown[] }>("/api/drives", true).then(
+      (d) => {
+        drives = d.drives?.length ?? 0;
+        shares = d.shares?.length ?? 0;
+      },
       () => null,
     );
   $effect(() => {
@@ -169,8 +177,7 @@
 
   // A family member or a viewer opens only their own pages, also when the address is changed by
   // hand later: any other page is not drawn and goes to Folders.
-  const FAMILY_PAGES = ["", "folders", "safebin", "history", "drives"];
-  const mayOpen = $derived(!me || me.owner || FAMILY_PAGES.includes(parts[0] ?? ""));
+  const mayOpen = $derived(mayOpenPage(me, parts[0] ?? ""));
   $effect(() => {
     if (!mayOpen) location.hash = "#/";
   });
@@ -269,8 +276,8 @@
     {/each}
   </nav>
   {#if pill}<a class={["pill", pill === "Scanning" && "busy"]} href="#/overview">{pill}</a>{/if}
-  {#if drives > 0}
-    <a class="drives-chip" href="#/drives" aria-current={parts[0] === "drives" ? "page" : undefined} title="USB drives connected to the server"><Icon name="drive" /><span>Drives · {drives}</span></a>
+  {#if way}
+    <a class="drives-chip" href="#/drives" aria-current={parts[0] === "drives" ? "page" : undefined} title={way.title}><Icon name={drives > 0 ? "drive" : "share"} /><span>{way.text}</span></a>
   {/if}
   {#if warn}
     <!-- Something in the Safe Bin needs a look: a small sign with the count, its words in the tooltip (item 16). -->
@@ -319,7 +326,7 @@
       {:else if parts[0] === "safebin"}
         {#if me}<SafeBin {me} />{/if}
       {:else if parts[0] === "history"}
-        <History />
+        <History {me} />
       {:else if parts[0] === "jobs"}
         <Jobs />
       {:else if parts[0] === "restore-points"}
@@ -347,19 +354,19 @@
   {/key}
 </main>
 
-{#if ops.want && me}
+{#if ops.want && me && mayAct(me)}
   {#key ops.want}<OpsDialog want={ops.want} {me} />{/key}
 {/if}
 
-{#if uploads.want && me?.owner}
+{#if uploads.want && mayAct(me)}
   {#key uploads.want}<UploadDialog want={uploads.want} />{/key}
 {/if}
 
-{#if ops.many && me?.owner}
+{#if ops.many && mayAct(me)}
   {#key ops.many}<RenameMany want={ops.many} />{/key}
 {/if}
 
-{#if ops.deleting && me?.owner}
+{#if ops.deleting && me && mayAct(me)}
   {#key ops.deleting}<DeleteDialog want={ops.deleting} {me} />{/key}
 {/if}
 

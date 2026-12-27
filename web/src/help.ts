@@ -4,13 +4,17 @@
 import type { Me } from "./api";
 import type { Part, Who } from "./keytable";
 
-/** The screens a family member or a viewer cannot open: all of their rows are the owner's. */
+/** The screens a family member or a viewer cannot open: all of their rows are the owner's,
+ *  but for a page of More that family opens (FAMILY_MORE). */
 export const OWNER_PARTS: readonly Part[] = ["panels", "plan", "more"];
+/** The pages of More that family opens too: their own jobs. */
+export const FAMILY_MORE: readonly string[] = ["Jobs"];
 
 /** Why a person may not use a row, in the words the help shows next to it; "" when they may. */
-export function why(me: Pick<Me, "owner" | "role" | "everything"> | null, part: Part, who: Who | undefined): string {
+export function why(me: Pick<Me, "owner" | "role" | "everything"> | null, part: Part, who: Who | undefined, page?: string): string {
   if (!me || me.owner) return "";
-  if (OWNER_PARTS.includes(part) || who === "owner") return "owner only";
+  const theirs = me.role === "family" && !!page && FAMILY_MORE.includes(page);
+  if ((OWNER_PARTS.includes(part) && !theirs) || who === "owner") return "owner only";
   if (who === "whole") return me.everything ? "" : "owner only";
   if ((who === "changes" || who === "own") && me.role === "viewer") return "owner and family only";
   if (who === "own") return "your own folders only";

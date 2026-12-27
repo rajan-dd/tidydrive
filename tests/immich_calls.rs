@@ -129,6 +129,12 @@ fn key_with_write_permission_refused() {
         );
         only_reads(&fake);
     }
+    // A key that names no right at all is not known to only read (security NIT 3).
+    fake.set(|s| s.perms = Vec::new());
+    for path in ["/api/immich/test", "/api/immich/list"] {
+        let words = refusal(&server, &owner, path);
+        assert!(words.starts_with("The key may not read"), "{path}: {words}");
+    }
     // album.read, asset.read and server.about are reads.
     fake.set(|s| {
         s.perms = vec![

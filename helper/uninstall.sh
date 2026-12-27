@@ -2,7 +2,7 @@
 # Undo Stage 6 (Windows shares) on the PVE host: back to the drive helper as it was.
 # Usage: bash uninstall.sh /root/td-shares-backup/<stamp>      (the folder printed by install.sh)
 # Closes every share, deletes the share passwords and settings, puts back the old helper and
-# CT 100 config, and takes the /srv/shares bind out. USB drives are left as they are.
+# CT 100 config, and takes the /srv/shares bind out. USB drives are closed and opened again.
 # CT 100 is stopped for about 15 seconds. Refuses while the USB copy runs or while a drive
 # or share opened by the helper is in use.
 set -eu
@@ -15,6 +15,7 @@ L3='lxc.mount.entry: /mnt/tidydrive-shares srv/shares none rbind,create=dir,rsla
 ETC=/etc/tidydrive-shares
 BIN=/usr/local/sbin/tidydrive-drives
 UNIT=/etc/systemd/system/tidydrive-drives.service
+RULE=/etc/udev/rules.d/12-tidydrive.rules
 stop(){ echo "STOPPED: $*"; exit 1; }
 
 echo "== 1/5 checks (nothing changed yet)"
@@ -44,6 +45,12 @@ trap on_exit EXIT
 if [ "$WAS" = running ]; then pct shutdown $CT --timeout 60 || pct stop $CT; fi
 [ "$(pct status $CT | awk '{print $2}')" = stopped ] || stop "CT $CT did not stop; nothing changed"
 
+systemctl stop tidydrive-drives || true
+if ! close_shown_drives "$BK/tidydrive-drives" "$BIN"; then     # (bindfs itself stays installed: it does nothing alone)
+  systemctl start tidydrive-drives || echo "!! run systemctl start tidydrive-drives"
+  stop "a drive is in use (see above). Eject the drives in TidyDrive first, then try again. No file was changed."
+fi
+
 echo "== 3/5 close shares, delete share passwords and settings"
 for m in /mnt/tidydrive-shares/*/; do
   [ -d "$m" ] || continue
@@ -58,9 +65,10 @@ rm -rf --one-file-system "$ETC"
 echo "== 4/5 old helper and CT config back"
 install -m 0755 -o root -g root "$BK/tidydrive-drives" "$BIN"
 install -m 0644 -o root -g root "$BK/tidydrive-drives.service" "$UNIT"
+rule_back "$BK"
 systemctl daemon-reload
 cp "$NEWCONF" "/etc/pve/lxc/.$CT.conf.tmp" && mv "/etc/pve/lxc/.$CT.conf.tmp" "$CONF"
-systemctl restart tidydrive-drives           # USB drives stay open; the helper adopts them again
+systemctl restart tidydrive-drives           # it opens the USB drives again
 mountpoint -q /mnt/tidydrive-shares && { umount /mnt/tidydrive-shares || umount -l /mnt/tidydrive-shares; }
 rmdir /mnt/tidydrive-shares 2>/dev/null || echo "note: /mnt/tidydrive-shares not empty, left in place"
 if [ "$(cat "$BK/cifs-utils-was-installed")" = no ]; then

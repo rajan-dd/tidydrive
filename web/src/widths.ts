@@ -55,9 +55,15 @@ export function setWidth(w: Widths, which: Which, px: number, total: number, pan
   return { ...w, [which]: clampWidth(which, px, total, panel, other) };
 }
 
-/** What a key does to a handle: Left/Right move it STEP px, Home resets; null for any other key. */
+/** The width a key steps from: the one set last. The measured one is a frame late, so fast or
+ *  held arrow keys would lose steps; it is used only while no width is set. */
+export const widthNow = (fitted: Widths, which: Which, measured: number): number => fitted[which] ?? measured;
+
+/** What a key does to a handle: Left/Right move it STEP px, Home resets, End makes its section the
+ *  widest; null for any other key. */
 export function keyWidths(w: Widths, which: Which, key: string, now: number, total: number, panel: boolean, other: number | null): Widths | null {
   if (key === "Home") return { ...w, [which]: null };
+  if (key === "End") return setWidth(w, which, maxOf(which, total, panel, other), total, panel, other);
   if (key !== "ArrowLeft" && key !== "ArrowRight") return null;
   // The tree handle sits at the tree's right edge, the panel handle at the panel's left edge.
   const right = key === "ArrowRight" ? 1 : -1;

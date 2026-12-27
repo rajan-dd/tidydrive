@@ -79,7 +79,7 @@ impl View<'_> {
             "scanned": generation > 0, "files": totals.0, "bytes": totals.1, "folders": folders,
             "binned": self.binned_extras(probably)?,
             // An empty Plan tells "nothing is sure yet" from "nothing else is sure" by this.
-            "mains": self.conn.query_row("SELECT count(*) FROM folder_labels WHERE label='home'", [], |r| r.get::<_, i64>(0))?,
+            "mains": crate::rollup::main_paths(self.conn)?.iter().filter(|m| !self.hides(m)).count(),
             "more": other, "skipped": skipped, "without": without, "empty": empty,
             "neighbours": neighbours, "neighbourFolders": in_folders,
             "rows": list, "total": rows.len(), "page": page, "pages": pages, "probably": probably,

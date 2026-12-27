@@ -255,6 +255,18 @@ pub struct PartNow {
     /// The helper's own id of it ("sdb/sdb1"), and its mark (`mark.rs`) as last listed.
     pub id: String,
     pub mark: Value,
+    /// Minutes east of UTC the helper opened it with (FAT and exFAT); 0 for none.
+    pub time_offset_min: i64,
+}
+
+impl PartNow {
+    /// How a time written down before compares with one read on this drive now.
+    pub fn times(&self) -> super::bin::Times {
+        super::bin::Times {
+            fs: self.fs_kind,
+            offset_min: self.time_offset_min,
+        }
+    }
 }
 
 /// The formats a drive may be changed on. A Mac format never (brief 18: "Mac formats stay
@@ -326,6 +338,11 @@ fn part_in(config: &Config, answer: &Value, key: &str) -> Result<PartNow> {
         fstype,
         path,
         label: shown_name(&part),
+        // None, null or a number no zone has: no offset.
+        time_offset_min: part["time_offset_min"]
+            .as_i64()
+            .filter(|m| m.abs() <= 24 * 60)
+            .unwrap_or(0),
         id: part["id"].as_str().unwrap_or("").to_string(),
         mark: part["mark"].clone(),
     })
@@ -824,11 +841,19 @@ fn cut_removal_told(
 ) {
     use crate::safe::{count, size_words};
     let mut text = Vec::new();
-    if s.removed > 0 {
+    let (removed, not_found) = (s.removed.len(), s.not_found.len());
+    if removed > 0 {
         text.push(format!(
             "Removed {} ({}) for good from the Safe Bin of {name}: the removal was begun before and was cut off.",
-            count(s.removed as i64, "item", "items"),
+            count(removed as i64, "item", "items"),
             size_words(s.bytes)
+        ));
+    }
+    if not_found > 0 {
+        text.push(format!(
+            "{} in the Safe Bin of {name}, whose removal was begun before, {} not found on the drive; taken off the list.",
+            count(not_found as i64, "item", "items"),
+            if not_found == 1 { "was" } else { "were" }
         ));
     }
     if let Some(first) = s.stuck.first() {
@@ -840,14 +865,21 @@ fn cut_removal_told(
     if text.is_empty() {
         return;
     }
+    // Each by its batch and number, so that its line is not written again (`untold`).
+    let names = |of: &[(String, u32)]| -> Vec<Value> {
+        (of.iter())
+            .map(|(batch, n)| json!({"batch": batch, "n": n}))
+            .collect()
+    };
     let done = crate::safe::history::History::new(&config.data_dir).add(
         index,
         db::now(),
         "TidyDrive",
-        if s.removed > 0 { "purged" } else { "held" },
+        if removed + not_found > 0 { "purged" } else { "held" },
         "",
         &text.join(" "),
-        json!({"place": format!("bin:{key}"), "items": s.removed, "bytes": s.bytes, "stuck": s.stuck.len()}),
+        json!({"place": format!("bin:{key}"), "items": removed, "bytes": s.bytes, "stuck": s.stuck.len(), "missing": not_found,
+               "gone": names(&s.removed), "off_list": names(&s.not_found)}),
     );
     if let Err(e) = done {
         tracing::error!(drive = key, problem = %format!("{e:#}"), "a removal on a drive was not written to History");
@@ -859,7 +891,8 @@ fn cut_removal_told(
 fn settle(config: &Config, key: &str, d: &DriveTop, removals: bool) -> super::bin::Settled {
     let index = db::open(&config.db_path()).ok();
     let place = crate::places::Place::Drive(key.to_string());
-    let settled = super::bin::finish_cut(d, &place, index.as_ref(), db::now(), removals);
+    let clock_min = i64::from(config.safety.day_offset().unwrap_or(0)) / 60;
+    let settled = super::bin::finish_cut(d, &place, index.as_ref(), db::now(), removals, clock_min);
     if settled.items > 0 {
         tracing::info!(
             drive = key,
@@ -868,6 +901,9 @@ fn settle(config: &Config, key: &str, d: &DriveTop, removals: bool) -> super::bi
         );
     }
     cut_removal_told(config, index.as_ref(), key, &d.part.label, &settled);
+    if settled.items > 0 || !removals {
+        super::bin::tidy(config, index.as_ref(), d, db::now(), !removals);
+    }
     settled
 }
 
@@ -889,6 +925,15 @@ pub fn begin(
     let lock = lock(key, LOCK_WAIT, true)?;
     let top = open_checked(config, key, asked, want_dev, &lock)?;
     Ok((lock, top))
+}
+
+/// One batch of a drive's Safe Bin, only looked at: nothing is written and no lock is taken.
+/// None when the drive is away or not open for changes, or the batch is not there.
+pub fn batch_now(config: &Config, key: &str, id: &str) -> Option<super::bin::DriveBatch> {
+    let part = part_now(config, key, FRESH_JOB).ok()?;
+    let top = open_drive(config, &part.path).ok()?;
+    let bin = open_bin(&top, false, part.fs_kind).ok()??;
+    super::bin::open_batch(&bin, id.as_bytes())
 }
 
 /// A drive held by one step of a file job (planning BT.1 10): its identity and write probe are

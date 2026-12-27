@@ -42,7 +42,9 @@ fn person(server: &Server, owner: &str, name: &str, role: &str, folders: &[&str]
     let added = server.post(
         "/api/people/save",
         owner,
-        &json!({"name": name, "role": role, "folders": folders}).to_string(),
+        &json!({"name": name, "role": role, "folders": folders,
+            "everything": role == "viewer" && folders.is_empty()})
+        .to_string(),
     );
     assert_eq!(added.code, 200, "{}", String::from_utf8_lossy(&added.body));
     let id = added.json()["id"].as_i64().unwrap();
@@ -158,7 +160,7 @@ fn a_drive_is_scanned_and_only_what_the_archive_lacks_is_copied_in() {
     assert_eq!(beach["archive"], "Photos/2019/beach.jpg");
 
     // The Plan, then the copy.
-    let plan = server.post("/api/drives/plan", &owner, &key);
+    let plan = server.post("/api/drives/plan", &owner, &left_out(&key));
     assert_eq!(plan.code, 200, "{}", String::from_utf8_lossy(&plan.body));
     let plan = plan.json();
     assert_eq!(plan["files"], 4);
@@ -264,7 +266,9 @@ fn a_drive_is_scanned_and_only_what_the_archive_lacks_is_copied_in() {
     let again = wait_scan(&server, &owner);
     assert_eq!(again["newFiles"], 0, "{again}");
     assert_eq!(again["haveFiles"], 5, "{again}");
-    let nothing = server.post("/api/drives/plan", &owner, &key).json();
+    let nothing = server
+        .post("/api/drives/plan", &owner, &left_out(&key))
+        .json();
     assert_eq!(nothing["files"], 0);
     assert!(
         nothing["problem"]
@@ -428,30 +432,29 @@ fn only_the_person_who_planned_a_copy_runs_it_and_sees_it() {
     let key = json!({"part": "7e57d71e7e57d71e_fde44e5888ba"}).to_string();
 
     // The owner's Plan: family may not run it, nor see the job.
-    let plan = server.post("/api/drives/plan", &owner, &key).json();
+    let plan = server
+        .post("/api/drives/plan", &owner, &left_out(&key))
+        .json();
     let id = plan["id"].as_i64().unwrap();
     let go = server.post("/api/drives/copy", &family, &json!({"id": id}).to_string());
-    assert_eq!(go.code, 403, "{}", String::from_utf8_lossy(&go.body));
-    assert!(
-        go.json()["error"]
-            .as_str()
-            .unwrap()
-            .contains("made by someone else"),
-        "{}",
-        String::from_utf8_lossy(&go.body)
-    );
+    let none = json!({"id": id + 1000}).to_string();
+    let none = server.post("/api/drives/copy", &family, &none);
+    assert_eq!((go.code, &go.body), (none.code, &none.body));
+    assert_eq!(go.code, 409, "{}", String::from_utf8_lossy(&go.body));
     assert_eq!(
         server.get(&format!("/api/drives/copy/{id}"), &family).code,
         403
     );
     // Family's own Plan: the owner may not run it either; Asha may, and History names her.
-    let plan = server.post("/api/drives/plan", &family, &key).json();
+    let plan = server
+        .post("/api/drives/plan", &family, &left_out(&key))
+        .json();
     let id = plan["id"].as_i64().unwrap();
     assert_eq!(
         server
             .post("/api/drives/copy", &owner, &json!({"id": id}).to_string())
             .code,
-        403
+        409
     );
     assert_eq!(
         server
@@ -587,7 +590,9 @@ fn family_sees_archive_paths_of_drive_files_only_inside_their_folders() {
         "Owner/Private/only-mine.txt"
     );
     // skipped.csv of a family member's copy keeps the same rule.
-    let plan = server.post("/api/drives/plan", &family, &key).json();
+    let plan = server
+        .post("/api/drives/plan", &family, &left_out(&key))
+        .json();
     let id = plan["id"].as_i64().unwrap();
     assert_eq!(
         server

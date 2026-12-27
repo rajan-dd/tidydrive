@@ -83,17 +83,31 @@ impl Engine {
             left_out,
             kept_in,
             in_shared,
-        } = self.whole_copy(conn, who, dir, keep_in)?;
+        } = self.whole_copy(conn, who, dir, keep_in, true)?;
         let ask = Ask::Folder { dir };
         let mut body = self.finish_body(who, &ask, retention_days, false, groups, left_out);
         body.needs_dialog = true;
+        let names = body
+            .groups
+            .iter()
+            .flat_map(|g| g.extras.iter())
+            .filter(|t| t.role == SECOND_NAME)
+            .count() as i64;
+        let what = match (body.files, names) {
+            (files, 0) => count(files, "file", "files"),
+            (0, names) => count(names, "second name", "second names"),
+            (files, names) => format!(
+                "{} and {}",
+                count(files, "file", "files"),
+                count(names, "second name", "second names")
+            ),
+        };
         body.button = format!(
-            "Move {} to the Safe Bin · {}",
-            shown.replace('/', " › "),
-            count(body.files, "file", "files")
+            "Move {} to the Safe Bin · {what}",
+            shown.replace('/', " › ")
         );
         let earlier = self.earlier_moves(conn, who)?;
-        let (first, many) = (earlier < 3, body.files > TYPED_FILES);
+        let (first, many) = (earlier < 3, body.files + names > TYPED_FILES);
         body.typed = first || many || in_shared;
         body.typed_why = typed_why(first, many, in_shared);
         body.folder = Some(hex::encode(&path));
@@ -114,12 +128,15 @@ impl Engine {
     /// The rules of a whole folder as a copy (today's `plan_folder`): every file in it has a
     /// checked copy in a Main folder (or in `keep_in`), and each goes as an extra of its own
     /// finding with those copies as the ones that stay. Refused in words when it is not.
+    /// `names_go`: a second name of a file in a Main folder goes with the folder as an item of
+    /// its own (backlog 17); a delete, which counts names its own way (F6), only counts them.
     pub(crate) fn whole_copy(
         &self,
         conn: &Connection,
         who: &Who,
         dir: i64,
         keep_in: Option<&[u8]>,
+        names_go: bool,
     ) -> Result<WholeCopy> {
         let root_id = crate::scan::root_id(conn, &self.config)?;
         let row: Option<i64> = conn
@@ -130,6 +147,9 @@ impl Engine {
             )
             .optional()?;
         match row {
+            // To a family member one answer for a folder that is not there, one outside theirs and
+            // a hidden one: trying numbers tells nothing.
+            None if !who.is_owner() => return Err(self.not_yours()),
             None => return refuse("That folder is not in the index any more."),
             Some(0) => return refuse("The top folder itself cannot go to the Safe Bin."),
             Some(_) => {}
@@ -137,7 +157,8 @@ impl Engine {
         let mut paths = Paths::default();
         let path = paths.bytes(conn, dir, None)?;
         let shown = lossy(&path);
-        if !who.may_touch(&path) {
+        let seen = self.seen_of(conn, who)?;
+        if !seen.may_write_into(&path) {
             return Err(self.not_yours());
         }
         let shield = Shield::load(conn, &self.config.root)?;
@@ -161,6 +182,7 @@ impl Engine {
             Some(keep) => {
                 if real_mains
                     .iter()
+                    .filter(|m| !at_or_below(m, &path) || !seen.hidden_for_me(m))
                     .any(|m| at_or_below(m, &path) || at_or_below(&path, m))
                 {
                     return refuse(format!(
@@ -177,19 +199,24 @@ impl Engine {
         let c = roll.count(dir);
         // Every file has a copy in a Main folder, or another name of itself in one (a second
         // name, file 15 F4 and F5): nothing is lost when the folder goes.
-        let named_whole = c.files > 0 && c.unchecked == 0 && c.in_main + c.named_main == c.files;
-        match roll.mark(dir) {
-            Mark::Whole => {}
+        // A hidden Main folder below is not told of: nothing in it is in the counts or in the
+        // Plan, which goes file by file.
+        let mark = if who.is_owner() {
+            roll.mark(dir)
+        } else {
+            roll.shown_mark(dir)
+        };
+        match mark {
+            Mark::Whole | Mark::WholeNamed => {}
             Mark::Main | Mark::InMain | Mark::HoldsMain => {
                 return refuse(format!(
                     "{shown} is or holds a Main folder, so it is never moved as a copy."
                 ));
             }
-            _ if named_whole => {}
             _ if c.unchecked > 0 => {
                 return refuse(format!(
-                    "{shown} is not a whole copy: {} were not checked yet.",
-                    count(c.unchecked, "file", "files")
+                    "{shown} is not a whole copy: {} not checked yet.",
+                    count(c.unchecked, "file was", "files were")
                 ));
             }
             _ => {
@@ -198,8 +225,8 @@ impl Engine {
                     None => "a Main folder".to_string(),
                 };
                 return refuse(format!(
-                    "{shown} is not a whole copy: {} have no copy in {place}. Nothing was moved.",
-                    count(c.files - c.in_main, "file", "files")
+                    "{shown} is not a whole copy: {} no copy in {place}. Nothing was moved.",
+                    count(c.files - c.in_main - c.named_main, "file has", "files have")
                 ));
             }
         }
@@ -246,9 +273,21 @@ impl Engine {
         let mut empty = 0;
         let mut kept_in: HashMap<Vec<u8>, i64> = HashMap::new();
         let mut kept_names = 0i64;
+        let main_with = |keeper: &Thing| -> Vec<u8> {
+            let at = keeper.path_bytes();
+            mains
+                .iter()
+                .find(|m| at_or_below(&at, m))
+                .cloned()
+                .unwrap_or_default()
+        };
         for (id, fdir, name, size, mtime_ns, dev, ino, hash, status) in files {
             let fpath = paths.bytes(conn, fdir, Some(&name))?;
             let fshown = lossy(&fpath);
+            // What is hidden below stays, unsaid.
+            if seen.hidden_for_me(&fpath) {
+                continue;
+            }
             if size == 0 {
                 empty += 1;
                 continue;
@@ -256,9 +295,14 @@ impl Engine {
             if in_bin.contains(&fpath) {
                 continue;
             }
+            // A shared folder inside their own: the run would leave these.
+            if !seen.may_write_into(&fpath) {
+                left_out.push(format!("{fshown} is in a shared folder, so it stays."));
+                continue;
+            }
             // Another name of this very file in a Main folder (the folder that stays, for a
-            // merge): it is there already. A whole-folder Plan leaves it, as a name of a kept
-            // file is never an extra (F4); a merge moves this name with the folder (F5). The
+            // merge): it is there already, and this name goes with the folder (F5 for a merge,
+            // backlog 17 for a whole folder) as what it is, a second name that frees nothing. The
             // same file needs no fingerprint (ruling K Q1): the run proves it on the disk by
             // device and inode. Against any different file a file never read stays unchecked.
             if linked.contains(&id) && status == "ok" {
@@ -280,7 +324,10 @@ impl Engine {
                     if at_or_below(&opath, &path)
                         || in_bin.contains(&opath)
                         || away.uncounted_place(&opath, false)
-                        || !who.may_touch(&opath)
+                        // A name in a shared Main folder keeps the file as a copy there does:
+                        // it is only looked at. A delete counts names its own way (F6).
+                        || (!names_go && !who.may_touch(&opath))
+                        || !seen.sees(&opath)
                     {
                         continue;
                     }
@@ -301,10 +348,11 @@ impl Engine {
                         left_out.push(format!("{fshown} is protected, so it stays."));
                         continue;
                     }
-                    if keep_in.is_none() {
+                    if !names_go {
                         kept_names += 1;
                         continue;
                     }
+                    *kept_in.entry(main_with(&keepers[0])).or_default() += 1;
                     let gid: i64 = conn
                         .prepare_cached(
                             "SELECT g.id FROM group_members m JOIN groups g ON g.id=m.group_id
@@ -378,6 +426,8 @@ impl Engine {
                     || ohash.as_deref() != Some(&key[..])
                     || (odev, oino) == (dev, ino)
                     || away.uncounted_place(&opath, false)
+                    // A hidden file in a folder in sight keeps nothing for them.
+                    || !seen.sees(&opath)
                 {
                     continue;
                 }
@@ -398,13 +448,7 @@ impl Engine {
                     "{fshown} has no checked copy in a Main folder any more, so {shown} is not a whole copy. Nothing was moved."
                 ));
             }
-            let first = keepers[0].path_bytes();
-            let main = mains
-                .iter()
-                .find(|m| at_or_below(&first, m))
-                .cloned()
-                .unwrap_or_default();
-            *kept_in.entry(main).or_default() += 1;
+            *kept_in.entry(main_with(&keepers[0])).or_default() += 1;
             groups.push(PlanGroup {
                 group: gid,
                 kind: "file".into(),
@@ -438,7 +482,15 @@ impl Engine {
             if t.role == SECOND_NAME || verdicts.iter().any(|v| v.0 == (t.dev, t.ino)) {
                 continue;
             }
-            let why = stays_whole(conn, &mut paths, who, &in_bin, &HashSet::new(), &chosen, t)?;
+            let why = stays_whole(
+                conn,
+                &mut paths,
+                &seen,
+                &in_bin,
+                &HashSet::new(),
+                &chosen,
+                t,
+            )?;
             verdicts.push(((t.dev, t.ino), why));
         }
         groups.retain(|g| {
@@ -466,10 +518,14 @@ impl Engine {
             });
         }
         if empty > 0 {
-            left_out.push(format!(
-                "{} stay where they are: they hold nothing.",
-                count(empty, "empty file", "empty files")
-            ));
+            left_out.push(if empty == 1 {
+                "1 empty file stays where it is: it holds nothing.".to_string()
+            } else {
+                format!(
+                    "{} stay where they are: they hold nothing.",
+                    count(empty, "empty file", "empty files")
+                )
+            });
         }
         // Two names of one extra file are two items of the Plan: both go, and the file and its
         // space count once (finish_body). (T2, file 15 F4; was: one name dropped, left behind.)

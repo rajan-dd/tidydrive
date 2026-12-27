@@ -98,11 +98,11 @@ fn outside_the_folder_and_odd_paths_refused() {
     );
     assert_eq!(
         why(&listed, "/mnt/archive/.tidydrive-safebin/x/items/0"),
-        "That is TidyDrive's own and is not shown."
+        "That is TidyDrive's own; it is never offered for Delete."
     );
     assert_eq!(
         why(&listed, "/mnt/archive/Photos/.ZFS/a.jpg"),
-        "That is TidyDrive's own and is not shown."
+        "That is TidyDrive's own; it is never offered for Delete."
     );
     assert_eq!(
         why(

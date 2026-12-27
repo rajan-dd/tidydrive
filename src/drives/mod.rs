@@ -30,13 +30,18 @@ pub(crate) mod scan;
 
 pub(crate) use browse::ArchivePaths;
 pub use browse::browse;
-pub(crate) use helper::folder_name;
 pub use helper::{
-    Away, ask, busy_on, busy_on_now, call, copy_by_id, find_part, forget_list, forget_now,
-    fresh_list, fresh_list_to_look, last_copy, last_copy_by, list, listed_part, shown_name,
+    Away, ask, busy_on, busy_on_now, call, copy_by_id, drive_name, find_part, forget_list,
+    forget_now, fresh_list, fresh_list_to_look, has_volume_rows, last_copy, last_copy_by, list,
+    listed_part, shown_name,
+};
+pub(crate) use helper::{HIDDEN_FILES, folder_name};
+pub use helper::{Secret, part_to_unlock, unlock};
+pub(crate) use ident::{
+    Kept, may_miss, miss_at_end, missed, number_in, open_now, other_parts, others_words, parts_on,
+    past_words, plan_words, the_part,
 };
 pub use ident::{TWINS, WHICH_DRIVE, number_alone, part_key, rekey};
-pub(crate) use ident::{may_miss, missed, number_in, open_now, past_words, plan_words, the_part};
 pub(crate) mod mark;
 pub use mark::NOT_SURE;
 pub(crate) use scan::{list_into, list_share_into};

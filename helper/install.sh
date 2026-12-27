@@ -21,12 +21,13 @@ stop(){ echo "STOPPED: $*"; exit 1; }
 # sha256 of every file this installs or runs, as its reviewers read them (brief 18 3 o, M7;
 # planning, round 1): checked before anything is sourced, run or installed. A file that
 # differs by one byte is refused: it has not been reviewed. Written at the hand-in.
-REVIEWED_SHAS='ac10736e70e9026b8370303ff5b1ff542ef1f2c5f8596b8e04687e35fc6f87ed  tidydrive-drives.py
-f1c505775ca1494856e5e9098afeadd7afb027b7707764b1311e2c0d4c08de8e  tidydrive-drives.service
-45b5c9aebae1dd1c9822758d6eebb8b984c9f1cf0f5ec14ca2826e927a47c77f  conf-edit.sh
+REVIEWED_SHAS='58717965af9dbc2660a6bce625c395b1485b476ed4932d4b3eb3c6848bc65507  tidydrive-drives.py
+167ddee71865b28a4217a38825c388f675d5977ce120e7d643fbf0f2d863deb7  tidydrive-drives.service
+0bc1aac2897b6f68ee29bccbac319a754494e3994caa58c616e6d118220ffcdb  conf-edit.sh
 12d899c425809fdbd4ddb34f026b1fd2737bdd128c30dd9d70175150362f53e4  ranges-check.py
-21c99ce6a2fde0a0adf56a29f542218c5e27f037a22c0f44ae57fa98ea0b49e1  uninstall.sh'
-for f in tidydrive-drives.py tidydrive-drives.service conf-edit.sh ranges-check.py uninstall.sh; do
+0f95703e3fd0ad7dcc8617c9938e8d40ad96d1dd381bdee8fc19ab3468841ab0  uninstall.sh
+82acdc6b9033116156c647dc13321eae10f37210a90cda2ef3f565a3de31ab52  12-tidydrive.rules'
+for f in tidydrive-drives.py tidydrive-drives.service conf-edit.sh ranges-check.py uninstall.sh 12-tidydrive.rules; do
   [ -f "$HERE/$f" ] || stop "$f missing next to install.sh"
 done
 (cd "$HERE" && printf '%s\n' "$REVIEWED_SHAS" | sha256sum --check --strict --quiet - >/dev/null 2>&1) \
@@ -39,6 +40,7 @@ L3='lxc.mount.entry: /mnt/tidydrive-shares srv/shares none rbind,create=dir,rsla
 ETC=/etc/tidydrive-shares
 BIN=/usr/local/sbin/tidydrive-drives
 UNIT=/etc/systemd/system/tidydrive-drives.service
+RULE=/etc/udev/rules.d/12-tidydrive.rules
 # sha256 of the reviewed drive helper this extension was built on (helper-base)
 BASE_SHA=ee130b0b516dbcf47c70214d099d487c414f543d73188a87ff073dc44f7e2eac
 
@@ -107,6 +109,7 @@ fi
 echo "== 2/7 backup and new CT config (not applied yet)"
 mkdir -p "$BK"; chmod 700 "$BK"
 cp "$CONF" "$BK/$CT.conf"; cp -p "$BIN" "$BK/tidydrive-drives"; cp -p "$UNIT" "$BK/tidydrive-drives.service"
+[ -f "$RULE" ] && cp -p "$RULE" "$BK/12-tidydrive.rules"
 [ -f "$ETC/ranges.json" ] && cp -p "$ETC/ranges.json" "$BK/ranges.json"
 # the share passwords (creds/) are never copied into a backup
 if dpkg -s cifs-utils >/dev/null 2>&1; then echo yes > "$BK/cifs-utils-was-installed"; else echo no > "$BK/cifs-utils-was-installed"; fi
@@ -121,6 +124,12 @@ if ! dpkg -s cifs-utils >/dev/null 2>&1; then
   apt-get install -y cifs-utils >/dev/null 2>&1 || stop "could not install cifs-utils; nothing else was changed"
 fi
 command -v mount.cifs >/dev/null || stop "mount.cifs missing after the install"
+# bindfs shows private folders on Linux drives. Without it all else works as before.
+command -v bindfs >/dev/null || apt-get install -y --no-remove --no-install-recommends bindfs >/dev/null 2>&1 \
+  || echo "note: could not install bindfs; private folders on Linux drives will not be readable"
+# For drives with a password (LUKS, BitLocker); without them those stay locked, all else works.
+command -v cryptsetup >/dev/null || apt-get install -y --no-remove --no-install-recommends cryptsetup-bin >/dev/null 2>&1 || echo "note: could not install cryptsetup-bin; drives with a password stay locked"
+command -v dmsetup >/dev/null || apt-get install -y --no-remove --no-install-recommends dmsetup >/dev/null 2>&1 || echo "note: could not install dmsetup; drives with a password stay locked"
 
 WAS=$(pct status $CT | awk '{print $2}')
 DONE=0
@@ -128,8 +137,11 @@ rollback(){
   [ "$DONE" = 1 ] && return
   echo "!! switch-over did not finish: putting the old helper and CT config back"
   for m in /mnt/tidydrive-shares/*/; do [ -d "$m" ] && mountpoint -q "$m" && { umount "$m" || umount -l "$m"; }; done 2>/dev/null || true
+  systemctl stop tidydrive-drives || true; close_shown_drives "$BK/tidydrive-drives" "$HERE/tidydrive-drives.py" \
+    || echo "!! a drive is in use and stays as it is: if it cannot be ejected later, unplug it and restart the server"
   install -m 0755 -o root -g root "$BK/tidydrive-drives" "$BIN"
   install -m 0644 -o root -g root "$BK/tidydrive-drives.service" "$UNIT"
+  rule_back "$BK"
   systemctl daemon-reload; systemctl restart tidydrive-drives || echo "!! helper did not restart: systemctl status tidydrive-drives"
   cp "$BK/$CT.conf" "/etc/pve/lxc/.$CT.conf.tmp" && mv "/etc/pve/lxc/.$CT.conf.tmp" "$CONF" || echo "!! restore CT config by hand from $BK/$CT.conf"
 }
@@ -146,6 +158,9 @@ fi
 install -d -m 0755 -o root -g root /mnt/tidydrive-shares
 install -m 0755 -o root -g root "$HERE/tidydrive-drives.py" "$BIN"
 install -m 0644 -o root -g root "$HERE/tidydrive-drives.service" "$UNIT"
+# the server's own rules for new devices leave the helper's maps over USB drives alone
+install -d -m 0755 "$(dirname "$RULE")"
+install -m 0644 -o root -g root "$HERE/12-tidydrive.rules" "$RULE"; rules_again
 systemctl daemon-reload
 
 echo "== 5/7 CT $CT stop, switch over, start (about 15 s)"
@@ -153,7 +168,8 @@ busy_checks                                                     # again, just be
 if [ "$WAS" = running ]; then pct shutdown $CT --timeout 60 || pct stop $CT; fi
 [ "$(pct status $CT | awk '{print $2}')" = stopped ] || stop "CT $CT did not stop"
 cp "$NEWCONF" "/etc/pve/lxc/.$CT.conf.tmp" && mv "/etc/pve/lxc/.$CT.conf.tmp" "$CONF"
-# USB drives stay open: they are kernel mounts, and the helper adopts them again on start.
+# USB drives stay open, and the helper adopts them again on start. (A Linux drive that is open now
+# shows its private folders after it is ejected and plugged in again.)
 systemctl restart tidydrive-drives
 sleep 6
 systemctl is-active -q tidydrive-drives || { journalctl -u tidydrive-drives -n 30 --no-pager; stop "helper did not start"; }

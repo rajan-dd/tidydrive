@@ -5,10 +5,14 @@
 //! used when the file has not changed since, so a known duplicate is not read at all.
 //! Nothing on the drive is ever changed.
 
+mod cut;
+mod earlier;
 mod ended;
 mod file;
+mod here;
 mod landing;
 mod link;
+mod listed;
 mod lists;
 mod old;
 pub mod pick;
@@ -17,13 +21,18 @@ mod run;
 mod seen_by;
 mod source;
 
-pub use ended::at_start as ended_at_start;
+pub use cut::{PART_UP, look_again};
+pub use earlier::earlier_copies;
+pub use ended::pay_later;
 pub use file::clean_left_parts;
+pub use here::{here_now, places_at_start, target_is_now};
 pub use link::why_of_many;
 pub use lists::list_path;
 pub use old::{may_show_later, names_still, start_old_names};
 pub use pick::Pick;
-pub use plan::{CopyAsk, Into, MOST_NEW, counting_now, plan_copy, start_copy, stop_counting};
+pub use plan::{
+    CopyAsk, Into, MOST_NEW, Started, counting_now, plan_copy, start_copy, stop_counting,
+};
 pub use run::run_copy;
 pub use seen_by::{for_person, shown_copy};
 use source::{CopyFail, Source, SrcFile};
@@ -34,7 +43,7 @@ use crate::db;
 use crate::drive_match::{self, Among, Archive, Decided, HowDecided, quick_print};
 use crate::drives::{
     ArchivePaths, KEEP_FREE, busy_on, folder_name, free_space, hash_fd, list_into, open_drive,
-    part_key, shown_name, split_all, stopping,
+    open_rel, part_key, shown_name, split_all, stopping,
 };
 use crate::gate::{Gate, Stopped};
 use crate::places::Place;
@@ -50,6 +59,17 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::os::fd::OwnedFd;
 use std::time::{Duration, Instant};
+
+/// At a start, before anything goes on: the copies that are over end (`ended`), and then what a
+/// copy that is over left with its name, and nobody knows whether it was saved, is noted (`cut`).
+pub fn ended_at_start(conn: &Connection, engine: &Engine) -> Result<()> {
+    ended::at_start(conn, engine)?;
+    if let Err(e) = cut::at_start(conn, engine) {
+        tracing::warn!(problem = %format!("{e:#}"), "files that copies were cut at were not looked at");
+    }
+    Ok(())
+}
+
 /// The part-files of one job. Each has a name of this job's own (`.tidydrive-part-drive-<job>-`)
 /// and is written down with the job, device and inode, the moment it exists. So after a cut
 /// only that very file is taken away; a file of the same name that is not it stays (ruling M2).
@@ -113,8 +133,8 @@ impl Parts<'_> {
             noted = self
                 .conn
                 .execute(
-                    "UPDATE drive_copies SET part_name=?2, part_dev=?3, part_ino=?4 WHERE id=?1",
-                    params![self.job, name, st.dev, st.ino],
+                    "UPDATE drive_copies SET part_name=?2, part_dev=?3, part_ino=?4, part_up=?5 WHERE id=?1",
+                    params![self.job, name, st.dev, st.ino, unsaved::up_ns()],
                 )
                 .map(drop)
                 .map_err(anyhow::Error::from);
@@ -132,7 +152,15 @@ impl Parts<'_> {
 
     /// Takes the part-file away again, only while it is the very file that was made.
     fn drop(&self, dir: &Folder, part: &Part) {
-        let _ = part.remove(dir);
+        // The next part-file takes its place in the job's row, so this is the last that is known
+        // of one that the disk does not let go of.
+        if let Err(e) = part.remove(dir) {
+            tracing::warn!(
+                copy = self.job,
+                "the part-file {} could not be taken away: {e}",
+                lossy(&part.name)
+            );
+        }
     }
 }
 
