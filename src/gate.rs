@@ -2,10 +2,10 @@
 //! pause, "pause now", and stopping. One gate is shared by the scan and the export.
 
 use crate::config::Schedule;
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, NaiveTime};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 /// The program is closing down; the work stops at this point and resumes next start.
@@ -63,7 +63,8 @@ fn asked_to_give_way() -> Option<bool> {
 }
 
 pub struct Gate {
-    schedule: Schedule,
+    /// The pause window in it can be changed while the program runs (`set_pause`).
+    schedule: RwLock<Schedule>,
     clock: Clock,
     pace: Mutex<Pace>,
     user_paused: AtomicBool,
@@ -80,7 +81,7 @@ impl Gate {
     pub fn with_clock(schedule: Schedule, clock: Clock) -> Gate {
         let now = Instant::now();
         Gate {
-            schedule,
+            schedule: RwLock::new(schedule),
             clock,
             pace: Mutex::new(Pace {
                 bytes_free_at: now,
@@ -108,19 +109,28 @@ impl Gate {
     pub fn stopping(&self) -> bool {
         self.stopping.load(Ordering::SeqCst)
     }
+    fn schedule(&self) -> RwLockReadGuard<'_, Schedule> {
+        self.schedule.read().unwrap_or_else(|p| p.into_inner())
+    }
+    /// Another nightly pause from now on: what waits in the old one goes on when the new one is
+    /// not on, and the other way round. The same time twice is no pause.
+    pub fn set_pause(&self, window: (NaiveTime, NaiveTime)) {
+        let mut schedule = self.schedule.write().unwrap_or_else(|p| p.into_inner());
+        schedule.set_pause(window);
+    }
     pub fn in_pause_window(&self) -> bool {
-        self.schedule.in_pause((self.clock)())
+        self.schedule().in_pause((self.clock)())
     }
     /// When the nightly pause ends, if it is on now.
     pub fn paused_until(&self) -> Option<DateTime<Local>> {
         let now = (self.clock)();
-        match self.schedule.seconds_to_pause_end(now) {
+        match self.schedule().seconds_to_pause_end(now) {
             0 => None,
             secs => Some(now + chrono::Duration::seconds(secs)),
         }
     }
     pub fn rate_now(&self) -> f64 {
-        self.schedule.bytes_per_s((self.clock)())
+        self.schedule().bytes_per_s((self.clock)())
     }
 
     /// The speed over the last few seconds; 0 while nothing is being read.
@@ -203,7 +213,7 @@ impl Gate {
             let start = pace
                 .stats_free_at
                 .max(now.checked_sub(Duration::from_millis(20)).unwrap_or(now));
-            pace.stats_free_at = start + Duration::from_secs_f64(1.0 / self.schedule.stats_per_s);
+            pace.stats_free_at = start + Duration::from_secs_f64(1.0 / self.schedule().stats_per_s);
             start
         };
         self.sleep_until(until)?;
@@ -249,7 +259,7 @@ impl Gate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{NaiveTime, TimeZone, Weekday};
+    use chrono::{TimeZone, Weekday};
     use std::sync::atomic::AtomicI64;
 
     fn schedule(mb: f64) -> Schedule {
@@ -324,6 +334,22 @@ mod tests {
         shift.store(7 * 3600, Ordering::SeqCst);
         worker.join().unwrap();
         assert_eq!(reads.load(Ordering::SeqCst), 10);
+    }
+
+    #[test]
+    fn a_pause_switched_off_lets_what_waits_go_on() {
+        let (_, clock) = moving_clock((1, 0, 0));
+        let gate = Arc::new(Gate::with_clock(schedule(1e6), clock));
+        let g2 = gate.clone();
+        let worker = std::thread::spawn(move || g2.before_read(10));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!worker.is_finished());
+        gate.set_pause((NaiveTime::MIN, NaiveTime::MIN));
+        assert_eq!(worker.join().unwrap(), Ok(()));
+        assert!(!gate.in_pause_window() && !gate.is_waiting());
+        let t = |h| NaiveTime::from_hms_opt(h, 0, 0).unwrap();
+        gate.set_pause((t(23), t(5)));
+        assert!(gate.in_pause_window() && gate.paused_until().is_some());
     }
 
     #[test]

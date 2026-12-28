@@ -254,7 +254,7 @@ explains every line. The ones you will change:
 | `[root] require_read_only` | Refuse to scan a writable mount. Default: true |
 | `[root] hidden_prefixes` | Folders whose findings are never shown or exported |
 | `[[root.leave_alone]]` | Folders never suggested for removal, such as program data |
-| `[rates]`, `[pause]` | Reading speed in and out of office hours, and a nightly window with no reading |
+| `[rates]`, `[pause]` | Reading speed in and out of office hours, and a nightly window with no reading (until you set it on More, Overview) |
 | `[safety]` | Restore points on or off, the snapshot helper, the default time in the Safe Bin |
 | `[drives]` | Where the drive helper is, and the folder Copy to Archive offers first |
 

@@ -296,7 +296,7 @@ fn default_hidden() -> Vec<String> {
     vec!["Private-configs".into()]
 }
 
-fn clock_time(text: &str) -> Result<NaiveTime> {
+pub(crate) fn clock_time(text: &str) -> Result<NaiveTime> {
     NaiveTime::parse_from_str(text, "%H:%M")
         .with_context(|| format!("\"{text}\" is not a time like 09:00"))
 }
@@ -325,6 +325,11 @@ fn within(t: NaiveTime, start: NaiveTime, end: NaiveTime) -> bool {
 impl Schedule {
     pub fn in_pause(&self, now: DateTime<Local>) -> bool {
         within(now.time(), self.pause_start, self.pause_end)
+    }
+
+    /// The same schedule with another pause window (`quiet`); the same time twice is none.
+    pub fn set_pause(&mut self, (start, end): (NaiveTime, NaiveTime)) {
+        (self.pause_start, self.pause_end) = (start, end);
     }
 
     /// Whole seconds until the pause window ends (0 when not in it).

@@ -97,7 +97,7 @@ How to use them is in the [user guide](user-guide.md).
 - A Spot-check page that picks random findings, with a ready `b3sum` or `diff` command to check them by hand
 - CSV and JSON export; every copy is read and hashed again first, and what changed is dropped
 - Scans that resume by themselves after a restart, a power cut or `kill -9`
-- Rate limits for office hours and other hours, a nightly window with no reading at all, and Pause
+- Rate limits for office hours and other hours, a nightly window with no reading at all (set on the page), and Pause
 - An owner login, family logins, and `tidydrive doctor`, which checks the set-up in plain words
 
 ## What the tests prove

@@ -279,6 +279,38 @@ test("PAGES-7 the switch of the nightly scan shows what is, also after a refusal
   assert.equal(box.checked, true);
 });
 
+test("the switch and the times of the nightly pause show what is, also after a refusal", async (t) => {
+  const s = server();
+  const kept = { from: "00:15", to: "07:00" };
+  const p = await page("Home.svelte", {
+    given: { progress: { state: "idle", quiet: null, quietKept: kept }, changed: async () => {} },
+    see: ["rest", "restAt"],
+    // (The box calls `rest` with itself.)
+    with: s.with,
+  });
+  t.after(() => p.leave());
+  const box = { checked: true };
+  void p.rest(box);
+  assert.deepEqual(s.last("/api/scan/quiet").body, kept);
+  await s.last("/api/scan/quiet").no("It could not be saved.");
+  assert.equal(box.checked, false);
+  p.given.progress = { state: "idle", quiet: kept, quietKept: kept };
+  flush();
+  box.checked = false;
+  void p.rest(box);
+  assert.deepEqual(s.last("/api/scan/quiet").body, {});
+  await s.last("/api/scan/quiet").no("It could not be saved.");
+  assert.equal(box.checked, true);
+  void p.restAt({ value: "06:00" }, "to");
+  assert.deepEqual(s.last("/api/scan/quiet").body, { from: "00:15", to: "06:00" });
+  await s.last("/api/scan/quiet").ok({ ok: true });
+  // An emptied field goes back to what is kept, and nothing is sent.
+  const empty = { value: "" };
+  void p.restAt(empty, "from");
+  assert.equal(empty.value, "00:15");
+  assert.deepEqual(s.last("/api/scan/quiet").body, { from: "00:15", to: "06:00" });
+});
+
 // ---- PAGES-12 ----
 
 test("PAGES-12 an old scan or copy of another drive is not said as just finished", async (t) => {

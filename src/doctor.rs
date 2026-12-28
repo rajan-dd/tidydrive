@@ -221,6 +221,15 @@ pub fn run(config: &Config, config_path: &Path) -> Result<u32> {
         );
     }
     let gate = Gate::new(config.schedule()?);
+    // As the owner set it on the page; without an index the config file's counts.
+    let window = match config.db_path().exists() {
+        true => {
+            crate::db::open(&config.db_path()).and_then(|conn| crate::quiet::window(&conn, config))
+        }
+        false => Err(anyhow::anyhow!("no index yet")),
+    }
+    .or_else(|_| crate::quiet::of_config(config))?;
+    gate.set_pause(window.unwrap_or(crate::quiet::NONE));
     match config.check_clock_zone() {
         Ok(()) => r.line(
             true,
@@ -236,10 +245,14 @@ pub fn run(config: &Config, config_path: &Path) -> Result<u32> {
             "the nightly pause is on until {}",
             until.format("%H:%M")
         )),
-        None => r.note(&format!(
-            "the nightly pause is off now; it runs {} to {}",
-            config.pause.start, config.pause.end
-        )),
+        None => r.note(&match window {
+            Some((from, to)) => format!(
+                "the nightly pause is off now; it runs {} to {}",
+                from.format("%H:%M"),
+                to.format("%H:%M")
+            ),
+            None => "there is no nightly pause".into(),
+        }),
     }
     r.note(&format!(
         "reading speed right now: at most {:.0} MB/s",

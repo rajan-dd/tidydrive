@@ -32,6 +32,7 @@ pub mod paths;
 pub mod places;
 pub mod preview;
 pub mod proved;
+pub mod quiet;
 pub mod rollup;
 pub mod safe;
 pub mod scan;

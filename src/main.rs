@@ -126,6 +126,7 @@ fn serve(config: Config) -> Result<()> {
     marks::start(&mut conn, &config, root_id)?;
     let gate = Arc::new(Gate::new(config.schedule()?));
     gate.set_user_paused(db::setting(&conn, "paused")?.as_deref() == Some("1"));
+    tidydrive::quiet::follow(&conn, &config, &gate)?;
     drop(conn);
     // Finish what a stop left half done in the Safe Bin before anything else.
     let engine = Arc::new(safe::Engine::new(&config, safe::clock::from_env()));

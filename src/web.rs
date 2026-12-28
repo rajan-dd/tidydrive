@@ -135,6 +135,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/advanced/hashes/{id}", get(hashes))
         .route("/api/scan/start", post(start_scan))
         .route("/api/scan/nightly", post(set_nightly))
+        .route("/api/scan/quiet", post(set_quiet))
         .route("/api/pause", post(pause))
         .route("/api/resume", post(resume))
         .route("/api/exports", get(exports))
@@ -401,6 +402,7 @@ async fn progress(State(app): Shared, Extension(access): Extension<Access>) -> A
                 },
             )
             .optional()?;
+        let window = |(from, to): crate::quiet::Window| json!({"from": from.format("%H:%M").to_string(), "to": to.format("%H:%M").to_string()});
         let mut out = json!({
             "state": "never", "phase": null, "userPaused": app.gate.user_paused(),
             "pausedUntil": app.gate.paused_until().map(|t| t.format("%H:%M").to_string()),
@@ -410,6 +412,8 @@ async fn progress(State(app): Shared, Extension(access): Extension<Access>) -> A
             "checking": app.engine.checking.load(std::sync::atomic::Ordering::SeqCst),
             "nightly": scan::owed::nightly(conn)?.map(|t| t.format("%H:%M").to_string()),
             "nightlyKept": scan::owed::nightly_kept(conn)?.format("%H:%M").to_string(),
+            "quiet": crate::quiet::window(conn, &app.config)?.map(window),
+            "quietKept": window(crate::quiet::kept(conn, &app.config)?),
             "from": rests_on(conn)?,
         });
         if let Some((phase, state, message, bytes, total, started, generation, cursor, some)) = run
@@ -806,6 +810,58 @@ async fn set_nightly(State(app): Shared, Json(n): Json<Nightly>) -> Answer {
             "",
             &text,
             json!({"nightly": n.at}),
+        )?;
+        Ok(Json(json!({"ok": true})))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct Quiet {
+    /// From when to when no scan reads, both "HH:MM"; neither: no pause at night.
+    from: Option<String>,
+    to: Option<String>,
+}
+
+/// The owner sets the nightly pause, or switches it off. It holds at once: a scan that waits in
+/// the old one goes on.
+async fn set_quiet(State(app): Shared, Json(q): Json<Quiet>) -> Answer {
+    with_db(&app, move |conn, app| {
+        let bad = |words: &str| problem(StatusCode::BAD_REQUEST, words);
+        let time = |text: &str| {
+            chrono::NaiveTime::parse_from_str(text, "%H:%M")
+                .map_err(|_| bad("Give two times like 00:15 and 07:00."))
+        };
+        let window = match (q.from.as_deref(), q.to.as_deref()) {
+            (None, None) => None,
+            (Some(from), Some(to)) => Some((time(from)?, time(to)?)),
+            _ => return Err(bad("Give two times like 00:15 and 07:00.")),
+        };
+        if window.is_some_and(|(from, to)| from == to) {
+            return Err(bad(
+                "The pause must end at another time than it begins. To have none, switch it off.",
+            ));
+        }
+        // One press at a time: what is kept is what the gate was given last.
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
+        crate::quiet::set(conn, &app.config, window)?;
+        crate::quiet::follow(conn, &app.config, &app.gate)?;
+        let text = match window {
+            Some((from, to)) => format!(
+                "No scan reads at night from {} to {}.",
+                from.format("%H:%M"),
+                to.format("%H:%M")
+            ),
+            None => "The nightly pause is switched off.".into(),
+        };
+        app.engine.log(
+            Some(conn),
+            &app.config.safety.owner_name,
+            "setting",
+            "",
+            &text,
+            json!({"quiet": q.from.zip(q.to)}),
         )?;
         Ok(Json(json!({"ok": true})))
     })

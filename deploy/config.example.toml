@@ -36,7 +36,8 @@ office_end = "19:00"
 # The days when the slower office speed is used.
 office_days = ["Mon", "Tue", "Wed", "Thu", "Fri"]
 
-# Nothing at all is read from the root in this window (backups and scrubs).
+# No scan reads from the root in this window (backups and scrubs). It counts until the owner
+# sets the nightly pause on the page (More, Overview).
 [pause]
 start = "00:15"
 end = "07:00"

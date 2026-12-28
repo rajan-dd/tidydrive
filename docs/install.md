@@ -128,7 +128,7 @@ hidden_prefixes = ["Private"]                 # findings that touch these folder
 [rates]                                       # how fast it may read, in and out of office hours
 office_days = ["Mon", "Tue", "Wed", "Thu", "Fri"]
 
-[pause]                                       # no reading at all in this window, e.g. during backups
+[pause]                                       # no scan reads in this window, until you set it on More, Overview
 start = "00:15"
 end = "07:00"
 

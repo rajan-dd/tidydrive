@@ -429,6 +429,8 @@ pub fn new_batch(top: &DriveTop, bin: &Folder, now: i64, by: &str, plan: &str) -
         fs_kind: Some(top.part.fstype.clone()),
         place: Some(format!("drive:{}", top.part.key)),
     })?;
+    // The manifest's name too is on the drive before anything moves in beside it.
+    b.dir.sync().ok();
     Ok(NewBatch {
         b,
         items,

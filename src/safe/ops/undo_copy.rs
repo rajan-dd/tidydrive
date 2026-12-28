@@ -20,7 +20,7 @@ use crate::safe::{Engine, count};
 use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// What the copy made, by path: a file (device, inode, size, time, fingerprint) or a folder
 /// (device, inode).
@@ -102,6 +102,29 @@ impl MadeSet {
     }
 }
 
+/// What a copy, an upload or a move onto a drive made, for the job of its Undo.
+#[derive(Default)]
+pub(super) struct MadeNow {
+    /// The fingerprint of each file, by path: a file that reads otherwise now is not the one that
+    /// was made, whatever its size and time say, and stays.
+    pub(super) hashes: HashMap<Vec<u8>, String>,
+    /// Every file and folder it made. None when this is no Undo of a copy.
+    known: Option<HashSet<Vec<u8>>>,
+}
+
+impl MadeNow {
+    /// A folder then goes only when each file in it is compared, also when the journal names none.
+    pub(super) fn of_a_copy(&self) -> bool {
+        self.known.is_some()
+    }
+
+    /// Whether nothing shows that the copy made the thing at `path`, so it stays: the journal can
+    /// have become unreadable since the press, which leaves the reading of much to the job.
+    pub(super) fn does_not_know(&self, path: &[u8]) -> bool {
+        self.known.as_ref().is_some_and(|k| !k.contains(path))
+    }
+}
+
 /// The digest the folder `path` (open as `dir`) must read as (`verify::content`) when every file
 /// still in it holds what the copy or the upload made (`made`, by path). Names and sizes are the
 /// folder's own now; no file is read. None: something in it was not made, or cannot be looked at.
@@ -125,26 +148,27 @@ pub(super) fn digest_as_made(
 }
 
 impl Engine {
-    /// The fingerprints of the files a copy or an upload made, by path, for the run of its Undo
-    /// on a drive: a file that reads otherwise now is not the one that was made, whatever its
-    /// size and time say, and stays.
-    pub(super) fn made_hashes(
-        &self,
-        conn: &Connection,
-        seq: i64,
-    ) -> Result<HashMap<Vec<u8>, String>> {
-        let Some(job) = crate::safe::history::one(conn, seq)?
-            .and_then(|l| l.detail.get("job").and_then(Value::as_i64))
-        else {
-            return Ok(HashMap::new());
+    /// What the line `seq` made, for the run of its Undo on a drive (`MadeNow`).
+    pub(super) fn made_now(&self, conn: &Connection, seq: i64) -> Result<MadeNow> {
+        crate::safe::failpoint::slow("undo_made_now");
+        let line = crate::safe::history::one(conn, seq)?
+            .ok_or_else(|| refused("The line this undoes is not in History."))?;
+        let copied = line.kind == super::move_across::MOVED_ACROSS
+            || matches!(line.detail["action"].as_str(), Some("copy" | "upload"));
+        let Some(job) = line.detail["job"].as_i64().filter(|_| copied) else {
+            return Ok(MadeNow::default());
         };
         let r = Replay::of(&self.files_journal().lines(job));
-        Ok(r.made
-            .into_iter()
-            .chain(r.unsaved)
-            .filter(|m| !m.hash.is_empty())
-            .map(|m| (m.to, m.hash))
-            .collect())
+        let files = r.made.iter().chain(&r.unsaved).map(|m| &m.to);
+        let folders = r.folders.values().filter(|f| f.made).map(|f| &f.to);
+        let known = files.chain(folders).cloned().collect();
+        Ok(MadeNow {
+            known: Some(known),
+            hashes: (r.made.into_iter().chain(r.unsaved))
+                .filter(|m| !m.hash.is_empty())
+                .map(|m| (m.to, m.hash))
+                .collect(),
+        })
     }
 
     /// The checks of an Undo of a copy, at the Plan of the Undo and again under the lock.
@@ -233,7 +257,8 @@ impl Engine {
     /// The checks of an Undo of a copy onto a drive (brief 18 l), at the Plan and again under
     /// the drive's lock: each top thing is still at its place; a file has the size and time it
     /// was made with, and with `press` its fingerprint when its numbers are others (the drive was
-    /// taken out since); a folder holds nothing the copy did not make.
+    /// taken out since; of many bytes the job of the Undo reads them instead); a folder holds
+    /// nothing the copy did not make.
     pub(super) fn drive_copy_made_checks(
         &self,
         cx: &Ctx,
@@ -251,6 +276,15 @@ impl Engine {
             .times_at(place)?
             .ok_or_else(|| refused("This line does not say enough to undo it."))?;
         let r = Replay::of(&self.files_journal().lines(job));
+        // Many bytes are not read here, so that the page has its answer: the job of the Undo
+        // compares each file with the same fingerprint itself, just before it moves
+        // (`made_now`), and one that differs stays. Without all fingerprints it could not.
+        let (mut bytes, mut all_known) = (0i64, true);
+        for m in r.made.iter().chain(&r.unsaved) {
+            bytes = bytes.saturating_add(m.size);
+            all_known &= !m.hash.is_empty();
+        }
+        let left_to_job = all_known && super::move_across::much(bytes);
         let set = MadeSet {
             files: r
                 .made
@@ -270,7 +304,7 @@ impl Engine {
                 .map(|f| (f.to.clone(), (f.dev, f.ino)))
                 .collect(),
             on_drive: Some(times),
-            prints: press,
+            prints: press && !left_to_job,
             root_dev: 0,
             read: None,
         };

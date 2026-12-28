@@ -139,6 +139,22 @@ pub fn block(usual: usize) -> usize {
     usual
 }
 
+/// In a test build, TIDYDRIVE_MUCH=<bytes> is how much is too much to read while a page waits
+/// for its answer. Always `usual` in a release build.
+#[cfg(feature = "testing")]
+pub fn much(usual: i64) -> i64 {
+    std::env::var("TIDYDRIVE_MUCH")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(usual)
+}
+
+#[cfg(not(feature = "testing"))]
+#[inline(always)]
+pub fn much(usual: i64) -> i64 {
+    usual
+}
+
 /// In a test build, TIDYDRIVE_POWER_COPY=<folder> keeps there what of the index is on the disk
 /// for sure after a synced commit: all that a power cut leaves of it. Nothing in a release build.
 #[cfg(feature = "testing")]

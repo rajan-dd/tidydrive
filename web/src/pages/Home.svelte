@@ -1,7 +1,7 @@
 <script lang="ts">
   import { key } from "../keytable";
   import { get, problemText, send, type ExportJob, type Home, type Progress } from "../api";
-  import { count, fromWords, nightWords, plural, scanWords, size, when } from "../words";
+  import { count, fromWords, nightWords, plural, restWords, scanWords, size, when } from "../words";
   import Chip from "./Chip.svelte";
   import Empty from "./Empty.svelte";
   import FindingRow from "./FindingRow.svelte";
@@ -61,6 +61,19 @@
     const on = box.checked;
     box.checked = progress?.nightly != null;
     void act("/api/scan/nightly", { at: on ? (progress?.nightlyKept ?? "03:00") : null });
+  }
+
+  const restKept = $derived(progress?.quietKept ?? { from: "00:15", to: "07:00" });
+
+  function rest(box: HTMLInputElement) {
+    const on = box.checked;
+    box.checked = progress?.quiet != null;
+    void act("/api/scan/quiet", on ? restKept : {});
+  }
+
+  function restAt(field: HTMLInputElement, end: "from" | "to") {
+    if (!field.value) field.value = restKept[end];
+    else if (field.value !== restKept[end]) void act("/api/scan/quiet", { ...restKept, [end]: field.value });
   }
 
   async function act(path: string, body?: unknown) {
@@ -201,6 +214,34 @@
       />
     </p>
     <p class="muted">{nightWords(progress.nightly)}{#if progress.nightly && (progress.userPaused || progress.pausedUntil)}{" "}A pause holds it back until the pause ends.{/if}</p>
+    <p class="night">
+      <label>
+        <input
+          type="checkbox"
+          checked={progress.quiet != null}
+          onchange={(e) => rest(e.currentTarget)}
+        />
+        No scan reads at night from
+      </label>
+      <input
+        type="time"
+        aria-label="Start of the nightly pause"
+        value={restKept.from}
+        disabled={progress.quiet == null}
+        onblur={(e) => restAt(e.currentTarget, "from")}
+        onkeydown={(e) => e.key === "Enter" && restAt(e.currentTarget, "from")}
+      />
+      to
+      <input
+        type="time"
+        aria-label="End of the nightly pause"
+        value={restKept.to}
+        disabled={progress.quiet == null}
+        onblur={(e) => restAt(e.currentTarget, "to")}
+        onkeydown={(e) => e.key === "Enter" && restAt(e.currentTarget, "to")}
+      />
+    </p>
+    <p class="muted">{restWords(progress.quiet)}</p>
     {#if progress.userPaused && !running}<p class="muted">Pause is on: no scan or export reads anything.</p>{/if}
   </section>
 {/if}

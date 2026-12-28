@@ -30,6 +30,9 @@ pub const IN_DRIVE_BIN: &str = "This is in the drive's Safe Bin already. To remo
 /// At most this many names are counted for a Plan's words; past it the count says "at least".
 const MOST_COUNTED: usize = 200_000;
 
+/// Why a thing stays at the Undo of a copy whose journal does not name it any more.
+const NOT_KNOWN: &str = "TidyDrive's own list of what the copy made cannot be read now";
+
 /// Said in History when an Undo on a drive moved only a part.
 pub(super) const UNDO_PART: &str =
     " This was an Undo, in part: what stayed can be undone again from the line it undoes.";
@@ -404,7 +407,7 @@ impl Engine {
         });
         let who_name = job.who.name.clone();
         let made = match plan.undo_of {
-            Some(of) => self.made_hashes(conn, of)?,
+            Some(of) => self.made_now(conn, of)?,
             None => Default::default(),
         };
         // The drive held for the step: identity and probe once at its start (planning BT.1
@@ -469,9 +472,12 @@ impl Engine {
             }
             // A file that is not as the Plan showed it (changed on another computer while the
             // drive was away, say) stays where it is (safety review round 1 SHOULD 3).
-            if went.is_none()
-                && let Some(why) = changed_since_plan(top, t, &path)?
-            {
+            let why = match went {
+                None if made.does_not_know(&path) => Some(NOT_KNOWN.to_string()),
+                None => changed_since_plan(top, t, &path)?,
+                Some(_) => None,
+            };
+            if let Some(why) = why {
                 let why = format!("{} stays: {why}.", t.shown);
                 self.files_journal().add(
                     job.id,
@@ -515,12 +521,12 @@ impl Engine {
             // each file in a folder. A folder with anything else in it reads as no digest.
             let expect = if went.is_some() {
                 None
-            } else if t.folder && !made.is_empty() {
+            } else if t.folder && made.of_a_copy() {
                 let dir = (top.top.open_names(&crate::drives::split_all(&path))).ok();
-                let digest = dir.and_then(|d| undo_copy::digest_as_made(&d, &path, &made));
+                let digest = dir.and_then(|d| undo_copy::digest_as_made(&d, &path, &made.hashes));
                 Some(digest.map(hex::encode).unwrap_or_default())
             } else {
-                made.get(&path).cloned()
+                made.hashes.get(&path).cloned()
             };
             let did = match went {
                 Some(went) => went,

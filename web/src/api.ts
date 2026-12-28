@@ -5,6 +5,11 @@ export interface RestsOn {
   by: "scan" | "pass";
 }
 
+export interface Quiet {
+  from: string;
+  to: string;
+}
+
 export interface Progress {
   state: "never" | "running" | "done" | "failed";
   phase: string | null;
@@ -23,6 +28,10 @@ export interface Progress {
   nightly?: string | null;
   /** The time it goes back to when it is switched on again. */
   nightlyKept?: string;
+  /** From when to when no scan reads at night; null when that pause is off. */
+  quiet?: Quiet | null;
+  /** The times it goes back to when it is switched on again. */
+  quietKept?: Quiet;
   from?: RestsOn | null;
   /** The scan lists some folders only (those of a merge); the counts are then not shown. */
   some?: boolean;

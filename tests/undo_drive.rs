@@ -223,6 +223,110 @@ fn undo_after_a_plug_in_leaves_a_file_with_other_bytes() {
     assert!(b.drive.join("Cam/0.jpg").exists());
 }
 
+/// Of much, the press does not read the files: the job compares each just before it goes, and the
+/// one with other bytes stays.
+#[test]
+fn undo_of_much_after_a_plug_in_leaves_the_reading_to_the_job() {
+    for much in [2 << 30, 1000] {
+        let b = bench(&[("TIDYDRIVE_MUCH", much.to_string())], |_| {});
+        let seq = copied(&b);
+        for i in 0..3 {
+            plugged_in_again(
+                &b.drive.join(format!("Cam/{i}.jpg")),
+                Duration::from_secs(1),
+            );
+        }
+        let p = b.drive.join("Cam/1.jpg");
+        let when = std::fs::metadata(&p).unwrap().modified().unwrap();
+        let mut bytes = std::fs::read(&p).unwrap();
+        bytes[100] ^= 1;
+        std::fs::write(&p, &bytes).unwrap();
+        let f = std::fs::File::options().write(true).open(&p).unwrap();
+        f.set_modified(when).unwrap();
+        let r = undo(&b, seq);
+        if much > 1000 {
+            assert_eq!(r.code, 409, "{}", text(&r));
+            assert!(b.drive.join("Cam/0.jpg").exists());
+        } else {
+            assert_eq!(r.code, 200, "{}", text(&r));
+            let j = b.wait_end(r.json()["job"].as_i64().unwrap());
+            assert!(!b.drive.join("Cam/0.jpg").exists(), "{j}");
+            assert!(!b.drive.join("Cam/2.jpg").exists(), "{j}");
+        }
+        assert_eq!(std::fs::read(&p).unwrap(), bytes);
+    }
+}
+
+/// A folder of much with one file of other bytes in it, of the same size and time, stays whole.
+#[test]
+fn undo_of_a_folder_of_much_with_other_bytes_in_it_leaves_it() {
+    let b = bench(&[("TIDYDRIVE_MUCH", "1000".into())], |_| {});
+    let made = b.start(json!({"action": "copy", "to": on_drive("Cam"),
+        "things": [in_archive("Trip"), in_archive("Photos/a.jpg")]}));
+    assert_eq!(b.wait_end(made)["state"], "done");
+    let lines = b.history();
+    let seq = lines.iter().find(|l| l["kind"] == "copied_to").unwrap()["seq"].clone();
+    let p = b.drive.join("Cam/Trip/3.jpg");
+    let when = std::fs::metadata(&p).unwrap().modified().unwrap();
+    let mut bytes = std::fs::read(&p).unwrap();
+    bytes[100] ^= 1;
+    std::fs::write(&p, &bytes).unwrap();
+    let f = std::fs::File::options().write(true).open(&p).unwrap();
+    f.set_modified(when).unwrap();
+    let r = undo(&b, seq.as_i64().unwrap());
+    assert_eq!(r.code, 200, "{}", text(&r));
+    let j = b.wait_end(r.json()["job"].as_i64().unwrap());
+    assert!(!b.drive.join("Cam/a.jpg").exists(), "{j}");
+    assert_eq!(std::fs::read(&p).unwrap(), bytes, "{j}");
+    for i in 0..8 {
+        assert!(b.drive.join(format!("Cam/Trip/{i}.jpg")).exists(), "{j}");
+    }
+}
+
+/// The job reads instead of the press, so it takes nothing when it cannot know what was made: the
+/// journal went between the two, or only its lines of the files did.
+#[test]
+fn undo_of_much_takes_nothing_the_journal_does_not_name() {
+    let slow = ("TIDYDRIVE_SLOW", "undo_made_now:2000".into());
+    let b = bench(&[("TIDYDRIVE_MUCH", "1000".into()), slow], |_| {});
+    std::fs::create_dir_all(b.place.root().join("Bare/in")).unwrap();
+    let made = b.start(json!({"action": "copy", "to": on_drive("Cam"),
+        "things": [in_archive("Trip"), in_archive("Photos/a.jpg"), in_archive("Bare")]}));
+    assert_eq!(b.wait_end(made)["state"], "done");
+    let lines = b.history();
+    let seq = lines.iter().find(|l| l["kind"] == "copied_to").unwrap()["seq"].clone();
+    let seq = seq.as_i64().unwrap();
+    let journal = b.place.dir.path().join(format!("data/jobs/{made}.log"));
+    let whole = std::fs::read_to_string(&journal).unwrap();
+    let undone = |left: Option<String>| {
+        let r = undo(&b, seq);
+        assert_eq!(r.code, 200, "{}", text(&r));
+        match left {
+            Some(left) => std::fs::write(&journal, left).unwrap(),
+            None => std::fs::remove_file(&journal).unwrap(),
+        }
+        let j = b.wait_end(r.json()["job"].as_i64().unwrap());
+        std::fs::write(&journal, &whole).unwrap();
+        j
+    };
+    let j = undone(None);
+    for all in ["Cam/a.jpg", "Cam/Trip/0.jpg", "Cam/Bare/in"] {
+        assert!(b.drive.join(all).exists(), "{all}: {j}");
+    }
+    let no_files = whole.lines().filter(|l| !l.contains("\"made\":{"));
+    let no_files: String = no_files.map(|l| format!("{l}\n")).collect();
+    assert!(no_files.len() < whole.len());
+    let j = undone(Some(no_files));
+    assert!(b.drive.join("Cam/a.jpg").exists(), "{j}");
+    assert!(b.drive.join("Cam/Trip/0.jpg").exists(), "{j}");
+    // A folder of folders only is known by its own lines.
+    assert!(!b.drive.join("Cam/Bare").exists(), "{j}");
+    // Readable again: the same Undo can be pressed again, and takes all of it.
+    let j = undone(Some(whole.clone()));
+    assert!(!b.drive.join("Cam/a.jpg").exists(), "{j}");
+    assert!(!b.drive.join("Cam/Trip").exists(), "{j}");
+}
+
 /// A folder the copy made is known by what it holds; one that holds more stays.
 #[test]
 fn undo_of_a_copied_folder_works_after_the_drive_was_plugged_in_again() {

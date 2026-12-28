@@ -7,7 +7,7 @@ mod running;
 use common::*;
 use running::*;
 use rusqlite::Connection;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::io::Write;
 use std::net::TcpStream;
 use std::process::{Command, Stdio};
@@ -595,6 +595,91 @@ fn night_pause_is_kept_by_the_program() {
     assert_eq!(p["pausedUntil"], t(30));
     assert_eq!(p["bytesRead"], 0);
     assert_eq!(p["files"], 0, "nothing is even listed in the pause");
+}
+
+/// The owner sets the nightly pause on the page: it holds at once, for a scan that runs too, and
+/// after a new start; the config file's times count until then.
+#[test]
+fn the_owner_switches_the_nightly_pause() {
+    let place = Place::new();
+    place.put("a", &noise(1, 5000));
+    place.put("Kids/b", b"b");
+    let now = chrono::Local::now();
+    let t = |m: i64| {
+        (now + chrono::Duration::minutes(m))
+            .format("%H:%M")
+            .to_string()
+    };
+    let port = free_port();
+    let (path, _) = config_file(&place, "quiet", port, "", "");
+    let text = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("start='04:00'", &format!("start='{}'", t(-30)))
+        .replace("end='04:00'", &format!("end='{}'", t(30)));
+    std::fs::write(&path, text).unwrap();
+    let start = || {
+        let server = launch(&path, port, &[]);
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        server
+    };
+    let server = start();
+    let cookie = server.login();
+    let of_file = json!({"from": t(-30), "to": t(30)});
+    let p = server.get("/api/progress", &cookie).json();
+    assert_eq!((&p["quiet"], &p["quietKept"]), (&of_file, &of_file));
+    server.post("/api/scan/start", &cookie, "{}");
+    std::thread::sleep(Duration::from_millis(500));
+    let p = server.get("/api/progress", &cookie).json();
+    assert_eq!((&p["state"], &p["files"]), (&"running".into(), &0.into()));
+
+    // What is no window is refused, and changes nothing.
+    for bad in [
+        json!({"from": "00:15"}),
+        json!({"from": "00:15", "to": "00:15"}),
+        json!({"from": "25:00", "to": "07:00"}),
+    ] {
+        let r = server.post("/api/scan/quiet", &cookie, &bad.to_string());
+        assert_eq!(r.code, 400, "{bad}");
+    }
+    // Only the owner: nobody without a login, and no family member.
+    assert_eq!(server.post("/api/scan/quiet", "", "{}").code, 401);
+    let asha = server.person(&cookie, "Asha", "family", &["Kids"]);
+    assert_eq!(server.post("/api/scan/quiet", &asha, "{}").code, 403);
+    let p = server.get("/api/progress", &cookie).json();
+    assert_eq!((&p["quiet"], &p["files"]), (&of_file, &0.into()));
+
+    // Off: the scan that waited goes on by itself. The times are kept for later.
+    assert_eq!(server.post("/api/scan/quiet", &cookie, "{}").code, 200);
+    server.wait_for(&cookie, "/api/progress", |p| p["state"] == "done");
+    drop(server);
+    let doctor = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_tidydrive"))
+            .args(["doctor", "--config"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(doctor().contains("there is no nightly pause"));
+    let server = start();
+    let cookie = server.login();
+    let p = server.get("/api/progress", &cookie).json();
+    assert_eq!(
+        (&p["quiet"], &p["pausedUntil"]),
+        (&json!(null), &json!(null))
+    );
+    assert_eq!(p["quietKept"], of_file);
+
+    // On again with other times: it holds at once.
+    let other = json!({"from": t(-20), "to": t(40)});
+    let r = server.post("/api/scan/quiet", &cookie, &other.to_string());
+    assert_eq!(r.code, 200);
+    let p = server.get("/api/progress", &cookie).json();
+    assert_eq!((&p["quiet"], &p["pausedUntil"]), (&other, &t(40).into()));
+    drop(server);
+    assert!(doctor().contains(&format!("the nightly pause is on until {}", t(40))));
 }
 
 #[test]

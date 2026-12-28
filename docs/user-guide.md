@@ -31,8 +31,8 @@ TidyDrive keeps its own list up to date after what **it** does: copy, move, rena
 change files another way (from a Windows PC, say), press **Scan now**, or let the nightly scan find them.
 
 On **More, Overview** you can turn the nightly scan on or off and choose its time, and **Pause** scans.
-The config file can also set a window each night in which no scan reads; copies, previews and clean-up checks
-you start still read. A nightly scan set inside that window (03:00 is the default) waits for its end.
+There you can also turn the nightly pause on or off and choose its times: in that window no scan or export
+reads; copies, previews and clean-up checks you start still read. Until you set it there, the config file's times count. A nightly scan set inside that window (03:00 is the default) waits for its end.
 
 ## Folders
 

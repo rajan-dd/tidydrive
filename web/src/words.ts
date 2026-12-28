@@ -173,6 +173,13 @@ export function fromWords(from: RestsOn | null | undefined): string {
   return from.by === "scan" ? `From the scan that ended ${when(from.at)}.` : `From the check of changed folders that ended ${when(from.at)}.`;
 }
 
+/** The line about the nightly pause. */
+export function restWords(quiet: { from: string; to: string } | null | undefined): string {
+  return quiet
+    ? `A scan or export that runs at ${quiet.from} waits until ${quiet.to}. Copies and other things you start go on.`
+    : "The nightly pause is off. Scans and exports also read at night.";
+}
+
 /** The line about the nightly whole scan. */
 export function nightWords(at: string | null | undefined): string {
   return at

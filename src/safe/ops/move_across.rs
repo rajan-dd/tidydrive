@@ -47,8 +47,10 @@ pub const MOVED_ACROSS: &str = "moved_across";
 pub const TWO_DRIVES: &str =
     "Moving from one drive to another is not possible yet. Nothing was changed.";
 
-/// More bytes than this are not read while a page waits for its answer.
-const MUCH: i64 = 2 << 30;
+/// So many bytes or more are not read while a page waits for its answer.
+pub(super) fn much(bytes: i64) -> bool {
+    bytes >= crate::safe::failpoint::much(2 << 30)
+}
 
 /// Journal words of the bin step.
 const CHECKED: &str = "across_check";
@@ -1931,7 +1933,7 @@ impl Engine {
         // Of many bytes only the size and the time are asked here, so that the page has its
         // answer: the job that takes the copies on a drive reads each original itself, just
         // before its copy goes. (Copies in the Archive go in this request: always read.)
-        now_at.read = to == "archive" || line.detail["bytes"].as_i64().unwrap_or(0) < MUCH;
+        now_at.read = to == "archive" || !much(line.detail["bytes"].as_i64().unwrap_or(0));
         let mut seen = Vec::new();
         let stays = self.copies_that_stay(conn, line, list, &now_at, &mut seen)?;
         let left: Vec<&String> = stays.iter().flatten().collect();
