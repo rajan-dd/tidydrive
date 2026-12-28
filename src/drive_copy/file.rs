@@ -140,6 +140,17 @@ pub(super) fn one_file(
             source.word()
         ));
     }
+    // All of it, by its size: a disk or a driver that ends a file early gives no error for it.
+    let copied = match part.open(park).and_then(|fd| disk::stat_fd(&fd)) {
+        Ok(w) => w.size,
+        Err(e) => return refuse(format!("{shown}: cannot read the copy back ({e})")),
+    };
+    if copied != st.size {
+        return refuse(format!(
+            "{shown}: the {} did not give the whole file, so the copy was taken away",
+            source.word()
+        ));
+    }
     // A copy whose content the Archive has: taken away again, nothing kept.
     if let Some(among) = compare
         && let Some(at) = archive.find(st.size, &written, among.as_ref(), gate)?

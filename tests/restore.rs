@@ -371,3 +371,47 @@ fn rp08_family_cannot_use_restore_points() {
         assert!(e.not_allowed && e.text.contains("Ask Sam"), "{}", e.text);
     }
 }
+
+/// BIN-7: the index was lost and made again. A restore point that History says is kept is still
+/// shown as kept, and as one that goes when History says it was let go.
+#[test]
+fn a_kept_restore_point_is_shown_as_kept_after_the_index_was_made_again() {
+    let r = rig();
+    let conn = r.place.scan(&r.config);
+    let (engine, _) = engine(&r.config);
+    let mut state = std::fs::read_to_string(&r.state).unwrap();
+    let names = ["tidydrive-20260101-000000", "tidydrive-20260102-000000"];
+    for name in names {
+        state.push_str(&format!("testpool/archive@{name} 1000 no\n"));
+    }
+    std::fs::write(&r.state, state).unwrap();
+    for (name, keep) in [(names[0], true), (names[1], true), (names[1], false)] {
+        engine.keep_point(&conn, &Who::Owner, name, keep).unwrap();
+    }
+    let kept = |conn: &Connection| -> Vec<(String, bool, bool)> {
+        let mut out: Vec<_> = (engine
+            .restore_points(conn, &Who::Owner)
+            .unwrap()
+            .into_iter())
+        .map(|p| (p.name, p.kept, p.expires.is_some()))
+        .collect();
+        out.sort();
+        out
+    };
+    let before = kept(&conn);
+    assert_eq!(
+        before,
+        [
+            (names[0].into(), true, false),
+            (names[1].into(), false, true)
+        ]
+    );
+    drop(conn);
+    for end in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{end}", r.config.db_path().display()));
+    }
+    tidydrive::db::create(&r.config.db_path()).unwrap();
+    let conn = r.place.scan(&r.config);
+    engine.recover().unwrap();
+    assert_eq!(kept(&conn), before);
+}

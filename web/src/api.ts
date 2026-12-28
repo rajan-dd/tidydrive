@@ -129,6 +129,14 @@ export interface Mark {
   created: number;
 }
 
+/** The marks on one file or folder, and (for a folder) those on a part of it; the narrowest first. */
+export interface MarksOn<M = Mark> {
+  rows: M[];
+  inside: M[];
+}
+/** A mark without its figures, which take long to count. */
+export type MarkId = Pick<Mark, "id" | "kind" | "path">;
+
 export interface LeaveRule {
   name: string | null;
   path: string | null;

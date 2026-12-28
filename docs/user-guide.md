@@ -101,7 +101,25 @@ was before the first clean-up of a day, and copy a file back.
 Plug a drive into the server. It appears on **Drives and shares**, opened **read-only**. This needs the drive
 helper on the server ([install.md](install.md#usb-drives-and-windows-shares)).
 
-**Which drive formats open:** _this list will be added here._
+**Which drive formats open:** every drive opens read-only first.
+
+| | Opens |
+|---|---|
+| Windows and most sticks | NTFS, exFAT, FAT |
+| Linux | ext2, ext3, ext4, XFS, Btrfs, F2FS, JFS, NILFS2, ReiserFS, SquashFS, EROFS |
+| Mac | HFS+, HFS, APFS |
+| Discs | CD, DVD and Blu-ray data discs (ISO 9660, UDF) |
+| Locked drives | BitLocker and LUKS, with the password or the recovery key |
+| Drive sets | Linux volume groups (LVM), Linux RAID, Windows dynamic disks. Plug in the drives of the set |
+
+- **Allow changes** is offered only for NTFS, exFAT and FAT, and not inside a lock or a set.
+- **Does not open**, and the page says so: ZFS pools (opening one could stop the server's own storage), ReFS,
+  Mac drives that are locked (FileVault) or part of a Fusion Drive, bcachefs, Reiser4,
+  VMware (VMFS), BSD (UFS) and other rare kinds. Locks that open only with a security key or on their own
+  computer stay locked too.
+- What is needed on the server for some of them (private Linux folders, locked drives, Mac APFS): `bindfs`,
+  `cryptsetup-bin`, `libfsapfs-utils`.
+- On a JFS drive written with an unusual character set, some letters of a name can show as "?".
 
 - **Scan only** says what is new and what the Archive already has. It changes nothing.
 - **Copy to Archive** brings only what the Archive does not have yet, into the folder you pick. Files it
@@ -144,6 +162,10 @@ Give a new person their **Password link**; it works once.
 **Findings** (every set of copies), **Main folders**, **By folder**, **Trust test** (do you and TidyDrive agree
 on which copy stays?), **Protected** and **Leave alone** (never suggested for removal), **Spot-check** (check
 findings by hand) and **Advanced** (scans, skipped files, full hashes).
+
+A Protect mark is removed where it shows: press **Remove protect…** on a protected copy in a finding, on the
+folder shown in **Folders**, or in **Details** of Two panels. It asks first and shows what the mark covers. The
+**Protected** page has all marks, as a tree, a list or icons.
 
 ## When something looks wrong
 

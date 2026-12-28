@@ -887,7 +887,7 @@ pub(super) fn copy_steps(
             )?;
         }
         // A drive that is gone is not a file that cannot be read: the copy ends there.
-        let outcome = match outcome.or_else(|e| source.still_here().and(Err(e))) {
+        let mut outcome = match outcome.or_else(|e| source.still_here().and(Err(e))) {
             Ok(o) => o,
             Err(e) if e.is::<Stopped>() => {
                 save(conn, id, own, &mut pending, &t)?;
@@ -925,6 +925,18 @@ pub(super) fn copy_steps(
                 }
             },
         };
+        // What this copy itself brought before a restart is no file that was there already, and
+        // gets no second name: it can be the only one.
+        if outcome.state == "have"
+            && let Some(at) = &outcome.archive
+            && conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM drive_copy_made WHERE copy=?1 AND n=?2 AND path=?3)",
+                params![id, it.n, at],
+                |r| r.get(0),
+            )?
+        {
+            outcome.state = "copied";
+        }
         if outcome.state == "copied"
             && let (Some(h), Some(at)) = (&outcome.hash, &outcome.archive)
         {
@@ -1055,7 +1067,10 @@ pub(super) fn copy_steps(
             row.label,
             if made { "" } else { " No folder was made." }
         )
-    } else if items.is_empty() && lists.left.borrow().is_empty() && before == 0 {
+    } else if items.is_empty()
+        && (lists.left.borrow().iter()).all(|(_, why)| why == crate::shares::LINK)
+        && before == 0
+    {
         format!(
             "No files were found on {}, so nothing was copied{}. That does not show that it is empty: do not wipe it because of this.",
             row.label,
@@ -1157,7 +1172,8 @@ pub(super) fn copy_steps(
     let unlooked = with(crate::shares::NOT_LOOKED_AT);
     let unread = with(crate::shares::UNREAD).len() as i64;
     // Counted by themselves below, not here too (T9 code R3-N1).
-    let passed = left.len() as i64 - unread - unlooked.len() as i64;
+    let links = with(crate::shares::LINK).len() as i64;
+    let passed = left.len() as i64 - unread - unlooked.len() as i64 - links;
     // Folders or names that could not be read: never passed by in silence (safety round 2,
     // MUST 3), and said first: such a copy is not whole (planning, 20 Dec 12:32, ruling 1).
     if unread > 0 {
@@ -1194,6 +1210,13 @@ pub(super) fn copy_steps(
         _ => text.push_str(
             " They are in the list of files not copied; tick a smaller folder to copy them.",
         ),
+    }
+    if links > 0 {
+        text.push_str(&format!(
+            " {} not followed and not copied; {} in the list of files not copied.",
+            count(links, "link was", "links were"),
+            if links == 1 { "it is" } else { "they are" }
+        ));
     }
     drop(left);
     if no_names {

@@ -206,11 +206,16 @@ impl Bench {
         let dir = self.bin().join(batch);
         let mut lines = String::new();
         for n in numbers {
-            std::fs::write(dir.join("items").join(n.to_string()), b"later").unwrap();
+            let file = dir.join("items").join(n.to_string());
+            std::fs::write(&file, b"later").unwrap();
+            // The facts are the file's own, as a delete writes them: another file standing at the
+            // item's name is held back by its time.
+            let st = std::fs::metadata(&file).unwrap();
+            let time = std::os::unix::fs::MetadataExt::mtime(&st) * 1_000_000_000;
             let path = hex_of(format!("Cam/n{n}.jpg").as_bytes());
             for line in [
                 json!({"t": "item", "n": n, "kind": "file", "path": path, "parents": [], "size": 5,
-                    "mtime_ns": 0, "mode": 0, "uid": 0, "gid": 0, "dev": 1, "ino": 1, "hash": "00",
+                    "mtime_ns": time, "mode": 0, "uid": 0, "gid": 0, "dev": 1, "ino": 1, "hash": "00",
                     "files": 1, "bytes": 5, "group": 0, "keeper": null, "only_copy": true,
                     "retention_days": -1}),
                 json!({"t": "moved", "n": n, "at": 1, "ino": 1, "purge_after": null}),

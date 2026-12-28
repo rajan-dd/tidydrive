@@ -53,6 +53,21 @@ pub struct Entry {
     pub modified: i64,
 }
 
+/// Whether a restore point that the index does not know was kept by its last History line. The
+/// index can have been made again since; History and the hold on the host stand (BIN-7).
+fn kept_by_history(conn: &Connection, name: &str) -> Result<bool> {
+    let last: Option<bool> = conn
+        .query_row(
+            "SELECT json_extract(detail,'$.kept') FROM history
+              WHERE kind='restore_point' AND json_extract(detail,'$.name')=?1
+                AND json_extract(detail,'$.kept') IS NOT NULL ORDER BY seq DESC LIMIT 1",
+            [name],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(last.unwrap_or(false))
+}
+
 impl Engine {
     pub fn snapshots_required(&self) -> bool {
         self.config.safety.snapshots == "required"
@@ -239,7 +254,10 @@ impl Engine {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            let kept = row.as_ref().is_some_and(|r| r.1 != 0);
+            let kept = match &row {
+                Some(r) => r.1 != 0,
+                None => kept_by_history(conn, &name)?,
+            };
             let day = row.map(|r| r.0).unwrap_or_else(|| self.day_of(created));
             let start = chrono::NaiveDate::parse_from_str(&day, "%Y-%m-%d")
                 .ok()

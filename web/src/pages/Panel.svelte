@@ -29,10 +29,12 @@
   import { folderWords } from "../words";
   import { ops } from "../ops.svelte";
 
-  let { p, i, counts = false, labels = false, hideBin = false, menuFor, dragFor, dropTo, headRead }: {
+  let { p, i, counts = false, labels = false, hideBin = false, owner = false, menuFor, dragFor, dropTo, headRead }: {
     /** Hide Safe Bin folders: the Archive's rows that wait in the Safe Bin are left out by the
      *  server; a drive and the Safe Bin itself are not touched. */
     hideBin?: boolean;
+    /** The owner may remove a Protect mark in Details. */
+    owner?: boolean;
     /** Said when a list asked with `hideBin` has come: whether its folder is in the Safe Bin. */
     headRead?: (i: 0 | 1, dir: number, binned: boolean) => void;
     /** What dragging a row carries (the ticks when it is ticked), and what a drop does: it
@@ -844,13 +846,13 @@
       <FolderTree current={them.place === "archive" ? them.dir : 0} go={(dir) => p.open(p.other(i), dir)} withPlaces ticks goPlace={(id, rel) => p.openPlace(p.other(i), id, rel)} {drop} />
     </div>
   {:else if me.mode === "details"}
-    <div class="scroller"><Details row={them.current} /></div>
+    <div class="scroller"><Details row={them.current} changed={owner ? () => p.reload() : undefined} /></div>
   {:else if me.mode === "preview"}
     <div class="scroller look">
       {#if !them.current}
         <Empty icon="look" title="Preview follows the other panel">Move the cursor there; the file under it shows here.</Empty>
       {:else if them.current.kind === "folder"}
-        <Details row={them.current} />
+        <Details row={them.current} changed={owner ? () => p.reload() : undefined} />
       {:else}
         <Preview target={them.current.view ?? null} name={them.current.name} fill />
       {/if}

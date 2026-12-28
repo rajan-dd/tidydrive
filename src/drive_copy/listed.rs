@@ -135,9 +135,10 @@ pub(super) fn drop_aside(conn: &Connection) -> Result<()> {
 }
 
 /// After a restart: the drive as it is listed now takes the place of the job's old list, all in
-/// one step. A file done before ("copied" or "have") stays done only while its size and times
-/// are those of its turn (`by_times_alone`: a format whose change times and inodes mean nothing;
-/// elsewhere those must be the same too). A changed file is a new row, so that what was written
+/// one step. A file done before ("copied" or "have") stays done only while its size, times and
+/// inode are those of its turn. Where change times and inodes mean nothing (`by_times_alone`), a
+/// change cannot be seen: the file keeps its number and its fingerprint as a hint, and is read
+/// again. A changed file is a new row, so that what was written
 /// down of the first one (the file it made, its second name) stays true.
 /// And only while its copy in the Archive is still what it was (`Made::holds`): otherwise it is
 /// done again, by reading. False when the job's Stop was pressed; the old list then stays.
@@ -203,7 +204,7 @@ pub(super) fn take_place(
             if let Some(o) = same
                 && r.state == "listed"
             {
-                if !matches!(o.state.as_str(), "copied" | "have") {
+                if by_times_alone || !matches!(o.state.as_str(), "copied" | "have") {
                     r.hash = o.hash;
                 } else {
                     (r.state, r.hash, r.archive, r.proved) = (o.state, o.hash, o.archive, o.proved);

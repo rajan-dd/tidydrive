@@ -1359,6 +1359,156 @@ fn a_cut_removal_that_is_not_found_is_not_called_removed() {
     assert!(!d.dir().exists(), "the settled batch stayed");
 }
 
+/// Something of somebody else with the name of an item that was taken off the list is not that
+/// item: it is not listed as it, and nothing touches it.
+#[test]
+fn another_file_with_the_name_of_an_item_is_not_the_item() {
+    let d = Drive::new("sub");
+    let z = d.row("Cam/z.jpg");
+    let file = d.dir().join(format!("items/{}", z["n"]));
+    std::fs::remove_file(&file).unwrap();
+    let r = d.act("delete-shown", Some(&z));
+    assert_eq!(r.code, 200, "{}", text(&r));
+    std::fs::write(&file, b"of somebody else").unwrap();
+    assert_eq!(d.rows().len(), 1, "{:?}", d.rows());
+    let r = d.act("put-back", Some(&z));
+    assert_eq!(r.code, 409, "{}", text(&r));
+    let r = d.act("empty-shown", None);
+    assert_eq!(r.code, 200, "{}", text(&r));
+    assert!(
+        text(&r).contains("1 thing in the folder is not TidyDrive's"),
+        "{}",
+        text(&r)
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), b"of somebody else");
+}
+
+/// The page showed another reason: it said nothing of a file that somebody put there since.
+#[test]
+fn what_took_the_place_of_an_item_held_for_another_reason_is_said_too() {
+    let d = Drive::new("sub");
+    let z = d.row("Cam/z.jpg");
+    let mut f = std::fs::File::options()
+        .append(true)
+        .open(d.dir().join("manifest.jsonl"))
+        .unwrap();
+    let why = "it cannot be removed now: no permission";
+    writeln!(
+        f,
+        "{}",
+        json!({"t": "held", "n": z["n"], "at": now(), "why": why})
+    )
+    .unwrap();
+    let z = d.row("Cam/z.jpg");
+    assert_eq!(z["held"], why);
+    let file = d.dir().join(format!("items/{}", z["n"]));
+    std::fs::write(&file, b"of somebody else").unwrap();
+    let r = d.act("delete-shown", Some(&z));
+    assert_eq!(r.code, 409, "{}", text(&r));
+    assert!(file.exists());
+    let r = d.act("delete-shown", Some(&d.row("Cam/z.jpg")));
+    assert_eq!(r.code, 200, "{}", text(&r));
+    assert!(!file.exists());
+}
+
+/// Something put in the place of an item that waits is not removed before the page has said so.
+#[test]
+fn what_took_the_place_of_an_item_goes_only_once_the_page_has_said_so() {
+    for (path, empty) in [
+        ("Cam/z.jpg", false),
+        ("Cam/z.jpg", true),
+        ("Cam/Trip", false),
+        ("Cam/Trip", true),
+    ] {
+        let d = Drive::new("sub");
+        let row = d.row(path);
+        let item = d.dir().join(format!("items/{}", row["n"]));
+        let new = if path == "Cam/Trip" {
+            item.join("new.jpg")
+        } else {
+            item
+        };
+        std::fs::write(&new, b"of somebody else").unwrap();
+        if empty {
+            let r = d.act("empty-shown", None);
+            assert_eq!(r.code, 200, "{}", text(&r));
+            assert!(text(&r).contains("cannot be removed now"), "{}", text(&r));
+        } else {
+            let r = d.act("delete-shown", Some(&row));
+            assert_eq!(r.code, 409, "{}", text(&r));
+            assert!(
+                text(&r).contains("not what was moved there"),
+                "{}",
+                text(&r)
+            );
+        }
+        assert!(new.exists(), "{path} {empty}");
+        let row = d.row(path);
+        let held = row["held"].as_str().unwrap();
+        assert!(held.contains("not what was moved there"), "{row}");
+        let r = d.act("delete-shown", Some(&row));
+        assert_eq!(r.code, 200, "{}", text(&r));
+        assert!(!new.exists(), "{path} {empty}");
+    }
+}
+
+/// The `items` folder is gone while a thing was on its way in or out: what became of it is told by
+/// where it is, and its batch does not wait for ever.
+#[test]
+fn a_thing_on_its_way_is_settled_when_the_items_folder_is_gone() {
+    for (word, there) in [
+        ("putting_back", true),
+        ("putting_back", false),
+        ("moving", true),
+        ("moving", false),
+    ] {
+        let mut d = Drive::new("sub");
+        let z = d.row("Cam/z.jpg");
+        let _ = d.server.child.kill();
+        let _ = d.server.child.wait();
+        let manifest = d.dir().join("manifest.jsonl");
+        let mut f = std::fs::File::options()
+            .append(true)
+            .open(&manifest)
+            .unwrap();
+        let mut line = json!({"t": word, "n": z["n"], "at": now()});
+        if word == "putting_back" {
+            line["to"] = json!(hex_of(b"Cam/z.jpg"));
+        }
+        writeln!(f, "{line}").unwrap();
+        let items = d.dir().join("items");
+        if there {
+            let back = d.drive.join("Cam/z.jpg");
+            std::fs::create_dir_all(back.parent().unwrap()).unwrap();
+            std::fs::rename(items.join(z["n"].to_string()), back).unwrap();
+        }
+        std::fs::remove_dir_all(&items).unwrap();
+        let (server, owner) = Drive::up(&d.path, d.server.port, &d.drive, "");
+        (d.server, d.owner) = (server, owner);
+        // The first change of this mount settles it; the other item is taken off the list.
+        let r = d.act("delete-shown", Some(&d.row("Cam/Trip")));
+        assert_eq!(r.code, 200, "{}", text(&r));
+        let batch = Batch::read(&std::fs::read(&manifest).unwrap()).unwrap();
+        let s = &batch.items[&(z["n"].as_u64().unwrap() as u32)];
+        let want = match (word, there) {
+            ("putting_back", true) => State::PutBack,
+            ("moving", true) => State::NotMoved,
+            _ => State::Purged,
+        };
+        assert_eq!(s.state, want, "{word} {there}");
+        assert_eq!(s.not_found, !there, "{word} {there}");
+        assert_eq!(d.drive.join("Cam/z.jpg").exists(), there, "{word} {there}");
+        let off = "Cam/z.jpg was not found on the drive; taken off the list";
+        assert_eq!(d.history().contains(off), !there, "{}", d.history());
+        assert_eq!(
+            d.history().contains("Cam/z.jpg is back"),
+            word == "putting_back" && there,
+            "{}",
+            d.history()
+        );
+    }
+}
+
 /// Only "not there" keeps an item off the list: one that cannot be looked at is listed.
 #[test]
 fn a_drive_item_that_cannot_be_looked_at_is_listed() {

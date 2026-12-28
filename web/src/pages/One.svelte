@@ -12,6 +12,7 @@
   import PathText from "./PathText.svelte";
   import Sureness from "./Sureness.svelte";
   import ProtectDialog from "./ProtectDialog.svelte";
+  import RemoveProtect from "./RemoveProtect.svelte";
   import MoveDialog from "./MoveDialog.svelte";
 
   // `embedded`: shown beside the list of findings, so there is nothing to go back to.
@@ -22,6 +23,7 @@
   let problem = $state("");
   let said = $state("");
   let chosen = $state<Copy | null>(null);
+  let unprotecting = $state<Copy | null>(null);
 
   const ICONS: Record<Copy["role"], IconName> = {
     keep: "check",
@@ -50,6 +52,13 @@
     said = settled
       ? "Protected. The suggestions are worked out again."
       : "Protected. The other suggestions and the sizes follow when the scan ends.";
+  }
+
+  async function unmarked(text: string, bad: boolean) {
+    said = "";
+    await load();
+    if (bad) problem = text;
+    else said = text;
   }
 
   async function putBack(copy: Copy) {
@@ -136,7 +145,9 @@
           {#if copy.bin}
             <button class="quiet small text" title="Put it back where it was" onclick={() => putBack(copy)}><Icon name="undo" />Put back</button>
           {:else}
-          <button class="quiet small protect" data-key={key("protect-copy")} title="Protect: never suggest removing this copy" onclick={() => (chosen = copy)}><Icon name="lock" /><span class="word">Protect</span></button>
+          <!-- One button, so that the focus stays on it when the mark comes or goes. -->
+          {@const held = copy.mark && me?.owner}
+          <button class={["small protect", !held && "quiet"]} data-key={key("protect-copy")} title={held ? `${markWords(copy.mark!)}. Remove protect: it asks first` : "Protect: never suggest removing this copy"} onclick={() => (held ? (unprotecting = copy) : (chosen = copy))}><Icon name="lock" /><span class="word">{held ? "Remove protect…" : "Protect"}</span></button>
           {/if}
           {#if !copy.bin && me?.owner && copy.role !== "keep" && !copy.mark && !copy.leave}
             <button class="quiet small" title="Move to Safe Bin" onclick={() => finding && (moving = [[finding.id, copy.item]])}><Icon name="bin" /><span class="word">Move to Safe Bin</span></button>
@@ -156,6 +167,12 @@
         void load();
       }}
     />
+  {/if}
+  {#if unprotecting}
+    {@const copy = unprotecting}
+    {#key copy.item}
+      <RemoveProtect on={{ kind: finding.kind, id: copy.item, path: copy.path }} more={() => (chosen = copy)} done={unmarked} close={() => (unprotecting = null)} />
+    {/key}
   {/if}
   {#if chosen}
     {#key chosen.item}

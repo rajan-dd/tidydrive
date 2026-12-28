@@ -358,14 +358,13 @@ impl Engine {
         let bytes: i64 = r.made.iter().map(|m| m.size).sum();
         let from_words = match plan.things.as_slice() {
             [one] => said(&one.path_bytes()),
-            many => {
-                let up = many.first().map(|t| t.path_bytes()).unwrap_or_default();
-                format!(
-                    "{} in {}",
-                    count(many.len() as i64, "thing", "things"),
-                    said(parent(&up))
-                )
-            }
+            many => format!(
+                "{} in {}",
+                count(many.len() as i64, "thing", "things"),
+                said(&crate::shield::folder_of_all(
+                    many.iter().map(|t| t.path_bytes())
+                ))
+            ),
         };
         let what = if made > 0 {
             format!("{} ({})", count(made, "file", "files"), size_words(bytes))

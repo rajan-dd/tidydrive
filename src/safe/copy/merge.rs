@@ -740,6 +740,10 @@ impl Engine {
         if all_back {
             text.push_str(" What went to the Safe Bin was put back already.");
         } else if let Some(batch) = batch.as_deref().filter(|_| any_moved(&result, &now)) {
+            // For a stop when all is back and the History line is not written: its Undo merge
+            // still has that to do (`still_open` in web_safe.rs).
+            result["undoing"] = json!(true);
+            self.set_result(conn, id, &result)?;
             let out = self
                 .put_back_locked(&lock, who, crate::safe::back::Target::Batch(batch))
                 .map_err(|e| {

@@ -485,9 +485,9 @@
     </div>
   {/if}
   <div class={["two", narrow && "one-at-a-time"]}>
-    {#if !narrow || p.active === 0}<Panel {p} i={0} {headRead} counts={byFolder} {hideBin} {menuFor} {dragFor} {dropTo} />{/if}
+    {#if !narrow || p.active === 0}<Panel {p} i={0} {headRead} owner={!!me?.owner} counts={byFolder} {hideBin} {menuFor} {dragFor} {dropTo} />{/if}
     <Gap {p} search={() => (palette = true)} {help} merge={mayMerge && !byFolder ? merge : undefined} mergeNo={noMerge} />
-    {#if !narrow || p.active === 1}<Panel {p} i={1} {headRead} counts={byFolder} labels={byFolder} {hideBin} {menuFor} {dragFor} {dropTo} />{/if}
+    {#if !narrow || p.active === 1}<Panel {p} i={1} {headRead} owner={!!me?.owner} counts={byFolder} labels={byFolder} {hideBin} {menuFor} {dragFor} {dropTo} />{/if}
   </div>
   <StatusLine {p} note={hideNote} />
   <ActionBar {me} paste={pasteIt} acted={() => p.reload()} tools={mayChange ? fileTools : shareTools ? shareTool : undefined} copies={shareTools ? side.place : ""} />

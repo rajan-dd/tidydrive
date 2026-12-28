@@ -523,6 +523,158 @@ fn a_protected_copy_lets_the_other_copies_of_it_go() {
     assert_eq!(text(&dirs.into_iter().collect()), want);
 }
 
+/// The marks on one thing, so that a mark can be removed where it shows: each kind, on a file
+/// and on a folder, and none that only looks alike.
+#[test]
+fn the_marks_on_one_thing_are_told() {
+    let place = Place::new();
+    for d in ["Photos/Trip 2019", "Photos copy/Trip 2019", "Old/Trip 2019"] {
+        place.put(&format!("{d}/a.jpg"), &noise(1, 9000));
+        place.put(&format!("{d}/b.jpg"), &noise(2, 9500));
+        // A file of its own above it, so that the finding is the folder "Trip 2019" itself.
+        let top = d.split('/').next().unwrap();
+        place.put(&format!("{top}/own.txt"), &noise(d.len() as u64 + 50, 700));
+    }
+    let (server, _) = serve(&place, "on", "", "");
+    let cookie = server.login();
+    server.scan(&cookie);
+    let on = |what: &str, id: &Value| -> (Vec<Value>, Vec<Value>) {
+        let r = server.get(&format!("/api/protect/on/{what}/{id}"), &cookie);
+        assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+        let kinds = |v: &Value| {
+            v.as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["kind"].clone())
+                .collect()
+        };
+        (kinds(&r.json()["rows"]), kinds(&r.json()["inside"]))
+    };
+    let trip = find_group(&server, &cookie, "Photos/Trip 2019");
+    let dir = |path: &str| copy_in(&trip, path)["item"].clone();
+    let file = |path: &str| {
+        let top = path.rsplit_once('/').unwrap();
+        let rows = server
+            .get(&format!("/api/panel/{}", dir(top.0)), &cookie)
+            .json();
+        rows["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == top.1)
+            .unwrap()["id"]
+            .clone()
+    };
+    let (photo, copy) = ("Photos/Trip 2019", "Photos copy/Trip 2019");
+    assert_eq!(on("folder", &dir(photo)), (vec![], vec![]));
+
+    for (kind, path) in [
+        ("tree", "Photos"),
+        ("folder", photo),
+        ("copy", "Photos/Trip 2019/a.jpg"),
+        ("same", "Photos/Trip 2019/b.jpg"),
+    ] {
+        set_mark(&server, &cookie, json!({"kind": kind, "path": path}));
+    }
+    let v = |k: &[&str]| k.iter().map(|k| json!(k)).collect::<Vec<_>>();
+    assert_eq!(
+        on("file", &file("Photos/Trip 2019/a.jpg")),
+        (v(&["copy", "folder", "tree"]), vec![])
+    );
+    assert_eq!(
+        on("file", &file("Photos/Trip 2019/b.jpg")),
+        (v(&["same", "folder", "tree"]), vec![])
+    );
+    assert_eq!(
+        on("folder", &dir(photo)),
+        (v(&["tree"]), v(&["copy", "same", "folder"]))
+    );
+    // "Photos copy" only starts like "Photos"; its b.jpg has the content that is protected.
+    assert_eq!(
+        on("file", &file("Photos copy/Trip 2019/a.jpg")),
+        (vec![], vec![])
+    );
+    assert_eq!(
+        on("file", &file("Photos copy/Trip 2019/b.jpg")),
+        (v(&["same"]), vec![])
+    );
+    assert_eq!(on("folder", &dir(copy)), (vec![], v(&["same"])));
+
+    // The narrowest first, whenever it was set; the top folder is the widest. Figures only when
+    // they are asked for.
+    set_mark(&server, &cookie, json!({"kind": "tree", "path": ""}));
+    set_mark(&server, &cookie, json!({"kind": "tree", "path": photo}));
+    let route = format!("/api/protect/on/file/{}", file("Photos/Trip 2019/a.jpg"));
+    let paths = |r: Value| -> Vec<String> {
+        r["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["path"].as_str().unwrap().into())
+            .collect()
+    };
+    let quick = server.get(&route, &cookie).json();
+    assert!(quick["rows"][0]["files"].is_null() && quick["rows"][0]["id"].is_i64());
+    let told = server.get(&format!("{route}?figures=1"), &cookie).json();
+    assert_eq!(told["rows"][1]["files"], 2, "{told}");
+    assert_eq!(paths(quick), paths(told.clone()));
+    assert_eq!(
+        paths(told),
+        [
+            "Photos/Trip 2019/a.jpg",
+            photo,
+            photo,
+            "Photos",
+            "the top folder"
+        ]
+    );
+    let all = server.get("/api/protected", &cookie).json();
+    for m in all["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["path"] == "the top folder")
+    {
+        let id = &m["id"];
+        assert_eq!(
+            server
+                .post(
+                    &format!("/api/protect/{id}/remove"),
+                    &cookie,
+                    "{\"confirm\":true}"
+                )
+                .code,
+            200
+        );
+    }
+
+    // The answer has what the page needs to remove it, and then it is gone from here.
+    let b = file("Photos copy/Trip 2019/b.jpg");
+    let one = server
+        .get(&format!("/api/protect/on/file/{b}"), &cookie)
+        .json();
+    let id = &one["rows"][0]["id"];
+    let gone = server.post(
+        &format!("/api/protect/{id}/remove"),
+        &cookie,
+        "{\"confirm\":true}",
+    );
+    assert_eq!(gone.code, 200);
+    assert_eq!(on("file", &b), (vec![], vec![]));
+    for bad in ["file/999999", "folder/999999", "drive/1"] {
+        assert_eq!(
+            server.get(&format!("/api/protect/on/{bad}"), &cookie).code,
+            404
+        );
+    }
+    // Removing is the owner's, so a viewer of everything is not told either.
+    let neha = server.person(&cookie, "Neha", "viewer", &[]);
+    assert_eq!(
+        server.get(&format!("/api/protect/on/file/{b}"), &neha).code,
+        403
+    );
+}
+
 #[test]
 fn requests_to_protect_are_checked() {
     let place = Place::new();
@@ -531,6 +683,7 @@ fn requests_to_protect_are_checked() {
     for (method, path) in [
         ("GET", "/api/protected"),
         ("GET", "/api/protect/folders/1/1"),
+        ("GET", "/api/protect/on/file/1"),
         ("POST", "/api/protect"),
         ("POST", "/api/protect/1/remove"),
     ] {

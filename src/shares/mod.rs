@@ -493,6 +493,8 @@ pub const PASSED_DEEP: &str =
     "too deep (more than 64 folders down): it may be a loop on that computer; not copied";
 pub const NOT_LOOKED_AT: &str = "not looked at: the copy met its limit before it; not copied";
 pub const OTHER_DISK: &str = "another disk inside the share; not copied";
+/// The same for a link (a junction or symbolic link of Windows too) or another odd thing.
+pub const LINK: &str = "a link or another special thing, which is never followed; not copied";
 /// A folder or a name of a share that could not be read (safety round 2, MUST 3).
 pub const UNREAD: &str = "could not be read; not copied";
 

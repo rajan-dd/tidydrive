@@ -1497,3 +1497,29 @@ fn a_cut_file_that_cannot_be_looked_at_when_the_copy_ends_is_noted_later() {
         std::thread::sleep(Duration::from_millis(200));
     }
 }
+
+/// DRIVES-9: a disk that ends a file too early gives no error for it. What came is not the file:
+/// it is taken away, and the file is on the list of files not copied.
+#[test]
+fn a_file_that_is_not_read_to_its_end_is_never_a_copy() {
+    let b = bench(
+        &[("Photos/a.jpg", noise(1, 1000))],
+        &[("x.jpg", noise(2, 5000)), ("y.jpg", noise(3, 6000))],
+        11_000,
+        &[("TIDYDRIVE_FAILSTEP", "copy_short_read:1".into())],
+    );
+    let (job, into) = b.copy();
+    assert_eq!(
+        (&job["copied"], &job["failed"]),
+        (&json!(1), &json!(1)),
+        "{job}"
+    );
+    assert!(!into.join("x.jpg").exists(), "{job}");
+    assert_eq!(std::fs::read(into.join("y.jpg")).unwrap(), noise(3, 6000));
+    let left = std::fs::read_to_string(into.join("not-copied.csv")).unwrap();
+    assert!(
+        left.contains("x.jpg: the drive did not give the whole file"),
+        "{left}"
+    );
+    assert!(no_part_files(b.place.root().as_ref()));
+}

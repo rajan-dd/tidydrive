@@ -223,6 +223,27 @@ fn ticks_in_several_folders_are_copied_to_their_places_below_the_target() {
     assert!(w.at("Photos/a.jpg") && w.at("Photos/2019/b.jpg"));
 }
 
+/// History names the folder that holds all of what was copied, not the folder of the first thing.
+#[test]
+fn history_names_the_folder_that_holds_all_the_things() {
+    let w = world(|_| {});
+    let (id, plan) = w.plan(&["Photos/2019/b.jpg", "Trip/notes.txt"], &[]);
+    let job = w.press(id, &plan.button);
+    w.run(job);
+    let text: String = w
+        .conn
+        .query_row(
+            "SELECT text FROM history WHERE kind='copied_to' ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        text.contains("from 2 things in the top folder to Dest"),
+        "{text}"
+    );
+}
+
 // ---- Planning AS (T1b-2 round 1) ----
 
 /// AS MUST 1: the landing rules are asked of each thing's real arrival folder, the layout

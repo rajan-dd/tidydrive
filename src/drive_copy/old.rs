@@ -608,7 +608,10 @@ fn names_steps(
 
 /// File 15 F10 (and G: the same Undo for a job of second names): the second names job `id` made
 /// that are still that very file, as places for the delete (`Ask::Things`), with how many are
-/// not that file any more. For a copy, every second name of it (its own and later jobs'); for a
+/// not that file any more. Never one whose other name, the file it was made of, is not there as
+/// that same file, or goes too: it can be the last name of its content. (A file can be written
+/// down as a second name of itself: the person's own in a folder they picked, or one that this
+/// copy brought before a restart.) For a copy, every second name of it (its own and later jobs'); for a
 /// job of second names, the ones that job made. The delete is the owner's in this version.
 pub fn names_still(
     conn: &Connection,
@@ -631,23 +634,29 @@ pub fn names_still(
         return refuse("That copy is not known any more.");
     };
     let sql = if names_of.is_some() {
-        "SELECT path,dev,ino FROM drive_copy_links WHERE job=?1 AND state='linked' ORDER BY n"
+        "SELECT path,dev,ino,named FROM drive_copy_links WHERE job=?1 AND state='linked' ORDER BY n"
     } else {
-        "SELECT path,dev,ino FROM drive_copy_links WHERE copy=?1 AND state='linked' ORDER BY n"
+        "SELECT path,dev,ino,named FROM drive_copy_links WHERE copy=?1 AND state='linked' ORDER BY n"
     };
-    let rows: Vec<(Vec<u8>, Option<i64>, Option<i64>)> = conn
+    type Row = (Vec<u8>, Option<i64>, Option<i64>, Option<Vec<u8>>);
+    let rows: Vec<Row> = conn
         .prepare(sql)?
-        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<Result<_, _>>()?;
+    // (A copy into the Archive's top has its paths with a slash in front.)
+    let plain = |path: &[u8]| path.strip_prefix(b"/").unwrap_or(path).to_vec();
+    let all: std::collections::HashSet<Vec<u8>> = rows.iter().map(|r| plain(&r.0)).collect();
     let root = engine.root()?;
     let (mut things, mut gone) = (Vec::new(), 0i64);
-    for (path, dev, ino) in rows {
-        let (above, name) = split(&path);
-        let same = root
-            .open_names(&above)
-            .and_then(|d| d.stat(&name))
-            .is_ok_and(|st| st.kind == Kind::File && Some((st.dev, st.ino)) == dev.zip(ino));
-        if same {
+    for (path, dev, ino, named) in rows {
+        let is_it = |path: &[u8]| {
+            let (above, name) = split(path);
+            root.open_names(&above)
+                .and_then(|d| d.stat(&name))
+                .is_ok_and(|st| st.kind == Kind::File && Some((st.dev, st.ino)) == dev.zip(ino))
+        };
+        let stays = named.is_some_and(|other| !all.contains(&plain(&other)) && is_it(&other));
+        if stays && is_it(&path) {
             things.push(crate::safe::ops::plan::RefWire {
                 place: "archive".into(),
                 id: None,
@@ -660,7 +669,9 @@ pub fn names_still(
         }
     }
     if things.is_empty() {
-        return refuse("None of the second names of this copy is still there as that file.");
+        return refuse(
+            "None of the second names of this copy can be taken out: they are not there as that file any more, or the file they were made of is not there.",
+        );
     }
     Ok((things, gone))
 }

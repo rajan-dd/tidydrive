@@ -437,6 +437,27 @@ fn all_files(top: &std::path::Path) -> Vec<PathBuf> {
 
 /// MUST e: a link on a share is shown as a link and never opened, listed through, previewed,
 /// zipped or copied.
+/// Nothing but a link: no file was found, and that is no word that the share may be wiped.
+#[test]
+fn a_share_of_links_only_is_not_said_to_hold_nothing_new() {
+    let s = Set::with(&[], |share| {
+        for e in std::fs::read_dir(share).unwrap() {
+            let path = e.unwrap().path();
+            if path.is_dir() {
+                std::fs::remove_dir_all(path).unwrap();
+            } else {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        std::os::unix::fs::symlink("/etc/hostname", share.join("link-out")).unwrap();
+    });
+    let job = s.copy(&s.owner, None);
+    let said = job["message"].as_str().unwrap();
+    assert!(said.contains("No files were found on"), "{said}");
+    assert!(said.contains("do not wipe it"), "{said}");
+    assert!(said.contains("link was not followed"), "{said}");
+}
+
 #[test]
 fn a_link_on_a_share_is_never_followed() {
     let s = Set::with(&[], |share| {
@@ -471,6 +492,14 @@ fn a_link_on_a_share_is_never_followed() {
     let job = s.copy(&s.owner, None);
     assert_eq!(job["state"], "done", "{job}");
     assert_eq!(job["copied"], 4, "{job}");
+    // It says so, and names each: what a link leads to may be nowhere else.
+    let said = job["message"].as_str().unwrap();
+    assert!(said.contains("2 links were not followed"), "{said}");
+    assert!(!said.contains("passed by"), "{said}");
+    let list = not_copied(&s, &job);
+    for link in ["Photos-link,", "link-out,"] {
+        assert!(list.contains(&format!("{link}\"a link")), "{list}");
+    }
 }
 
 /// MUST f (P 1 to 5), MUST g: a share that stops answering mid-list, mid-preview, mid-zip and

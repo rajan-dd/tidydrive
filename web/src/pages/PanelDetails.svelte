@@ -5,9 +5,11 @@
   import { LABELS, place, plural, size, when } from "../words";
   import Badge from "./Badge.svelte";
   import Empty from "./Empty.svelte";
+  import ProtectedHere from "./ProtectedHere.svelte";
 
   // The row under the cursor in the other panel.
-  let { row }: { row: PanelRow | null } = $props();
+  // `changed`: for the owner, who may remove a Protect mark here; the panels are then read again.
+  let { row, changed }: { row: PanelRow | null; changed?: () => void } = $props();
 
   let facts = $state<FileFacts | null>(null);
   let problem = $state("");
@@ -46,7 +48,7 @@
         <dt>Modified</dt><dd>{when(facts.modified ?? null)}</dd>
         <dt>Changed</dt><dd>{when(facts.changed)}</dd>
         {#if facts.label}<dt>Folder label</dt><dd>{LABELS[facts.label].name}</dd>{/if}
-        {#if facts.mark}<dt>Protected</dt><dd>{facts.mark}</dd>{/if}
+        {#if facts.mark && !changed}<dt>Protected</dt><dd>{facts.mark}</dd>{/if}
         {#if facts.leave}<dt>Left alone</dt><dd>{facts.leave}</dd>{/if}
         {#if facts.links > 1}<dt>Names</dt><dd>{facts.links} names of one physical file</dd>{/if}
         <dt>Content</dt><dd class="hash">{facts.hash ?? "not read: no other file has its size"}</dd>
@@ -60,6 +62,7 @@
         <dt>Copies</dt><dd>{row.copies > 1 ? plural(row.copies, "copy", "copies") + " in all" : row.where || "none known"}</dd>
       {/if}
     </dl>
+    {#if changed && !row.live}{#key `${row.kind}${row.id}`}<ProtectedHere kind={row.kind} id={row.id} path={row.name} known={facts?.mark ?? null} {changed} />{/key}{/if}
     {#if problem}<p class="muted">{problem}</p>{/if}
     {#if row.kind === "file" && row.view}<p class="muted">Preview ({keyWords("preview")}) shows it.</p>{/if}
   </div>

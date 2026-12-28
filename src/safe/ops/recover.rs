@@ -968,6 +968,68 @@ fn live_from(id: i64) -> Option<usize> {
         .and_then(|s| s.get(&id).copied())
 }
 
+/// Whether the name a part-file was to get (its last one in these journal lines) is a file of
+/// just its size, or nobody can say. When nothing has that name (somebody renamed it since):
+/// whether another file of the folder has its size, time and content. An older journal does not hold the name: then any file does.
+fn named_too(lines: &[Value], dir: &crate::safe::disk::Folder, part: &[u8], size: i64) -> bool {
+    if size == 0 {
+        return false;
+    }
+    let of = |kind: &str, m: &Value| -> Option<(Value, Vec<u8>)> {
+        let m = m.get(kind)?;
+        Some((
+            m.get("n")?.clone(),
+            hex::decode(m.get("as")?.as_str()?).ok()?,
+        ))
+    };
+    let hexed = hex::encode(part);
+    let mut at = lines.iter();
+    let making = at.rfind(|l| {
+        let named = l.get("making").and_then(|m| m.get("part"));
+        named.and_then(Value::as_str) == Some(&*hexed)
+    });
+    let began = at.len() + 1;
+    let there = |name: &Vec<u8>| match dir.stat_maybe(name) {
+        Ok(Some(s)) => s.kind == crate::safe::disk::Kind::File && s.size == size,
+        Ok(None) => false,
+        Err(_) => true,
+    };
+    if let Some((n, first)) = making.and_then(|l| of("making", l)) {
+        let later = lines.iter().skip(began).filter_map(|l| of("renaming", l));
+        let last = later
+            .filter(|(m, _)| *m == n)
+            .map(|(_, name)| name)
+            .next_back();
+        let name = last.unwrap_or(first);
+        return there(&name)
+            || (matches!(dir.stat_maybe(&name), Ok(None)) && same_as_another(dir, part));
+    }
+    dir.names()
+        .map_or(true, |names| names.iter().filter(|n| *n != part).any(there))
+}
+
+/// Whether another file of the folder has the size, time (as FAT keeps it) and content of `part`,
+/// or nobody can say.
+fn same_as_another(dir: &crate::safe::disk::Folder, part: &[u8]) -> bool {
+    use crate::safe::disk::{Kind, hash_open};
+    const GRAIN: u64 = 2_000_000_000;
+    let hash = |name: &[u8]| Some(hash_open(&dir.open_file(name).ok()?).ok()?.0);
+    let (Ok(st), Ok(names)) = (dir.stat(part), dir.names()) else {
+        return true;
+    };
+    let mut own = None;
+    names.iter().filter(|n| *n != part).any(|n| {
+        let like = dir.stat(n).map_or(true, |s| {
+            let apart = s.mtime_ns.abs_diff(st.mtime_ns);
+            s.kind == Kind::File && s.size == st.size && apart <= GRAIN
+        });
+        like && match (own.get_or_insert_with(|| hash(part)), hash(n)) {
+            (Some(a), Some(b)) => *a == b,
+            _ => true,
+        }
+    })
+}
+
 /// The part-files file jobs left on a drive (planning BT.1 3, narrowing M2 for vfat and exfat),
 /// removed at a writable mount of the same drive, from the probe that passed on it (the caller
 /// holds the drive's lock, so no part-file is being written). A part-file goes only when all
@@ -1056,6 +1118,11 @@ pub fn sweep_drive_parts(
                 || st.size > most
                 || (by_inode && st.dev == open.part.dev && st.ino != open.part.ino)
             {
+                continue;
+            }
+            // On FAT a drive pulled at the naming can show a file under both names, with one
+            // content for the two: taking one away takes the content of the other.
+            if !by_inode && named_too(&lines, &dir, &open.part.name, st.size) {
                 continue;
             }
             if let Ok(true) =

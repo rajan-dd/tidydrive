@@ -99,6 +99,21 @@ pub fn parent(path: &[u8]) -> &[u8] {
     }
 }
 
+/// The nearest folder that holds all these things: the folder of things that lie side by side.
+pub fn folder_of_all<P: AsRef<[u8]>>(paths: impl IntoIterator<Item = P>) -> Vec<u8> {
+    let mut paths = paths.into_iter();
+    let Some(first) = paths.next() else {
+        return Vec::new();
+    };
+    let mut up = parent(first.as_ref()).to_vec();
+    for path in paths {
+        while !crate::paths::within(parent(path.as_ref()), &up) {
+            up = parent(&up).to_vec();
+        }
+    }
+    up
+}
+
 /// The path itself and every folder above it, the root ("") last.
 pub fn upwards(path: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut next = Some(path);

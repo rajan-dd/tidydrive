@@ -381,6 +381,16 @@ impl Engine {
                     Some(d) => d.names().map_err(|e| anyhow!("{e}"))?,
                     None => Vec::new(),
                 };
+                // Never copied, and never passed by in silence: the folder may not go after a
+                // move then (`why_it_stays`).
+                for child in names.iter().filter(|c| ours(c)) {
+                    c.left.push(LeftOut {
+                        from: hex::encode(join(from, child)),
+                        why:
+                            "its name is one that TidyDrive keeps for itself, so it is never copied"
+                                .into(),
+                    });
+                }
                 for child in names.iter().filter(|c| !ours(c)) {
                     let child_from = join(from, child);
                     // Nothing goes to a hidden place: asked of its own name before anything

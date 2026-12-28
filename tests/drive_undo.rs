@@ -679,3 +679,52 @@ fn undo_of_a_copied_folder_compares_the_content_inside() {
         assert!(!b.drive.join("Trip").exists(), "{fstype}");
     }
 }
+
+/// A move inside a drive of things from different folders, as the page sends what is ticked in
+/// two folders: its Undo puts each thing back into its own folder.
+#[test]
+fn undo_of_a_move_of_things_from_different_folders() {
+    for fstype in ["exfat", "ntfs"] {
+        let b = bench(fstype, &[], |d| {
+            for f in [
+                "Cam/a.jpg",
+                "Cam/Sub/b.jpg",
+                "Notes/c.txt",
+                "Notes/Old/d.txt",
+            ] {
+                put_on(d, f, f.as_bytes());
+            }
+            std::fs::create_dir(d.join("Other")).unwrap();
+        });
+        let from = ["Cam/a.jpg", "Cam/Sub/b.jpg", "Notes/c.txt", "Notes/Old"];
+        let things: Vec<Value> = from.iter().map(|p| on_drive(p)).collect();
+        let pick = json!({"base": on_drive(""), "include": things});
+        let r = b.act(json!({"action": "move", "pick": pick, "to": on_drive("Other")}));
+        let job = r["job"]
+            .as_i64()
+            .expect("a move that keeps the layout is a job");
+        assert_eq!(b.end_of(job)["state"], "done");
+        for f in [
+            "Cam/a.jpg",
+            "Cam/Sub/b.jpg",
+            "Notes/c.txt",
+            "Notes/Old/d.txt",
+        ] {
+            assert!(b.drive.join("Other").join(f).exists(), "{fstype} {f}");
+        }
+        b.undone(b.line("moved_to")["seq"].as_i64().unwrap());
+        for f in [
+            "Cam/a.jpg",
+            "Cam/Sub/b.jpg",
+            "Notes/c.txt",
+            "Notes/Old/d.txt",
+        ] {
+            assert_eq!(
+                std::fs::read(b.drive.join(f)).unwrap(),
+                f.as_bytes(),
+                "{fstype} {f}"
+            );
+        }
+        assert_eq!(std::fs::read_dir(b.drive.join("Other")).unwrap().count(), 0);
+    }
+}

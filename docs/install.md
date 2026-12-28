@@ -322,7 +322,8 @@ Opening a drive or a share needs root on the machine the drive is plugged into, 
 machine does it, and TidyDrive talks to it through a socket. Without a helper everything else works, and the
 Drives page says it is not answering.
 
-**Which drive formats open:** _this list will be added here._
+**Which drive formats open:** Windows, Linux and Mac drives, discs, locked drives (BitLocker, LUKS) and drive sets
+(LVM, RAID, dynamic disks). The [list](user-guide.md#usb-drives) is in the user guide.
 
 The helper is in `helper/`, with the USB-only version it builds on in `helper-base/`. **It is not yet a general
 installer.** `helper/install.sh` adds Windows shares to an already installed USB helper, and both are written

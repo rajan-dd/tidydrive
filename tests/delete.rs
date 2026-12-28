@@ -499,6 +499,32 @@ fn a_delete_waits_for_a_copy_running_into_the_folder() {
     assert!(r.text.contains("Wait for Copy to Archive"), "{}", r.text);
 }
 
+/// PAGES-3: the page is sent the first 100 things of a Plan. What has no other copy is among
+/// them, however many copies go with it.
+#[test]
+fn an_only_copy_is_listed_first_among_many_copies() {
+    let place = Place::new();
+    for i in 0..120 {
+        for at in ["Extra", "Keep"] {
+            place.put(&format!("{at}/{i:03}.jpg"), &noise(100 + i, 100));
+        }
+    }
+    place.put("Letters/will.txt", &noise(1, 100));
+    let (server, _config) = serve_env(&place, "data", "", &safety_extra(""), &[]);
+    let owner = server.login();
+    server.scan(&owner);
+    let mut things: Vec<Value> = (0..120)
+        .map(|i| rel(&format!("Extra/{i:03}.jpg")))
+        .collect();
+    things.push(rel("Letters/will.txt"));
+    let ask = json!({"ask": {"kind": "things", "things": things}, "days": 30}).to_string();
+    let plan = server.post("/api/cleanup/plan", &owner, &ask).json();
+    assert_eq!(plan["itemsCount"], 121);
+    assert_eq!(plan["items"].as_array().unwrap().len(), 100);
+    assert_eq!(plan["items"][0]["path"], "Letters/will.txt");
+    assert_eq!(plan["items"][1]["path"], "Extra/000.jpg");
+}
+
 /// The route against every role, as the 3a file actions' table: the delete is the owner's.
 #[test]
 fn the_delete_route_is_the_owners_against_every_role() {

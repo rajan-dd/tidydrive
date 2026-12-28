@@ -425,11 +425,14 @@ async fn make_plan(
 /// The answer of a delete Plan to the page: its counts, words and notes, and at most the first
 /// 100 of its things (`itemsCount` says how many there are), never the whole list.
 pub fn plan_json(seen: &crate::access::Seen, plan: &crate::safe::plan::PlanAnswer) -> Value {
-    let items: Vec<Value> = plan
-        .body
-        .groups
-        .iter()
+    // What has no other copy comes first: it is not left out for the copies that go with it
+    // (PAGES-3).
+    let (alone, others): (Vec<_>, Vec<_>) = (plan.body.groups.iter())
         .flat_map(|g| g.extras.iter().map(move |t| (g, t)))
+        .partition(|(g, t)| g.group == 0 && t.role != crate::safe::plan::SECOND_NAME);
+    let items: Vec<Value> = alone
+        .into_iter()
+        .chain(others)
         .take(100)
         .map(|(g, t)| {
             json!({
@@ -860,7 +863,8 @@ fn still_open(conn: &Connection, line: &history::Line) -> Result<bool, Problem> 
                 return Ok(false);
             }
             // Once nothing of it waits in the Safe Bin any more, there is nothing to undo
-            // (MERGE-10); a merge that moved nothing there has only its name to give back.
+            // (MERGE-10), unless an Undo merge brought all of it back and stopped before that was
+            // written down; a merge that moved nothing there has only its name to give back.
             let Some(batch) = result.get("batch").and_then(Value::as_str) else {
                 return Ok(true);
             };
@@ -869,9 +873,14 @@ fn still_open(conn: &Connection, line: &history::Line) -> Result<bool, Problem> 
                     "SELECT EXISTS(SELECT 1 FROM bin_items WHERE batch=?1
                               AND state NOT IN ('planned','not_moved','put_back','purged'))
                          OR NOT EXISTS(SELECT 1 FROM bin_items WHERE batch=?1
-                              AND state IN ('put_back','purged'))",
+                              AND state IN ('put_back','purged'))
+                         OR (?2 AND NOT EXISTS(SELECT 1 FROM bin_items WHERE batch=?1
+                              AND state='purged'))",
                 )?
-                .query_row([batch], |r| r.get(0))?)
+                .query_row(
+                    rusqlite::params![batch, result.get("undoing").is_some()],
+                    |r| r.get(0),
+                )?)
         }
         _ => Ok(false),
     }

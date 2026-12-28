@@ -148,7 +148,8 @@ All screenshots use a made-up archive.
 - Drives and shares need a small helper on the server
   ([install guide](docs/install.md#usb-drives-and-windows-shares)).
 
-**Which drive formats open:** _this list will be added here._
+**Which drive formats open:** Windows, Linux and Mac drives, discs, locked drives (BitLocker, LUKS) and drive sets
+(LVM, RAID, dynamic disks). The [list](docs/user-guide.md#usb-drives) is in the user guide.
 
 ### People
 

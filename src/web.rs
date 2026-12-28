@@ -111,6 +111,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/protect", post(protect))
         .route("/api/protect/{id}/remove", post(unprotect))
         .route("/api/protect/folders/{group}/{item}", get(protect_folders))
+        .route("/api/protect/on/{kind}/{id}", get(protect_on))
         .merge(crate::web_plan::routes())
         .merge(crate::web_panels::routes())
         .merge(crate::web_folders::routes())
@@ -547,6 +548,38 @@ async fn protected(State(app): Shared, Extension(access): Extension<Access>) -> 
 async fn protect_folders(State(app): Shared, Path((group, item)): Path<(i64, i64)>) -> Answer {
     with_db(&app, move |conn, app| {
         found(View::new(conn, &app.config.root, app.root_id)?.folder_choices(group, item)?)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct OnAsk {
+    /// "1": also how what each mark covers is now.
+    #[serde(default)]
+    figures: String,
+}
+
+/// The marks on one file or folder, for "Remove protect" where the mark shows.
+async fn protect_on(
+    State(app): Shared,
+    Extension(access): Extension<Access>,
+    Path((kind, id)): Path<(String, i64)>,
+    Query(ask): Query<OnAsk>,
+) -> Answer {
+    if access != Access::Owner {
+        return Err(problem(
+            StatusCode::FORBIDDEN,
+            "Only the owner can remove a Protect mark.",
+        ));
+    }
+    with_db(&app, move |conn, app| {
+        let folder = match kind.as_str() {
+            "folder" => true,
+            "file" => false,
+            _ => return Err(problem(StatusCode::NOT_FOUND, "No such address.")),
+        };
+        let mut view = View::new(conn, &app.config.root, app.root_id)?;
+        found(marks::on(&mut view, folder, id, ask.figures == "1")?)
     })
     .await
 }

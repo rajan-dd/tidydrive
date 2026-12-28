@@ -566,7 +566,7 @@ impl Engine {
                     .ok_or_else(|| refused("This line has no Undo."))
             })
             .collect::<Result<_>>()?;
-        let mut back_to = parent(froms[0]).to_vec();
+        let back_to = crate::shield::folder_of_all(&froms);
         // A move that kept the layout (T1b-2): each thing goes back into its own folder, below
         // the folder that holds them all.
         let mut layout: Vec<Vec<u8>> = Vec::new();
@@ -575,11 +575,6 @@ impl Engine {
                 return Err(refused(
                     "These things came from different folders; put them back one by one.",
                 ));
-            }
-            for f in &froms {
-                while !crate::paths::within(parent(f), &back_to) {
-                    back_to = parent(&back_to).to_vec();
-                }
             }
             layout = froms
                 .iter()
@@ -616,11 +611,15 @@ impl Engine {
         let plan = match self.make_plan(conn, cx, &req) {
             Ok(p) => p,
             Err(e) => {
-                // A thing that is not there any more says so in Undo's own words.
+                // A thing that is not there any more says so in Undo's own words. When all the
+                // things are there, what is gone is the folder they came from.
                 if let Some(r) = e.downcast_ref::<Refusal>()
                     && r.text == places::NOT_HERE
                 {
-                    return Err(gone(&list[0]));
+                    return Err(match list.iter().find(|i| !is_there(cx, place, i)) {
+                        Some(i) => gone(i),
+                        None => old_folder_gone(&back_to, list),
+                    });
                 }
                 return Err(e);
             }
@@ -933,8 +932,10 @@ impl Engine {
             ));
         }
         Ok(format!(
-            "Undone: {} is in the Safe Bin. Put back brings it back.",
-            self.made_words(list)
+            "Undone: {} {} in the Safe Bin. Put back brings {} back.",
+            self.made_words(list),
+            if list.len() == 1 { "is" } else { "are" },
+            if list.len() == 1 { "it" } else { "them" }
         ))
     }
 }
@@ -993,6 +994,31 @@ pub(super) fn not_as_left(item: &Item, pressed: bool) -> anyhow::Error {
         "{} is not as the action left it any more, so Undo would not put back what was there.{}",
         said(&item.to),
         if pressed { " Nothing was changed." } else { "" }
+    ))
+}
+
+/// Whether something stands where the action left this thing.
+fn is_there(cx: &Ctx, place: &str, item: &Item) -> bool {
+    let r = Ref::Rel {
+        place: Place::parse(place).unwrap_or(Place::Archive),
+        names: item.to.split(|b| *b == b'/').map(<[u8]>::to_vec).collect(),
+    };
+    match places::resolve(cx, &r, Need::Change) {
+        Ok(_) => true,
+        Err(e) => !matches!(e.downcast_ref::<Refusal>(), Some(r) if r.text == places::NOT_HERE),
+    }
+}
+
+/// The words when the things are where the action left them, and the folder they came from is
+/// not there any more.
+fn old_folder_gone(folder: &[u8], list: &[Item]) -> anyhow::Error {
+    let (whose, them) = match list {
+        [one] => (said(&one.to), "it"),
+        _ => ("the things".to_string(), "them"),
+    };
+    refused(format!(
+        "The folder {} is not there any more, and {whose} came from it, so Undo cannot put {them} back. Nothing was changed.",
+        said(folder)
     ))
 }
 

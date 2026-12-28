@@ -121,16 +121,13 @@ fn seal_of(conn: &Connection, root_id: i64, root: &Folder, path: &[u8]) -> Resul
 }
 
 /// Whether something below `dir` (at `path`) is not in `known`: a thing that arrived after the
-/// count. TidyDrive's own names are passed by, as the copy passes them by.
+/// count. (TidyDrive's own names were never copied, so one of those is new too.)
 fn something_new(
     dir: &Folder,
     path: &[u8],
     known: &HashSet<Vec<u8>>,
 ) -> Result<bool, rustix::io::Errno> {
     for name in dir.names()? {
-        if super::copy::ours(&name) {
-            continue;
-        }
         let p = join(path, &name);
         if !known.contains(&p) {
             return Ok(true);
@@ -180,7 +177,7 @@ fn copy_not_as_made(
 /// fingerprint (M7).
 ///
 /// `read`: the copies are read again too (`looked_away`). `fp` is given the fingerprint (hex) a
-/// chosen file was checked against, for its bin step.
+/// chosen file was checked against, or the digest of a chosen folder, for its bin step.
 fn why_it_stays(
     conn: &Connection,
     sides: &Sides,
@@ -192,6 +189,14 @@ fn why_it_stays(
 ) -> Result<Option<String>, rustix::io::Errno> {
     *fp = None;
     let under = |hexed: &str| hex::decode(hexed).is_ok_and(|p| at_or_below(&p, top));
+    if let Some(own) = c.left.iter().filter(|l| under(&l.from)).find_map(|l| {
+        let (_, name) = crate::safe::verify::split(&hex::decode(&l.from).ok()?);
+        super::copy::ours(&name).then(|| String::from_utf8_lossy(&name).into_owned())
+    }) {
+        return Ok(Some(format!(
+            "not all of it could be copied: {own} in it has a name that TidyDrive keeps for itself"
+        )));
+    }
     if c.left.iter().any(|l| under(&l.from)) {
         return Ok(Some("not all of it could be copied".into()));
     }
@@ -200,6 +205,7 @@ fn why_it_stays(
         return Ok(Some("it was not copied".into()));
     }
     let mut known = HashSet::new();
+    let mut hashes = std::collections::HashMap::new();
     for w in &works {
         let from = hex::decode(&w.from).unwrap_or_default();
         known.insert(from.clone());
@@ -244,16 +250,25 @@ fn why_it_stays(
         if from.as_slice() == top {
             fp.clone_from(&now);
         }
+        hashes.extend(now.map(|h| (from, h)));
     }
     let found = match crate::safe::verify::find(&sides.src, top) {
         Ok(f) => f,
         Err(rustix::io::Errno::NOENT) => return Ok(Some("it is not there any more".into())),
         Err(e) => return Err(e),
     };
-    if found.stat.kind == Kind::Folder
-        && something_new(&found.parent.open(&found.name)?, top, &known)?
-    {
-        return Ok(Some("something new is in it since it was copied".into()));
+    if found.stat.kind == Kind::Folder {
+        const NEW: &str = "something new is in it since it was copied";
+        let dir = found.parent.open(&found.name)?;
+        if something_new(&dir, top, &known)? {
+            return Ok(Some(NEW.into()));
+        }
+        // What all of it must read as when it goes: what comes into it, or changes, after this
+        // check keeps it where it is.
+        match super::undo_copy::digest_as_made(&dir, top, &hashes) {
+            Some(digest) => *fp = Some(hex::encode(digest)),
+            None => return Ok(Some(NEW.into())),
+        }
     }
     Ok(None)
 }
@@ -1114,14 +1129,13 @@ impl Engine {
         };
         let from_words = match plan.things.as_slice() {
             [one] => said(&one.path_bytes()),
-            many => {
-                let up = many.first().map(|t| t.path_bytes()).unwrap_or_default();
-                format!(
-                    "{} in {}",
-                    count(many.len() as i64, "thing", "things"),
-                    said(crate::shield::parent(&up))
-                )
-            }
+            many => format!(
+                "{} in {}",
+                count(many.len() as i64, "thing", "things"),
+                said(&crate::shield::folder_of_all(
+                    many.iter().map(|t| t.path_bytes())
+                ))
+            ),
         };
         let what = if made > 0 {
             format!("{} ({})", count(made, "file", "files"), size_words(bytes))

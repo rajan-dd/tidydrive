@@ -340,7 +340,7 @@
       {:else if parts[0] === "leave-alone"}
         <LeaveAlone />
       {:else if parts[0] === "protected"}
-        <Protected />
+        <Protected who={me?.name ?? ""} />
       {:else if parts[0] === "spot-check"}
         <SpotCheck />
       {:else if parts[0] === "advanced"}

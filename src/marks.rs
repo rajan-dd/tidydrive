@@ -3,8 +3,9 @@
 
 use crate::config::Config;
 use crate::findings::View;
+use crate::paths::within;
 use crate::scan::groups::{self, Scope, Touched};
-use crate::shield::{MarkKind, folder_word};
+use crate::shield::{MarkKind, folder_word, parent};
 use crate::{beside, db, homes, leave, trust};
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -434,6 +435,83 @@ fn below(kind: MarkKind) -> &'static str {
 /// Every mark, and whether what it protects is still as it was. To a reader who is not the owner
 /// a mark on a hidden thing is not told, and the figures of the others leave hidden things out.
 pub fn list(view: &View) -> Result<Value> {
+    Ok(json!({"rows": rows(view, true, |_, _, _| Ok(true))?}))
+}
+
+/// The marks on one file, or on one folder and on what is inside it (`inside`), so that a mark
+/// can be removed where it shows. By the bytes of the paths and the content, as the shield
+/// decides, never by words. The narrowest mark comes first. `figures`: with how what each covers
+/// is now, which counts every file below it; without, only which marks there are.
+/// None when the thing is not in the index.
+pub fn on(view: &mut View, folder: bool, id: i64, figures: bool) -> Result<Option<Value>> {
+    let conn = view.conn;
+    let found: Option<(i64, Option<Vec<u8>>, Option<Vec<u8>>)> = conn
+        .query_row(
+            if folder {
+                "SELECT id,NULL,NULL FROM dirs WHERE id=?1 AND root_id=?2"
+            } else {
+                "SELECT f.dir_id,f.name,f.full_hash FROM files f JOIN dirs d ON d.id=f.dir_id
+                  WHERE f.id=?1 AND d.root_id=?2"
+            },
+            [id, view.root_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((dir, name, content)) = found else {
+        return Ok(None);
+    };
+    let path = view.paths.bytes(conn, dir, name.as_deref())?;
+    let whole = |kind: MarkKind, mark: &[u8], hash: Option<&[u8]>| match kind {
+        MarkKind::Tree => within(&path, mark),
+        _ if folder => false,
+        MarkKind::Copy => path == mark,
+        MarkKind::Same => hash.is_some() && hash == content.as_deref(),
+        MarkKind::Folder => parent(&path) == mark,
+    };
+    let done = last_done(conn, view.root_id)?;
+    let inside = |kind: MarkKind, mark: &[u8], hash: Option<&[u8]>| -> Result<bool> {
+        Ok(match kind {
+            _ if !folder => false,
+            MarkKind::Tree | MarkKind::Folder => within(mark, &path),
+            MarkKind::Copy => within(parent(mark), &path),
+            MarkKind::Same => conn
+                .prepare_cached(
+                    "WITH RECURSIVE up(id) AS (
+                       SELECT dir_id FROM files WHERE full_hash=?1 AND status<>'gone' AND generation>=?3
+                       UNION SELECT d.parent_id FROM dirs d JOIN up ON d.id=up.id)
+                     SELECT EXISTS(SELECT 1 FROM up WHERE id=?2)",
+                )?
+                .query_row(params![hash, id, done], |r| r.get(0))?,
+        })
+    };
+    let mut covering = rows(view, figures, |k, p, h| Ok(whole(k, p, h)))?;
+    let mut below = rows(view, figures, |k, p, h| {
+        Ok(!whole(k, p, h) && inside(k, p, h)?)
+    })?;
+    for list in [&mut covering, &mut below] {
+        list.sort_by_key(|m| {
+            let rank = ["copy", "same", "folder", "tree"]
+                .iter()
+                .position(|k| m["kind"] == *k);
+            let path = m["path"].as_str().unwrap_or_default();
+            // The top folder is told in words, and it is the widest of all.
+            let deep = if path == folder_word(b"") {
+                0
+            } else {
+                path.split('/').count()
+            };
+            (rank, std::cmp::Reverse(deep))
+        });
+    }
+    Ok(Some(json!({"rows": covering, "inside": below})))
+}
+
+/// The marks that `take` says yes to, the newest first.
+fn rows(
+    view: &View,
+    figures: bool,
+    take: impl Fn(MarkKind, &[u8], Option<&[u8]>) -> Result<bool>,
+) -> Result<Vec<Value>> {
     let (conn, root_id) = (view.conn, view.root_id);
     view.load_hidden()?;
     let only = view.not_hidden();
@@ -449,7 +527,7 @@ pub fn list(view: &View) -> Result<Value> {
         String,
         i64,
     );
-    let rows: Vec<Row> = conn
+    let marks: Vec<Row> = conn
         .prepare(
             "SELECT id,kind,path,hash,size,mtime_ns,files_then,generation,set_by,created FROM protect_marks
               ORDER BY created DESC,id DESC",
@@ -462,11 +540,18 @@ pub fn list(view: &View) -> Result<Value> {
         })?
         .collect::<Result<_, _>>()?;
     let mut out = Vec::new();
-    for (id, word, path, hash, size, mtime_ns, then, generation, set_by, created) in rows {
+    for (id, word, path, hash, size, mtime_ns, then, generation, set_by, created) in marks {
         if view.hides(&path) {
             continue;
         }
         let kind = MarkKind::from_word(&word).unwrap_or(MarkKind::Tree);
+        if !take(kind, &path, hash.as_deref())? {
+            continue;
+        }
+        if !figures {
+            out.push(json!({"id": id, "kind": word, "path": folder_word(&path)}));
+            continue;
+        }
         let mut now = files_now(conn, root_id, kind, &path, hash.as_deref(), only)?;
         // How many there were, less those out of sight now: so nothing tells of these, and what
         // is said to be fewer is fewer by true ones only.
@@ -519,5 +604,5 @@ pub fn list(view: &View) -> Result<Value> {
             "gone": now.gone, "newer": now.newer, "setBy": set_by, "created": created,
         }));
     }
-    Ok(json!({"rows": out}))
+    Ok(out)
 }

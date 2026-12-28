@@ -661,6 +661,11 @@ pub(crate) fn list_share_into(
                     };
                     batch.push((child, share_stat(&st), state));
                 }
+                K::Folder => {}
+                // A link is never followed. It is named, as what it leads to may be only there.
+                _ if chosen.is_none_or(|c| c.holds(&child)) => {
+                    left.push((child, crate::shares::LINK.into()));
+                }
                 _ => {}
             }
         }

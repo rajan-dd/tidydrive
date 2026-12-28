@@ -135,7 +135,7 @@ pub(super) fn write_lists(conn: &Connection, lists: &Lists, own: i64, why: &Hash
     let rows = conn
         .prepare(
             "SELECT n,rel,size,hash,archive,state FROM drive_files
-              WHERE scan=?1 AND state IN ('copied','have','new','reserved','unread','online') ORDER BY n",
+              WHERE scan=?1 AND state IN ('copied','have','new','reserved','unread','online','listed') ORDER BY n",
         )
         .and_then(|mut stmt| {
             stmt.query_map([own], |r| {
@@ -219,6 +219,8 @@ pub(super) fn write_lists(conn: &Connection, lists: &Lists, own: i64, why: &Hash
                     } else {
                         crate::online::ONLINE
                     }
+                } else if state == "listed" && !why.contains_key(&n) {
+                    "the copy stopped before it came to this file"
                 } else if state == crate::drives::scan::UNREAD && !why.contains_key(&n) {
                     UNREAD_WHY
                 } else {

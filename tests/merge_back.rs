@@ -129,6 +129,14 @@ fn merged(place: Place, name: Option<&str>, env: &[(&str, String)]) -> Merged {
 }
 
 impl Merged {
+    /// Whether the merge's line in History has its button.
+    fn offered(&self) -> Value {
+        let lines = self.server().get("/api/history", &self.owner).json();
+        (lines["lines"].as_array().unwrap().iter())
+            .find(|l| l["kind"] == "merged")
+            .unwrap()["open"]
+            .clone()
+    }
     fn server(&self) -> &Server {
         self.server.as_ref().unwrap()
     }
@@ -298,8 +306,10 @@ fn undo_merge_stopped_at_any_step_ends_whole_with_one_more_press() {
             let mut m = merged(planted(), name, &[]);
             m.undo_cut(point);
             m.again();
+            assert_eq!(m.offered(), true, "{what}: History still offers Undo merge");
             let r = m.undo();
             assert_eq!(r.code, 200, "{what}: {}", said(&r));
+            assert_eq!(m.offered(), false, "{what}");
             m.all_back(&what);
             assert!(m.place.root().join("Keep/x.txt").exists(), "{what}");
             assert!(m.result()["undone"].is_i64(), "{what}: {}", m.result());
@@ -758,14 +768,7 @@ fn undo_by_a_person_says_the_setting_that_is_in_the_way() {
 fn a_late_undo_says_what_was_removed_for_good() {
     for held in [true, false] {
         let mut m = merged(planted(), Some("Both"), &[]);
-        let offered = |m: &Merged| {
-            let lines = m.server().get("/api/history", &m.owner).json();
-            (lines["lines"].as_array().unwrap().iter())
-                .find(|l| l["kind"] == "merged")
-                .unwrap()["open"]
-                .clone()
-        };
-        assert_eq!(offered(&m), true);
+        assert_eq!(m.offered(), true);
         if held {
             m.place.put("Both/f0.bin", b"changed by a person");
         }
@@ -774,7 +777,7 @@ fn a_late_undo_says_what_was_removed_for_good() {
         assert_eq!((purged, stay), if held { (4, 1) } else { (5, 0) });
         let now = live(&m.place);
         m.again();
-        assert_eq!(offered(&m), held);
+        assert_eq!(m.offered(), held);
         let r = m.undo();
         let text = said(&r);
         if held {

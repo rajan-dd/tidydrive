@@ -414,6 +414,34 @@ fn undo_puts_a_rename_and_a_move_back_and_refuses_when_things_changed() {
     assert!(!can && why.contains("not as the action left it"), "{why}");
 }
 
+/// What is gone is named: the folder the things came from, or the thing itself. Before, a thing
+/// that nobody touched was said to be changed when its old folder was gone.
+#[test]
+fn an_undo_whose_old_folder_is_gone_names_that_folder() {
+    let w = world();
+    let (_, moved) = w
+        .act(json!({"action": "move", "things": [rel("Old/a.jpg"), rel("Old/notes.txt")], "to": rel("Keep")}))
+        .unwrap();
+    let old = w.at("Old");
+    std::fs::rename(&old, w.at("Gone")).unwrap();
+    let (can, why) = w.undo_can(moved);
+    assert!(!can, "{why}");
+    let said = w.undo(moved).unwrap_err().to_string();
+    for words in [&why, &said] {
+        assert!(
+            words.contains("The folder Old is not there any more, and the things came from it"),
+            "{words}"
+        );
+    }
+    // One of the things is gone too: that one is named.
+    std::fs::remove_file(w.at("Keep/notes (2).txt")).unwrap();
+    let (_, why) = w.undo_can(moved);
+    assert!(
+        why.contains("notes (2).txt is not as the action left it"),
+        "{why}"
+    );
+}
+
 #[test]
 fn undo_of_a_new_folder_or_file_puts_it_in_the_safe_bin_never_removes_it() {
     let w = world();

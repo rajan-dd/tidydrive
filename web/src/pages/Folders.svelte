@@ -17,6 +17,7 @@
   import Mark, { MARK_WORDS, type MarkName } from "./Mark.svelte";
   import Palette from "./Palette.svelte";
   import Preview from "./Preview.svelte";
+  import ProtectedHere from "./ProtectedHere.svelte";
   import ActionBar from "./ActionBar.svelte";
   import { tri } from "../tribox";
   import { changeWords, keptWords, mainChoice, otherChanges } from "../decide";
@@ -1844,6 +1845,7 @@
       {@const r = proof.roll}
       <div class="ph"><b class="ell">{isCopy(r.mark) ? `Why ${proof.said} is a whole copy` : r.mark === "partly" ? `What is in ${cur.name}` : cur.name}</b></div>
       <div class="pscroll">
+        {#if me.owner}{#key proof.id}<ProtectedHere kind="folder" id={proof.id} path={proof.path} known={proof.protected} changed={() => void again()} />{/key}{/if}
         {#if isCopy(r.mark) && proof.counterpart}
           {@const named = r.namedMain ?? 0}
           {@const cp = proof.counterpart}

@@ -296,6 +296,20 @@ impl Folder {
     }
 }
 
+/// Saves the thing just renamed to `to` itself. On FAT a rename writes the new name with no size
+/// and no place of the content; the kernel adds the two when it saves the thing, up to half a
+/// minute later. A drive pulled before that had an empty file under the new name, and nothing
+/// under the old one, whatever was saved of the two folders. Other systems have no such gap.
+fn save_renamed(dir: &Folder, name: &[u8]) -> Result<(), Errno> {
+    const MSDOS: i64 = 0x4d44;
+    if rustix::fs::fstatfs(&dir.fd)?.f_type as i64 != MSDOS {
+        return Ok(());
+    }
+    let how = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let thing = rustix::fs::openat(&dir.fd, &*c_name(name)?, how, Mode::empty())?;
+    rustix::fs::fsync(&thing)
+}
+
 /// Renames `from` in one folder to `to` in another, and fails with EXIST rather than replace
 /// anything. A file system that cannot promise that is refused (EINVAL), never worked around.
 pub fn rename_new(
@@ -325,8 +339,13 @@ pub fn rename_new(
     if failpoint::fails(&format!("{step}_sync")) {
         return Err(Errno::IO);
     }
-    from_dir.sync()?;
+    // The new name first. FAT writes each folder by itself: with the old folder first, a drive
+    // pulled between the two has the thing under neither name.
+    save_renamed(to_dir, to)?;
     to_dir.sync()?;
+    #[cfg(feature = "testing")]
+    failpoint::slow(&format!("{step}_between"));
+    from_dir.sync()?;
     #[cfg(feature = "testing")]
     failpoint::hit(&format!("{step}_done"));
     Ok(())
@@ -884,7 +903,11 @@ fn copy_written(
     let mut buf = vec![0u8; 1024 * 1024];
     let mut at: u64 = 0;
     loop {
-        let got = read(&mut buf, at)?;
+        let mut got = read(&mut buf, at)?;
+        // Test builds only: a disk that ends a file too early and gives no error.
+        if failpoint::fails("copy_short_read") {
+            got = 0;
+        }
         if got == 0 {
             break;
         }
@@ -926,7 +949,12 @@ pub fn hash_open(fd: &OwnedFd) -> Result<(Vec<u8>, Stat), Errno> {
 
 /// `hash_open`, with the file's facts from before the read too: only when all five are the same
 /// after it can nobody have written into the file meanwhile and put its time back.
+///
+/// What the server still has in memory of the file is let go first, so that a copy just written
+/// is read from the disk it is on: a bad stick can take every write and keep nothing. (Only what
+/// is saved is let go, and the kernel may keep some; ZFS has its own memory.)
 pub fn hash_between(fd: &OwnedFd) -> Result<(Vec<u8>, Stat, Stat), Errno> {
+    let _ = rustix::fs::fadvise(fd, 0, None, rustix::fs::Advice::DontNeed);
     let before = stat_of(&rustix::fs::fstat(fd)?);
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; 1024 * 1024];
