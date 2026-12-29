@@ -1002,7 +1002,13 @@ button.ib[aria-pressed="true"] { background: var(--accent-soft); color: var(--ac
 @media (max-width: 1250px) and (min-width: 941px) { header .safety { flex: none; } }
 
 /* ---- The top bar: the safety line whole where there is room; the brand and Drives 44 px on a phone ---- */
-@media (min-width: 1251px) { header .safety { flex: 0 1 auto; max-width: none; } header .safety .rest { flex: 0 1 auto; width: auto; } }
+/* min-width 0: else the whole sentence is the least width, and Help and Log out leave the window
+   (about 1251 to 1490 px). Its end shortens first, then its first words, with dots. */
+@media (min-width: 1251px) { header .safety { flex: 0 1 auto; min-width: 2.2rem; max-width: none; } header .safety .rest { flex: 0 1000 auto; width: auto; } header .safety .first { flex: 0 1 auto; min-width: 0; } }
+/* A small desktop window with a drive and a scan: the brand keeps its logo, as on a phone. */
+@media (min-width: 941px) and (max-width: 1040px) { header:has(.drives-chip):has(.pill) .brand-word { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; } }
+/* The narrowest phones (320 px): the bar's gaps shrink before anything leaves the window. */
+@media (max-width: 359px) { header { gap: 0.25rem; padding-inline: 0.4rem; } }
 @media (max-width: 760px) { header .brand, header .drives-chip { min-width: 2.75rem; min-height: 2.75rem; justify-content: center; } }
 
 /* ---- Two panels on a phone ---- */

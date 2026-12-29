@@ -96,4 +96,7 @@ test("the green line shows its first words whole on a desktop; the tab icons giv
   assert.match(css, /header \.safety \.first \{ flex: none; \}/);
   assert.match(css, /header:has\(\.drives-chip\) nav \.icon \{ display: none; \}/);
   assert.match(css, /@media \(max-width: 1250px\) and \(min-width: 941px\) \{ header \.safety \{ flex: none; \} \}/, "no empty wide pill where the words are left out");
+  // The bar was wider than a window of about 1251 to 1490 px, and Help and Log out left it: the
+  // line may shrink below its sentence, the end first (found by the random page test, 29 Dec).
+  assert.match(css, /@media \(min-width: 1251px\) \{ header \.safety \{ flex: 0 1 auto; min-width: 2\.2rem; max-width: none; \} header \.safety \.rest \{ flex: 0 1000 auto; width: auto; \} header \.safety \.first \{ flex: 0 1 auto; min-width: 0; \} \}/);
 });

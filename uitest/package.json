@@ -1,0 +1,6 @@
+{
+  "name": "tidydrive-uitest",
+  "private": true,
+  "description": "Random page test. Kept out of web/, so building TidyDrive does not fetch it.",
+  "devDependencies": { "@antithesishq/bombadil": "0.9.0" }
+}
